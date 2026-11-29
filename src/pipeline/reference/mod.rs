@@ -21,7 +21,8 @@ mod tests {
     use super::host::read_view;
     use super::kernels::ReferenceKernel;
     use super::kernels::{
-        MulAdjoint, RefAdd, RefEmbedding, RefMatmul, RefMul, RefRmsNorm, RefSilu,
+        MulAdjoint, RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm,
+        RefSilu, RefSoftmax,
     };
     use crate::device::framework::Framework;
     use crate::device::DeviceId;
@@ -105,6 +106,45 @@ mod tests {
         // mean(x²) = 12.5；rms ≈ 3.5355；3/3.5355 ≈ 0.8485，4/3.5355 ≈ 1.1314。
         assert!((values[0] - 0.848_528_1).abs() < 1e-5);
         assert!((values[1] - 1.131_370_8).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_layer_norm_centers_and_scales, [] {
+        let x = view_f32(&[3], &[3.0, 4.0, 5.0]);
+        let w = view_f32(&[3], &[1.0, 1.0, 1.0]);
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let out = RefLayerNorm
+            .run_typed::<f32>(&[x, w], &ctx)
+            .expect("layer_norm runs");
+        let values = read_f32(&out[0]);
+        assert!((values[0] + 1.2247449).abs() < 1e-5);
+        assert!(values[1].abs() < 1e-5);
+        assert!((values[2] - 1.2247449).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_softmax_normalizes_last_dim, [] {
+        let x = view_f32(&[3], &[1.0, 2.0, 3.0]);
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let out = RefSoftmax
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("softmax runs");
+        let values = read_f32(&out[0]);
+        let expected = [0.0900306, 0.2447285, 0.665241];
+        for (v, e) in values.iter().zip(expected.iter()) {
+            assert!((v - e).abs() < 1e-5);
+        }
+        assert!(values.iter().sum::<f32>() - 1.0 < 1e-5);
+    });
+
+    crate::rstest!(reference_gelu_matches_erf_formula, [] {
+        let x = view_f32(&[3], &[0.0, 1.0, -1.0]);
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let out = RefGelu
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("gelu runs");
+        let values = read_f32(&out[0]);
+        assert!(values[0].abs() < 1e-6);
+        assert!((values[1] - 0.8413447).abs() < 1e-5);
+        assert!((values[2] + 0.1586553).abs() < 1e-5);
     });
 
     crate::rstest!(reference_embedding_looks_up_rows, [] {

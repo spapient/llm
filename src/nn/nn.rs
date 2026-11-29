@@ -211,6 +211,134 @@ impl Module for RmsNorm {
     }
 }
 
+/// 层归一化：均值中心化后按方差归一化，再乘可学习权重；无 bias（bias 留 P2）。
+pub struct LayerNorm {
+    name: String,
+    weight: Parameter,
+    eps: f32,
+}
+
+impl LayerNorm {
+    pub fn new(name: impl Into<String>, weight: Parameter, eps: f32) -> Self {
+        Self {
+            name: name.into(),
+            weight,
+            eps,
+        }
+    }
+}
+
+impl Layer for LayerNorm {
+    fn forward(
+        &self,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        // eps 通过属性下沉到内核；骨架阶段由内核默认值兜底。
+        let _ = self.eps;
+        crate::pipeline::run_one(
+            ctx,
+            registry,
+            OpKind::LayerNorm,
+            &[x.clone(), self.weight.tensor().clone()],
+            "layernorm",
+        )
+    }
+}
+
+impl Module for LayerNorm {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn parameters(&self) -> Vec<&Parameter> {
+        vec![&self.weight]
+    }
+
+    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        vec![&mut self.weight]
+    }
+}
+
+/// Softmax：沿最后一维归约为概率分布；无参数。
+pub struct Softmax {
+    name: String,
+}
+
+impl Softmax {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+impl Layer for Softmax {
+    fn forward(
+        &self,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        crate::pipeline::run_one(
+            ctx,
+            registry,
+            OpKind::Softmax,
+            std::slice::from_ref(x),
+            "softmax",
+        )
+    }
+}
+
+impl Module for Softmax {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn parameters(&self) -> Vec<&Parameter> {
+        Vec::new()
+    }
+
+    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        Vec::new()
+    }
+}
+
+/// GELU（erf 精确口径）激活；无参数。
+pub struct Gelu {
+    name: String,
+}
+
+impl Gelu {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+impl Layer for Gelu {
+    fn forward(
+        &self,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        crate::pipeline::run_one(ctx, registry, OpKind::Gelu, std::slice::from_ref(x), "gelu")
+    }
+}
+
+impl Module for Gelu {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn parameters(&self) -> Vec<&Parameter> {
+        Vec::new()
+    }
+
+    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        Vec::new()
+    }
+}
+
 /// 门控 MLP：`down(silu(gate(x)) ⊙ up(x))`。
 pub struct GatedMlp {
     name: String,
@@ -522,5 +650,44 @@ mod tests {
         // y = x + f(x) = x + x。
         assert_eq!(read_f32(&out), vec![2.0, 4.0]);
         assert_eq!(residual.children().len(), 1);
+    });
+
+    crate::rstest!(nn_layernorm_forwards_through_registry, [] {
+        let weight = Parameter::trainable("w", fixture_f32(&[3], &[1.0, 1.0, 1.0]));
+        let layer = LayerNorm::new("ln", weight, 1e-5);
+        let registry = fixture_reference_registry();
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let out = layer
+            .forward(&ctx, &registry, &fixture_f32(&[3], &[3.0, 4.0, 5.0]))
+            .expect("layernorm forward");
+        let values = read_f32(&out);
+        assert!((values[0] + 1.2247449).abs() < 1e-5);
+        assert!(values[1].abs() < 1e-5);
+        assert!((values[2] - 1.2247449).abs() < 1e-5);
+    });
+
+    crate::rstest!(nn_softmax_forwards_through_registry, [] {
+        let layer = Softmax::new("sm");
+        let registry = fixture_reference_registry();
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let out = layer
+            .forward(&ctx, &registry, &fixture_f32(&[3], &[1.0, 2.0, 3.0]))
+            .expect("softmax forward");
+        let values = read_f32(&out);
+        assert!(values.iter().sum::<f32>() - 1.0 < 1e-5);
+        assert!(values[2] > values[1] && values[1] > values[0]);
+    });
+
+    crate::rstest!(nn_gelu_forwards_through_registry, [] {
+        let layer = Gelu::new("gelu");
+        let registry = fixture_reference_registry();
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let out = layer
+            .forward(&ctx, &registry, &fixture_f32(&[3], &[0.0, 1.0, -1.0]))
+            .expect("gelu forward");
+        let values = read_f32(&out);
+        assert!(values[0].abs() < 1e-6);
+        assert!((values[1] - 0.8413447).abs() < 1e-5);
+        assert!((values[2] + 0.1586553).abs() < 1e-5);
     });
 }

@@ -269,6 +269,82 @@ pub(crate) fn rms_norm<E: HostScalar>(x: &Slice<E>, weight: &Slice<E>, eps: E) -
     Ok(out)
 }
 
+/// 层归一化：`y = (x − mean) / sqrt(var + ε) · w`，按最后一维归约；无 bias（bias 留 P2）。
+pub(crate) fn layer_norm<E: HostScalar>(x: &Slice<E>, weight: &Slice<E>, eps: E) -> Result<Vec<E>> {
+    if x.dims.is_empty() {
+        return Err(mismatch(&[1], &[]));
+    }
+    let last = x.dims.len() - 1;
+    let d = x.dims[last];
+    if weight.dims.len() != 1 || weight.dims[0] != d {
+        return Err(mismatch(&[d], &weight.dims));
+    }
+    let rows = x.numel() / d;
+    let mut out = Vec::with_capacity(x.numel());
+    let d_inv = E::one() / E::from_f64(d as f64);
+    for row in 0..rows {
+        let chunk = &x.elems[row * d..(row + 1) * d];
+        let mut mean = E::zero();
+        for &v in chunk {
+            mean = mean + v;
+        }
+        mean = mean * d_inv;
+        let mut var = E::zero();
+        for &v in chunk {
+            let diff = v - mean;
+            var = var + diff * diff;
+        }
+        var = var * d_inv;
+        let inv_std = E::one() / (var + eps).sqrt();
+        for (j, &v) in chunk.iter().enumerate() {
+            out.push((v - mean) * inv_std * weight.elems[j]);
+        }
+    }
+    Ok(out)
+}
+
+/// Softmax：沿最后一维数值稳定归约（减行内最大值后 `exp / Σexp`）。
+pub(crate) fn softmax<E: HostScalar>(x: &Slice<E>) -> Result<Vec<E>> {
+    if x.dims.is_empty() {
+        return Err(mismatch(&[1], &[]));
+    }
+    let last = x.dims.len() - 1;
+    let d = x.dims[last];
+    let rows = x.numel() / d;
+    let mut out = Vec::with_capacity(x.numel());
+    let zero = E::zero();
+    for row in 0..rows {
+        let chunk = &x.elems[row * d..(row + 1) * d];
+        let mut max = chunk[0];
+        for &v in chunk {
+            if v > max {
+                max = v;
+            }
+        }
+        let mut sum = zero;
+        let mut exps = Vec::with_capacity(d);
+        for &v in chunk {
+            let e = (v - max).exp();
+            exps.push(e);
+            sum = sum + e;
+        }
+        for e in exps {
+            out.push(e / sum);
+        }
+    }
+    Ok(out)
+}
+
+/// GELU（erf 精确口径）：`0.5 · x · (1 + erf(x / √2))`。
+pub(crate) fn gelu<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
+    let half = E::from_f64(0.5);
+    let inv_sqrt2 = E::from_f64(1.0 / 2.0_f64.sqrt());
+    x.elems
+        .iter()
+        .map(|&v| half * v * (E::one() + (v * inv_sqrt2).erf()))
+        .collect()
+}
+
 /// 查表：`ids`（I32 行号）索引权重 `[V, D]`，输出 `[L, D]`。
 pub(crate) fn embedding<E: HostScalar>(
     ids: &[usize],

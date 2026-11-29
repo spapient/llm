@@ -1,7 +1,8 @@
 //! 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表，并登记参考档回退实现。
 
 use super::kernels::{
-    RefAdd, RefEmbedding, RefMatmul, RefMul, RefRmsNorm, RefSilu, ReferenceKernel,
+    RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm, RefSilu,
+    RefSoftmax, ReferenceKernel,
 };
 use crate::config::KernelStrategy;
 use crate::device::DeviceId;
@@ -82,6 +83,9 @@ pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
         Arc::new(HostKernel::new(RefMul, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefSilu, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefRmsNorm, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefLayerNorm, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefSoftmax, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefGelu, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefEmbedding, device.clone(), dtype, layout)),
     ];
     for kernel in kernels {

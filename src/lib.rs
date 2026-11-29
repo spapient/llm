@@ -70,7 +70,7 @@ pub mod prelude {
     pub use crate::device::{DeviceArchive, DeviceEntry, DeviceId, DeviceKind, Vendor};
     pub use crate::dtype::DType;
     pub use crate::graph::{Graph, VMExecutor};
-    pub use crate::nn::{Layer, Linear, Residual, Sequential};
+    pub use crate::nn::{Gelu, Layer, LayerNorm, Linear, Residual, Sequential, Softmax};
     pub use crate::pipeline::context::Context;
     pub use crate::prof::module::{Forward, Module};
     pub use crate::prof::operator::{KernelOp, OpKind};

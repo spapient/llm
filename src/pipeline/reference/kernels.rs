@@ -4,7 +4,8 @@
 //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
 use super::host::{
-    arity, binary, embedding, matmul, read_ids, read_view, rms_norm, silu, write_view, HostScalar,
+    arity, binary, embedding, gelu, layer_norm, matmul, read_ids, read_view, rms_norm, silu,
+    softmax, write_view, HostScalar,
 };
 use crate::dtype::DType;
 use crate::exec::ExecutionContext;
@@ -225,5 +226,70 @@ impl ReferenceKernel for RefEmbedding {
         let w = read_view::<E>(weight)?;
         let (dims, out) = embedding(&index, &w)?;
         Ok(vec![write_view(&dims, &out, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefLayerNorm;
+
+impl ReferenceKernel for RefLayerNorm {
+    fn kind(&self) -> OpKind {
+        OpKind::LayerNorm
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x, weight] = inputs else {
+            return Err(arity("layer_norm", 2, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let w = read_view::<E>(weight)?;
+        let eps = E::from_f64(1e-5);
+        let out = layer_norm(&a, &w, eps)?;
+        Ok(vec![write_view(&a.dims, &out, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefSoftmax;
+
+impl ReferenceKernel for RefSoftmax {
+    fn kind(&self) -> OpKind {
+        OpKind::Softmax
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x] = inputs else {
+            return Err(arity("softmax", 1, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let out = softmax(&a)?;
+        Ok(vec![write_view(&a.dims, &out, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefGelu;
+
+impl ReferenceKernel for RefGelu {
+    fn kind(&self) -> OpKind {
+        OpKind::Gelu
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x] = inputs else {
+            return Err(arity("gelu", 1, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let out = gelu(&a);
+        Ok(vec![write_view(&a.dims, &out, ctx.device())?])
     }
 }

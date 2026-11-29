@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 226 passed（llm2 167 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 232 passed（llm2 173 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -132,6 +132,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：`test.rs` 新增 `pub(crate) fn fixture_f32(dims, elems)`、`read_f32(view)`、`fixture_reference_registry()` 三个 `#[cfg(test)]` 夹具；nn / optimizer 删本地副本改委托，清理随之失效的 `Dispatcher` / `Storage` / `Shape` / `register_reference` 导入（`Operator` trait 因 `adjoint()` 调用需在作用域，保留导入）；reference `view_f32` 改一行委托，`view_i32` 与 `read_f32`（read_view 路径）保留。
 - **验证**：门禁十阶段全绿，226 passed / 0 failed（纯收口无新增用例）；exact 重复单元 201 → 194、exact 重复行 724 → 689；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
 
+#### F14 补齐 LayerNorm / Softmax / Gelu 主机参考内核并落地对应 nn 层
+
+- **现象**：三族 `OpKind` 枚举与档案条目（`layer_norm` eps、`softmax` axis=-1、`gelu` approx=erf）在位，但参考内核未实现，nn 层无对应封装；前向只能经其他族间接拼装。
+- **判定**：归一化 / 激活是主机 CPU 参考路径可独立起步的算子族，不依赖设备后端句柄；沿用既有 `HostScalar` 单态 helper → `ReferenceKernel` → `HostKernel` 装配桥 → 注册表回退的既有链路，不另造选核机制。GELU 复用 `Float::erf` 精确口径（档案 `approx=erf`），不引 tanh 近似；LayerNorm 先落 weight-only，bias 留 P2（与 RmsNorm eps 属性下沉同一档）。
+- **处置**：`host.rs` 新增 `layer_norm`（均值中心化 + 方差归一 + 权重缩放，按最后一维）、`softmax`（减行内最大值的数值稳定归约）、`gelu`（`0.5·x·(1+erf(x/√2))`）纯数学 helper；`kernels.rs` 补 `RefLayerNorm` / `RefSoftmax` / `RefGelu`，`bridge.rs` 登记回退；`nn.rs` 补 `LayerNorm`（weight + eps）/ `Softmax` / `Gelu` 擦除 `Layer` 封装，无参数层 `parameters` 留空；三族入 prelude。单输入切片按既有惯例用 `std::slice::from_ref` 零拷贝，不克隆视图。
+- **验证**：门禁十阶段全绿，232 passed / 0 failed；新增 6 个 rstest——reference 三族数值对拍（LayerNorm 标准化分量、Softmax 概率和为 1 且单调、Gelu erf 口径 0/1/−1 三点）+ nn 三层经参考注册表前向；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -155,7 +162,6 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 ### P2 — 本轮评估后搁置的 nn 候选（附取舍，不在骨架期预埋）
 
 - **未接线层访问器**：`Embedding` / `RmsNorm` / `GatedMlp` 无生产引用，`in_dim` / `out_dim` / `vocab_size` / `dim` 访问器暂无调用方；属模型装配 P2 契约桩，保留不删（维度已改为按视图形状现取，不缓存）。`Sequential` / `Residual` 已入 prelude（F12）。
-- **LayerNorm / Softmax / Gelu 层封装**：对应 `OpKind` 枚举在位，参考内核尚未实现，待内核落地后补层。
 - **擦除前向与 `Forward<B,E>` 单态对接**：`Layer` 擦除轨服务骨架阶段；后端单态张量路径落地后，经装配桥在边界转换 `B::Tensor<E>` ↔ `TensorView`。
 - **权重初始化 / Embedding padding_idx**：随权重格式与词表通道 P2 落地。
 - **RmsNorm eps 属性下沉**：`eps` 构造期接收但未传内核（`let _ = self.eps`），待归一化内核属性通道落地后随输入 / 配置下沉。
