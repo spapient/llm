@@ -95,7 +95,8 @@ archive   算子档案 TOML 表装配
 - **三层合并**：内置默认 → 档案覆盖 → 运行时覆写，`ProfileConfig::merge` 按层解析；算子条目按名合并，不整表冲掉；`resolve()` 在装配上下文前统一校验。
 - **typed 算子清单**：`OperatorConfig` 携带允许精度集合、输入/输出 [`TensorSpec`] 签名、属性、[`KernelPolicy`] 策略链、设备/精度/布局偏好、回退链、启用开关、容差与基准档；不是松散键值表。
 - **内核策略可执行**：`KernelPolicy.strategy`（reference/vectorized/blas/vendor 偏好链）、`tile_m/n/k`、`threads`、`isa` 全部落成字段；dispatch 选核先按策略档位位次、再按 autotune 代价排序。参考档案里预留未读的 `[kernel]` 段，在这里是真实参与选核的结构。
-- **启动期对账校验**：算子名唯一、回退引用可解析、回退链无环路、策略分块/线程合法、精度名可解析；档案与内核签名漂移在启动期暴露。
+- **启动期对账校验**：算子名唯一、回退引用可解析、回退链无环路、策略分块/线程合法、精度名可解析；子配置内部不变量（计算精度必须浮点、存储禁 bool、KV 走浮点/fp8、group-wise 量化必须给正 `group_size`、批量/序列/块/预算 >0、序列长度 ≥ 块大小、显存利用率 ∈ (0,1]、基准档采样数与时长为正）与跨配置一致性（量化方案 ↔ 权重存储精度族）在 `resolve()` 一次对账；档案与内核签名漂移在启动期暴露。
+- **档案 schema 锚点与键白名单**：`[meta] schema_version` 锚定档案格式版本，不兼容演进时拒绝未来 / 过期档案；设备 / 算子档案的顶层、条目、基准档、容差、meta 段全部走键白名单，未登记键的拼写漂移在解析期拒绝，不静默忽略（强于 GGUF / vLLM 对未知键的容忍权衡）。
 - **厂商 / 栈开放登记**：厂商与框架栈都是档案登记的开放字符串标签（`Vendor` / `Framework` 为归一化 newtype），代码不维护具名厂商或栈枚举；只有设备大类 `DeviceKind`（结构轴，含 `is_cpu` 判定）与六条 feature 编译门控留在代码里。厂商只是设备分类标签，不建独立厂商表；栈归属由设备条目 `frameworks` 清单派生，不重复存字段。设备条目登记所属厂商标签、支持框架清单 `frameworks` 与最优框架 `optimal_framework`；厂商 → 设备、框架 → 设备、厂商 → 框架的反查全部由清单派生。`validate()` 查目录身份键（大类 + 厂商 + 型号）唯一、框架名非空、最优框架 / 精度 / 指令集落在支持清单内；`merge()` 按身份键整条覆盖、新条目并入。新增厂商 / 设备 / 栈 = 档案加一条，不碰代码匹配分支。运行时身份哈希键只留 `大类+厂商+序号`，型号是目录画像、框架是偏好选择，均不进哈希键。设备身份本身不做泛型参数化——缓存键与 dyn 分派边界需要稳定类型，后端扩展点仍由 `FrameworkAdapter` trait 承担。
 - **设备型号能力画像**：`DeviceEntry` 登记支持框架清单 `frameworks` 与最优框架 `optimal_framework`、精度集合 `dtypes`、指令集集合 `isas`、最优计算精度 `optimal_dtype` 与最优指令集 `optimal_isa`（各最优值必须落在对应集合内，启动期对账；最优值省略且清单仅一项时自动取该项兜底，单栈设备无需重复写最优框架）。ISA 集合：CPU 为 SIMD 指令集（avx2/avx512/neon），GPU/NPU/APU 为厂商原生指令路径（`vendor`），代际记在 `arch`。另附架构代号 `arch`（如 `sm86` / `gfx942` / `armv9.2`）、板载容量 `memory_mb`、核数 `compute_units` 与峰值算力 `compute_tops`（NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）作目录元数据；可选加速器单元名 `accelerator`（如 `tensor_core` / `ane`），精度、核数、代际复用设备字段，加速器段不重复登记。运行时实测能力（fp16/bf16/int8 标志、tensor core、线程与共享内存）由适配器上报到 `framework::Capability`，静态目录与运行时探测两层不混。
 - **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；取值导航与组合收敛在 `std::toml`（`load_table` / `extract::<T>` / `extract_array::<T>` / `table_array`），`Value → T` 转换契约归 `std::convert`，toml 上层实现适配，元素类型由目标位置回推，装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；同目录并列装载算子画像档案 `operators.toml`，叠到默认 profile 后统一 `resolve()` 校验。
@@ -124,7 +125,7 @@ archive   算子档案 TOML 表装配
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
-| `config` | `src/config/` | 按子配置拆分子模块：`engine`/`precision`/`parallel`/`quant`/`policy`/`operator`/`archive`；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
+| `config` | `src/config/` | 按子配置拆分子模块：`engine`/`precision`/`parallel`/`quant`/`policy`/`operator`/`archive`/`meta`；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
 | `config::archive` | `src/config/archive.rs` | 算子档案 TOML 表 → typed struct 装配 |
@@ -159,7 +160,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    86 passed + 10 ignored / 0 failed（lib 86 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
+$ cargo test --workspace --all-targets    109 passed + 10 ignored / 0 failed（lib 109 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。
@@ -169,8 +170,8 @@ $ cargo test --workspace --all-targets    86 passed + 10 ignored / 0 failed（li
 算子档案解析、round-trip 与未知精度拒绝；禁用算子选核拒绝；厂商规范名 round-trip、
 `cpu` 非厂商名拒绝、未登记厂商按开放标签归一；设备档案单表装配、同型号多实例共享一份画像与
 关系派生查询、未知大类 / 精度拒绝、框架名非空校验、身份键重复拒绝、
-最优框架/精度/指令集越出支持清单拒绝、单一项省略最优值时自动兜底、加速器单元名装配与空名拒绝，随仓 `device.toml` 装配校验
-（22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（21 个内置族算子，回退链可解析、无环）；
+最优框架/精度/指令集越出支持清单拒绝、单一项省略最优值时自动兜底、加速器单元名装配与空名拒绝、档案未知键与不兼容 schema 版本拒绝，随仓 `device.toml` 装配校验
+（22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（21 个内置族算子，回退链可解析、无环；未知键 / 不兼容版本拒绝）；子配置不变量（精度域、引擎预算范围、基准档正数）与量化方案 ↔ 存储精度族对账拒绝；
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`/`CommunicatorOf`/`ParameterOptimizer`）。
 属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别六个纯逻辑入口，报均值 / 最优 ns/iter 与吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别四个入口，固定轮次无暖身，报 min / median / mean / max 纳秒分布档位；覆盖率层登记六个纯逻辑边界场景并按 55% 行覆盖下限做计数、比例与裁决纯函数。

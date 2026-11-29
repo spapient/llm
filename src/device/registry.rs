@@ -89,8 +89,11 @@ impl DeviceArchive {
     /// 从 TOML 表装配：`[active]` 绑定当前设备，`[[devices]]` 为设备登记表；
     /// 装配后过 [`Self::validate`] 不变量对账。
     pub fn from_table(table: &Table) -> Result<Self> {
+        reject_unknown(table, &["active", "devices", "meta"], "archive")?;
+        crate::config::meta::validate_meta(extract::<&Table>(table, "meta"), "device archive")?;
         let active = match extract(table, "active") {
             Some(active) => {
+                reject_unknown(active, &["device", "framework"], "active")?;
                 let device = extract(active, "device")
                     .and_then(DeviceId::parse)
                     .ok_or_else(|| FrameError::Format("active.device: unknown device".into()))?;
@@ -104,7 +107,10 @@ impl DeviceArchive {
 
         let devices = table_array(table, "devices")
             .iter()
-            .map(|entry| parse_device(entry))
+            .map(|entry| {
+                reject_unknown(entry, DEVICE_KEYS, "device")?;
+                parse_device(entry)
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let archive = Self { active, devices };
@@ -252,6 +258,33 @@ fn merge_by_key<T: Clone, K: PartialEq>(
         }
     }
     merged
+}
+
+/// 设备条目允许的键集合；档案出现拼写漂移键名时装配期直接报错，不静默忽略。
+const DEVICE_KEYS: &[&str] = &[
+    "kind",
+    "vendor",
+    "model",
+    "frameworks",
+    "optimal_framework",
+    "arch",
+    "dtypes",
+    "isas",
+    "optimal_dtype",
+    "optimal_isa",
+    "memory_mb",
+    "compute_units",
+    "compute_tops",
+    "accelerator",
+];
+
+fn reject_unknown(table: &Table, known: &[&str], label: &str) -> Result<()> {
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(FrameError::Format(format!("{label}: unknown key {key}")));
+        }
+    }
+    Ok(())
 }
 
 fn parse_device(table: &Table) -> Result<DeviceEntry> {
@@ -550,6 +583,19 @@ kind = "quantum"
 vendor = "v"
 model = "M"
 frameworks = ["native"]
+"#;
+        let table: Table = parse(bad).expect("toml parses");
+        assert!(DeviceArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(archive_unknown_key_rejected, [] {
+        let bad = r#"
+[[devices]]
+kind = "cpu"
+vendor = "intel"
+model = "X"
+frameworks = ["native"]
+bogus_field = 1
 "#;
         let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());

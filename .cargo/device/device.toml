@@ -17,6 +17,9 @@
 # 容量与算力是目录静态估算值，运行时实测能力（tensor core / 线程 / 共享内存）由适配器
 # 上报到 framework::Capability，两层不混。型号名一律用英文。
 
+[meta]
+schema_version = 1
+
 # 当前激活设备：cpu 为主机占位；可写成 "cpu:<vendor>:<index>" / "gpu:<vendor>:<index>" /
 # "npu:..." / "apu:<vendor>:<index>" / "accelerator:<vendor>:<index>"。
 [active]

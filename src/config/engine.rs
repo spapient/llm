@@ -31,7 +31,17 @@ impl crate::config::Config for EngineConfig {
         if self.block_size == 0 {
             return Err(FrameError::InvalidState("block_size must be > 0".into()));
         }
-        if !(0.0..=1.0).contains(&self.gpu_memory_utilization) {
+        if self.max_batch_size == 0 || self.max_seq_len == 0 {
+            return Err(FrameError::InvalidState(
+                "max_batch_size / max_seq_len must be > 0".into(),
+            ));
+        }
+        if self.max_seq_len < self.block_size {
+            return Err(FrameError::InvalidState(
+                "max_seq_len must be >= block_size".into(),
+            ));
+        }
+        if self.gpu_memory_utilization <= 0.0 || self.gpu_memory_utilization > 1.0 {
             return Err(FrameError::InvalidState(
                 "gpu_memory_utilization must be in (0,1]".into(),
             ));
@@ -39,11 +49,33 @@ impl crate::config::Config for EngineConfig {
         if self.token_budget == 0 {
             return Err(FrameError::InvalidState("token_budget must be > 0".into()));
         }
-        if self.max_batch_size == 0 || self.max_seq_len == 0 {
-            return Err(FrameError::InvalidState(
-                "max_batch_size / max_seq_len must be > 0".into(),
-            ));
-        }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    crate::rstest!(engine_default_valid, [] {
+        EngineConfig::default().validate().expect("default engine valid");
+    });
+
+    crate::rstest!(engine_rejects_zero_utilization, [] {
+        let cfg = EngineConfig {
+            gpu_memory_utilization: 0.0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(engine_rejects_seq_smaller_than_block, [] {
+        let cfg = EngineConfig {
+            max_seq_len: 8,
+            block_size: 16,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
 }

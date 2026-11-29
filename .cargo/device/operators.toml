@@ -17,6 +17,9 @@
 #
 # 字段缺失由 `OperatorConfig` 默认值兜底。
 
+[meta]
+schema_version = 1
+
 [tolerance.f32]
 atol = 1e-5
 rtol = 1e-5

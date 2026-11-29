@@ -19,6 +19,38 @@ use crate::std::shape::MemoryLayout;
 use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
 use std::collections::HashMap;
 
+/// 根表允许的顶层键；其余键拒绝，避免拼写漂移被静默吞掉。
+const ROOT_KEYS: &[&str] = &["operator", "tolerance", "meta"];
+/// 算子条目允许的键。
+const OPERATOR_KEYS: &[&str] = &[
+    "name", "kind", "dtypes", "enabled", "fallback", "device", "dtype", "layout", "strategy",
+    "tile_m", "tile_n", "tile_k", "threads", "isa", "attrs", "bench",
+];
+/// 基准档允许的键。
+const BENCH_KEYS: &[&str] = &[
+    "name",
+    "m",
+    "k",
+    "n",
+    "fill",
+    "sample_size",
+    "measure_secs",
+    "ops",
+    "bytes",
+];
+/// 容差子表允许的键。
+const TOLERANCE_KEYS: &[&str] = &["atol", "rtol"];
+
+/// 拒绝表内白名单之外的键（大小写敏感，与 TOML 原样键一致）。
+fn reject_unknown(table: &Table, known: &[&str], what: &str) -> Result<()> {
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(FrameError::Format(format!("{what}: unknown key '{key}'")));
+        }
+    }
+    Ok(())
+}
+
 /// 解析算子清单档案文本（标准 TOML）。
 ///
 /// # Errors
@@ -27,6 +59,8 @@ use std::collections::HashMap;
 /// 不符时返回 [`FrameError::Format`]。
 pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
     let root = toml::parse(text)?;
+    reject_unknown(&root, ROOT_KEYS, "operator archive")?;
+    crate::config::meta::validate_meta(extract::<&Table>(&root, "meta"), "operator archive")?;
     let tolerances = parse_tolerances(extract::<&Table>(&root, "tolerance"))?;
 
     let mut ops: Vec<OperatorConfig> = table_array(&root, "operator")
@@ -60,6 +94,7 @@ pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
 fn parse_operator(table: &Table) -> Result<OperatorConfig> {
     let name = extract::<String>(table, "name")
         .ok_or_else(|| FrameError::Format("operator entry missing 'name'".into()))?;
+    reject_unknown(table, OPERATOR_KEYS, &format!("operator '{name}'"))?;
     let kind = extract::<String>(table, "kind").map(|raw| OpKind::from_name(&raw));
     let dtypes = typed_list(table, "dtypes", "dtype", &name, DType::from_name)?;
     let strategy = typed_list(
@@ -110,6 +145,7 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
 }
 
 fn parse_bench(table: &Table) -> Result<BenchSpec> {
+    reject_unknown(table, BENCH_KEYS, "bench spec")?;
     Ok(BenchSpec {
         name: extract::<String>(table, "name").unwrap_or_default(),
         m: extract(table, "m").unwrap_or(0),
@@ -165,6 +201,7 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
         };
         let dtype = DType::from_name(name)
             .ok_or_else(|| FrameError::Format(format!("tolerance: unknown dtype {name}")))?;
+        reject_unknown(tol_table, TOLERANCE_KEYS, &format!("tolerance '{name}'"))?;
         let atol = extract(tol_table, "atol").unwrap_or(ToleranceSpec::default().atol);
         let rtol = extract(tol_table, "rtol").unwrap_or(ToleranceSpec::default().rtol);
         map.insert(dtype, ToleranceSpec { atol, rtol });
@@ -273,6 +310,41 @@ layout = "row_major"
         let bad = r#"[[operator]]
 name = "x"
 dtypes = ["f99"]
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_operator_key, [] {
+        let bad = r#"[[operator]]
+name = "x"
+typo_field = 1
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_bench_key, [] {
+        let bad = r#"[[operator]]
+name = "x"
+[[operator.bench]]
+name = "b"
+duration = 5.0
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_tolerance_key, [] {
+        let bad = r#"
+[tolerance.f32]
+abstol = 1e-5
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_root_key, [] {
+        let bad = r#"
+unknown_section = 1
+[[operator]]
+name = "x"
 "#;
         assert!(parse_operators(bad).is_err());
     });

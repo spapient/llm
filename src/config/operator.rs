@@ -65,6 +65,25 @@ impl Default for ToleranceSpec {
     }
 }
 
+impl BenchSpec {
+    /// 采样轮次与计时时长必须为正；形状维度与工作量计数由无符号类型兜底非负。
+    fn validate(&self) -> Result<()> {
+        if self.sample_size == 0 {
+            return Err(FrameError::InvalidState(format!(
+                "bench {}: sample_size must be > 0",
+                self.name
+            )));
+        }
+        if self.measure_secs <= 0.0 {
+            return Err(FrameError::InvalidState(format!(
+                "bench {}: measure_secs must be > 0",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// 基准档：形状、填充值与采样口径；供 criterion / 自研 harness 复用同一工作量定义。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BenchSpec {
@@ -203,6 +222,9 @@ impl crate::config::Config for OperatorSetConfig {
                 )));
             }
             op.policy.validate()?;
+            for bench in &op.bench {
+                bench.validate()?;
+            }
             for next in &op.fallback {
                 if self.get(next).is_none() {
                     return Err(FrameError::InvalidState(format!(
@@ -227,4 +249,35 @@ impl crate::config::Config for OperatorSetConfig {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_bench(sample_size: usize, measure_secs: f32) -> BenchSpec {
+        BenchSpec {
+            name: "bench".into(),
+            m: 1,
+            k: 1,
+            n: 1,
+            fill: 0.0,
+            sample_size,
+            measure_secs,
+            ops: 1,
+            bytes: 1,
+        }
+    }
+
+    crate::rstest!(bench_rejects_zero_sample_size, [] {
+        assert!(sample_bench(0, 5.0).validate().is_err());
+    });
+
+    crate::rstest!(bench_rejects_nonpositive_duration, [] {
+        assert!(sample_bench(100, 0.0).validate().is_err());
+    });
+
+    crate::rstest!(bench_valid_sample, [] {
+        sample_bench(100, 5.0).validate().expect("bench valid");
+    });
 }

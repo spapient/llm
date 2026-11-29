@@ -17,6 +17,7 @@
 
 pub mod archive;
 pub mod engine;
+pub mod meta;
 pub mod operator;
 pub mod parallel;
 pub mod policy;
@@ -32,7 +33,7 @@ pub use quant::{QuantConfig, QuantScheme};
 
 use crate::device::framework::FrameworkRegistry;
 use crate::device::{DeviceArchive, DeviceConfig, FrameworkAdapter};
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use std::sync::Arc;
 
 /// 配置校验契约：所有配置在构建上下文前过一遍。
@@ -68,11 +69,19 @@ impl ProfileConfig {
         }
     }
 
-    /// 校验全部子配置与算子清单。
+    /// 校验全部子配置与算子清单；子配置内部不变量 + 跨配置一致性（量化方案 ↔ 存储精度）。
     pub fn resolve(self) -> Result<Self> {
+        self.precision.validate()?;
         self.parallel.validate()?;
         self.quant.validate()?;
         self.engine.validate()?;
+        if !self.quant.storage_matches(self.precision.storage) {
+            return Err(FrameError::InvalidState(format!(
+                "quant scheme {:?} incompatible with storage dtype {}",
+                self.quant.scheme,
+                self.precision.storage.as_str()
+            )));
+        }
         self.operators.validate()?;
         self.archive.validate()?;
         Ok(self)
@@ -124,6 +133,21 @@ mod tests {
     crate::rstest!(profile_defaults_valid, [] {
         let profile = ProfileConfig::default();
         profile.resolve().expect("default profile must validate");
+    });
+
+    crate::rstest!(quant_storage_mismatch_rejected, [] {
+        let profile = ProfileConfig {
+            quant: QuantConfig {
+                scheme: QuantScheme::Int8PerTensor,
+                ..Default::default()
+            },
+            precision: PrecisionConfig {
+                storage: DType::F32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(profile.resolve().is_err());
     });
 
     crate::rstest!(operator_fallback_chain, [] {
