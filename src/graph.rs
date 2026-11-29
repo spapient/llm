@@ -10,10 +10,10 @@
 use crate::pipeline::context::Context;
 use crate::pipeline::dispatch::Kernel;
 use crate::prof::operator::OpDef;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(usize);
@@ -86,6 +86,27 @@ impl Graph {
     pub fn topo_order(&self) -> Vec<NodeId> {
         self.nodes.iter().map(|n| n.id).collect()
     }
+
+    /// 按谓词保留节点；访问者消除类优化的整图改写出口。
+    pub fn retain_nodes(&mut self, mut pred: impl FnMut(&NodeId) -> bool) {
+        self.nodes.retain(|node| pred(&node.id));
+    }
+
+    /// 只读遍历：把每个节点交给访问者（统计 / 校验 / 上报类优化）。
+    pub fn accept(&self, visitor: &dyn NodeVisitor) -> Result<()> {
+        for node in &self.nodes {
+            visitor.visit_node(self, node)?;
+        }
+        Ok(())
+    }
+
+    /// 可改写遍历：把每个节点交给访问者（逐节点重写类优化）。
+    pub fn accept_mut(&mut self, visitor: &dyn NodeVisitor) -> Result<()> {
+        for node in &mut self.nodes {
+            visitor.visit_node_mut(node)?;
+        }
+        Ok(())
+    }
 }
 
 /// 图优化 Pass 契约。
@@ -118,6 +139,128 @@ impl PassPipeline {
         for pass in &self.passes {
             pass.run(graph)?;
         }
+        Ok(())
+    }
+}
+
+/// 图节点访问者：把“遍历什么”与“对节点做什么”解耦。
+///
+/// 新增一种图优化 = 新增一个本 trait 实现，[`Node`] 结构与既有节点构造保持不动；
+/// 三类钩子按优化粒度分层：
+/// - [`visit_node`](Self::visit_node)：只读逐节点（统计 / 校验 / 上报）；
+/// - [`visit_node_mut`](Self::visit_node_mut)：逐节点改写；
+/// - [`visit_graph`](Self::visit_graph)：整图范围分析与消除（可达性 / 融合 / 内存规划）。
+///
+/// 访问者状态由实现方自持（`Mutex` 等内部可变性），保持 `Send + Sync` 以接入 Pass 流水线。
+pub trait NodeVisitor: Send + Sync {
+    /// 访问者名（Pass 报告 / 日志定位用）。
+    fn name(&self) -> &str;
+
+    /// 只读逐节点钩子；默认空操作。
+    fn visit_node(&self, _graph: &Graph, _node: &Node) -> Result<()> {
+        Ok(())
+    }
+
+    /// 逐节点改写钩子；默认空操作。需整图上下文的改写走 [`visit_graph`](Self::visit_graph)。
+    fn visit_node_mut(&self, _node: &mut Node) -> Result<()> {
+        Ok(())
+    }
+
+    /// 整图钩子：跨节点分析 / 消除 / 融合在整图范围内落地；默认空操作。
+    fn visit_graph(&self, _graph: &mut Graph) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// 把 [`NodeVisitor`] 适配进既有 [`Pass`] 流水线；访问者实现无需感知 Pass 编排细节。
+pub struct VisitorPass {
+    visitor: Box<dyn NodeVisitor>,
+}
+
+impl VisitorPass {
+    pub fn new(visitor: Box<dyn NodeVisitor>) -> Self {
+        Self { visitor }
+    }
+}
+
+impl Pass for VisitorPass {
+    fn name(&self) -> &str {
+        self.visitor.name()
+    }
+
+    fn run(&self, graph: &mut Graph) -> Result<()> {
+        self.visitor.visit_graph(graph)
+    }
+}
+
+/// 算子族计数访问者：只读遍历，按 [`OpKind`](crate::prof::operator::OpKind) 汇总节点数。
+#[derive(Default)]
+pub struct KindCount {
+    counts: Mutex<HashMap<crate::prof::operator::OpKind, usize>>,
+}
+
+impl KindCount {
+    /// 某算子族的节点数；未出现返回 0。
+    pub fn count(&self, kind: &crate::prof::operator::OpKind) -> usize {
+        self.counts
+            .lock()
+            .map(|map| map.get(kind).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// 当前计数快照。
+    pub fn snapshot(&self) -> HashMap<crate::prof::operator::OpKind, usize> {
+        self.counts
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl NodeVisitor for KindCount {
+    fn name(&self) -> &str {
+        "kind_count"
+    }
+
+    fn visit_node(&self, _graph: &Graph, node: &Node) -> Result<()> {
+        let mut map = self
+            .counts
+            .lock()
+            .map_err(|_| FrameError::InvalidState("kind count mutex poisoned".into()))?;
+        *map.entry(node.def.kind.clone()).or_insert(0) += 1;
+        Ok(())
+    }
+}
+
+/// 死分支消除：从输出边反向可达性分析，删除不到达任何输出的节点。
+///
+/// 整图钩子实现，不改动 [`Node`] 字段；新增消除规则只需另写访问者，本结构保持单一职责。
+pub struct DeadBranchElimination;
+
+impl NodeVisitor for DeadBranchElimination {
+    fn name(&self) -> &str {
+        "dead_branch_elimination"
+    }
+
+    fn visit_graph(&self, graph: &mut Graph) -> Result<()> {
+        let mut reachable: HashSet<NodeId> = HashSet::new();
+        let mut queue: Vec<NodeId> = graph.outputs().iter().map(|edge| edge.node).collect();
+        while let Some(id) = queue.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            let node = graph
+                .nodes()
+                .iter()
+                .find(|node| node.id == id)
+                .ok_or_else(|| {
+                    FrameError::InvalidState("graph edge references missing node".into())
+                })?;
+            for edge in &node.inputs {
+                queue.push(edge.node);
+            }
+        }
+        graph.retain_nodes(|id| reachable.contains(id));
         Ok(())
     }
 }
@@ -267,6 +410,46 @@ mod tests {
         assert_eq!(graph.nodes().len(), 2);
         assert_eq!(graph.topo_order(), vec![a, b]);
         assert_eq!(graph.outputs().len(), 1);
+    });
+
+    crate::rstest!(visitor_counts_node_kinds, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(OpDef::new(OpKind::Add, "a"), Vec::new(), "a");
+        let b = graph.add_node(OpDef::new(OpKind::Mul, "b"), vec![Edge { node: a, slot: 0 }], "b");
+        let c = graph.add_node(OpDef::new(OpKind::Add, "c"), vec![Edge { node: b, slot: 0 }], "c");
+        graph.set_outputs(vec![Edge { node: c, slot: 0 }]);
+
+        let count = KindCount::default();
+        graph.accept(&count).expect("visitor walks graph");
+        assert_eq!(count.count(&OpKind::Add), 2);
+        assert_eq!(count.count(&OpKind::Mul), 1);
+    });
+
+    crate::rstest!(dead_elimination_drops_unreachable_nodes, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(OpDef::new(OpKind::Add, "a"), Vec::new(), "a");
+        let b = graph.add_node(OpDef::new(OpKind::Mul, "b"), vec![Edge { node: a, slot: 0 }], "b");
+        let _dead = graph.add_node(OpDef::new(OpKind::Add, "dead"), Vec::new(), "dead");
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        DeadBranchElimination
+            .visit_graph(&mut graph)
+            .expect("elimination runs");
+        assert_eq!(graph.nodes().len(), 2);
+        assert!(graph.nodes().iter().all(|n| n.name != "dead"));
+    });
+
+    crate::rstest!(visitor_pass_runs_in_pipeline, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(OpDef::new(OpKind::Add, "a"), Vec::new(), "a");
+        let b = graph.add_node(OpDef::new(OpKind::Mul, "b"), vec![Edge { node: a, slot: 0 }], "b");
+        let _dead = graph.add_node(OpDef::new(OpKind::Add, "dead"), Vec::new(), "dead");
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        let mut pipeline = PassPipeline::new();
+        pipeline.push(Box::new(VisitorPass::new(Box::new(DeadBranchElimination))));
+        pipeline.run(&mut graph).expect("pipeline runs visitor pass");
+        assert_eq!(graph.nodes().len(), 2);
     });
 
     crate::rstest!(vm_empty_executable_returns_empty, [] {

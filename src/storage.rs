@@ -83,6 +83,18 @@ impl Storage {
         }
     }
 
+    /// 由主机字节块装配已就绪存储（参考内核产出 / 测试夹具用）；对齐按 1 处理。
+    pub fn from_host(bytes: Vec<u8>, dtype: DType, device: DeviceId) -> Arc<Self> {
+        let byte_len = bytes.len();
+        Arc::new(Self {
+            kind: StorageKind::Owned { bytes },
+            dtype,
+            device,
+            align: 1,
+            byte_len,
+        })
+    }
+
     pub fn from_block(
         base: Arc<dyn MemoryBlock>,
         byte_offset: usize,
