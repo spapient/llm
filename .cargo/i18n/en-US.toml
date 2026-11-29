@@ -1,35 +1,31 @@
-# 随仓消息目录（默认回退语言，锚点目录）。
-# 代码只引用稳定点状键；人类可读文案外置在本目录，缺键由 Bundle 回退到键名本身。
-# 占位符 {name} 由参数表插值；参数未提供时保留占位符原文，便于排查缺参。
-# 机器身份（错误类别、算子名、设备键）不进翻译目录。
-
-[meta]
-locale = "en-US"
-fallback = "en-US"
+# 随仓消息字典（默认英文锚点）。
+# 代码只引用稳定点状键；文案外置在本字典，缺键回退到键名本身。
+# 占位符 {name} 由参数表插值；参数未提供时保留占位符原文。
+# 机器身份（错误类别、算子名、设备键）不进翻译字典。
 
 [messages]
 
-# ── 框架错误（键与 FrameError 变体一一对应） ──────────────────────────
-error.shape_mismatch = "shape mismatch: expected {expected}, actual {actual}"
-error.dispatch = "dispatch failed for {op} on {device}: {reason}"
-error.unsupported_dtype = "unsupported dtype {dtype}"
-error.unsupported_device = "unsupported device: {device}"
-error.format = "format error: {message}"
-error.out_of_memory = "out of memory: requested {requested}B, available {available}B"
-error.not_found = "not found: {key}"
-error.invalid_state = "invalid state: {message}"
-error.not_implemented = "not implemented: {feature}"
-error.internal = "internal: {message}"
+# ── 框架错误 ────────────────────────────────────────────────────────
+"error.shape_mismatch" = "shape mismatch: expected {expected}, actual {actual}"
+"error.dispatch" = "dispatch failed for {op} on {device}: {reason}"
+"error.unsupported_dtype" = "unsupported dtype {dtype}"
+"error.unsupported_device" = "unsupported device: {device}"
+"error.format" = "format error: {message}"
+"error.out_of_memory" = "out of memory: requested {requested}B, available {available}B"
+"error.not_found" = "not found: {key}"
+"error.invalid_state" = "invalid state: {message}"
+"error.not_implemented" = "not implemented: {feature}"
+"error.internal" = "internal: {message}"
 
 # ── 门禁工具（xtask）提示 ──────────────────────────────────────────
-xtask.unknown = "unknown stage '{id}': available: {list}"
-xtask.launch = "[{category}] {id}"
-xtask.reserved = "reserved: {kind} — {note}"
-xtask.dry_run = "dry-run: {program} {args}"
-xtask.ok = "ok ({elapsed})"
-xtask.exit_failed = "exited with code {code}"
-xtask.spawn_failed = "cannot launch {program}: {error}"
-xtask.bench_regression = "regression {id} ({kind}): {ratio}"
-xtask.summary_ok = "all {n} stages passed"
-xtask.summary_failed = "{n} stage(s) failed: {ids}"
-xtask.list_row = "{id} [{category}/{status}/{default}] {program} {args}"
+"xtask.unknown" = "unknown stage '{id}': available: {list}"
+"xtask.launch" = "[{category}] {id}"
+"xtask.reserved" = "reserved: {kind} — {note}"
+"xtask.dry_run" = "dry-run: {program} {args}"
+"xtask.ok" = "ok ({elapsed})"
+"xtask.exit_failed" = "exited with code {code}"
+"xtask.spawn_failed" = "cannot launch {program}: {error}"
+"xtask.bench_regression" = "regression {id} ({kind}): {ratio}"
+"xtask.summary_ok" = "all {n} stages passed"
+"xtask.summary_failed" = "{n} stage(s) failed: {ids}"
+"xtask.list_row" = "{id} [{category}/{status}/{default}] {program} {args}"

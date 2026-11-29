@@ -1,33 +1,29 @@
-# 简体中文消息目录。键必须是 en-US 目录的子集：缺译时由回退链落到默认模板。
+# 简体中文消息字典。键必须是 en-US 字典的子集：缺译时由英文锚点补缺。
 # 占位符与参数名对齐 en-US，不随译文改名。
-
-[meta]
-locale = "zh-CN"
-fallback = "en-US"
 
 [messages]
 
 # ── 框架错误 ────────────────────────────────────────────────────────
-error.shape_mismatch = "形状不匹配：期望 {expected}，实际 {actual}"
-error.dispatch = "在 {device} 上派发 {op} 失败：{reason}"
-error.unsupported_dtype = "精度 {dtype} 不被支持"
-error.unsupported_device = "不支持的设备：{device}"
-error.format = "格式错误：{message}"
-error.out_of_memory = "内存不足：申请 {requested}B，可用 {available}B"
-error.not_found = "未找到：{key}"
-error.invalid_state = "状态非法：{message}"
-error.not_implemented = "尚未实现：{feature}"
-error.internal = "内部错误：{message}"
+"error.shape_mismatch" = "形状不匹配：期望 {expected}，实际 {actual}"
+"error.dispatch" = "在 {device} 上派发 {op} 失败：{reason}"
+"error.unsupported_dtype" = "精度 {dtype} 不被支持"
+"error.unsupported_device" = "不支持的设备：{device}"
+"error.format" = "格式错误：{message}"
+"error.out_of_memory" = "内存不足：申请 {requested}B，可用 {available}B"
+"error.not_found" = "未找到：{key}"
+"error.invalid_state" = "状态非法：{message}"
+"error.not_implemented" = "尚未实现：{feature}"
+"error.internal" = "内部错误：{message}"
 
 # ── 门禁工具（xtask）提示 ──────────────────────────────────────────
-xtask.unknown = "未知阶段 '{id}'：可选：{list}"
-xtask.launch = "[{category}] {id}"
-xtask.reserved = "保留分类：{kind} — {note}"
-xtask.dry_run = "预演：{program} {args}"
-xtask.ok = "通过（{elapsed}）"
-xtask.exit_failed = "退出码 {code}"
-xtask.spawn_failed = "无法启动 {program}：{error}"
-xtask.bench_regression = "回归 {id}（{kind}）：{ratio}"
-xtask.summary_ok = "全部 {n} 个阶段通过"
-xtask.summary_failed = "{n} 个阶段失败：{ids}"
-xtask.list_row = "{id} [{category}/{status}/{default}] {program} {args}"
+"xtask.unknown" = "未知阶段 '{id}'：可选：{list}"
+"xtask.launch" = "[{category}] {id}"
+"xtask.reserved" = "保留分类：{kind} — {note}"
+"xtask.dry_run" = "预演：{program} {args}"
+"xtask.ok" = "通过（{elapsed}）"
+"xtask.exit_failed" = "退出码 {code}"
+"xtask.spawn_failed" = "无法启动 {program}：{error}"
+"xtask.bench_regression" = "回归 {id}（{kind}）：{ratio}"
+"xtask.summary_ok" = "全部 {n} 个阶段通过"
+"xtask.summary_failed" = "{n} 个阶段失败：{ids}"
+"xtask.list_row" = "{id} [{category}/{status}/{default}] {program} {args}"
