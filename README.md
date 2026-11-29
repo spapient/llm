@@ -160,12 +160,12 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    121 passed + 10 ignored / 0 failed（lib 121 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
+$ cargo test --workspace --all-targets    123 passed + 10 ignored / 0 failed（lib 123 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。
 
-覆盖的骨架单测：行主/列主步长连续性、元素数、标量字节、量化块字节长度推算；
+覆盖的骨架单测：行主/列主步长连续性、步长连乘与坐标偏移溢出拒绝、元素数、标量字节、量化块字节长度推算；
 标量 dtype 映射与单位元、浮点能力；算子回退链解析/未知回退拒绝/精度过滤；
 算子档案解析、round-trip 与未知精度拒绝；禁用算子选核拒绝；厂商规范名 round-trip、
 `cpu` 非厂商名拒绝、未登记厂商按开放标签归一；设备档案单表装配、同型号多实例共享一份画像与

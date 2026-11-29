@@ -130,8 +130,13 @@ impl WeightBag {
         for (name, entry) in &self.tensors {
             let size = entry.tensor.shape().dim_checked(dim)?;
             let chunk = size.div_ceil(world_n);
-            let start = rank_n * chunk;
-            let end = (start + chunk).min(size);
+            let start = rank_n
+                .checked_mul(chunk)
+                .ok_or_else(|| FrameError::InvalidState("shard start overflow".into()))?;
+            let end = start
+                .checked_add(chunk)
+                .ok_or_else(|| FrameError::InvalidState("shard end overflow".into()))?;
+            let end = end.min(size);
             let tensor = entry.tensor.slice(dim, start, end)?;
             let mut shard_entry = WeightEntry::new(tensor);
             shard_entry.quant = entry.quant.clone();

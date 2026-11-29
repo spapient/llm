@@ -28,7 +28,7 @@ impl ShapeArithmetic {
         let dims = SHAPES[iter as usize % SHAPES.len()];
         let shape = Shape::new(dims);
         let _ = shape.numel_checked();
-        let _ = Strides::row_major(&shape);
+        let _ = Strides::row_major_checked(&shape);
     }
 }
 

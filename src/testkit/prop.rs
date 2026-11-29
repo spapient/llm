@@ -119,7 +119,7 @@ impl Property for RowMajorLayout {
 
     fn check(&self, rng: &mut Rng) -> PropResult {
         let shape = gen_shape(rng);
-        let strides = Strides::row_major(&shape);
+        let strides = Strides::row_major_checked(&shape).map_err(|e| e.to_string())?;
         if !strides.is_contiguous(&shape, MemoryLayout::RowMajor) {
             return Err("row-major not contiguous".into());
         }
@@ -139,7 +139,7 @@ impl Property for ColMajorLayout {
 
     fn check(&self, rng: &mut Rng) -> PropResult {
         let shape = gen_shape(rng);
-        let strides = Strides::col_major(&shape);
+        let strides = Strides::col_major_checked(&shape).map_err(|e| e.to_string())?;
         if !strides.is_contiguous(&shape, MemoryLayout::ColMajor) {
             return Err("col-major not contiguous".into());
         }

@@ -57,7 +57,7 @@ impl TensorView {
 
     /// 构造连续行主序视图（最常用路径）。
     pub fn contiguous(storage: Arc<Storage>, shape: Shape) -> Result<Self> {
-        let strides = Strides::row_major(&shape);
+        let strides = Strides::row_major_checked(&shape)?;
         Self::new(storage, shape, strides, MemoryLayout::RowMajor)
     }
 
@@ -111,8 +111,8 @@ impl TensorView {
             });
         }
         let strides = match self.layout {
-            MemoryLayout::RowMajor => Strides::row_major(&shape),
-            MemoryLayout::ColMajor => Strides::col_major(&shape),
+            MemoryLayout::RowMajor => Strides::row_major_checked(&shape)?,
+            MemoryLayout::ColMajor => Strides::col_major_checked(&shape)?,
             MemoryLayout::Blocked(_) => self.strides.clone(),
         };
         Ok(Self {

@@ -80,7 +80,7 @@ mod tests {
     crate::rstest!(numel_row_major, [[2, 3, 4], 24] {
         let shape = Shape::new(&[2, 3, 4]);
         assert_eq!(shape.numel_checked().expect("numel"), 24);
-        let s = Strides::row_major(&shape);
+        let s = Strides::row_major_checked(&shape).expect("row major strides");
         assert!(s.is_contiguous(&shape, MemoryLayout::RowMajor));
         assert_eq!(s.get(0), 12);
         assert_eq!(s.get(2), 1);
@@ -88,10 +88,27 @@ mod tests {
 
     crate::rstest!(col_major_first_dim_continuous, [[3, 4]] {
         let shape = Shape::new(&[3, 4]);
-        let s = Strides::col_major(&shape);
+        let s = Strides::col_major_checked(&shape).expect("col major strides");
         assert!(s.is_contiguous(&shape, MemoryLayout::ColMajor));
         assert_eq!(s.get(0), 1);
         assert_eq!(s.get(1), 3);
+    });
+
+    crate::rstest!(stride_overflow_rejected, [] {
+        // 尾部维度连乘超过 usize：行主序 stride[0] 与列主序 stride[1] 均拒绝回绕。
+        let half = usize::MAX / 2 + 1;
+        let shape = Shape::new(&[2, half, 2]);
+        assert!(Strides::row_major_checked(&shape).is_err());
+        assert!(Strides::col_major_checked(&shape).is_err());
+    });
+
+    crate::rstest!(offset_checked_sums_coordinate, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        let strides = Strides::row_major_checked(&shape).expect("row major strides");
+        let offset = strides
+            .offset_checked(&[1, 2, 3])
+            .expect("coordinate offset");
+        assert_eq!(offset, 12 + 2 * 4 + 3);
     });
 }
 
@@ -172,22 +189,26 @@ impl Strides {
         Self { strides }
     }
 
-    /// 行主序：最后一维连续。
-    pub fn row_major(shape: &Shape) -> Self {
+    /// 行主序：最后一维连续；连乘溢出时返回错误，不回绕。
+    pub fn row_major_checked(shape: &Shape) -> Result<Self> {
         let mut s = vec![1usize; shape.rank()];
         for i in (0..shape.rank().saturating_sub(1)).rev() {
-            s[i] = s[i + 1] * shape.dim(i + 1);
+            s[i] = s[i + 1]
+                .checked_mul(shape.dim(i + 1))
+                .ok_or_else(|| FrameError::InvalidState("row-major stride overflow".into()))?;
         }
-        Self { strides: s }
+        Ok(Self { strides: s })
     }
 
-    /// 列主序：第一维连续。
-    pub fn col_major(shape: &Shape) -> Self {
+    /// 列主序：第一维连续；连乘溢出时返回错误，不回绕。
+    pub fn col_major_checked(shape: &Shape) -> Result<Self> {
         let mut s = vec![1usize; shape.rank()];
         for i in 1..shape.rank() {
-            s[i] = s[i - 1] * shape.dim(i - 1);
+            s[i] = s[i - 1]
+                .checked_mul(shape.dim(i - 1))
+                .ok_or_else(|| FrameError::InvalidState("col-major stride overflow".into()))?;
         }
-        Self { strides: s }
+        Ok(Self { strides: s })
     }
 
     /// 原始步长访问；调用方必须保证 `axis < rank`。对外入口走
@@ -211,19 +232,28 @@ impl Strides {
         &self.strides
     }
 
-    /// 是否与给定布局的连续步长一致。
+    /// 是否与给定布局的连续步长一致；期望步长推导溢出时按非连续处理。
     pub fn is_contiguous(&self, shape: &Shape, layout: MemoryLayout) -> bool {
         let expected = match layout {
-            MemoryLayout::RowMajor => Self::row_major(shape),
-            MemoryLayout::ColMajor => Self::col_major(shape),
+            MemoryLayout::RowMajor => Self::row_major_checked(shape),
+            MemoryLayout::ColMajor => Self::col_major_checked(shape),
             MemoryLayout::Blocked(_) => return false,
         };
-        *self == expected
+        expected.is_ok_and(|expected| *self == expected)
     }
 
-    /// 坐标 → 元素偏移（不做越界校验，调用方保证坐标合法）。
-    pub fn offset(&self, coord: &[usize]) -> usize {
-        coord.iter().zip(&self.strides).map(|(c, s)| c * s).sum()
+    /// 坐标 → 元素偏移；连乘 / 累加溢出时返回错误，不回绕。坐标合法性由调用方保证。
+    pub fn offset_checked(&self, coord: &[usize]) -> Result<usize> {
+        let mut total = 0usize;
+        for (c, s) in coord.iter().zip(&self.strides) {
+            let term = c
+                .checked_mul(*s)
+                .ok_or_else(|| FrameError::InvalidState("stride offset overflow".into()))?;
+            total = total
+                .checked_add(term)
+                .ok_or_else(|| FrameError::InvalidState("stride offset overflow".into()))?;
+        }
+        Ok(total)
     }
 
     /// 校验步长维数与形状一致。
