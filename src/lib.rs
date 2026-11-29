@@ -39,6 +39,7 @@
 
 #![allow(clippy::new_without_default)]
 
+pub mod comm;
 pub mod config;
 pub mod device;
 pub mod dtype;
@@ -61,6 +62,7 @@ pub use std::error::{FrameError, Result};
 
 // ── 核心类型统一再导出，上层 `use llm2::prelude::*;` 即可 ──────────────
 pub mod prelude {
+    pub use crate::comm::{Communicator, CommunicatorOf, ReduceOp};
     pub use crate::config::loader::parse_operators;
     pub use crate::config::*;
     pub use crate::device::framework::{Framework, FrameworkRegistry};

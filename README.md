@@ -10,7 +10,8 @@
 engine    请求 · 连续批处理 · 分页 KV · 采样 · 分词 · 权重加载
 pipeline  图绑定设备 · 推理流水 · 阶段编排（流水并行通信点）
 nn/module 模型层抽象 · 参数持有 · 状态树扁平化
-train     GradFn 反向图 · SGD/AdamW · 检查点 · 并行通信
+train     GradFn 反向图 · SGD/AdamW · 检查点
+comm      集合通信契约（数据 / 张量 / 流水并行共用，中立基础设施层）
 graph     图级 IR · Pass 流水线 · 寄存器式 VM 执行器
 tile      分块 DSL · 数据流/调度解耦 · 路由/量化/门控原语
 operator  算子定义与内核原语
@@ -141,7 +142,7 @@ archive   算子档案 TOML 表装配
 | `train::autodiff` | `src/train/autodiff.rs` | `GradFn`（= `prof::operator::Adjoint` 别名）/`GradNode`/`GradEdge`/`GradGraph`/`AccumulateGrad`；反向契约下沉到算子 trait 可选钩子，前向反向关联同一算子 |
 | `train::optimizer` | `src/train/optimizer.rs` | 擦除 `Optimizer`、泛型 `ParameterOptimizer<E: Float>`、`Sgd`、`AdamW`（解耦衰减）、状态快照；`step` 经 `&dyn KernelRegistry` 派发参数更新，SGD 纯量通路落注册表，未实现变体显式 `NotImplemented` |
 | `train::checkpoint` | `src/train/checkpoint.rs` | `Checkpoint`/`CheckpointIo` |
-| `train::comm` | `src/train/comm.rs` | 擦除 `Communicator`、泛型 `CommunicatorOf<E: Numeric>`（all_reduce/all_gather/reduce_scatter/broadcast/send/recv/barrier） |
+| `comm` | `src/comm.rs` | 擦除 `Communicator`、泛型 `CommunicatorOf<E: Numeric>`（all_reduce/all_gather/reduce_scatter/broadcast/send/recv/barrier）；并行基础设施契约，pipeline / train 单向依赖本模块 |
 | `tile::desc` | `src/tile/desc.rs` | `MemLevel`/`TileDim`/`ScheduleAnnot`/`TileBinding` |
 | `tile::dsl` | `src/tile/dsl.rs` | `TileStmt` 数据流 IR、`TileKernel`、`TileLowering`/`CompiledKernel` |
 | `tile::primitives` | `src/tile/primitives.rs` | 路由/分组量化/门控混合原语与配置 |
@@ -164,7 +165,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    217 passed（llm2 159 + testkit 51 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
+$ cargo test --workspace --all-targets    222 passed（llm2 163 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
 ```
 
 工作区含三个包：`llm2`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm2）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm2 与 testkit）。

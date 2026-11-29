@@ -256,13 +256,13 @@ mod generic_stub {
     //! `ParameterOptimizer`）能在具体后端 + 精度上单态满足编译期约束。
 
     use super::*;
+    use crate::comm::{CommunicatorOf, ReduceOp};
     use crate::device::DeviceId;
     use crate::pipeline::context::Context;
     use crate::prof::module::Forward;
     use crate::prof::operator::{KernelOp, OpDef};
     use crate::prof::parameter::ParameterSet;
     use crate::std::scalar::Float;
-    use crate::train::comm::{CommunicatorOf, ReduceOp};
     use crate::train::optimizer::ParameterOptimizer;
 
     pub(crate) struct CpuBackend;

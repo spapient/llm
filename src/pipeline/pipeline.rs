@@ -4,6 +4,7 @@
 //! - 流水并行：多阶段分布在不同 rank，阶段间激活经 `Communicator` 传递；
 //! - 张量 / 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
+use crate::comm::Communicator;
 use crate::config::{ParallelConfig, ProfileConfig};
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::pipeline::context::Context;
@@ -11,7 +12,6 @@ use crate::pipeline::dispatch::{Dispatcher, KernelRegistry};
 use crate::pipeline::reference::register_reference;
 use crate::std::error::Result;
 use crate::tensor::TensorView;
-use crate::train::comm::Communicator;
 
 /// 单个流水阶段：一段图 + 绑定的设备上下文。
 pub struct PipelineStage {
