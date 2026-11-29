@@ -242,6 +242,20 @@ pub(crate) fn silu<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
     x.elems.iter().map(|&v| v / (one + (-v).exp())).collect()
 }
 
+/// SiLU 反传：`∂out/∂x = σ(x)·(1 + x·(1 − σ(x)))`；`grad_x = grad_out · 该导数`。
+pub(crate) fn silu_grad<E: HostScalar>(x: &Slice<E>, grad_out: &Slice<E>) -> Vec<E> {
+    let one = E::one();
+    x.elems
+        .iter()
+        .zip(grad_out.elems.iter())
+        .map(|(&v, &g)| {
+            let sig = one / (one + (-v).exp());
+            let deriv = sig * (one + v * (one - sig));
+            g * deriv
+        })
+        .collect()
+}
+
 /// RMS 归一化：`y = x / sqrt(mean(x²) + ε) · w`，按最后一维归约。
 pub(crate) fn rms_norm<E: HostScalar>(x: &Slice<E>, weight: &Slice<E>, eps: E) -> Result<Vec<E>> {
     if x.dims.is_empty() {

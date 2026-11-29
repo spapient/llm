@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 232 passed（llm2 173 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 233 passed（llm2 174 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -138,6 +138,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **判定**：归一化 / 激活是主机 CPU 参考路径可独立起步的算子族，不依赖设备后端句柄；沿用既有 `HostScalar` 单态 helper → `ReferenceKernel` → `HostKernel` 装配桥 → 注册表回退的既有链路，不另造选核机制。GELU 复用 `Float::erf` 精确口径（档案 `approx=erf`），不引 tanh 近似；LayerNorm 先落 weight-only，bias 留 P2（与 RmsNorm eps 属性下沉同一档）。
 - **处置**：`host.rs` 新增 `layer_norm`（均值中心化 + 方差归一 + 权重缩放，按最后一维）、`softmax`（减行内最大值的数值稳定归约）、`gelu`（`0.5·x·(1+erf(x/√2))`）纯数学 helper；`kernels.rs` 补 `RefLayerNorm` / `RefSoftmax` / `RefGelu`，`bridge.rs` 登记回退；`nn.rs` 补 `LayerNorm`（weight + eps）/ `Softmax` / `Gelu` 擦除 `Layer` 封装，无参数层 `parameters` 留空；三族入 prelude。单输入切片按既有惯例用 `std::slice::from_ref` 零拷贝，不克隆视图。
 - **验证**：门禁十阶段全绿，232 passed / 0 failed；新增 6 个 rstest——reference 三族数值对拍（LayerNorm 标准化分量、Softmax 概率和为 1 且单调、Gelu erf 口径 0/1/−1 三点）+ nn 三层经参考注册表前向；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+
+#### F15 补 Silu 激活 adjoint 反传链路
+
+- **现象**：autodiff 反传链路（`GradGraph`/`record`/`backward`/`AccumulateGrad`）已就绪，既有 adjoint 仅 Add（梯度直通）与 Mul（chain rule）两个样本；已落地的激活 / 归一化族均未挂反向，训练闭环在逐元素激活处断链。
+- **判定**：Silu 是公式最独立的逐元素激活，反传不含行内归约或复合嵌套，适合作为第一个激活 adjoint 样本，沿用 `MulAdjoint` 的精度下钻模板；LayerNorm / Softmax / Gelu 的归约 / 复合反传留后续。骨架阶段 saved 由测试直接构造传入，前向自动保存链路属 P2 装配。
+- **处置**：`host.rs` 新增 `silu_grad`（`grad_x = grad_out · σ(x)·(1 + x·(1 − σ(x)))`）；`kernels.rs` 补 `SiluAdjoint: Adjoint`（`apply` 取 `grad_out` 首元素与 saved `[x]`，F32/F64 下钻 `silu_backward_grad_typed`，其余精度 `UnsupportedDtype`），`RefSilu::adjoint()` 返回 `Some(Box::new(SiluAdjoint))`；adjoint 经 `HostKernel::adjoint()` 自动透出，bridge 无需改。
+- **验证**：门禁十阶段全绿，233 passed / 0 failed；新增 1 个 rstest——Silu adjoint 链式梯度对拍（x=[0,1]、grad_out=[1,1]，grad_x≈[0.5, 0.9276707]）并断言 `RefSilu` 暴露 name=`silu` 的 adjoint；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
 
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 

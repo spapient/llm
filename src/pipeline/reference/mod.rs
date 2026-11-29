@@ -205,6 +205,21 @@ mod tests {
         assert_eq!(read_f32(&grads[1]), &[1.0, 2.0]);
     });
 
+    crate::rstest!(silu_adjoint_chain_rule, [] {
+        let kernel = RefSilu;
+        let adjoint = kernel
+            .adjoint()
+            .expect("silu exposes an adjoint");
+        assert_eq!(adjoint.name(), "silu");
+
+        let x = view_f32(&[2], &[0.0, 1.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = adjoint.apply(&[gout], &[x]).expect("adjoint applies");
+        let grad_x = read_f32(&grads[0]);
+        assert!((grad_x[0] - 0.5).abs() < 1e-5);
+        assert!((grad_x[1] - 0.927_670_7).abs() < 1e-5);
+    });
+
     crate::rstest!(graph_backward_mul_accumulates_leaves, [] {
         let x = view_f32(&[2], &[1.0, 2.0]);
         let y = view_f32(&[2], &[3.0, 4.0]);

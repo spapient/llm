@@ -5,7 +5,7 @@
 
 use super::host::{
     arity, binary, embedding, gelu, layer_norm, matmul, read_ids, read_view, rms_norm, silu,
-    softmax, write_view, HostScalar,
+    silu_grad, softmax, write_view, HostScalar,
 };
 use crate::dtype::DType;
 use crate::exec::ExecutionContext;
@@ -182,6 +182,49 @@ impl ReferenceKernel for RefSilu {
         let out = silu(&a);
         Ok(vec![write_view(&a.dims, &out, ctx.device())?])
     }
+
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        Some(Box::new(SiluAdjoint))
+    }
+}
+
+/// SiLU 反向：`grad_x = grad_out · σ(x)·(1 + x·(1 − σ(x)))`，saved 为前向输入 `x`。
+pub(crate) struct SiluAdjoint;
+
+impl Adjoint for SiluAdjoint {
+    fn name(&self) -> &str {
+        "silu"
+    }
+
+    fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+        let gout = grad_out
+            .first()
+            .ok_or_else(|| arity("silu adjoint", 1, 0))?;
+        let [x] = saved else {
+            return Err(arity("silu adjoint saved", 1, saved.len()));
+        };
+        let grad_x = silu_backward_grad(gout, x)?;
+        Ok(vec![grad_x])
+    }
+}
+
+/// `gout · silu'(x)` 元素级梯度；精度边界与前向参考内核一致。
+fn silu_backward_grad(gout: &TensorView, x: &TensorView) -> Result<TensorView> {
+    match gout.dtype() {
+        DType::F32 => silu_backward_grad_typed::<f32>(gout, x),
+        DType::F64 => silu_backward_grad_typed::<f64>(gout, x),
+        _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
+    }
+}
+
+fn silu_backward_grad_typed<E: HostScalar>(
+    gout: &TensorView,
+    x: &TensorView,
+) -> Result<TensorView> {
+    let g = read_view::<E>(gout)?;
+    let a = read_view::<E>(x)?;
+    let out = silu_grad(&a, &g);
+    write_view(&a.dims, &out, gout.device())
 }
 
 pub(crate) struct RefRmsNorm;
