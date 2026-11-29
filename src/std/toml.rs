@@ -2,6 +2,9 @@
 //!
 //! 装配层只写“表 → typed 结构”的装配闭包，不重复造文件读取与类型判断；档案缺失回退
 //! 空表，非法 TOML 统一归到 [`FrameError::Format`]。
+//!
+//! 路径边界：档案目录约定是编译期锚点（`CARGO_MANIFEST_DIR` 下的 `.cargo/…`），底层原语
+//! 不反向依赖上层配置；目录覆盖与运行时路径解析属配置层职责，留 P2。
 
 use crate::std::error::{FrameError, Result};
 use toml::value::Array;
@@ -26,12 +29,12 @@ pub fn str_field<'a>(table: &'a Table, key: &str) -> Option<&'a str> {
     table.get(key).and_then(Value::as_str)
 }
 
-/// 取无符号 32 位整数字段；缺失、非整数或越界返回 `None`。
+/// 取无符号 32 位整数字段。
 pub fn u32_field(table: &Table, key: &str) -> Option<u32> {
     integer_field(table, key)
 }
 
-/// 取无符号 64 位整数字段；缺失、非整数或越界返回 `None`。
+/// 取无符号 64 位整数字段。
 pub fn u64_field(table: &Table, key: &str) -> Option<u64> {
     integer_field(table, key)
 }
@@ -71,23 +74,28 @@ fn array<'a>(table: &'a Table, key: &str) -> Option<&'a Array> {
 
 // ── 国际化文案：按语言读 `.cargo/i18n/<lang>.toml` 的 `[messages]` ──
 
-/// 国际化文案目录（相对 crate 根）。
-const I18N_DIR: &str = ".cargo/i18n";
+/// 文案目录约定锚点；编译期烘焙，避免每次取值重复拼目录段。
+const CATALOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.cargo/i18n");
 
-/// 取国际化文案：`lang` 取 `en` / `zh`；先读对应目录，缺键回退 `en`；都缺返回 `None`。
-/// 占位符插值与环境语言解析留 P2。
+/// 按约定目录取文案：`lang` 取 `en` / `zh`；先读对应目录，缺键回退 `en`；都缺返回 `None`。
+/// 占位符插值、环境语言解析与字典解析缓存留 P2。
 pub fn lang(lang: &str, key: &str) -> Option<String> {
-    lookup(lang, key).or_else(|| {
+    catalog(CATALOG_DIR, lang, key)
+}
+
+/// 在给定文案目录下取文案；目录由上层解析后传入，`lang` 使用仓内约定目录。
+fn catalog(dir: &str, lang: &str, key: &str) -> Option<String> {
+    read(dir, lang, key).or_else(|| {
         (!lang.eq_ignore_ascii_case("en"))
-            .then(|| lookup("en", key))
+            .then(|| read(dir, "en", key))
             .flatten()
     })
 }
 
 /// 单语言目录按键取值；文件缺失、非消息表或键缺失返回 `None`。
-fn lookup(lang: &str, key: &str) -> Option<String> {
-    let dir = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), I18N_DIR);
-    let table = load_table(&format!("{dir}/{lang}.toml")).ok()?;
+fn read(dir: &str, lang: &str, key: &str) -> Option<String> {
+    let path = format!("{dir}/{lang}.toml");
+    let table = load_table(&path).ok()?;
     section(&table, "messages")?
         .get(key)
         .and_then(Value::as_str)
