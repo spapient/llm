@@ -15,9 +15,9 @@
 //! 编解码：设备档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
 //! “表 → typed 结构”；算子 TOML 档案装载器见 [`loader`]；JSON codec 仍为适配点。
 
+pub mod loader;
 pub mod meta;
 pub mod operator;
-pub mod loader;
 pub mod profile;
 
 pub use operator::{

@@ -8,7 +8,7 @@
 //! 完成，属 P2；本层只固化 harness 契约，保证无第三方依赖下可被常规测试执行。被边界拒绝
 //! （返回 `Err`）属正常行为，不算失败；失败只指实现方在脏字节上 panic / 越界。
 
-use crate::prop::Rng;
+use crate::rng::Rng;
 use llm2::std::error::Result;
 
 /// 框架标准结果（错误类型已钉死在 [`FrameError`](llm2::std::error::FrameError)）。

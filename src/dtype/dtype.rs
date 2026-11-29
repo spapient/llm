@@ -32,6 +32,29 @@ pub enum DType {
 }
 
 impl DType {
+    /// 全部变体全集；名称往返、属性抽查等遍历入口的单一事实源。
+    pub const ALL: [DType; 19] = [
+        DType::F32,
+        DType::F64,
+        DType::F16,
+        DType::BF16,
+        DType::F8E4M3,
+        DType::F8E5M2,
+        DType::I8,
+        DType::I16,
+        DType::I32,
+        DType::I64,
+        DType::U8,
+        DType::U16,
+        DType::U32,
+        DType::U64,
+        DType::Bool,
+        DType::Q8_0,
+        DType::Q4_0,
+        DType::Q4_K,
+        DType::Q6_K,
+    ];
+
     /// 单元素（或量化块内单权重）位宽；量化位宽由注册 codec 提供，原生精度走本表。
     pub fn bits(&self) -> usize {
         if let Some(codec) = crate::dtype::codec::codec(*self) {
@@ -159,28 +182,7 @@ mod tests {
     });
 
     crate::rstest!(dtype_name_roundtrip, [] {
-        let all = [
-            DType::F32,
-            DType::F64,
-            DType::F16,
-            DType::BF16,
-            DType::F8E4M3,
-            DType::F8E5M2,
-            DType::I8,
-            DType::I16,
-            DType::I32,
-            DType::I64,
-            DType::U8,
-            DType::U16,
-            DType::U32,
-            DType::U64,
-            DType::Bool,
-            DType::Q8_0,
-            DType::Q4_0,
-            DType::Q4_K,
-            DType::Q6_K,
-        ];
-        for dtype in all {
+        for dtype in DType::ALL {
             assert_eq!(
                 DType::from_name(dtype.as_str()),
                 Some(dtype),

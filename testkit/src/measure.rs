@@ -10,6 +10,8 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use crate::rng::Rng;
+
 /// 中位延迟分位（50%）。
 pub const P50: f64 = 0.50;
 /// 95 分位延迟。
@@ -233,39 +235,10 @@ pub fn mean_stat(samples: &[Duration]) -> Duration {
     Duration::from_nanos((total / samples.len() as f64).max(0.0) as u64)
 }
 
-/// 确定性重采样随机源：xorshift64，固定种子可复现序列；不引入外部随机依赖。
-struct ReseedRng {
-    state: u64,
-}
-
-impl ReseedRng {
-    fn new(seed: u64) -> Self {
-        Self { state: seed.max(1) }
-    }
-
-    fn next(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
-    }
-
-    /// 取 `[0, n)` 内可复现索引；`n <= 1` 恒为 0。
-    fn index(&mut self, n: usize) -> usize {
-        if n <= 1 {
-            0
-        } else {
-            (self.next() % n as u64) as usize
-        }
-    }
-}
-
 /// 有放回重采样一份同长样本序列；索引由 `rng` 按序产生，序列可复现。
-fn resample(rng: &mut ReseedRng, samples: &[Duration]) -> Vec<Duration> {
+fn resample(rng: &mut Rng, samples: &[Duration]) -> Vec<Duration> {
     (0..samples.len())
-        .map(|_| samples[rng.index(samples.len())])
+        .map(|_| samples[rng.below(samples.len())])
         .collect()
 }
 
@@ -302,7 +275,7 @@ pub fn bootstrap_ci(
             high: estimate,
         });
     }
-    let mut rng = ReseedRng::new(seed);
+    let mut rng = Rng::seed(seed);
     let mut boot: Vec<Duration> = (0..rounds)
         .map(|_| stat(&resample(&mut rng, samples)))
         .collect();
@@ -385,7 +358,7 @@ fn paired_diff_bounds(
     if rounds == 0 {
         return (delta_ns, delta_ns);
     }
-    let mut rng = ReseedRng::new(seed);
+    let mut rng = Rng::seed(seed);
     let mut diffs: Vec<i64> = (0..rounds)
         .map(|_| {
             let b = resample(&mut rng, baseline);

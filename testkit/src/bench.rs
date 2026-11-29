@@ -48,9 +48,10 @@ pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
 
     let summary = Summary::summarize_standard(&samples).expect("非空样本");
     let bytes = case.bytes_per_iter() as u64;
+    let ops = case.ops_per_iter();
     let elapsed: Duration = samples.iter().sum();
-    let thr = (bytes > 0)
-        .then(|| measure::report_thr(Workload { ops: 1, bytes }, iterations as u64, elapsed));
+    let thr = (bytes > 0 || ops > 0)
+        .then(|| measure::report_thr(Workload { ops, bytes }, iterations as u64, elapsed));
 
     let report = BenchReport {
         name: B::LABEL.to_string(),

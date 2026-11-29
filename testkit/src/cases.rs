@@ -14,10 +14,13 @@ use llm2::pipeline::dispatch::Dispatcher;
 use llm2::std::shape::{MemoryLayout, Shape, Strides};
 use llm2::weight::{FormatKind, WeightBag, WeightEntry};
 
-/// 基准边界契约：待测操作 + 标签 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
+/// 基准边界契约：待测操作 + 标签 + 归属区域 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
 pub trait Boundary {
     /// 用例标签（报告行 / 归档记录定位用）。
     const LABEL: &'static str;
+
+    /// 归属子系统区域（`shape` / `archive` / `dispatch` / `weight` / `kv` / `format`）。
+    const AREA: &'static str;
 
     /// 跑一轮待测操作；可变接收者容纳有状态用例（如 KV 块分配 / 释放循环）。
     fn step(&mut self, iter: u64);
@@ -26,7 +29,31 @@ pub trait Boundary {
     fn bytes_per_iter(&self) -> usize {
         0
     }
+
+    /// 每轮完成的操作数（MAC/元素/次）；0 表示该边界不登记 ops 口径，不推算 ops/s。
+    fn ops_per_iter(&self) -> u64 {
+        0
+    }
 }
+
+/// 边界静态元数据：标签 + 归属区域；覆盖率场景清单由此派生，避免标签 / 分类双写。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundaryMeta {
+    /// 用例标识，对齐 [`Boundary::LABEL`]。
+    pub name: &'static str,
+    /// 归属子系统区域，对齐 [`Boundary::AREA`]。
+    pub area: &'static str,
+}
+
+/// 已登记边界注册表；顺序即报告 / 场景展示顺序。
+pub const REGISTRY: &[BoundaryMeta] = &[
+    BoundaryMeta { name: ShapeArithmetic::LABEL, area: ShapeArithmetic::AREA },
+    BoundaryMeta { name: ArchiveParse::LABEL, area: ArchiveParse::AREA },
+    BoundaryMeta { name: DispatchSelect::LABEL, area: DispatchSelect::AREA },
+    BoundaryMeta { name: WeightShard::LABEL, area: WeightShard::AREA },
+    BoundaryMeta { name: PagedKvCycle::LABEL, area: PagedKvCycle::AREA },
+    BoundaryMeta { name: FormatDetect::LABEL, area: FormatDetect::AREA },
+];
 
 const SHAPES: [&[usize]; 4] = [&[2, 3, 4], &[16, 32], &[1, 512, 7], &[8, 8, 8, 8]];
 
@@ -35,6 +62,7 @@ pub struct ShapeArithmetic;
 
 impl Boundary for ShapeArithmetic {
     const LABEL: &'static str = "shape_numel_strides";
+    const AREA: &'static str = "shape";
 
     fn step(&mut self, iter: u64) {
         let dims = SHAPES[iter as usize % SHAPES.len()];
@@ -60,6 +88,7 @@ impl ArchiveParse {
 
 impl Boundary for ArchiveParse {
     const LABEL: &'static str = "operators_archive_parse";
+    const AREA: &'static str = "archive";
 
     fn step(&mut self, _iter: u64) {
         let _ = parse_operators(&self.text);
@@ -86,6 +115,7 @@ impl DispatchSelect {
 
 impl Boundary for DispatchSelect {
     const LABEL: &'static str = "dispatch_select_by_name";
+    const AREA: &'static str = "dispatch";
 
     fn step(&mut self, _iter: u64) {
         let _ = self.dispatcher.select_name(
@@ -95,6 +125,10 @@ impl Boundary for DispatchSelect {
             MemoryLayout::RowMajor,
             &[],
         );
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
     }
 }
 
@@ -115,10 +149,15 @@ impl WeightShard {
 
 impl Boundary for WeightShard {
     const LABEL: &'static str = "weight_shard_split";
+    const AREA: &'static str = "weight";
 
     fn step(&mut self, iter: u64) {
         let rank = iter % 2;
         let _ = self.bag.slice_shard(0, rank as u32, 2);
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
     }
 }
 
@@ -146,12 +185,17 @@ impl PagedKvCycle {
 
 impl Boundary for PagedKvCycle {
     const LABEL: &'static str = "paged_kv_alloc_free";
+    const AREA: &'static str = "kv";
 
     fn step(&mut self, iter: u64) {
         let req = iter + 1;
         if self.manager.alloc(req, 4).is_ok() {
             self.manager.free(req);
         }
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
     }
 }
 
@@ -176,9 +220,14 @@ impl FormatDetect {
 
 impl Boundary for FormatDetect {
     const LABEL: &'static str = "format_detect";
+    const AREA: &'static str = "format";
 
     fn step(&mut self, iter: u64) {
         let buffer = &self.buffers[iter as usize % self.buffers.len()];
         let _ = detect(buffer);
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
     }
 }

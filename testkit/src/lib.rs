@@ -31,5 +31,6 @@ pub mod gate;
 pub mod iai;
 pub mod measure;
 pub mod prop;
+pub mod rng;
 pub mod unit;
 pub mod verify;

@@ -78,41 +78,13 @@ pub fn parse_counts(line: &str) -> Option<CoverageCounts> {
 }
 
 /// 覆盖率边界场景：测试基座已触达的纯逻辑入口 + 归属子系统。
-#[derive(Clone, Copy, Debug)]
-pub struct Scenario {
-    /// 场景名（对齐 testkit 用例 / 基准名）。
-    pub name: &'static str,
-    /// 归属子系统区域（`shape` / `archive` / `dispatch` / `weight` / `kv` / `format`）。
-    pub area: &'static str,
-}
+///
+/// 结构复用基准边界元数据 [`crate::cases::BoundaryMeta`]；标签与分类由
+/// [`crate::cases::REGISTRY`] 单一登记，不在此双写。
+pub use crate::cases::BoundaryMeta as Scenario;
 
-/// 已登记场景清单；顺序即报告展示顺序。
-pub const SCENARIOS: &[Scenario] = &[
-    Scenario {
-        name: "shape_numel_strides",
-        area: "shape",
-    },
-    Scenario {
-        name: "operators_archive_parse",
-        area: "archive",
-    },
-    Scenario {
-        name: "dispatch_select_by_name",
-        area: "dispatch",
-    },
-    Scenario {
-        name: "weight_shard_split",
-        area: "weight",
-    },
-    Scenario {
-        name: "paged_kv_alloc_free",
-        area: "kv",
-    },
-    Scenario {
-        name: "format_detect",
-        area: "format",
-    },
-];
+/// 已登记场景清单；顺序沿用基准边界注册表。
+pub const SCENARIOS: &[Scenario] = crate::cases::REGISTRY;
 
 /// 按子系统区域筛场景；保持清单原序。
 pub fn scenarios_in(area: &str) -> Vec<&'static Scenario> {
