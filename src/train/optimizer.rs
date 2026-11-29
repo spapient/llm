@@ -9,7 +9,7 @@
 
 use crate::pipeline::context::Context;
 use crate::prof::parameter::ParameterSet;
-use crate::std::error::{FrameError, Result};
+use crate::std::error::Result;
 use crate::std::scalar::Float;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
@@ -222,9 +222,4 @@ impl OptimizerSnapshot {
             params: opt.state.clone(),
         }
     }
-}
-
-/// 优化器不可用（如参数无梯度、状态缺失）时的统一错误。
-pub fn missing_grad(name: &str) -> FrameError {
-    FrameError::InvalidState(format!("parameter {name} has no gradient"))
 }

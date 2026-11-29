@@ -129,7 +129,7 @@ archive   算子档案 TOML 表装配
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
 | `config::archive` | `src/config/archive.rs` | 算子档案 TOML 表 → typed struct 装配 |
-| `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
+| `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>` |
 | `dispatch` | `src/pipeline/dispatch.rs` | 擦除 `Operator` 契约、`OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链 + 代价择优 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
 | `nn` | `src/nn/nn.rs` | `Linear`/`Embedding`/`RmsNorm`/`GatedMlp` |
@@ -160,7 +160,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    109 passed + 10 ignored / 0 failed（lib 109 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
+$ cargo test --workspace --all-targets    110 passed + 10 ignored / 0 failed（lib 110 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。

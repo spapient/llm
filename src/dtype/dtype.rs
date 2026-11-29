@@ -83,7 +83,7 @@ impl DType {
 
     /// 从规范名解析；未命中返回 `None`（配置档案校验在此处拦截拼写漂移）。
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
+        Some(match name.trim() {
             "f32" => DType::F32,
             "f64" => DType::F64,
             "f16" => DType::F16,

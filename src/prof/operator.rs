@@ -73,9 +73,9 @@ impl OpKind {
         }
     }
 
-    /// 从名字解析内置族；未命中返回 `OpKind::Custom(name)`。
+    /// 从名字解析内置族；未命中返回 `OpKind::Custom(name)`（保留原拼写）。
     pub fn from_name(name: &str) -> Self {
-        match name {
+        match name.trim() {
             "matmul" => OpKind::Matmul,
             "gemv" => OpKind::Gemv,
             "add" => OpKind::Add,
@@ -97,7 +97,7 @@ impl OpKind {
             "all_gather" => OpKind::AllGather,
             "reduce_scatter" => OpKind::ReduceScatter,
             "broadcast" => OpKind::Broadcast,
-            other => OpKind::Custom(other.to_string()),
+            _ => OpKind::Custom(name.to_string()),
         }
     }
 }
@@ -143,6 +143,27 @@ impl AttrMap {
             _ => None,
         }
     }
+
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        match self.get(key) {
+            Some(AttrValue::Bool(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn str(&self, key: &str) -> Option<&str> {
+        match self.get(key) {
+            Some(AttrValue::Str(v)) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn shape(&self, key: &str) -> Option<&[usize]> {
+        match self.get(key) {
+            Some(AttrValue::Shape(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 /// 算子签名：输入 / 输出形状引用 + 属性。
@@ -180,12 +201,27 @@ pub trait KernelOp<B: Backend, E: Scalar>: Send + Sync {
     fn forward(&self, backend: &B, inputs: &[B::Tensor<E>]) -> Result<Vec<B::Tensor<E>>>;
 }
 
-/// 声明式算子描述：配置层登记的签名与约束，不绑定具体内核实现。
-#[derive(Clone, Debug)]
-pub struct OperatorDescriptor {
-    pub name: String,
-    pub kind: OpKind,
-    pub inputs: Vec<Shape>,
-    pub outputs: Vec<Shape>,
-    pub attrs: AttrMap,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(attr_map_typed_accessors, [] {
+        let mut attrs = AttrMap::default();
+        attrs.set("heads", AttrValue::I64(8));
+        attrs.set("eps", AttrValue::F32(1e-5));
+        attrs.set("bias", AttrValue::Bool(true));
+        attrs.set("activation", AttrValue::Str("silu".into()));
+        attrs.set("shape", AttrValue::Shape(vec![2, 3]));
+
+        assert_eq!(attrs.i64("heads"), Some(8));
+        assert_eq!(attrs.f32("eps"), Some(1e-5));
+        assert_eq!(attrs.bool("bias"), Some(true));
+        assert_eq!(attrs.str("activation"), Some("silu"));
+        assert_eq!(attrs.shape("shape"), Some(&[2, 3][..]));
+
+        // 类型不符或缺失返回 None。
+        assert!(attrs.bool("heads").is_none());
+        assert!(attrs.str("missing").is_none());
+        assert!(attrs.shape("activation").is_none());
+    });
 }

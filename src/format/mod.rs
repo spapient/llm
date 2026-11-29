@@ -55,11 +55,12 @@ pub fn detect(bytes: &[u8]) -> Result<FormatKind> {
     if bytes.len() < 8 {
         return Err(FrameError::Format("file too short to identify".into()));
     }
-    if &bytes[0..4] == b"GGUF" {
-        return Ok(FormatKind::Gguf);
-    }
-    if &bytes[0..4] == b"L2MF" {
-        return Ok(FormatKind::L2m);
+    for kind in [FormatKind::Gguf, FormatKind::L2m] {
+        if let Some(magic) = kind.magic() {
+            if bytes[0..4] == *magic {
+                return Ok(kind);
+            }
+        }
     }
     // safetensors：前 8B 为小头 u64 头长，头字节应为 '{'。
     let header_len = le_u64(bytes, 0, "safetensors header")? as usize;

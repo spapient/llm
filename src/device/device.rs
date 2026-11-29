@@ -77,7 +77,7 @@ impl IsaPreference {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
+        Some(match name.trim() {
             "auto" => IsaPreference::Auto,
             "neon" => IsaPreference::Neon,
             "avx2" => IsaPreference::Avx2,
@@ -176,6 +176,14 @@ impl DeviceId {
 
     pub const fn npu(vendor: Vendor, index: u32) -> Self {
         Self::new(DeviceKind::Npu, vendor, index)
+    }
+
+    pub const fn apu(vendor: Vendor, index: u32) -> Self {
+        Self::new(DeviceKind::Apu, vendor, index)
+    }
+
+    pub const fn accelerator(vendor: Vendor, index: u32) -> Self {
+        Self::new(DeviceKind::Accelerator, vendor, index)
     }
 
     pub fn is_cpu(&self) -> bool {

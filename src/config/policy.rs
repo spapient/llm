@@ -27,7 +27,7 @@ impl KernelStrategy {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
+        Some(match name.trim() {
             "reference" => KernelStrategy::Reference,
             "vectorized" => KernelStrategy::Vectorized,
             "blas" => KernelStrategy::Blas,
