@@ -1,0 +1,14 @@
+# Rust 构建产物
+/target/
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# JetBrains IDE
+.idea/
+*.iml
+
+# 编辑器备份
+*.rs.bk
+*.orig

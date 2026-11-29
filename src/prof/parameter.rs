@@ -1,0 +1,119 @@
+//! 可训练参数：张量 + 梯度标记 + 梯度槽。
+//!
+//! 对应 PyTorch leaf tensor 的 `requires_grad` 与 `.grad`；反向图把叶子接到
+//! `AccumulateGrad` 节点，梯度累积进这里的 `grad` 槽。
+
+use crate::std::error::Result;
+use crate::tensor::TensorView;
+
+#[derive(Debug, Clone)]
+pub struct Parameter {
+    name: String,
+    tensor: TensorView,
+    requires_grad: bool,
+    grad: Option<TensorView>,
+}
+
+impl Parameter {
+    /// 可训练参数（进入反向图）。
+    pub fn trainable(name: impl Into<String>, tensor: TensorView) -> Self {
+        Self {
+            name: name.into(),
+            tensor,
+            requires_grad: true,
+            grad: None,
+        }
+    }
+
+    /// 冻结参数（推理权重 / 不参与反传）。
+    pub fn frozen(name: impl Into<String>, tensor: TensorView) -> Self {
+        Self {
+            name: name.into(),
+            tensor,
+            requires_grad: false,
+            grad: None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn tensor(&self) -> &TensorView {
+        &self.tensor
+    }
+
+    pub fn into_tensor(self) -> TensorView {
+        self.tensor
+    }
+
+    pub fn requires_grad(&self) -> bool {
+        self.requires_grad
+    }
+
+    pub fn grad(&self) -> Option<&TensorView> {
+        self.grad.as_ref()
+    }
+
+    pub fn grad_mut(&mut self) -> &mut Option<TensorView> {
+        &mut self.grad
+    }
+
+    /// 覆盖写入梯度（梯度累积由 autodiff 的 AccumulateGrad 完成，不在此相加）。
+    pub fn set_grad(&mut self, grad: Option<TensorView>) {
+        self.grad = grad;
+    }
+
+    pub fn zero_grad(&mut self) {
+        self.grad = None;
+    }
+
+    /// 名称带前缀重组（模块树扁平化时使用）。
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        self.name = if prefix.is_empty() {
+            self.name
+        } else {
+            format!("{prefix}.{}", self.name)
+        };
+        self
+    }
+}
+
+/// 参数集合：优化器按名取状态，检查点按名存取。
+#[derive(Debug, Default)]
+pub struct ParameterSet {
+    params: Vec<Parameter>,
+}
+
+impl ParameterSet {
+    pub fn new(params: Vec<Parameter>) -> Self {
+        Self { params }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Parameter> {
+        self.params.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
+        self.params.iter_mut()
+    }
+
+    pub fn trainable(&self) -> impl Iterator<Item = &Parameter> {
+        self.params.iter().filter(|p| p.requires_grad)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Parameter> {
+        self.params.iter().find(|p| p.name() == name)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Parameter> {
+        self.params.iter_mut().find(|p| p.name() == name)
+    }
+
+    pub fn validate_shapes(&self) -> Result<()> {
+        for p in &self.params {
+            let _ = p.tensor().shape();
+        }
+        Ok(())
+    }
+}

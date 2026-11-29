@@ -1,0 +1,165 @@
+//! 数据类型 / 精度。子字节量化类型通过 `bits` + 量化块元信息表达，
+//! 字节长度不再恒等于 `numel * 元素字节`（对齐 safetensors `bitsize` 思路）。
+
+/// 张量元素类型。量化类型同时是磁盘格式与运行时去量化路径的枚举锚点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(non_camel_case_types)]
+pub enum DType {
+    // ── 浮点 ──────────────────────────────────────────────
+    F32,
+    F64,
+    F16,
+    BF16,
+    /// E4M3 (FP8)
+    F8E4M3,
+    /// E5M2 (FP8)
+    F8E5M2,
+    // ── 整型 ──────────────────────────────────────────────
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Bool,
+    // ── 量化块类型（block 内权重数 / 块字节数见 `quant_block`）──
+    QInt8,
+    Q4_0,
+    Q4_K,
+    Q6_K,
+}
+
+impl DType {
+    /// 单元素（或量化块内单权重）位宽；量化类型返回打包后的等效位宽。
+    pub const fn bits(&self) -> usize {
+        match self {
+            DType::F64 | DType::I64 | DType::U64 => 64,
+            DType::F32 | DType::I32 | DType::U32 => 32,
+            DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 16,
+            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::QInt8 => 8,
+            DType::Bool => 1,
+            DType::Q4_0 | DType::Q4_K => 4,
+            DType::Q6_K => 6,
+        }
+    }
+
+    /// 非量化类型的单元素字节数；量化类型返回 `0`，尺寸由 `quant_block` 决定。
+    pub const fn scalar_bytes(&self) -> usize {
+        match self {
+            DType::F64 | DType::I64 | DType::U64 => 8,
+            DType::F32 | DType::I32 | DType::U32 => 4,
+            DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
+            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::QInt8 => 1,
+            DType::Bool | DType::Q4_0 | DType::Q4_K | DType::Q6_K => 0,
+        }
+    }
+
+    /// 规范名（档案 / 配置 / 日志统一锚点）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DType::F32 => "f32",
+            DType::F64 => "f64",
+            DType::F16 => "f16",
+            DType::BF16 => "bf16",
+            DType::F8E4M3 => "fp8_e4m3",
+            DType::F8E5M2 => "fp8_e5m2",
+            DType::I8 => "i8",
+            DType::I16 => "i16",
+            DType::I32 => "i32",
+            DType::I64 => "i64",
+            DType::U8 => "u8",
+            DType::U16 => "u16",
+            DType::U32 => "u32",
+            DType::U64 => "u64",
+            DType::Bool => "bool",
+            DType::QInt8 => "qint8",
+            DType::Q4_0 => "q4_0",
+            DType::Q4_K => "q4_k",
+            DType::Q6_K => "q6_k",
+        }
+    }
+
+    /// 从规范名解析；未命中返回 `None`（配置档案校验在此处拦截拼写漂移）。
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "f32" => DType::F32,
+            "f64" => DType::F64,
+            "f16" => DType::F16,
+            "bf16" => DType::BF16,
+            "fp8_e4m3" => DType::F8E4M3,
+            "fp8_e5m2" => DType::F8E5M2,
+            "i8" => DType::I8,
+            "i16" => DType::I16,
+            "i32" => DType::I32,
+            "i64" => DType::I64,
+            "u8" => DType::U8,
+            "u16" => DType::U16,
+            "u32" => DType::U32,
+            "u64" => DType::U64,
+            "bool" => DType::Bool,
+            "qint8" => DType::QInt8,
+            "q4_0" => DType::Q4_0,
+            "q4_k" => DType::Q4_K,
+            "q6_k" => DType::Q6_K,
+            _ => return None,
+        })
+    }
+
+    pub const fn is_float(&self) -> bool {
+        matches!(
+            self,
+            DType::F32 | DType::F64 | DType::F16 | DType::BF16 | DType::F8E4M3 | DType::F8E5M2
+        )
+    }
+
+    pub const fn is_quantized(&self) -> bool {
+        matches!(self, DType::QInt8 | DType::Q4_0 | DType::Q4_K | DType::Q6_K)
+    }
+
+    /// 量化块元信息：`(块内权重数, 块字节数)`。非量化返回 `None`。
+    /// 数值对齐 GGUF K-quant 常见块布局，骨架仅作尺寸推算锚点。
+    pub const fn quant_block(&self) -> Option<(usize, usize)> {
+        match self {
+            DType::QInt8 => Some((32, 33)),
+            DType::Q4_0 => Some((32, 18)),
+            DType::Q4_K => Some((256, 144)),
+            DType::Q6_K => Some((256, 210)),
+            _ => None,
+        }
+    }
+
+    /// 按元素数推算磁盘 / 驻留字节数（量化类型按块向上取整）。
+    pub fn byte_len(&self, numel: usize) -> usize {
+        match self.quant_block() {
+            Some((block_n, block_b)) => {
+                let blocks = numel.div_ceil(block_n);
+                blocks * block_b
+            }
+            None => numel * self.scalar_bytes(),
+        }
+    }
+}
+
+impl std::fmt::Display for DType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(scalar_bytes, [] {
+        assert_eq!(DType::F32.scalar_bytes(), 4);
+        assert_eq!(DType::F16.scalar_bytes(), 2);
+        assert!(DType::Q4_K.is_quantized());
+    });
+
+    crate::rstest!(quant_byte_len_blocks, [32, 18] {
+        // Q4_0: 32 权重/块，18B/块；64 权重 = 2 块 = 36B。
+        assert_eq!(DType::Q4_0.byte_len(64), 36);
+    });
+}

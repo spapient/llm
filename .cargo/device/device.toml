@@ -1,0 +1,243 @@
+# 设备登记表（标准 TOML，toml crate 解析）。一张设备表，三轴正交：
+#
+# 身份轴：kind（cpu/gpu/npu/apu/accelerator）+ vendor（厂商分类标签）+ model（SKU 型号）。
+#         序号只属于运行时实例（DeviceId 地址串里的 <index>）：同型号多卡 / 多 CPU 共享一份
+#         画像，目录不按物理卡复制条目；实例由运行时探测按 kind+vendor+model 匹配画像、按序号区分。
+# 软件轴：frameworks 支持栈清单。optimal_framework 可省略：清单仅一项时自动取该项兜底，
+#         多清单才需显式指定最优栈。栈名由代码 Framework 枚举把关，不建独立框架表。
+# 画像轴：arch 架构代号（如 CUDA sm75/sm86、gfx942、metal4，归设备不归框架）；
+#         dtypes/isas 支持集合，optimal_dtype/optimal_isa 最优值——省略且清单仅一项时
+#         同样由该项兜底。CPU 的 ISA 是 SIMD 指令集（avx2/avx512/neon）；GPU/NPU/APU
+#         的 ISA 是厂商原生指令路径（vendor），代际见 arch。
+#         memory_mb 板载容量 MiB；compute_units SM/EU/AI 核数；compute_tops 峰值 AI 算力
+#         （NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）。
+#         accelerator 可选：片上 AI 加速单元名（tensor_core/ane/...）；精度、核数、代际
+#         复用本设备字段，加速器段不重复登记。
+#
+# 容量与算力是目录静态估算值，运行时实测能力（tensor core / 线程 / 共享内存）由适配器
+# 上报到 framework::Capability，两层不混。型号名一律用英文。
+
+# 当前激活设备：cpu 为主机占位；可写成 "cpu:<vendor>:<index>" / "gpu:<vendor>:<index>" /
+# "npu:..." / "apu:<vendor>:<index>" / "accelerator:<vendor>:<index>"。
+[active]
+device = "cpu"
+framework = "native"
+
+# ── 设备表 ───────────────────────────────────────────────────────────────
+
+[[devices]]
+kind = "cpu"
+vendor = "intel"
+model = "Intel Core / Xeon"
+frameworks = ["odnn", "zdnn", "qdnn"]
+optimal_framework = "odnn"
+arch = "x86-64"
+dtypes = ["f32", "i32", "i8"]
+isas = ["avx2", "avx512"]
+optimal_dtype = "f32"
+optimal_isa = "avx512"
+
+[[devices]]
+kind = "cpu"
+vendor = "amd"
+model = "AMD Ryzen / EPYC"
+frameworks = ["odnn", "zdnn", "qdnn"]
+optimal_framework = "odnn"
+arch = "x86-64"
+dtypes = ["f32", "i32", "i8"]
+isas = ["avx2", "avx512"]
+optimal_dtype = "f32"
+optimal_isa = "avx512"
+
+[[devices]]
+kind = "cpu"
+vendor = "arm"
+model = "Arm Cortex / Neoverse"
+frameworks = ["odnn", "zdnn", "qdnn"]
+optimal_framework = "odnn"
+arch = "arm64"
+dtypes = ["f32", "i32", "i8"]
+isas = ["neon"]
+optimal_dtype = "f32"
+
+[[devices]]
+kind = "cpu"
+vendor = "apple"
+model = "Apple M5 Pro CPU"
+frameworks = ["odnn", "zdnn", "qdnn"]
+optimal_framework = "odnn"
+arch = "arm64"
+dtypes = ["f32", "i32", "i8"]
+isas = ["neon"]
+optimal_dtype = "f32"
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "T600"
+frameworks = ["cuda"]
+arch = "sm75"
+memory_mb = 4096
+dtypes = ["f32", "f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "RTX A3000M"
+frameworks = ["cuda"]
+arch = "sm86"
+memory_mb = 12288
+compute_units = 40
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "bf16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "amd"
+model = "Radeon RX 7900 XTX"
+frameworks = ["rocm", "hip"]
+optimal_framework = "rocm"
+arch = "gfx942"
+memory_mb = 24576
+dtypes = ["f32", "f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "apple"
+model = "Apple M5 Pro GPU"
+frameworks = ["metal"]
+arch = "metal4"
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "npu"
+vendor = "apple"
+model = "Apple Neural Engine"
+frameworks = ["coreml"]
+arch = "ane"
+accelerator = "ane"
+dtypes = ["f16", "i8", "qint8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "intel"
+model = "UHD Graphics 750"
+frameworks = ["sycl", "opencl"]
+optimal_framework = "sycl"
+arch = "gen12"
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+optimal_dtype = "f32"
+
+[[devices]]
+kind = "gpu"
+vendor = "arm"
+model = "Mali GPU"
+frameworks = ["opencl"]
+arch = "valhall"
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "npu"
+vendor = "arm"
+model = "Ethos NPU"
+frameworks = ["ethos"]
+arch = "ethos-u"
+dtypes = ["i8", "qint8"]
+isas = ["vendor"]
+optimal_dtype = "i8"
+
+[[devices]]
+kind = "npu"
+vendor = "huawei"
+model = "Ascend 910B"
+frameworks = ["cann"]
+arch = "da-vinci"
+memory_mb = 65536
+compute_tops = 640
+dtypes = ["f16", "i8", "qint8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "moore_threads"
+model = "MTT S4000"
+frameworks = ["musa"]
+arch = "mu2"
+dtypes = ["f32", "f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "accelerator"
+vendor = "hygon"
+model = "Hygon DCU3"
+frameworks = ["rocm"]
+arch = "dcu3"
+dtypes = ["f32", "f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "apu"
+vendor = "mediatek"
+model = "Dimensity 9300 APU"
+frameworks = ["vulkan"]
+arch = "armv9.2"
+dtypes = ["f32", "f16", "i8", "qint8"]
+isas = ["neon", "vendor"]
+optimal_dtype = "f16"
+optimal_isa = "neon"
+
+[[devices]]
+kind = "apu"
+vendor = "qualcomm"
+model = "Hexagon NPU v69"
+frameworks = ["vulkan"]
+arch = "v69"
+dtypes = ["f32", "i8", "qint8", "q4_k"]
+isas = ["vendor"]
+optimal_dtype = "i8"
+
+[[devices]]
+kind = "npu"
+vendor = "cambricon"
+model = "Cambricon MLU370"
+frameworks = ["neuware"]
+arch = "mlu370"
+dtypes = ["f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "npu"
+vendor = "horizon"
+model = "Journey 5 BPU"
+frameworks = ["openexplorer"]
+arch = "bpu-5"
+dtypes = ["i8", "qint8"]
+isas = ["vendor"]
+optimal_dtype = "i8"
+
+[[devices]]
+kind = "npu"
+vendor = "meta"
+model = "Meta MTIA"
+frameworks = ["mtia"]
+arch = "mtia-v1"
+dtypes = ["f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"

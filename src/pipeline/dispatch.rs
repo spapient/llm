@@ -1,0 +1,332 @@
+//! 调度层：按 `Device / DType / Layout / OpKind` 选择具体内核。
+//!
+//! 参照 Burn 的 Tensor → Bridge → Dispatch → Backend 路径与 Burn-Compute 的
+//! autotuning 思路：同一算子可登记多个候选内核，按代价模型择优；
+//! 未命中精确键时退回算子族回退实现。
+
+use crate::config::{KernelStrategy, OperatorConfig};
+use crate::device::DeviceId;
+use crate::dtype::DType;
+use crate::pipeline::context::Context;
+use crate::prof::operator::{OpKind, Operator};
+use crate::std::error::{FrameError, Result};
+use crate::std::shape::MemoryLayout;
+use crate::tensor::TensorView;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// 选核键：算子族 + 设备 + 精度 + 布局。形状维度进入代价估算，不进键。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OpKey {
+    pub kind: OpKind,
+    pub device: DeviceId,
+    pub dtype: DType,
+    pub layout: MemoryLayout,
+}
+
+/// 内核：算子 + 策略档位 + 可选代价评估。
+pub trait Kernel: Operator + Send + Sync {
+    fn key(&self) -> OpKey;
+
+    /// 内核实现策略档位；选核按配置偏好链排序，缺省为参考实现。
+    fn strategy(&self) -> KernelStrategy {
+        KernelStrategy::Reference
+    }
+
+    /// 相对代价（越低越优）；默认返回 0，由注册顺序决定。
+    fn autotune_cost(&self, _inputs: &[TensorView]) -> f64 {
+        0.0
+    }
+}
+
+/// 内核注册表 + 选择器。
+///
+/// 双轨注册：
+/// - 内置算子走 `OpKey` 精确键 + 族回退；
+/// - 配置声明的算子走按名注册表（`named`），并可挂配置偏好与回退链。
+#[derive(Clone, Default)]
+pub struct Dispatcher {
+    exact: HashMap<OpKey, Vec<Arc<dyn Kernel>>>,
+    fallback: HashMap<OpKind, Arc<dyn Kernel>>,
+    named: HashMap<String, Vec<Arc<dyn Kernel>>>,
+    named_fallback: HashMap<String, Arc<dyn Kernel>>,
+    op_configs: HashMap<String, OperatorConfig>,
+}
+
+impl Dispatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, kernel: Arc<dyn Kernel>) {
+        let name = kernel.op_name();
+        let key = kernel.key();
+        self.exact.entry(key).or_default().push(kernel.clone());
+        self.bind_named(name, kernel);
+    }
+
+    pub fn register_fallback(&mut self, kind: OpKind, kernel: Arc<dyn Kernel>) {
+        self.fallback.insert(kind, kernel);
+    }
+
+    /// 登记算子配置（签名/偏好/回退），不绑定内核。
+    pub fn register_config(&mut self, config: OperatorConfig) {
+        self.op_configs.insert(config.name.clone(), config);
+    }
+
+    /// 把内核绑到算子名上（自定义算子的注册入口）。
+    pub fn bind_named(&mut self, name: String, kernel: Arc<dyn Kernel>) {
+        self.named.entry(name).or_default().push(kernel);
+    }
+
+    /// 按名登记回退内核。
+    pub fn bind_named_fallback(&mut self, name: String, kernel: Arc<dyn Kernel>) {
+        self.named_fallback.insert(name, kernel);
+    }
+
+    pub fn config(&self, name: &str) -> Option<&OperatorConfig> {
+        self.op_configs.get(name)
+    }
+
+    /// 为本次输入选择内核：精确键候选里按代价排序；无候选时退回族回退。
+    pub fn select(
+        &self,
+        kind: OpKind,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> Result<Arc<dyn Kernel>> {
+        let key = OpKey {
+            kind: kind.clone(),
+            device,
+            dtype,
+            layout,
+        };
+        if let Some(candidates) = self.exact.get(&key) {
+            let chain = &[KernelStrategy::Reference];
+            if let Some(best) = Self::pick_best(candidates, inputs, chain) {
+                return Ok(best);
+            }
+        }
+        self.fallback
+            .get(&kind)
+            .cloned()
+            .ok_or_else(|| FrameError::Dispatch {
+                op: format!("{kind:?}"),
+                device: key.device.to_string(),
+                reason: "no kernel registered".into(),
+            })
+    }
+
+    /// 按算子名选核：先应用配置偏好（设备 / 精度 / 布局 / 策略链），再在候选里按
+    /// 策略档位、代价排序；未命中则走按名回退内核，最后沿配置 `fallback` 链逐级降级。
+    pub fn select_name(
+        &self,
+        name: &str,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> Result<Arc<dyn Kernel>> {
+        let mut visited = HashSet::new();
+        self.select_name_inner(name, device, dtype, layout, inputs, &mut visited)
+    }
+
+    fn select_name_inner(
+        &self,
+        name: &str,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+        visited: &mut HashSet<String>,
+    ) -> Result<Arc<dyn Kernel>> {
+        let cfg = self.op_configs.get(name);
+        if cfg.is_some_and(|c| !c.enabled) {
+            return Err(FrameError::Dispatch {
+                op: name.to_string(),
+                device: device.to_string(),
+                reason: "operator disabled by config".into(),
+            });
+        }
+        let device = cfg.and_then(|c| c.device.clone()).unwrap_or(device);
+        let dtype = cfg.and_then(|c| c.dtype).unwrap_or(dtype);
+        let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
+        let chain = cfg
+            .map(|c| c.policy.strategy_chain().to_vec())
+            .unwrap_or_else(|| vec![KernelStrategy::Reference]);
+
+        if let Some(candidates) = self.named.get(name) {
+            let eligible: Vec<Arc<dyn Kernel>> = candidates
+                .iter()
+                .filter(|_| cfg.is_none_or(|c| c.accepts_dtype(dtype)))
+                .cloned()
+                .collect();
+            if let Some(best) = Self::pick_best(&eligible, inputs, &chain) {
+                return Ok(best);
+            }
+        }
+        if let Some(fallback) = self.named_fallback.get(name) {
+            return Ok(fallback.clone());
+        }
+        if let Some(next) = cfg.and_then(|c| c.fallback.first().cloned()) {
+            if visited.insert(name.to_string()) {
+                return self.select_name_inner(&next, device, dtype, layout, inputs, visited);
+            }
+        }
+        Err(FrameError::Dispatch {
+            op: name.to_string(),
+            device: device.to_string(),
+            reason: "no kernel registered".into(),
+        })
+    }
+
+    /// 便捷执行：按名选核后立即 forward。
+    pub fn run_named(
+        &self,
+        name: &str,
+        ctx: &Context,
+        inputs: &[TensorView],
+        layout: MemoryLayout,
+    ) -> Result<Vec<TensorView>> {
+        let device = ctx.device();
+        let dtype = inputs.first().map(|t| t.dtype()).unwrap_or(DType::F32);
+        let kernel = self.select_name(name, device, dtype, layout, inputs)?;
+        kernel.forward(ctx, inputs)
+    }
+
+    /// 便捷执行：选核后立即 forward。
+    pub fn run(
+        &self,
+        kind: OpKind,
+        ctx: &Context,
+        inputs: &[TensorView],
+        layout: MemoryLayout,
+    ) -> Result<Vec<TensorView>> {
+        let device = ctx.device();
+        let dtype = inputs.first().map(|t| t.dtype()).unwrap_or(DType::F32);
+        let kernel = self.select(kind, device, dtype, layout, inputs)?;
+        kernel.forward(ctx, inputs)
+    }
+
+    fn pick_best(
+        candidates: &[Arc<dyn Kernel>],
+        inputs: &[TensorView],
+        chain: &[KernelStrategy],
+    ) -> Option<Arc<dyn Kernel>> {
+        candidates
+            .iter()
+            .min_by(|a, b| {
+                let rank_a = strategy_rank(a.strategy(), chain);
+                let rank_b = strategy_rank(b.strategy(), chain);
+                rank_a.cmp(&rank_b).then_with(|| {
+                    a.autotune_cost(inputs)
+                        .partial_cmp(&b.autotune_cost(inputs))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+            .cloned()
+    }
+}
+
+/// 策略在偏好链中的位次；未列入链的档位排到最后。
+fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
+    chain
+        .iter()
+        .position(|&candidate| candidate == strategy)
+        .unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prof::operator::{AttrMap, OpDef};
+
+    struct StubKernel {
+        def: OpDef,
+        key: OpKey,
+    }
+
+    impl Operator for StubKernel {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+        fn forward(&self, _ctx: &Context, _inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl Kernel for StubKernel {
+        fn key(&self) -> OpKey {
+            self.key.clone()
+        }
+    }
+
+    fn stub_config(name: &str, fallback: Vec<String>, enabled: bool) -> OperatorConfig {
+        OperatorConfig {
+            name: name.into(),
+            kind: None,
+            dtypes: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            attrs: AttrMap::default(),
+            policy: crate::config::KernelPolicy::default(),
+            device: None,
+            dtype: None,
+            layout: None,
+            fallback,
+            enabled,
+            tolerance: None,
+            bench: Vec::new(),
+        }
+    }
+
+    crate::rstest!(config_driven_custom_op, [] {
+        let mut dispatcher = Dispatcher::new();
+
+        // ① 配置层声明自定义算子（签名 / 偏好 / 回退链），不写内核链代码。
+        dispatcher.register_config(stub_config(
+            "moe_route_v2",
+            vec!["route_topk".into()],
+            true,
+        ));
+
+        // ② 内核按名绑定到注册表。
+        let def = OpDef::new(OpKind::Custom("moe_route_v2".into()), "moe_route_v2");
+        let key = OpKey {
+            kind: OpKind::Custom("moe_route_v2".into()),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        let kernel = Arc::new(StubKernel { def, key });
+        dispatcher.bind_named("moe_route_v2".into(), kernel);
+
+        // ③ 按名选核命中已绑内核。
+        let selected = dispatcher
+            .select_name(
+                "moe_route_v2",
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(selected.op_name(), "moe_route_v2");
+        assert!(dispatcher.config("moe_route_v2").unwrap().enabled);
+    });
+
+    crate::rstest!(disabled_op_rejected, [] {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.register_config(stub_config("ghost", Vec::new(), false));
+        let result = dispatcher.select_name(
+            "ghost",
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[],
+        );
+        assert!(result.is_err());
+    });
+}

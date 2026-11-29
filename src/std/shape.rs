@@ -1,0 +1,205 @@
+//! 形状、步长与内存布局。
+//!
+//! - `Shape`：维度序列；
+//! - `Strides`：每维跨步（元素单位），行主 / 列主 / 分块布局各自推导；
+//! - `MemoryLayout`：行主序、列主序或显式分块（块内布局由 `BlockTile` 描述）。
+
+use crate::std::error::{FrameError, Result};
+use std::fmt;
+
+/// 张量维度序列。空 `Shape` 标量。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    dims: Vec<usize>,
+}
+
+impl Shape {
+    pub fn new(dims: &[usize]) -> Self {
+        Self {
+            dims: dims.to_vec(),
+        }
+    }
+
+    pub fn rank(&self) -> usize {
+        self.dims.len()
+    }
+
+    pub fn dim(&self, axis: usize) -> usize {
+        self.dims[axis]
+    }
+
+    pub fn dims(&self) -> &[usize] {
+        &self.dims
+    }
+
+    /// 元素总数（各维乘积）；标量为 1。
+    pub fn numel(&self) -> usize {
+        self.dims.iter().product()
+    }
+
+    pub fn is_scalar(&self) -> bool {
+        self.dims.is_empty() || (self.dims.len() == 1 && self.dims[0] == 1)
+    }
+
+    pub fn with_axis(&self, axis: usize, size: usize) -> Shape {
+        let mut d = self.dims.clone();
+        d[axis] = size;
+        Shape::new(&d)
+    }
+
+    pub fn matches(&self, other: &Shape) -> bool {
+        self.dims == other.dims
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(numel_row_major, [[2, 3, 4], 24] {
+        let shape = Shape::new(&[2, 3, 4]);
+        assert_eq!(shape.numel(), 24);
+        let s = Strides::row_major(&shape);
+        assert!(s.is_contiguous(&shape, MemoryLayout::RowMajor));
+        assert_eq!(s.get(0), 12);
+        assert_eq!(s.get(2), 1);
+    });
+
+    crate::rstest!(col_major_first_dim_continuous, [[3, 4]] {
+        let shape = Shape::new(&[3, 4]);
+        let s = Strides::col_major(&shape);
+        assert!(s.is_contiguous(&shape, MemoryLayout::ColMajor));
+        assert_eq!(s.get(0), 1);
+        assert_eq!(s.get(1), 3);
+    });
+}
+
+impl From<Vec<usize>> for Shape {
+    fn from(dims: Vec<usize>) -> Self {
+        Shape::new(&dims)
+    }
+}
+
+impl fmt::Display for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[{}]",
+            self.dims
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+/// 分块描述：把二维 tile 沿 M/N/K 切到固定块，供共享内存 / 寄存器 fragment 布局使用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlockTile {
+    pub block_m: usize,
+    pub block_n: usize,
+    pub block_k: usize,
+}
+
+impl BlockTile {
+    pub const fn new(block_m: usize, block_n: usize, block_k: usize) -> Self {
+        Self {
+            block_m,
+            block_n,
+            block_k,
+        }
+    }
+}
+
+/// 内存布局。`Blocked` 用于量化块布局 / tensor-core fragment 排布。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum MemoryLayout {
+    #[default]
+    RowMajor,
+    ColMajor,
+    Blocked(BlockTile),
+}
+
+impl MemoryLayout {
+    /// 规范名（档案 / 日志统一锚点）；`Blocked` 不参与行式档案解析。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryLayout::RowMajor => "row_major",
+            MemoryLayout::ColMajor => "col_major",
+            MemoryLayout::Blocked(_) => "blocked",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "row_major" => MemoryLayout::RowMajor,
+            "col_major" => MemoryLayout::ColMajor,
+            _ => return None,
+        })
+    }
+}
+
+/// 每维步长（元素单位）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Strides {
+    strides: Vec<usize>,
+}
+
+impl Strides {
+    pub fn from_vec(strides: Vec<usize>) -> Self {
+        Self { strides }
+    }
+
+    /// 行主序：最后一维连续。
+    pub fn row_major(shape: &Shape) -> Self {
+        let mut s = vec![1usize; shape.rank()];
+        for i in (0..shape.rank().saturating_sub(1)).rev() {
+            s[i] = s[i + 1] * shape.dim(i + 1);
+        }
+        Self { strides: s }
+    }
+
+    /// 列主序：第一维连续。
+    pub fn col_major(shape: &Shape) -> Self {
+        let mut s = vec![1usize; shape.rank()];
+        for i in 1..shape.rank() {
+            s[i] = s[i - 1] * shape.dim(i - 1);
+        }
+        Self { strides: s }
+    }
+
+    pub fn get(&self, axis: usize) -> usize {
+        self.strides[axis]
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        &self.strides
+    }
+
+    /// 是否与给定布局的连续步长一致。
+    pub fn is_contiguous(&self, shape: &Shape, layout: MemoryLayout) -> bool {
+        let expected = match layout {
+            MemoryLayout::RowMajor => Self::row_major(shape),
+            MemoryLayout::ColMajor => Self::col_major(shape),
+            MemoryLayout::Blocked(_) => return false,
+        };
+        *self == expected
+    }
+
+    /// 坐标 → 元素偏移（不做越界校验，调用方保证坐标合法）。
+    pub fn offset(&self, coord: &[usize]) -> usize {
+        coord.iter().zip(&self.strides).map(|(c, s)| c * s).sum()
+    }
+
+    /// 校验步长维数与形状一致。
+    pub fn validate(&self, shape: &Shape) -> Result<()> {
+        if self.strides.len() != shape.rank() {
+            return Err(FrameError::ShapeMismatch {
+                expected: Shape::new(&[self.strides.len()]),
+                actual: shape.clone(),
+            });
+        }
+        Ok(())
+    }
+}
