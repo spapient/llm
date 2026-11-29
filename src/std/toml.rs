@@ -48,3 +48,58 @@ pub fn table_array<'a>(table: &'a Table, key: &str) -> Vec<&'a Table> {
         .map(|entries| entries.iter().filter_map(Value::as_table).collect())
         .unwrap_or_default()
 }
+
+/// 国际化文案目录（相对 crate 根）。
+const I18N_DIR: &str = ".cargo/i18n";
+
+/// 取国际化文案：`lang` 取 `en` / `zh`；先读 `<I18N_DIR>/<lang>.toml` 的 `[messages]`，
+/// 缺键回退 `en`；目录或键都缺失返回 `None`。占位符插值与环境语言解析留 P2。
+pub fn lang(lang: &str, key: &str) -> Option<String> {
+    let dir = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), I18N_DIR);
+    lookup(&dir, lang, key).or_else(|| {
+        if lang.eq_ignore_ascii_case("en") {
+            None
+        } else {
+            lookup(&dir, "en", key)
+        }
+    })
+}
+
+/// 单语言目录按键取值；文件缺失、非消息表或键缺失返回 `None`。
+fn lookup(dir: &str, lang: &str, key: &str) -> Option<String> {
+    let table = load_table(&format!("{dir}/{lang}.toml")).ok()?;
+    section(&table, "messages")?
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(lang_zh_reads_chinese, [] {
+        assert_eq!(
+            lang("zh", "error.not_found").as_deref(),
+            Some("未找到：{key}")
+        );
+    });
+
+    crate::rstest!(lang_en_reads_english, [] {
+        assert_eq!(
+            lang("en", "error.not_found").as_deref(),
+            Some("not found: {key}")
+        );
+    });
+
+    crate::rstest!(lang_unknown_locale_falls_back_en, [] {
+        assert_eq!(
+            lang("xx", "error.not_found").as_deref(),
+            Some("not found: {key}")
+        );
+    });
+
+    crate::rstest!(lang_unknown_key_returns_none, [] {
+        assert!(lang("en", "no.such.key").is_none());
+    });
+}

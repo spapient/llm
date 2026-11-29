@@ -71,7 +71,6 @@ pub mod prelude {
     pub use crate::prof::module::{Forward, Module};
     pub use crate::prof::operator::{KernelOp, OpKind};
     pub use crate::prof::parameter::Parameter;
-    pub use crate::std::i18n::Dict;
     pub use crate::std::parse::{parse_operators, render_operators};
     pub use crate::std::scalar::{Arithmetic, Comparable, Float, Numeric, One, Scalar, Zero};
     pub use crate::std::shape::{MemoryLayout, Shape, Strides};
