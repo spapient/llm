@@ -42,14 +42,19 @@ pub struct BlockPool {
     refcount: HashMap<usize, usize>,
 }
 
+/// 单请求的块表与已填充 token 数（同键状态内聚，避免双表同步漂移）。
+#[derive(Clone, Debug, Default)]
+struct ReqEntry {
+    table: Vec<usize>,
+    filled: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct PagedKvManager {
     config: PagedKvConfig,
     pool: BlockPool,
-    /// 请求 id → 物理块表。
-    tables: HashMap<u64, Vec<usize>>,
-    /// 请求已填充 token 数。
-    filled: HashMap<u64, usize>,
+    /// 请求 id → 块表与填充进度。
+    entries: HashMap<u64, ReqEntry>,
 }
 
 impl PagedKvManager {
@@ -61,8 +66,7 @@ impl PagedKvManager {
         Self {
             config,
             pool,
-            tables: HashMap::new(),
-            filled: HashMap::new(),
+            entries: HashMap::new(),
         }
     }
 
@@ -72,48 +76,46 @@ impl PagedKvManager {
 
     /// 为请求追加 `tokens` 个 token 的块；不足返回 OOM。
     pub fn alloc(&mut self, req: u64, tokens: usize) -> Result<Vec<usize>> {
-        let filled = *self.filled.get(&req).unwrap_or(&0);
-        let next = filled
+        let entry = self.entries.entry(req).or_default();
+        let next = entry
+            .filled
             .checked_add(tokens)
             .ok_or_else(|| FrameError::InvalidState("token count overflow".into()))?;
         let needed_blocks = next.div_ceil(self.config.block_size);
         let block_bytes = self.config.block_bytes()?;
-        let table = self.tables.entry(req).or_default();
         let mut allocated = Vec::new();
 
-        while table.len() < needed_blocks {
+        while entry.table.len() < needed_blocks {
             let block = self.pool.free.pop_front().ok_or(FrameError::OutOfMemory {
                 requested: block_bytes,
                 available: 0,
             })?;
             self.pool.refcount.insert(block, 1);
-            table.push(block);
+            entry.table.push(block);
             allocated.push(block);
         }
-        *self.filled.entry(req).or_insert(0) = next;
+        entry.filled = next;
         Ok(allocated)
     }
 
     /// fork：源请求块表共享（引用计数 +1），目标随后写时复制。
     pub fn fork(&mut self, src: u64, dst: u64) -> Result<()> {
-        let src_table = self
-            .tables
+        let source = self
+            .entries
             .get(&src)
             .cloned()
             .ok_or_else(|| FrameError::NotFound(format!("request {src}")))?;
-        for &block in &src_table {
+        for &block in &source.table {
             *self.pool.refcount.entry(block).or_insert(0) += 1;
         }
-        self.tables.insert(dst, src_table);
-        self.filled
-            .insert(dst, *self.filled.get(&src).unwrap_or(&0));
+        self.entries.insert(dst, source);
         Ok(())
     }
 
     /// 释放请求块：引用计数递减，归零归还空闲池。
     pub fn free(&mut self, req: u64) {
-        if let Some(table) = self.tables.remove(&req) {
-            for block in table {
+        if let Some(entry) = self.entries.remove(&req) {
+            for block in entry.table {
                 let rc = self.pool.refcount.entry(block).or_insert(0);
                 *rc -= 1;
                 if *rc == 0 {
@@ -122,17 +124,16 @@ impl PagedKvManager {
                 }
             }
         }
-        self.filled.remove(&req);
     }
 
     /// 每 token 的物理槽位映射：`(block_id, slot_in_block)`。
     pub fn slot_map(&self, req: u64) -> Vec<(usize, usize)> {
-        let Some(table) = self.tables.get(&req) else {
+        let Some(entry) = self.entries.get(&req) else {
             return Vec::new();
         };
-        let filled = *self.filled.get(&req).unwrap_or(&0);
+        let filled = entry.filled;
         let mut slots = Vec::with_capacity(filled);
-        for (token_idx, &block) in table.iter().enumerate() {
+        for (token_idx, &block) in entry.table.iter().enumerate() {
             let base = token_idx * self.config.block_size;
             for off in 0..self.config.block_size {
                 if base + off >= filled {
@@ -145,7 +146,7 @@ impl PagedKvManager {
     }
 
     pub fn table(&self, req: u64) -> Option<&[usize]> {
-        self.tables.get(&req).map(|v| v.as_slice())
+        self.entries.get(&req).map(|e| e.table.as_slice())
     }
 }
 

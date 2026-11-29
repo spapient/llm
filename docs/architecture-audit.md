@@ -97,6 +97,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：新增 `crate::tensor::first_view(outs, label)`，统一 `FrameError::Internal`；两侧删本地副本改委托。
 - **验证**：门禁全绿，222 passed / 0 failed；净减重复，错误口径一致。
 
+#### F9 paged KV 同键双表内聚为单一请求条目
+
+- **现象**：`PagedKvManager` 以 `tables: HashMap<u64, Vec<usize>>` 与 `filled: HashMap<u64, usize>` 两份同键表承载块表与填充进度，`alloc` / `fork` / `free` / `slot_map` 四处需同步维护；同键双份状态有漂移风险，与 `request.rs` “块表不在请求上重复保存”的口径相悖。
+- **判定**：块表与填充进度是同一请求块状态的两个字段，应内聚进单一条目；属职责收口，不新增抽象层或假想变化轴。
+- **处置**：新增内部 `ReqEntry { table, filled }`，`entries: HashMap<u64, ReqEntry>` 取代双表；公开口 `alloc / fork / free / slot_map / table / available` 保持不变，既有测试桩与断言无需改。
+- **验证**：门禁全绿，222 passed / 0 failed；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -109,6 +116,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`MemoryPool` 容量上限 / 释放记账**：`cap()` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`；真实指针 / VA 由 framework 适配托管，待设备侧存储落地再补。
 - **`Context::stream()` 锁中毒口径**：当前 `read().ok()?` 把 poison 静默降级为 `None`；与 `graph.rs` 显式报错口径不一致，但该访问器暂无生产调用方，待多流并发落地时一并改 `Result`。
 - **`config_by_kind` 索引化**：族选核反查配置当前线性扫描；骨架配置数极少，待算子清单增长后再建 kind→config 索引。
+
+### P2 — 本轮评估后搁置的 engine 候选（附取舍，不在骨架期预埋）
+
+- **调度策略与显存下限占位**：`Engine::new` 把策略写死为 `CacheAwareLongestPrefix`，`estimate_blocks` 用固定 1GB 下限；策略回写 `EngineConfig` 与显存 profiling 探测属设备侧 P2，骨架期不为未接线路径预埋配置字段。
+- **`max_new_tokens` 双份存储**：`Request` 顶层字段与 `SamplingConfig.max_new_tokens` 同值双存；待采样 / 终止边界落地后再收敛单一事实源。
+- **采样器 / 状态机契约桩**：`GreedySampler` / `TopPSampler` 返回 `NotImplemented`，`WaitingForMem` / `Aborted` / `total_tokens` / `status()` / `TopPSampler` 暂无生产调用方；属接线 P2，`Engine` 整体 `#[allow(dead_code)]`，保留契约桩不删。
+- **`step` 结束回收双路径**：`batch.all` 内 `is_finished` 回收与 `take_finished()` 回收并存，`free` 虽幂等，但状态机待前向 / 采样落地后理顺。
 
 ## 4. 正向结论（保持不变）
 
