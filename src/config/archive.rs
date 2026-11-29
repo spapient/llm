@@ -41,16 +41,6 @@ const BENCH_KEYS: &[&str] = &[
 /// 容差子表允许的键。
 const TOLERANCE_KEYS: &[&str] = &["atol", "rtol"];
 
-/// 拒绝表内白名单之外的键（大小写敏感，与 TOML 原样键一致）。
-fn reject_unknown(table: &Table, known: &[&str], what: &str) -> Result<()> {
-    for key in table.keys() {
-        if !known.contains(&key.as_str()) {
-            return Err(FrameError::Format(format!("{what}: unknown key '{key}'")));
-        }
-    }
-    Ok(())
-}
-
 /// 解析算子清单档案文本（标准 TOML）。
 ///
 /// # Errors
@@ -59,7 +49,7 @@ fn reject_unknown(table: &Table, known: &[&str], what: &str) -> Result<()> {
 /// 不符时返回 [`FrameError::Format`]。
 pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
     let root = toml::parse(text)?;
-    reject_unknown(&root, ROOT_KEYS, "operator archive")?;
+    toml::reject_unknown(&root, ROOT_KEYS, "operator archive")?;
     crate::config::meta::validate_meta(extract::<&Table>(&root, "meta"), "operator archive")?;
     let tolerances = parse_tolerances(extract::<&Table>(&root, "tolerance"))?;
 
@@ -92,21 +82,20 @@ pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
 // ── 表装配 ──────────────────────────────────────────────────────────────
 
 fn parse_operator(table: &Table) -> Result<OperatorConfig> {
-    let name = extract::<String>(table, "name")
-        .ok_or_else(|| FrameError::Format("operator entry missing 'name'".into()))?;
-    reject_unknown(table, OPERATOR_KEYS, &format!("operator '{name}'"))?;
+    let name = toml::required_str(table, "name", "operator")?;
+    toml::reject_unknown(table, OPERATOR_KEYS, &format!("operator '{name}'"))?;
     let kind = extract::<String>(table, "kind").map(|raw| OpKind::from_name(&raw));
-    let dtypes = typed_list(table, "dtypes", "dtype", &name, DType::from_name)?;
-    let strategy = typed_list(
+    let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
+    let strategy = toml::enum_list(
         table,
         "strategy",
-        "strategy",
         &name,
+        "strategy",
         KernelStrategy::from_name,
     )?;
-    let layout = optional_enum(table, "layout", &name, MemoryLayout::from_name)?;
-    let dtype = optional_enum(table, "dtype", &name, DType::from_name)?;
-    let isa = optional_enum(table, "isa", &name, IsaPreference::from_name)?.unwrap_or_default();
+    let layout = toml::enum_opt(table, "layout", &name, MemoryLayout::from_name)?;
+    let dtype = toml::enum_opt(table, "dtype", &name, DType::from_name)?;
+    let isa = toml::enum_opt(table, "isa", &name, IsaPreference::from_name)?.unwrap_or_default();
     let device =
         match extract::<String>(table, "device") {
             Some(raw) => Some(DeviceId::parse(&raw).ok_or_else(|| {
@@ -145,7 +134,7 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
 }
 
 fn parse_bench(table: &Table) -> Result<BenchSpec> {
-    reject_unknown(table, BENCH_KEYS, "bench spec")?;
+    toml::reject_unknown(table, BENCH_KEYS, "bench spec")?;
     Ok(BenchSpec {
         name: extract::<String>(table, "name").unwrap_or_default(),
         m: extract(table, "m").unwrap_or(0),
@@ -201,45 +190,12 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
         };
         let dtype = DType::from_name(name)
             .ok_or_else(|| FrameError::Format(format!("tolerance: unknown dtype {name}")))?;
-        reject_unknown(tol_table, TOLERANCE_KEYS, &format!("tolerance '{name}'"))?;
+        toml::reject_unknown(tol_table, TOLERANCE_KEYS, &format!("tolerance '{name}'"))?;
         let atol = extract(tol_table, "atol").unwrap_or(ToleranceSpec::default().atol);
         let rtol = extract(tol_table, "rtol").unwrap_or(ToleranceSpec::default().rtol);
         map.insert(dtype, ToleranceSpec { atol, rtol });
     }
     Ok(map)
-}
-
-/// 字符串数组 → 枚举清单；未知名报错。
-fn typed_list<T>(
-    table: &Table,
-    key: &str,
-    marker: &str,
-    owner: &str,
-    parse: fn(&str) -> Option<T>,
-) -> Result<Vec<T>> {
-    extract_array::<String>(table, key)
-        .iter()
-        .map(|name| {
-            parse(name).ok_or_else(|| {
-                FrameError::Format(format!("operator {owner}: unknown {marker} {name}"))
-            })
-        })
-        .collect()
-}
-
-/// 单值可选枚举字段；缺失返回 `None`，未知名报错。
-fn optional_enum<T>(
-    table: &Table,
-    key: &str,
-    owner: &str,
-    parse: fn(&str) -> Option<T>,
-) -> Result<Option<T>> {
-    match extract::<String>(table, key) {
-        Some(name) => Ok(Some(parse(&name).ok_or_else(|| {
-            FrameError::Format(format!("operator {owner}: unknown {key} {name}"))
-        })?)),
-        None => Ok(None),
-    }
 }
 
 #[cfg(test)]

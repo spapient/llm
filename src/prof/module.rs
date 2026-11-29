@@ -17,7 +17,10 @@ pub trait Module: Send + Sync {
 
     fn parameters_mut(&mut self) -> Vec<&mut Parameter>;
 
-    fn children(&self) -> Vec<&dyn Module>;
+    /// 子模块清单；叶子节点默认空，组合容器覆写。
+    fn children(&self) -> Vec<&dyn Module> {
+        Vec::new()
+    }
 
     /// 递归扁平化参数为 `路径 → 张量`。
     fn state_dict(&self) -> HashMap<String, TensorView> {
@@ -76,8 +79,10 @@ pub trait Module: Send + Sync {
         Ok(())
     }
 
-    /// 可变子模块迭代（默认空，组合容器覆写）。
-    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)>;
+    /// 可变子模块迭代；叶子节点默认空，组合容器覆写。
+    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
+        Vec::new()
+    }
 }
 
 /// 泛型前向契约：模块在具体后端 `B` / 精度 `E` 上单态化。

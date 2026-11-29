@@ -15,7 +15,7 @@ use crate::device::framework::Framework;
 use crate::device::{DeviceId, DeviceKind, IsaPreference};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{extract, extract_array, table_array, Table};
+use crate::std::toml::{self, extract, extract_array, table_array, Table};
 use std::collections::HashSet;
 
 /// 活动设备绑定：运行时实例 + 选用框架栈。档案 `[active]` 段装配，属于设备目录侧概念。
@@ -89,11 +89,11 @@ impl DeviceArchive {
     /// 从 TOML 表装配：`[active]` 绑定当前设备，`[[devices]]` 为设备登记表；
     /// 装配后过 [`Self::validate`] 不变量对账。
     pub fn from_table(table: &Table) -> Result<Self> {
-        reject_unknown(table, &["active", "devices", "meta"], "archive")?;
+        toml::reject_unknown(table, &["active", "devices", "meta"], "archive")?;
         crate::config::meta::validate_meta(extract::<&Table>(table, "meta"), "device archive")?;
         let active = match extract(table, "active") {
             Some(active) => {
-                reject_unknown(active, &["device", "framework"], "active")?;
+                toml::reject_unknown(active, &["device", "framework"], "active")?;
                 let device = extract(active, "device")
                     .and_then(DeviceId::parse)
                     .ok_or_else(|| FrameError::Format("active.device: unknown device".into()))?;
@@ -108,7 +108,7 @@ impl DeviceArchive {
         let devices = table_array(table, "devices")
             .iter()
             .map(|entry| {
-                reject_unknown(entry, DEVICE_KEYS, "device")?;
+                toml::reject_unknown(entry, DEVICE_KEYS, "device")?;
                 parse_device(entry)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -278,34 +278,25 @@ const DEVICE_KEYS: &[&str] = &[
     "accelerator",
 ];
 
-fn reject_unknown(table: &Table, known: &[&str], label: &str) -> Result<()> {
-    for key in table.keys() {
-        if !known.contains(&key.as_str()) {
-            return Err(FrameError::Format(format!("{label}: unknown key {key}")));
-        }
-    }
-    Ok(())
-}
-
 fn parse_device(table: &Table) -> Result<DeviceEntry> {
     let kind = extract(table, "kind")
         .and_then(DeviceKind::from_name)
         .ok_or_else(|| FrameError::Format("device: unknown device kind".into()))?;
-    let vendor = required_str(table, "vendor", "device")?;
-    let model = required_str(table, "model", "device")?;
+    let vendor = toml::required_str(table, "vendor", "device")?;
+    let model = toml::required_str(table, "model", "device")?;
 
     let frameworks = extract_array(table, "frameworks");
     let optimal_framework =
         extract(table, "optimal_framework").or_else(|| sole_or(&frameworks, None));
-    let dtypes = typed_list(table, "dtypes", "dtype", &model, DType::from_name)?;
+    let dtypes = toml::enum_list(table, "dtypes", &model, "dtype", DType::from_name)?;
     let optimal_dtype = sole_or(
         &dtypes,
-        optimal_enum(table, "optimal_dtype", &model, DType::from_name)?,
+        toml::enum_opt(table, "optimal_dtype", &model, DType::from_name)?,
     );
-    let isas = typed_list(table, "isas", "isa", &model, IsaPreference::from_name)?;
+    let isas = toml::enum_list(table, "isas", &model, "isa", IsaPreference::from_name)?;
     let optimal_isa = sole_or(
         &isas,
-        optimal_enum(table, "optimal_isa", &model, IsaPreference::from_name)?,
+        toml::enum_opt(table, "optimal_isa", &model, IsaPreference::from_name)?,
     );
 
     Ok(DeviceEntry {
@@ -329,42 +320,6 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
 /// 最优值兜底：显式给定优先；省略时清单只有一项就取该项，空清单返回 `None`。
 fn sole_or<T: Clone>(list: &[T], explicit: Option<T>) -> Option<T> {
     explicit.or_else(|| (list.len() == 1).then(|| list[0].clone()))
-}
-
-/// 枚举名解析主体：未知名在装配期报错，不把拼写漂移带进运行时；`label` 进错误信息。
-fn parse_enum<T>(name: &str, label: &str, model: &str, parse: fn(&str) -> Option<T>) -> Result<T> {
-    parse(name).ok_or_else(|| FrameError::Format(format!("device {model}: unknown {label} {name}")))
-}
-
-/// 字符串数组 → 枚举清单；未知名报错。
-fn typed_list<T>(
-    table: &Table,
-    key: &str,
-    marker: &str,
-    model: &str,
-    parse: fn(&str) -> Option<T>,
-) -> Result<Vec<T>> {
-    extract_array::<String>(table, key)
-        .iter()
-        .map(|name| parse_enum(name, marker, model, parse))
-        .collect()
-}
-
-/// 单值可选枚举字段；缺失返回 `None`，未知名报错。
-fn optimal_enum<T>(
-    table: &Table,
-    key: &str,
-    model: &str,
-    parse: fn(&str) -> Option<T>,
-) -> Result<Option<T>> {
-    match extract(table, key) {
-        Some(name) => Ok(Some(parse_enum(name, key, model, parse)?)),
-        None => Ok(None),
-    }
-}
-
-fn required_str(table: &Table, key: &str, marker: &str) -> Result<String> {
-    extract(table, key).ok_or_else(|| FrameError::Format(format!("{marker} entry missing '{key}'")))
 }
 
 #[cfg(test)]

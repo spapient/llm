@@ -58,21 +58,21 @@ impl Linear {
         dispatcher: &Dispatcher,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let outs = dispatcher.run(
-            OpKind::Matmul,
+        let y = run_one(
             ctx,
+            dispatcher,
+            OpKind::Matmul,
             &[x.clone(), self.weight.tensor().clone()],
-            MemoryLayout::RowMajor,
+            "matmul",
         )?;
-        let mut y = first_output(outs, "matmul")?;
         if let Some(bias) = &self.bias {
-            let outs = dispatcher.run(
-                OpKind::Add,
+            return run_one(
                 ctx,
+                dispatcher,
+                OpKind::Add,
                 &[y, bias.tensor().clone()],
-                MemoryLayout::RowMajor,
-            )?;
-            y = first_output(outs, "bias add")?;
+                "bias add",
+            );
         }
         Ok(y)
     }
@@ -97,14 +97,6 @@ impl Module for Linear {
             v.push(b);
         }
         v
-    }
-
-    fn children(&self) -> Vec<&dyn Module> {
-        Vec::new()
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut dyn Module> {
-        Vec::new()
     }
 }
 
@@ -149,13 +141,13 @@ impl Embedding {
         dispatcher: &Dispatcher,
         ids: &TensorView,
     ) -> Result<TensorView> {
-        let outs = dispatcher.run(
-            OpKind::Embedding,
+        run_one(
             ctx,
+            dispatcher,
+            OpKind::Embedding,
             &[ids.clone(), self.weight.tensor().clone()],
-            MemoryLayout::RowMajor,
-        )?;
-        first_output(outs, "embedding")
+            "embedding",
+        )
     }
 }
 
@@ -170,14 +162,6 @@ impl Module for Embedding {
 
     fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
         vec![&mut self.weight]
-    }
-
-    fn children(&self) -> Vec<&dyn Module> {
-        Vec::new()
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut dyn Module> {
-        Vec::new()
     }
 }
 
@@ -203,15 +187,15 @@ impl RmsNorm {
         dispatcher: &Dispatcher,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let outs = dispatcher.run(
-            OpKind::RmsNorm,
-            ctx,
-            &[x.clone(), self.weight.tensor().clone()],
-            MemoryLayout::RowMajor,
-        )?;
         // eps 通过属性下沉到内核；骨架阶段由内核默认值兜底。
         let _ = self.eps;
-        first_output(outs, "rmsnorm")
+        run_one(
+            ctx,
+            dispatcher,
+            OpKind::RmsNorm,
+            &[x.clone(), self.weight.tensor().clone()],
+            "rmsnorm",
+        )
     }
 }
 
@@ -226,14 +210,6 @@ impl Module for RmsNorm {
 
     fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
         vec![&mut self.weight]
-    }
-
-    fn children(&self) -> Vec<&dyn Module> {
-        Vec::new()
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut dyn Module> {
-        Vec::new()
     }
 }
 
@@ -263,10 +239,8 @@ impl GatedMlp {
     ) -> Result<TensorView> {
         let g = self.gate.forward(ctx, dispatcher, x)?;
         let u = self.up.forward(ctx, dispatcher, x)?;
-        let gated = dispatcher.run(OpKind::Silu, ctx, &[g], MemoryLayout::RowMajor)?;
-        let gated = first_output(gated, "silu")?;
-        let mixed = dispatcher.run(OpKind::Mul, ctx, &[gated, u], MemoryLayout::RowMajor)?;
-        let mixed = first_output(mixed, "gate mix")?;
+        let gated = run_one(ctx, dispatcher, OpKind::Silu, &[g], "silu")?;
+        let mixed = run_one(ctx, dispatcher, OpKind::Mul, &[gated, u], "gate mix")?;
         self.down.forward(ctx, dispatcher, &mixed)
     }
 }
@@ -297,6 +271,18 @@ impl Module for GatedMlp {
     fn children_mut(&mut self) -> Vec<&mut dyn Module> {
         vec![&mut self.gate, &mut self.up, &mut self.down]
     }
+}
+
+/// 经调度器跑单输出算子（行主序）；标签进错误信息便于定位。
+fn run_one(
+    ctx: &Context,
+    dispatcher: &Dispatcher,
+    op: OpKind,
+    inputs: &[TensorView],
+    label: &str,
+) -> Result<TensorView> {
+    let outs = dispatcher.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
+    first_output(outs, label)
 }
 
 /// 取出内核返回的唯一输出；空结果按内部错误上报，算子名进错误信息便于定位。

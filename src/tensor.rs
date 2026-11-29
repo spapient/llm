@@ -6,7 +6,6 @@
 
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::pipeline::context::Context;
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
 use crate::std::shape::{MemoryLayout, Shape, Strides};
@@ -178,7 +177,6 @@ pub trait Backend: 'static + Send + Sync {
     type Tensor<E: Scalar>: BackendTensorLike<E>;
 
     fn device_id(&self) -> DeviceId;
-    fn context(&self) -> &Context;
 }
 
 /// 编译期秩 `R` + 元素类型 `E` 绑定的张量包装。
@@ -202,7 +200,7 @@ impl<const R: usize, E: Scalar> TypedTensor<R, E> {
             });
         }
         if view.dtype() != E::DTYPE {
-            return Err(FrameError::UnsupportedDtype(view.dtype()));
+            return Err(FrameError::UnsupportedDtype(view.dtype().as_str()));
         }
         Ok(Self {
             view,
@@ -255,7 +253,6 @@ mod generic_stub {
     //! `ParameterOptimizer`）能在具体后端 + 精度上单态满足编译期约束。
 
     use super::*;
-    use crate::device::framework::Framework;
     use crate::device::DeviceId;
     use crate::pipeline::context::Context;
     use crate::prof::module::Forward;
@@ -265,15 +262,11 @@ mod generic_stub {
     use crate::train::comm::{CommunicatorOf, ReduceOp};
     use crate::train::optimizer::ParameterOptimizer;
 
-    pub(crate) struct CpuBackend {
-        ctx: Context,
-    }
+    pub(crate) struct CpuBackend;
 
     impl CpuBackend {
         pub(crate) fn new() -> Self {
-            Self {
-                ctx: Context::new(DeviceId::cpu(), Framework::native()),
-            }
+            Self
         }
     }
 
@@ -283,10 +276,6 @@ mod generic_stub {
 
         fn device_id(&self) -> DeviceId {
             DeviceId::cpu()
-        }
-
-        fn context(&self) -> &Context {
-            &self.ctx
         }
     }
 

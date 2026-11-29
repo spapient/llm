@@ -224,9 +224,7 @@ impl Dispatcher {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
-        let device = ctx.device();
-        let dtype = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
-        let kernel = self.select_name(name, device, dtype, layout, inputs)?;
+        let kernel = self.select_name(name, ctx.device(), input_dtype(inputs), layout, inputs)?;
         kernel.forward(ctx, inputs)
     }
 
@@ -238,9 +236,7 @@ impl Dispatcher {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
-        let device = ctx.device();
-        let dtype = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
-        let kernel = self.select(kind, device, dtype, layout, inputs)?;
+        let kernel = self.select(kind, ctx.device(), input_dtype(inputs), layout, inputs)?;
         kernel.forward(ctx, inputs)
     }
 
@@ -262,6 +258,11 @@ impl Dispatcher {
             })
             .cloned()
     }
+}
+
+/// 输入精度取值；空输入按 F32 兜底。
+fn input_dtype(inputs: &[TensorView]) -> DType {
+    inputs.first().map(TensorView::dtype).unwrap_or(DType::F32)
 }
 
 /// 策略在偏好链中的位次；未列入链的档位排到最后。

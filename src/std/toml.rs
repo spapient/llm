@@ -134,6 +134,55 @@ pub(crate) fn table_array<'a>(table: &'a Table, key: &str) -> Vec<&'a Table> {
     entries(table, key).map(from_many).unwrap_or_default()
 }
 
+// ── 档案装配辅助：键白名单 / 必填字符串 / 枚举清单与单值 ──────────────────
+
+/// 拒绝表内白名单之外的键（大小写敏感，按 TOML 原样键）；拼写漂移在解析期暴露。
+pub(crate) fn reject_unknown(table: &Table, known: &[&str], label: &str) -> Result<()> {
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(FrameError::Format(format!("{label}: unknown key '{key}'")));
+        }
+    }
+    Ok(())
+}
+
+/// 必填字符串字段；缺失报 [`FrameError::Format`]，`marker` 进错误信息。
+pub(crate) fn required_str(table: &Table, key: &str, marker: &str) -> Result<String> {
+    extract(table, key).ok_or_else(|| FrameError::Format(format!("{marker} entry missing '{key}'")))
+}
+
+/// 字符串数组 → 枚举清单；未知名报 [`FrameError::Format`]，`owner`/`label` 进错误信息。
+pub(crate) fn enum_list<T>(
+    table: &Table,
+    key: &str,
+    owner: &str,
+    label: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Vec<T>> {
+    extract_array::<String>(table, key)
+        .iter()
+        .map(|name| {
+            parse(name)
+                .ok_or_else(|| FrameError::Format(format!("{owner}: unknown {label} {name}")))
+        })
+        .collect()
+}
+
+/// 单值可选枚举字段；缺失返回 `None`，未知名报 [`FrameError::Format`]。
+pub(crate) fn enum_opt<T>(
+    table: &Table,
+    key: &str,
+    owner: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>> {
+    match extract::<String>(table, key) {
+        Some(name) => Ok(Some(parse(&name).ok_or_else(|| {
+            FrameError::Format(format!("{owner}: unknown {key} {name}"))
+        })?)),
+        None => Ok(None),
+    }
+}
+
 // ── 国际化文案：按语言读 `.cargo/i18n/<lang>.toml` 的 `[messages]` ──
 
 /// 文案目录约定锚点；编译期烘焙，避免每次取值重复拼目录段。
