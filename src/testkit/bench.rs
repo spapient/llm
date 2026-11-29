@@ -1,19 +1,20 @@
-//! 性能基准层：release 下经 `--ignored` 触发的自研计时 harness。
+//! 性能基准层：release 下经 `--ignored` 触发的自研 wall-clock 计时 harness。
 //!
 //! 对齐 xtask `bench` 阶段：基准用例登记为 `#[ignore]` 测试函数，常规 `cargo test` 跳过；
 //! `cargo test --release -- --ignored --nocapture` 逐例计时，报告行经 `eprintln!` 透出。
 //! 不引 criterion：骨架阶段只做 wall-clock 均值 / 最优与吞吐推算；统计显著性、回归基线
 //! 比对与火焰图采样留 P2。
 //!
-//! 用例只覆盖纯逻辑边界（形状算术、档案解析、选核、分片、KV 簿籍、格式识别）；设备侧
-//! 内核时延依赖真实后端，不在本层冒充测量结论。
+//! 计时原语（轮次配置、样本统计）归 [`crate::testkit::measure`]；待测边界夹具归
+//! [`crate::testkit::cases`]，本层只保留用例契约、报告模型与登记宏。
 
-use crate::std::shape::{MemoryLayout, Shape, Strides};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use crate::testkit::measure::{self, Samples};
 
 /// 单个基准用例：待测操作 + 每轮工作量。构造器负责一次性准备（装载档案、建注册表），
-/// [`run`](Benchmark::run) 内只留待测操作。
-pub trait Benchmark {
+/// [`run`](BenchCase::run) 内只留待测操作。
+pub trait BenchCase {
     /// 用例名（报告行定位用）。
     fn name(&self) -> &str;
 
@@ -28,13 +29,20 @@ pub trait Benchmark {
 
 /// 计时报告：均值 / 最优单轮时延、吞吐与工作量。
 #[derive(Clone, Debug)]
-pub struct Report {
+pub struct BenchReport {
+    /// 用例名。
     pub name: String,
+    /// 采样轮次。
     pub iterations: u64,
+    /// 暖身轮次（不计入样本）。
     pub warmup: u64,
+    /// 均值 ns/iter。
     pub ns_per_iter: u64,
+    /// 最优单轮 ns/iter。
     pub best_ns_per_iter: u64,
+    /// 单流 ops/s。
     pub ops_per_sec: f64,
+    /// 吞吐字节速率（MB/s 口径）；无工作量时为 `None`。
     pub bytes_per_sec: Option<f64>,
 }
 
@@ -42,36 +50,30 @@ const DEFAULT_WARMUP: u64 = 100;
 const DEFAULT_ITERATIONS: u64 = 1000;
 
 /// 跑一个基准：先暖身不计入，再计时迭代并产出报告；报告同时打到 stderr。
-pub fn run<B: Benchmark>(bench: &mut B) -> Report {
-    let warmup = env_rounds("LLM2_BENCH_WARMUP", DEFAULT_WARMUP);
-    let iterations = env_rounds("LLM2_BENCH_ITERS", DEFAULT_ITERATIONS);
+pub fn run<C: BenchCase>(case: &mut C) -> BenchReport {
+    let warmup = measure::rounds("LLM2_BENCH_WARMUP", DEFAULT_WARMUP);
+    let iterations = measure::rounds("LLM2_BENCH_ITERS", DEFAULT_ITERATIONS);
 
     for iter in 0..warmup {
-        bench.run(iter);
+        case.run(iter);
     }
 
+    let mut samples = Samples::with_capacity(iterations as usize);
     let start = Instant::now();
-    let mut best = Duration::MAX;
     for iter in 0..iterations {
-        let round_start = Instant::now();
-        bench.run(iter);
-        let elapsed = round_start.elapsed();
-        if elapsed < best {
-            best = elapsed;
-        }
+        samples.push(measure::time_once(|| case.run(iter)));
     }
     let total = start.elapsed();
 
-    let total_ns = total.as_nanos() as u64;
-    let ns_per_iter = total_ns / iterations.max(1);
-    let best_ns_per_iter = best.as_nanos() as u64;
     let elapsed_secs = total.as_secs_f64().max(f64::MIN_POSITIVE);
+    let ns_per_iter = (total.as_nanos() as u64) / iterations.max(1);
+    let best_ns_per_iter = samples.min_ns();
     let ops_per_sec = iterations as f64 / elapsed_secs;
-    let bytes_per_sec = (bench.work_per_iter() > 0)
-        .then(|| bench.work_per_iter() as f64 * iterations as f64 / elapsed_secs);
+    let bytes_per_sec = (case.work_per_iter() > 0)
+        .then(|| case.work_per_iter() as f64 * iterations as f64 / elapsed_secs);
 
-    let report = Report {
-        name: bench.name().to_string(),
+    let report = BenchReport {
+        name: case.name().to_string(),
         iterations,
         warmup,
         ns_per_iter,
@@ -81,14 +83,6 @@ pub fn run<B: Benchmark>(bench: &mut B) -> Report {
     };
     emit(&report);
     report
-}
-
-fn env_rounds(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-        .max(1)
 }
 
 /// 基准用例登记宏：生成 `#[ignore]` 测试函数；常规 `cargo test` 跳过，
@@ -105,7 +99,7 @@ macro_rules! bench {
     };
 }
 
-fn emit(report: &Report) {
+fn emit(report: &BenchReport) {
     let throughput = report
         .bytes_per_sec
         .map(|bytes| format!("  {:.2} MB/s", bytes / 1e6))
@@ -123,183 +117,78 @@ fn emit(report: &Report) {
 }
 
 #[cfg(test)]
-mod benches {
+mod cases {
     use super::*;
-    use crate::config::archive::parse_operators;
-    use crate::device::DeviceId;
-    use crate::dtype::DType;
-    use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
-    use crate::format::detect;
-    use crate::pipeline::dispatch::Dispatcher;
-    use crate::testkit::unit::{fixture_operators_text, fixture_profile, fixture_view};
-    use crate::weight::{FormatKind, WeightBag, WeightEntry};
+    use crate::testkit::cases as boundary;
 
-    const SHAPES: [&[usize]; 4] = [&[2, 3, 4], &[16, 32], &[1, 512, 7], &[8, 8, 8, 8]];
-
-    /// 形状元素数推算 + 行主序步长推导。
-    struct ShapeArithmetic;
-
-    impl Benchmark for ShapeArithmetic {
+    impl BenchCase for boundary::ShapeArithmetic {
         fn name(&self) -> &str {
-            "shape_numel_strides"
+            boundary::ShapeArithmetic::LABEL
         }
 
         fn run(&mut self, iter: u64) {
-            let dims = SHAPES[iter as usize % SHAPES.len()];
-            let shape = Shape::new(dims);
-            let _ = shape.numel_checked();
-            let _ = Strides::row_major(&shape);
+            self.step(iter);
         }
     }
 
-    /// 算子行式档案解析（文本一次性载入，每轮解析）。
-    struct ArchiveParse {
-        text: String,
-    }
-
-    impl ArchiveParse {
-        fn load() -> Self {
-            Self {
-                text: fixture_operators_text(),
-            }
-        }
-    }
-
-    impl Benchmark for ArchiveParse {
+    impl BenchCase for boundary::ArchiveParse {
         fn name(&self) -> &str {
-            "operators_archive_parse"
+            boundary::ArchiveParse::LABEL
         }
 
-        fn run(&mut self, _iter: u64) {
-            let _ = parse_operators(&self.text);
+        fn run(&mut self, iter: u64) {
+            self.step(iter);
         }
 
         fn work_per_iter(&self) -> usize {
-            self.text.len()
+            self.work()
         }
     }
 
-    /// 按名选核：画像配置已灌入，每轮走偏好链匹配。
-    struct DispatchSelect {
-        dispatcher: Dispatcher,
-    }
-
-    impl DispatchSelect {
-        fn load() -> Self {
-            Self {
-                dispatcher: Dispatcher::from_profile(&fixture_profile()),
-            }
-        }
-    }
-
-    impl Benchmark for DispatchSelect {
+    impl BenchCase for boundary::DispatchSelect {
         fn name(&self) -> &str {
-            "dispatch_select_by_name"
-        }
-
-        fn run(&mut self, _iter: u64) {
-            let _ = self.dispatcher.select_name(
-                "matmul",
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-                &[],
-            );
-        }
-    }
-
-    /// 权重包首维二分片（零拷贝视图切片簿籍）。
-    struct WeightShard {
-        bag: WeightBag,
-    }
-
-    impl WeightShard {
-        fn load() -> Self {
-            let view = fixture_view(&[8, 4]).expect("fixture view");
-            let mut bag = WeightBag::new(FormatKind::L2m);
-            bag.insert("w", WeightEntry::new(view));
-            Self { bag }
-        }
-    }
-
-    impl Benchmark for WeightShard {
-        fn name(&self) -> &str {
-            "weight_shard_split"
+            boundary::DispatchSelect::LABEL
         }
 
         fn run(&mut self, iter: u64) {
-            let rank = iter % 2;
-            let _ = self.bag.slice_shard(0, rank as u32, 2);
+            self.step(iter);
         }
     }
 
-    /// KV 块分配 → 释放簿籍循环。
-    struct PagedKvCycle {
-        manager: PagedKvManager,
-    }
-
-    impl PagedKvCycle {
-        fn load() -> Self {
-            let config = PagedKvConfig {
-                block_size: 4,
-                num_blocks: 64,
-                num_layers: 1,
-                num_kv_heads: 1,
-                head_dim: 1,
-                dtype: DType::F32,
-            };
-            Self {
-                manager: PagedKvManager::new(config),
-            }
-        }
-    }
-
-    impl Benchmark for PagedKvCycle {
+    impl BenchCase for boundary::WeightShard {
         fn name(&self) -> &str {
-            "paged_kv_alloc_free"
+            boundary::WeightShard::LABEL
         }
 
         fn run(&mut self, iter: u64) {
-            let req = iter + 1;
-            if self.manager.alloc(req, 4).is_ok() {
-                self.manager.free(req);
-            }
+            self.step(iter);
         }
     }
 
-    /// 格式魔数 / 头识别。
-    struct FormatDetect {
-        buffers: [Vec<u8>; 3],
-    }
-
-    impl FormatDetect {
-        fn load() -> Self {
-            let zeros = vec![0u8; 16];
-            let mut gguf = zeros.clone();
-            gguf[0..4].copy_from_slice(b"GGUF");
-            let mut l2mf = zeros.clone();
-            l2mf[0..4].copy_from_slice(b"L2MF");
-            Self {
-                buffers: [zeros, gguf, l2mf],
-            }
-        }
-    }
-
-    impl Benchmark for FormatDetect {
+    impl BenchCase for boundary::PagedKvCycle {
         fn name(&self) -> &str {
-            "format_detect"
+            boundary::PagedKvCycle::LABEL
         }
 
         fn run(&mut self, iter: u64) {
-            let buffer = &self.buffers[iter as usize % self.buffers.len()];
-            let _ = detect(buffer);
+            self.step(iter);
         }
     }
 
-    crate::bench!(shape_arithmetic, ShapeArithmetic);
-    crate::bench!(archive_parse, ArchiveParse::load());
-    crate::bench!(dispatch_select, DispatchSelect::load());
-    crate::bench!(weight_shard, WeightShard::load());
-    crate::bench!(paged_kv_cycle, PagedKvCycle::load());
-    crate::bench!(format_detect, FormatDetect::load());
+    impl BenchCase for boundary::FormatDetect {
+        fn name(&self) -> &str {
+            boundary::FormatDetect::LABEL
+        }
+
+        fn run(&mut self, iter: u64) {
+            self.step(iter);
+        }
+    }
+
+    crate::bench!(shape_arithmetic, boundary::ShapeArithmetic);
+    crate::bench!(archive_parse, boundary::ArchiveParse::load());
+    crate::bench!(dispatch_select, boundary::DispatchSelect::load());
+    crate::bench!(weight_shard, boundary::WeightShard::load());
+    crate::bench!(paged_kv_cycle, boundary::PagedKvCycle::load());
+    crate::bench!(format_detect, boundary::FormatDetect::load());
 }
