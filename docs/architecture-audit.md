@@ -26,6 +26,7 @@ std(scalar/shape/convert/toml/error/name)
   → graph → train(autodiff/optimizer/checkpoint) → nn
   → pipeline(context/dispatch/compare/reference/pipeline) → engine
 comm  中立并行基础设施契约，pipeline / train 共同依赖，不挂在任一业务子系统下
+exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph / pipeline 共同依赖，不挂在装配子系统下
 ```
 
 ### 2.2 已核对的生产边（无回边）
@@ -33,6 +34,7 @@ comm  中立并行基础设施契约，pipeline / train 共同依赖，不挂在
 - `tensor` 生产依赖仅 `device/dtype/std/scalar/shape/storage`；`pipeline/prof/train` 引用均在 `cfg(test)` 桩后端内。
 - `device::framework` 生产依赖仅 `device::registry/device/dtype/std`；`config` 引用在测试块内。
 - `train → pipeline::context`、`train → pipeline::dispatch::KernelRegistry`：train 位于 pipeline 上层，向下依赖允许。
+- `graph → exec`：图编译产物与 VM 只持中立执行句柄，不反向引用 pipeline 上下文 / 注册表；pipeline 具体 `Context` 装配实现 `ExecutionContext`。
 - `testkit → llm2`、`xtask → llm2 + testkit`：单向，主 crate 不反向依赖工具层。
 
 ## 3.  Findings 与处置
@@ -46,13 +48,14 @@ comm  中立并行基础设施契约，pipeline / train 共同依赖，不挂在
 - **处置**：契约下沉为中立模块 `src/comm.rs`；`lib.rs` 声明并在 prelude 导出 `Communicator / CommunicatorOf / ReduceOp`；`train/mod.rs` 移除 comm 模块与再导出；`pipeline.rs`、`tensor.rs` 测试桩改指 `crate::comm`。README §1 分层表与 §5 模块清单同步。
 - **验证**：pipeline 生产路径不再 `use crate::train`；门禁全绿；孤儿扫描 llm2 / testkit 均 No orphans。
 
+#### F2 图 IR 向上引用 pipeline 上下文与内核句柄，反向依赖上层装配
+
+- **现象**：`src/graph.rs` 生产导入 `pipeline::context::Context`、`pipeline::dispatch::Kernel`；`Executable` 持 `Vec<Arc<dyn Kernel>>`，`VMExecutor` 持 `Context`。
+- **判定**：图编译产物只需要设备标识与擦除前向句柄，不接触适配、流队列、缓存池等装配细节；执行接缝属中立契约，下层图 IR 不应反向依赖上层 pipeline 装配。
+- **处置**：新增中立模块 `src/exec.rs`——`ExecutionContext`（`device()` 最小访问面，`Send + Sync`）与 `ExecutableKernel`（`forward` 擦除句柄）；`Context` 实现 `ExecutionContext`；`Operator::forward` 形参改 `&dyn ExecutionContext`，并以 blanket `ExecutableKernel for K: Operator` 泛型桥接；`Executable` 改持 `Vec<Arc<dyn ExecutableKernel>>`，`VMExecutor` 持 `Box<dyn ExecutionContext>`（构造器收 `impl ExecutionContext + 'static`）；reference / testkit / optimizer 桩内核签名同步中立化。graph 生产路径不再 `use crate::pipeline`（测试夹具仍构造具体 `Context`）。README §1 分层表与 §5 模块清单同步。
+- **验证**：门禁 10 阶段全绿，222 passed / 0 failed；orphans 无残留；生产依赖边 grep 确认 graph 无 `crate::pipeline` 引用。
+
 ### P1 — 候选改进（边界清晰，建议后续纯搬迁）
-
-#### F2 `graph` 向上依赖 `pipeline` 的执行句柄契约
-
-- **位置**：`src/graph.rs:10-11` 生产导入 `pipeline::context::Context`、`pipeline::dispatch::Kernel`；`Executable` 持 `Vec<Arc<dyn Kernel>>`，`VMExecutor` 持 `Context`。
-- **问题**：图 IR 位于 pipeline 下层，却引用上层的上下文与内核句柄类型；按分层原则这些应是中立执行契约。
-- **建议**：把 `Kernel` 句柄抽象与执行上下文接口抽到中立契约层（`prof` 或新增 `exec`），`graph` / `pipeline` 都依赖契约；`Context` 的具体装配（适配、流队列、缓存池）仍留 pipeline。骨架期执行接线本就属 P2，抽取可在接真实后端前完成，避免届时双向依赖固化。
 
 #### F3 两套通信 trait 方法表重复，泛型参数未进签名
 
