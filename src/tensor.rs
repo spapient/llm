@@ -252,11 +252,10 @@ impl<B: Backend> BackendTensor<B> {
 
 #[cfg(test)]
 mod generic_stub {
-    //! 测试桩后端：验证泛型核心 trait（`KernelOp` / `Forward` / `CommunicatorOf` /
+    //! 测试桩后端：验证泛型核心 trait（`KernelOp` / `Forward` /
     //! `ParameterOptimizer`）能在具体后端 + 精度上单态满足编译期约束。
 
     use super::*;
-    use crate::comm::{CommunicatorOf, ReduceOp};
     use crate::device::DeviceId;
     use crate::pipeline::context::Context;
     use crate::prof::module::Forward;
@@ -324,46 +323,6 @@ mod generic_stub {
         }
     }
 
-    struct StubComm;
-
-    impl CommunicatorOf<f32> for StubComm {
-        fn rank(&self) -> u32 {
-            0
-        }
-
-        fn world(&self) -> u32 {
-            1
-        }
-
-        fn all_reduce(&self, x: &TensorView, _op: ReduceOp) -> Result<TensorView> {
-            Ok(x.clone())
-        }
-
-        fn all_gather(&self, x: &TensorView, _dim: usize) -> Result<TensorView> {
-            Ok(x.clone())
-        }
-
-        fn reduce_scatter(&self, x: &TensorView, _dim: usize) -> Result<TensorView> {
-            Ok(x.clone())
-        }
-
-        fn broadcast(&self, _x: &mut TensorView, _root: u32) -> Result<()> {
-            Ok(())
-        }
-
-        fn send(&self, _x: &TensorView, _to: u32) -> Result<()> {
-            Ok(())
-        }
-
-        fn recv(&self, _from: u32) -> Result<TensorView> {
-            Err(FrameError::Internal("stub comm".into()))
-        }
-
-        fn barrier(&self) -> Result<()> {
-            Ok(())
-        }
-    }
-
     struct StubOpt;
 
     impl ParameterOptimizer<f32> for StubOpt {
@@ -387,13 +346,12 @@ mod generic_stub {
         E: Float,
         O: KernelOp<B, E>,
         M: Forward<B, E>,
-        C: CommunicatorOf<E>,
         P: ParameterOptimizer<E>,
     >() {
     }
 
     crate::rstest!(generic_core_bounds, [] {
-        assert_generic_bounds::<CpuBackend, f32, StubOp, StubModule, StubComm, StubOpt>();
+        assert_generic_bounds::<CpuBackend, f32, StubOp, StubModule, StubOpt>();
         let _ = CpuBackend::new();
     });
 }

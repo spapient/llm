@@ -55,13 +55,14 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：新增中立模块 `src/exec.rs`——`ExecutionContext`（`device()` 最小访问面，`Send + Sync`）与 `ExecutableKernel`（`forward` 擦除句柄）；`Context` 实现 `ExecutionContext`；`Operator::forward` 形参改 `&dyn ExecutionContext`，并以 blanket `ExecutableKernel for K: Operator` 泛型桥接；`Executable` 改持 `Vec<Arc<dyn ExecutableKernel>>`，`VMExecutor` 持 `Box<dyn ExecutionContext>`（构造器收 `impl ExecutionContext + 'static`）；reference / testkit / optimizer 桩内核签名同步中立化。graph 生产路径不再 `use crate::pipeline`（测试夹具仍构造具体 `Context`）。README §1 分层表与 §5 模块清单同步。
 - **验证**：门禁 10 阶段全绿，222 passed / 0 failed；orphans 无残留；生产依赖边 grep 确认 graph 无 `crate::pipeline` 引用。
 
+#### F3 双通信 trait 方法表重复，泛型参数未进签名
+
+- **现象**：`src/comm.rs` `Communicator` 与 `CommunicatorOf<E: Numeric>` 各列同一组 7 个方法（all_reduce / all_gather / reduce_scatter / broadcast / send / recv / barrier）；`E` 边界未出现在任何方法签名上（入参仍是 `TensorView`），两套签名靠人工保持同步。
+- **判定**：骨架期真实 comm 后端与类型化缓冲均未落地，类型化通道属 P2；当前预埋的泛型 trait 不承载单态化收益，反而是重复方法表这一独立变化轴。取向 (b)：收敛为擦除单体，类型化对应物待后端落地再补。
+- **处置**：删除 `CommunicatorOf<E>` 及其 `Numeric` 边界；prelude 只导出 `Communicator / ReduceOp`；`tensor.rs` 测试桩移除 `StubComm` 与泛型边界 `C: CommunicatorOf<E>`；README §4.1 双层表移除通信行，模块清单注明类型化通道留 P2。
+- **验证**：`check --workspace --all-targets` 无 warning；门禁全绿；grep 无 `CommunicatorOf` 残留。
+
 ### P1 — 候选改进（边界清晰，建议后续纯搬迁）
-
-#### F3 两套通信 trait 方法表重复，泛型参数未进签名
-
-- **位置**：`src/comm.rs` `Communicator` 与 `CommunicatorOf<E: Numeric>` 各列同一组 7 个方法（all_reduce / all_gather / reduce_scatter / broadcast / send / recv / barrier）。
-- **问题**：`CommunicatorOf` 的 `E: Numeric` 边界未出现在任何方法签名上（入参仍是 `TensorView`），两套签名靠人工保持同步；新增通信方法需改两处。
-- **建议**：二选一——(a) 泛型 trait 携带 `E`-typed 缓冲（参数/返回用泛型视图），让边界单态化有实际收益；(b) 保留擦除 `Communicator`，由泛型适配器在装配桥做视图转换，删除重复的 `CommunicatorOf` 方法表。当前 README §4.1 双层表把 `CommunicatorOf` 列为泛型核心层，改动前先确认设计取向。
 
 #### F4 大文件职责聚合偏厚（可选拆分，不改行为）
 
@@ -79,7 +80,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 ## 4. 正向结论（保持不变）
 
 - **单一事实源**：封闭单元枚举的 `as_str` / `from_name` 由 `std::name::name_enum!` 同表生成，新增变体不会漏同步；算子/设备档案走键白名单与 schema 版本锚定。
-- **泛型核心 + 擦除 facade 双层**：`KernelOp<B,E>` / `Forward<B,E>` / `CommunicatorOf<E>` / `ParameterOptimizer<E>` 在装配边界单态化；dyn 注册表侧用擦除 `TensorView`，vtable 不分派泛型方法，边界清晰。
+- **泛型核心 + 擦除 facade 双层**：`KernelOp<B,E>` / `Forward<B,E>` / `ParameterOptimizer<E>` 在装配边界单态化；dyn 注册表侧用擦除 `TensorView`，vtable 不分派泛型方法，边界清晰。通信当前只落擦除 `Communicator`，类型化对应物留 P2。
 - **配置化三层合并**：内置默认 → 档案覆盖 → 运行时覆写；资格判定收敛为 `KernelEligibility` 结构化谓词，选核先资格过滤、再策略档位、最后 autotune 代价；启动期对账拒绝漂移。
 - **测试纪律**：唯一登记入口 `rstest!`（主 crate）+ `bench!` / `iai!`（testkit），无裸 `#[test]`；脏字节路径只返回 `Result`。
 - **依赖单向**：工具层不被生产 lib 反向依赖；配置取值导航收敛在 `std::toml`，外部 `toml` crate 引用只在该模块直连。
