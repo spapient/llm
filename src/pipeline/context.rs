@@ -3,6 +3,7 @@
 
 use crate::device::framework::{Capability, Framework, FrameworkAdapter};
 use crate::device::DeviceId;
+use crate::exec::ExecutionContext;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -175,6 +176,12 @@ impl Context {
 
     pub fn take_result(&mut self, name: &str) -> Option<TensorView> {
         self.results.remove(name)
+    }
+}
+
+impl ExecutionContext for Context {
+    fn device(&self) -> DeviceId {
+        self.device.clone()
     }
 }
 

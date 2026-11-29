@@ -377,7 +377,11 @@ mod tests {
             &self.def
         }
 
-        fn forward(&self, _ctx: &Context, _inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+        fn forward(
+            &self,
+            _ctx: &dyn crate::exec::ExecutionContext,
+            _inputs: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
             Ok(Vec::new())
         }
 

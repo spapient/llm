@@ -7,8 +7,7 @@
 //! - [`Executable`]：编译产物（内核索引 + 指令流 + 常量）。
 //! - [`VMExecutor`]：寄存器帧上执行指令流。
 
-use crate::pipeline::context::Context;
-use crate::pipeline::dispatch::Kernel;
+use crate::exec::{ExecutableKernel, ExecutionContext};
 use crate::prof::operator::OpDef;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
@@ -285,7 +284,7 @@ pub enum VMInstruction {
 /// 编译产物：内核表 + 指令流 + 常量张量。
 #[derive(Clone, Default)]
 pub struct Executable {
-    kernels: Vec<Arc<dyn Kernel>>,
+    kernels: Vec<Arc<dyn ExecutableKernel>>,
     code: Vec<VMInstruction>,
     constants: HashMap<String, TensorView>,
 }
@@ -293,7 +292,7 @@ pub struct Executable {
 impl Executable {
     /// 装配编译产物：内核表 + 指令流。图 lowering（`Graph → Executable` 的指令发射）
     /// 仍为 P2，本构造器供装配层与测试回路直接绑定已选内核。
-    pub fn new(kernels: Vec<Arc<dyn Kernel>>, code: Vec<VMInstruction>) -> Self {
+    pub fn new(kernels: Vec<Arc<dyn ExecutableKernel>>, code: Vec<VMInstruction>) -> Self {
         Self {
             kernels,
             code,
@@ -312,20 +311,20 @@ impl Executable {
 
 /// 寄存器式执行器：帧 = 寄存器文件；Call 派发给编译产物内绑定的内核，Ret 汇总输出。
 pub struct VMExecutor {
-    context: Context,
+    context: Box<dyn ExecutionContext>,
     frame: Vec<Option<TensorView>>,
 }
 
 impl VMExecutor {
-    pub fn new(context: Context) -> Self {
+    pub fn new(context: impl ExecutionContext + 'static) -> Self {
         Self {
-            context,
+            context: Box::new(context),
             frame: Vec::new(),
         }
     }
 
-    pub fn context(&self) -> &Context {
-        &self.context
+    pub fn context(&self) -> &dyn ExecutionContext {
+        self.context.as_ref()
     }
 
     /// 在给定输入寄存器上执行可执行体。
@@ -350,7 +349,7 @@ impl VMExecutor {
                                 "missing call input register".into(),
                             )
                         })?;
-                    let results = exec.kernels[*kernel].forward(&self.context, &args)?;
+                    let results = exec.kernels[*kernel].forward(self.context.as_ref(), &args)?;
                     for (slot, value) in out_slots.iter().zip(results) {
                         ensure_slot(&mut self.frame, *slot);
                         self.frame[*slot] = Some(value);

@@ -4,6 +4,7 @@
 //! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、参考档回退、指令派发）在
 //! 整条链路上成立。图寄存器帧路径仍走桩前向；真实设备内核执行、权重二进制加载属 P2。
 
+use llm2::exec::ExecutionContext;
 use llm2::format::{read_as, write, FormatKind};
 use llm2::graph::{Executable, VMExecutor, VMInstruction};
 use llm2::pipeline::assemble_dispatcher;
@@ -127,7 +128,11 @@ impl Operator for Passthrough {
         &self.def
     }
 
-    fn forward(&self, _ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+    fn forward(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
         Ok(inputs.to_vec())
     }
 }

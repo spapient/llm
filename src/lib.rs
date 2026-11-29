@@ -44,6 +44,7 @@ pub mod config;
 pub mod device;
 pub mod dtype;
 pub mod engine;
+pub mod exec;
 pub mod format;
 pub mod graph;
 pub mod nn;

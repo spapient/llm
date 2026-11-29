@@ -66,6 +66,7 @@ pub fn all_matched(reports: &[CompareReport]) -> bool {
 mod tests {
     use super::*;
     use llm2::dtype::DType;
+    use llm2::exec::ExecutionContext;
     use llm2::pipeline::dispatch::{OpKey, Operator};
     use llm2::prof::operator::{OpDef, OpKind};
     use llm2::rstest;
@@ -140,7 +141,11 @@ mod tests {
             &self.def
         }
 
-        fn forward(&self, _ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+        fn forward(
+            &self,
+            _ctx: &dyn ExecutionContext,
+            inputs: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
             let input = inputs
                 .first()
                 .ok_or_else(|| FrameError::InvalidState("bias kernel needs an input".into()))?;

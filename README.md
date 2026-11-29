@@ -12,6 +12,7 @@ pipeline  图绑定设备 · 推理流水 · 阶段编排（流水并行通信�
 nn/module 模型层抽象 · 参数持有 · 状态树扁平化
 train     GradFn 反向图 · SGD/AdamW · 检查点
 comm      集合通信契约（数据 / 张量 / 流水并行共用，中立基础设施层）
+exec      执行接缝中立契约：执行上下文设备访问器 + 可执行内核句柄（graph / pipeline 共同依赖）
 graph     图级 IR · Pass 流水线 · 寄存器式 VM 执行器
 tile      分块 DSL · 数据流/调度解耦 · 路由/量化/门控原语
 operator  算子定义与内核原语
@@ -124,7 +125,8 @@ archive   算子档案 TOML 表装配
 | `device` | `src/device/device.rs` | `DeviceKind`（Cpu/Gpu/Npu/Apu/Accelerator，封闭结构轴）/`Vendor`（开放字符串标签）/`DeviceId`/`IsaPreference`（指令集画像轴） |
 | `device::registry` | `src/device/registry.rs` | `DeviceConfig`（活动设备 + 框架绑定）/`DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
 | `framework` | `src/device/framework.rs` | `Framework`（开放字符串栈名，档案登记）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archive` 装配、`resolve(设备, 声明栈)` 优先命中声明框架再回退兜底，`ProfileConfig::active_adapter` 按 `[active]` 段解析活动适配；仅六栈挂 feature 编译门控（metal/cuda/opencl/sycl/vulkan/rocm），CPU 参考路径常驻 |
-| `context` | `src/pipeline/context.rs` | `Stream`、`StreamQueue`、`MemoryPool`、`Context`（绑定活动适配与能力画像、结果存取）；`Context::from_profile` 按画像 `[active]` 段装配 |
+| `context` | `src/pipeline/context.rs` | `Stream`、`StreamQueue`、`MemoryPool`、`Context`（绑定活动适配与能力画像、结果存取）；`Context::from_profile` 按画像 `[active]` 段装配；`Context` 实现中立 `ExecutionContext` |
+| `exec` | `src/exec.rs` | `ExecutionContext`（设备标识最小访问面）、`ExecutableKernel`（擦除前向句柄）；图编译产物与 VM 执行器只持本契约，不接触 pipeline 具体装配；pipeline `Operator` 经 blanket 实现落到本句柄 |
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
@@ -133,7 +135,7 @@ archive   算子档案 TOML 表装配
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
 | `config::loader` | `src/config/loader.rs` | 算子档案 TOML 表 → typed struct 装载 |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>` |
-| `dispatch` | `src/pipeline/dispatch.rs` | 擦除 `Operator` 契约（含可选 `adjoint` 反向钩子）、`OpKey`、`Kernel`、`KernelRegistry` 查询/执行抽象、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链；上层（`nn` / `pipeline` / `graph` / 优化器）只依赖 `KernelRegistry` trait，不碰具体注册表结构；族路径与按名路径候选解析各收敛到一个共享助手；同算子合格候选入队，按策略档位位次、autotune 代价排序，执行路径失败依次顺延（redispatch），首个成功返回，全失败回末一个错误 |
+| `dispatch` | `src/pipeline/dispatch.rs` | 擦除 `Operator` 契约（含可选 `adjoint` 反向钩子）、`OpKey`、`Kernel`、`KernelRegistry` 查询/执行抽象、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链；上层（`nn` / `pipeline` / 优化器）只依赖 `KernelRegistry` trait，不碰具体注册表结构；图编译产物改持中立 `ExecutableKernel` 句柄；族路径与按名路径候选解析各收敛到一个共享助手；同算子合格候选入队，按策略档位位次、autotune 代价排序，执行路径失败依次顺延（redispatch），首个成功返回，全失败回末一个错误 |
 | `pipeline::compare` | `src/pipeline/compare.rs` | 跨后端数值对拍比对器：结构对账先行，按候选 dtype 分级容差（`atol + rtol·|e|`），覆盖 f32/f64/f16/bf16/FP8/整型/布尔解码，失配定位首元素 |
 | `pipeline::reference` | `src/pipeline/reference.rs` | 主机参考 oracle 内核（matmul / add / mul / silu / rms_norm / embedding），经 `register_reference` 挂入注册表作参考档回退；Add / Mul 内核随前向挂载同族 adjoint（直通 / 链式法则），反向图逆序回传到叶子参数；testkit `verify` 双跑 harness 复用本档与候选内核对拍 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |

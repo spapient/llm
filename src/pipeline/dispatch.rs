@@ -8,6 +8,7 @@ use crate::config::{KernelStrategy, OperatorConfig, OperatorSetConfig};
 use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::exec::{ExecutableKernel, ExecutionContext};
 use crate::pipeline::context::Context;
 use crate::prof::operator::{Adjoint, OpDef, OpKind};
 use crate::std::error::{FrameError, Result};
@@ -32,8 +33,9 @@ pub trait Operator: Send + Sync {
         self.def().name.clone()
     }
 
-    /// 在给定上下文中执行；输入输出均为视图句柄。
-    fn forward(&self, ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>>;
+    /// 在给定上下文中执行；输入输出均为视图句柄，上下文走中立 [`ExecutionContext`] 接口。
+    fn forward(&self, ctx: &dyn ExecutionContext, inputs: &[TensorView])
+        -> Result<Vec<TensorView>>;
 
     /// 可选反向钩子：返回本算子的局部 adjoint；纯推理 / 无反传需求的算子默认 `None`。
     ///
@@ -77,6 +79,18 @@ pub trait Kernel: Operator + Send + Sync {
     /// 相对代价（越低越优）；默认返回 0，由注册顺序决定。
     fn autotune_cost(&self, _inputs: &[TensorView]) -> f64 {
         0.0
+    }
+}
+
+/// 泛型桥：擦除算子契约天然满足中立内核句柄契约；图编译产物可直接持有 `dyn ExecutableKernel`，
+/// 无需为每种内核再写一遍前向转发。
+impl<K: Operator + ?Sized> ExecutableKernel for K {
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        Operator::forward(self, ctx, inputs)
     }
 }
 
@@ -529,7 +543,11 @@ mod tests {
         fn def(&self) -> &OpDef {
             &self.def
         }
-        fn forward(&self, _ctx: &Context, _inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+        fn forward(
+            &self,
+            _ctx: &dyn ExecutionContext,
+            _inputs: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
             Ok(Vec::new())
         }
     }
@@ -550,7 +568,11 @@ mod tests {
         fn def(&self) -> &OpDef {
             &self.def
         }
-        fn forward(&self, _ctx: &Context, _inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+        fn forward(
+            &self,
+            _ctx: &dyn ExecutionContext,
+            _inputs: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
             if self.fail {
                 Err(FrameError::Dispatch {
                     op: self.def.name.clone(),

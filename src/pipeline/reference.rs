@@ -13,7 +13,7 @@
 use crate::config::KernelStrategy;
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::pipeline::context::Context;
+use crate::exec::ExecutionContext;
 use crate::pipeline::dispatch::{Dispatcher, Kernel, OpKey, Operator};
 use crate::prof::operator::{Adjoint, OpDef, OpKind};
 use crate::std::error::{FrameError, Result};
@@ -342,7 +342,7 @@ trait ReferenceKernel: Send + Sync {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>>;
 
     /// 本算子族的局部 adjoint；纯推理 / 无反传需求的算子默认 `None`。
@@ -379,7 +379,11 @@ impl<H: ReferenceKernel> Operator for HostKernel<H> {
         &self.def
     }
 
-    fn forward(&self, ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
         match inputs.first().map(TensorView::dtype).unwrap_or(DType::F32) {
             DType::F32 => self.op.run_typed::<f32>(inputs, ctx),
             DType::F64 => self.op.run_typed::<f64>(inputs, ctx),
@@ -414,7 +418,7 @@ impl ReferenceKernel for RefMatmul {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>> {
         let [a, b] = inputs else {
             return Err(arity("matmul", 2, inputs.len()));
@@ -437,7 +441,7 @@ impl ReferenceKernel for RefAdd {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>> {
         let [x, y] = inputs else {
             return Err(arity("add", 2, inputs.len()));
@@ -463,7 +467,7 @@ impl ReferenceKernel for RefMul {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>> {
         let [x, y] = inputs else {
             return Err(arity("mul", 2, inputs.len()));
@@ -543,7 +547,7 @@ impl ReferenceKernel for RefSilu {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>> {
         let [x] = inputs else {
             return Err(arity("silu", 1, inputs.len()));
@@ -564,7 +568,7 @@ impl ReferenceKernel for RefRmsNorm {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>> {
         let [x, weight] = inputs else {
             return Err(arity("rms_norm", 2, inputs.len()));
@@ -587,7 +591,7 @@ impl ReferenceKernel for RefEmbedding {
     fn run_typed<E: HostScalar>(
         &self,
         inputs: &[TensorView],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
     ) -> Result<Vec<TensorView>> {
         let [ids, weight] = inputs else {
             return Err(arity("embedding", 2, inputs.len()));
