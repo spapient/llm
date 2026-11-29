@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 233 passed（llm2 174 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 234 passed（llm2 175 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -145,6 +145,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **判定**：Silu 是公式最独立的逐元素激活，反传不含行内归约或复合嵌套，适合作为第一个激活 adjoint 样本，沿用 `MulAdjoint` 的精度下钻模板；LayerNorm / Softmax / Gelu 的归约 / 复合反传留后续。骨架阶段 saved 由测试直接构造传入，前向自动保存链路属 P2 装配。
 - **处置**：`host.rs` 新增 `silu_grad`（`grad_x = grad_out · σ(x)·(1 + x·(1 − σ(x)))`）；`kernels.rs` 补 `SiluAdjoint: Adjoint`（`apply` 取 `grad_out` 首元素与 saved `[x]`，F32/F64 下钻 `silu_backward_grad_typed`，其余精度 `UnsupportedDtype`），`RefSilu::adjoint()` 返回 `Some(Box::new(SiluAdjoint))`；adjoint 经 `HostKernel::adjoint()` 自动透出，bridge 无需改。
 - **验证**：门禁十阶段全绿，233 passed / 0 failed；新增 1 个 rstest——Silu adjoint 链式梯度对拍（x=[0,1]、grad_out=[1,1]，grad_x≈[0.5, 0.9276707]）并断言 `RefSilu` 暴露 name=`silu` 的 adjoint；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+
+#### F16 补 Gelu 激活 adjoint 反传链路
+
+- **现象**：F15 闭合 Silu 反传后，Gelu 前向已落地但仍无 adjoint；其导数由 erf CDF 项与高斯 PDF 项复合，是逐元素激活族里最后一个可独立起步的样本。
+- **判定**：Gelu 反传仍属纯逐元素（无行内归约、无跨元素依赖），可沿用 F15 的 `Adjoint` 结构与 F32/F64 精度下钻模板；CDF/PDF 所需 `erf`/`exp`/`sqrt`/`from_f64` 均在既有 `Float` 能力栈内，不新增标量原语。LayerNorm / Softmax 含行内归约与梯度广播，反传留后续。
+- **处置**：`host.rs` 新增 `gelu_grad`（`grad_x = grad_out · [0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π)]`）；`kernels.rs` 补 `GeluAdjoint: Adjoint`（同 `SiluAdjoint` 取首 `grad_out` 与 saved `[x]`，下钻 `gelu_backward_grad_typed`，其余精度 `UnsupportedDtype`），`RefGelu::adjoint()` 返回 `Some(Box::new(GeluAdjoint))`；bridge 无需改。
+- **验证**：门禁十阶段全绿，234 passed / 0 failed；新增 1 个 rstest——Gelu adjoint 链式梯度对拍（x=[0,1,−1]、grad_out=[1,1,1]，grad_x≈[0.5, 1.0833155, −0.0833155]，erf 近似下容差 1e-4）并断言 `RefGelu` 暴露 name=`gelu` 的 adjoint；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
 
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 

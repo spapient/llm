@@ -138,7 +138,7 @@ archive   算子档案 TOML 表装配
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>` |
 | `dispatch` | `src/pipeline/dispatch/` | 子模块：`contract`（擦除 `Operator` 契约含可选 `adjoint` 反向钩子、`OpKey`、`Kernel`、`KernelRegistry` 查询/执行抽象）、`registry`（`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链；双轨“候选队列 + 回退”收敛为泛型 `CandidateTable<K,F>`；族路径策略链与按名路径同由算子配置 `policy.strategy_chain()` 派生，未登记退回参考档）；上层（`nn` / `pipeline` / 优化器）只依赖 `KernelRegistry` trait，不碰具体注册表结构；图编译产物改持中立 `ExecutableKernel` 句柄；族路径与按名路径候选解析各收敛到一个共享助手；同算子合格候选入队，按策略档位位次、autotune 代价排序，执行路径失败依次顺延（redispatch），首个成功返回，全失败回末一个错误 |
 | `pipeline::compare` | `src/pipeline/compare.rs` | 跨后端数值对拍比对器：结构对账先行，按候选 dtype 分级容差（`atol + rtol·|e|`）；主机字节解码统一上收 `DType::decode_host_f64` 单一事实源（覆盖 f32/f64/f16/bf16/FP8/整型/布尔），比对器只做结构对账与容差判定，失配定位首元素 |
-| `pipeline::reference` | `src/pipeline/reference/` | 子模块：`host`（`HostScalar` 小端编解码、物化 `Slice` 视图/索引、后端无关纯数学 helper）、`kernels`（参考内核私有契约与 matmul / add / mul / silu / rms_norm / layer_norm / softmax / gelu / embedding oracle 实现 + Add/Mul/Silu 三族 adjoint）、`bridge`（单态 `HostKernel` 装配桥 + `register_reference` 登记回退）；反向图逆序回传到叶子参数；testkit `verify` 双跑 harness 复用本档与候选内核对拍 |
+| `pipeline::reference` | `src/pipeline/reference/` | 子模块：`host`（`HostScalar` 小端编解码、物化 `Slice` 视图/索引、后端无关纯数学 helper）、`kernels`（参考内核私有契约与 matmul / add / mul / silu / rms_norm / layer_norm / softmax / gelu / embedding oracle 实现 + Add/Mul/Silu/Gelu 四族 adjoint）、`bridge`（单态 `HostKernel` 装配桥 + `register_reference` 登记回退）；反向图逆序回传到叶子参数；testkit `verify` 双跑 harness 复用本档与候选内核对拍 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
 | `nn` | `src/nn/nn.rs` | `Layer` 擦除前向契约；`Linear`/`Embedding`/`RmsNorm`/`LayerNorm`/`Softmax`/`Gelu`/`GatedMlp`；`Sequential` 级联容器 / `Residual` 残差包装 |
 | `graph` | `src/graph.rs` | `Graph`/`Node`/`Edge`、`Pass`/`PassPipeline`、`Executable`、`VMExecutor` |
@@ -168,7 +168,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    233 passed（llm2 174 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
+$ cargo test --workspace --all-targets    234 passed（llm2 175 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
 ```
 
 工作区含三个包：`llm2`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm2）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm2 与 testkit）。

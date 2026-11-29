@@ -4,8 +4,8 @@
 //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
 use super::host::{
-    arity, binary, embedding, gelu, layer_norm, matmul, read_ids, read_view, rms_norm, silu,
-    silu_grad, softmax, write_view, HostScalar,
+    arity, binary, embedding, gelu, gelu_grad, layer_norm, matmul, read_ids, read_view, rms_norm,
+    silu, silu_grad, softmax, write_view, HostScalar,
 };
 use crate::dtype::DType;
 use crate::exec::ExecutionContext;
@@ -335,4 +335,47 @@ impl ReferenceKernel for RefGelu {
         let out = gelu(&a);
         Ok(vec![write_view(&a.dims, &out, ctx.device())?])
     }
+
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        Some(Box::new(GeluAdjoint))
+    }
+}
+
+/// GELU 反向：`grad_x = grad_out · (0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π))`，saved 为前向输入 `x`。
+pub(crate) struct GeluAdjoint;
+
+impl Adjoint for GeluAdjoint {
+    fn name(&self) -> &str {
+        "gelu"
+    }
+
+    fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+        let gout = grad_out
+            .first()
+            .ok_or_else(|| arity("gelu adjoint", 1, 0))?;
+        let [x] = saved else {
+            return Err(arity("gelu adjoint saved", 1, saved.len()));
+        };
+        let grad_x = gelu_backward_grad(gout, x)?;
+        Ok(vec![grad_x])
+    }
+}
+
+/// `gout · gelu'(x)` 元素级梯度；精度边界与前向参考内核一致。
+fn gelu_backward_grad(gout: &TensorView, x: &TensorView) -> Result<TensorView> {
+    match gout.dtype() {
+        DType::F32 => gelu_backward_grad_typed::<f32>(gout, x),
+        DType::F64 => gelu_backward_grad_typed::<f64>(gout, x),
+        _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
+    }
+}
+
+fn gelu_backward_grad_typed<E: HostScalar>(
+    gout: &TensorView,
+    x: &TensorView,
+) -> Result<TensorView> {
+    let g = read_view::<E>(gout)?;
+    let a = read_view::<E>(x)?;
+    let out = gelu_grad(&a, &g);
+    write_view(&a.dims, &out, gout.device())
 }

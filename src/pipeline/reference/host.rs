@@ -359,6 +359,22 @@ pub(crate) fn gelu<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
         .collect()
 }
 
+/// GELU 反传：`∂out/∂x = 0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π)`；`grad_x = grad_out · 该导数`。
+pub(crate) fn gelu_grad<E: HostScalar>(x: &Slice<E>, grad_out: &Slice<E>) -> Vec<E> {
+    let half = E::from_f64(0.5);
+    let inv_sqrt2 = E::from_f64(1.0 / 2.0_f64.sqrt());
+    let inv_sqrt_2pi = E::from_f64(1.0 / (2.0 * std::f64::consts::PI).sqrt());
+    x.elems
+        .iter()
+        .zip(grad_out.elems.iter())
+        .map(|(&v, &g)| {
+            let cdf = half * (E::one() + (v * inv_sqrt2).erf());
+            let pdf = v * (-half * v * v).exp() * inv_sqrt_2pi;
+            g * (cdf + pdf)
+        })
+        .collect()
+}
+
 /// 查表：`ids`（I32 行号）索引权重 `[V, D]`，输出 `[L, D]`。
 pub(crate) fn embedding<E: HostScalar>(
     ids: &[usize],
