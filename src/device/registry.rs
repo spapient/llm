@@ -16,9 +16,9 @@ use crate::device::framework::Framework;
 use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{section, str_array, str_field, table_array};
+use crate::std::toml::{section, str_array, str_field, table_array, u32_field, u64_field};
 use std::collections::HashSet;
-use toml::{Table, Value};
+use toml::Table;
 
 /// 设备登记条目：身份 + 软件栈 + 型号目录画像。
 ///
@@ -270,9 +270,9 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
         frameworks,
         optimal_framework,
         arch: str_field(table, "arch").map(str::to_string),
-        memory_mb: opt_u64(table, "memory_mb"),
-        compute_units: opt_u32(table, "compute_units"),
-        compute_tops: opt_u32(table, "compute_tops"),
+        memory_mb: u64_field(table, "memory_mb"),
+        compute_units: u32_field(table, "compute_units"),
+        compute_tops: u32_field(table, "compute_tops"),
         dtypes,
         isas,
         optimal_dtype,
@@ -317,20 +317,6 @@ fn optimal_enum<T>(
             .ok_or_else(|| FrameError::Format(format!("device {model}: unknown {key} {name}"))),
         None => Ok(None),
     }
-}
-
-fn opt_u32(table: &Table, key: &str) -> Option<u32> {
-    table
-        .get(key)
-        .and_then(Value::as_integer)
-        .and_then(|v| u32::try_from(v).ok())
-}
-
-fn opt_u64(table: &Table, key: &str) -> Option<u64> {
-    table
-        .get(key)
-        .and_then(Value::as_integer)
-        .and_then(|v| u64::try_from(v).ok())
 }
 
 fn required_str(table: &Table, key: &str, marker: &str) -> Result<String> {

@@ -26,7 +26,7 @@ storage   底层内存块（Owned / Slice / Foreign）
 shape     形状 · 步长 · 行主/列主/分块布局
 dtype     精度与量化块尺寸
 scalar    标量能力分层 trait 栈（Numeric/Arithmetic/Comparable/Float）
-toml      公共 TOML 装载原语（文件读取 / 子表 / 字段 / 表数组取值）+ lang(lang, key) 文案取值
+toml      公共 TOML 装载原语（文件读取 / 子表 / 字符串 / 整数字段 / 字符串数组 / 表数组取值）+ lang(lang, key) 文案取值
 archive   算子档案行式双向编解码
 ```
 
@@ -97,7 +97,7 @@ archive   算子档案行式双向编解码
 - **启动期对账校验**：算子名唯一、回退引用可解析、回退链无环路、策略分块/线程合法、精度名可解析；档案与内核签名漂移在启动期暴露。
 - **厂商开放登记**：一线厂商保留具名 `Vendor` 变体走专用优化路径；档案未列厂商统一收进 `Vendor::Generic`（带规范名）兜底。厂商只是设备上的分类标签，不建独立厂商表；框架栈名由 `Framework` 枚举把关，也不建独立框架表。设备条目登记所属厂商标签、支持框架清单 `frameworks` 与最优框架 `optimal_framework`；厂商 → 设备、框架 → 设备、厂商 → 框架的反查全部由清单派生，不重复存字段。`validate()` 查目录身份键（大类 + 厂商 + 型号）唯一、框架名命中枚举、最优框架 / 精度 / 指令集落在支持清单内；`merge()` 按身份键整条覆盖、新条目并入。新增厂商 / 设备 = 档案加一条，不碰枚举匹配分支。运行时身份哈希键只留 `大类+厂商+序号`，型号是目录画像、框架是偏好选择，均不进哈希键。设备身份本身不做泛型参数化——缓存键与 dyn 分派边界需要稳定类型，后端扩展点仍由 `FrameworkAdapter` trait 承担。
 - **设备型号能力画像**：`DeviceEntry` 登记支持框架清单 `frameworks` 与最优框架 `optimal_framework`、精度集合 `dtypes`、指令集集合 `isas`、最优计算精度 `optimal_dtype` 与最优指令集 `optimal_isa`（各最优值必须落在对应集合内，启动期对账；最优值省略且清单仅一项时自动取该项兜底，单栈设备无需重复写最优框架）。ISA 集合：CPU 为 SIMD 指令集（avx2/avx512/neon），GPU/NPU/APU 为厂商原生指令路径（`vendor`），代际记在 `arch`。另附架构代号 `arch`（如 `sm86` / `gfx942` / `armv9.2`）、板载容量 `memory_mb`、核数 `compute_units` 与峰值算力 `compute_tops`（NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）作目录元数据；可选加速器单元名 `accelerator`（如 `tensor_core` / `ane`），精度、核数、代际复用设备字段，加速器段不重复登记。运行时实测能力（fp16/bf16/int8 标志、tensor core、线程与共享内存）由适配器上报到 `framework::Capability`，静态目录与运行时探测两层不混。
-- **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；公共装载原语收敛在 `std::toml`（`load_table` / `section` / `str_field` / `str_array` / `table_array`），装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；叠到默认 profile 后统一 `resolve()` 校验。
+- **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；公共装载原语收敛在 `std::toml`（`load_table` / `section` / `str_field` / `u32_field` / `u64_field` / `str_array` / `table_array`），装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；叠到默认 profile 后统一 `resolve()` 校验。
 - **消息文案外置 i18n 字典**：代码只持有点状稳定键（`error.*` / `xtask.*`），模板落在 `.cargo/i18n/<lang>.toml`；`std::toml::lang(lang, key)` 按键取值，缺键回退 `en`。机器身份（错误类别、算子名、设备键）不进翻译字典。占位符插值、环境语言自动解析留 P2。
 - **算子档案 round-trip**（`std/parse.rs`）：行式档案 ↔ typed struct 互转；未知精度/策略/布局/设备名在解析期报错。参考用例张量数据仍归测试档案，不混进运行时清单。
 - 设备、精度、三维并行、量化、引擎预算集中在 `config`，策略（调度、采样、优化器）以枚举切换。
@@ -122,7 +122,7 @@ archive   算子档案行式双向编解码
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
 | `config` | `src/config.rs` | 设备/精度/并行/量化/引擎配置与校验；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig`/`DeviceConfig`/`ProfileConfig` |
-| `std::toml` | `src/std/toml.rs` | 公共 TOML 装载原语：文件读入（缺失回退空表）、子表 / 字符串字段 / 字符串数组 / 表数组取值；`lang(lang, key)` 取国际化文案，缺键回退 `en` |
+| `std::toml` | `src/std/toml.rs` | 公共 TOML 装载原语：文件读入（缺失回退空表）、子表 / 字符串与整数字段 / 字符串数组 / 表数组取值；`lang(lang, key)` 取国际化文案，缺键回退 `en` |
 | `archive` | `src/std/parse.rs` | 算子档案行式 ↔ typed struct 解析/渲染，round-trip |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、擦除 `Operator`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
 | `dispatch` | `src/pipeline/dispatch.rs` | `OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + 配置偏好 + 回退链 + 代价择优 |
@@ -155,7 +155,7 @@ archive   算子档案行式双向编解码
 $ cargo check --all-targets   通过（0 error）
 $ cargo clippy --all-targets  通过（0 warning）
 $ cargo fmt --check           通过
-$ cargo test --all-targets    35 passed / 0 failed
+$ cargo test --all-targets    36 passed / 0 failed
 ```
 
 覆盖的骨架单测：行主/列主步长连续性、元素数、标量字节、量化块字节长度推算；
@@ -165,7 +165,7 @@ $ cargo test --all-targets    35 passed / 0 failed
 关系派生查询、未知框架 / 大类 / 精度拒绝、身份键重复拒绝、
 最优框架/精度/指令集越出支持清单拒绝、单一项省略最优值时自动兜底、加速器单元名装配与空名拒绝，随仓 `device.toml` 装配校验
 （20 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU 均挂真实软件栈）；
-i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None；泛型核心 trait
+TOML 整数字段取值：u32/u64 解析、负数与缺失拒绝；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`/`CommunicatorOf`/`ParameterOptimizer`）。
 测试统一走自研 `rstest!` 宏（`src/testkit/test.rs`），无裸 `#[test]`。
 
