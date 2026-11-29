@@ -76,9 +76,25 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：新增 `DType::decode_host_f64` 主机标量解码入口（checked 偏移 / 截断报错），compare.rs 改委托、删本地 match 与 `le`；`CandidateTable<K, F>` 泛型表（`push` / `insert_fallback` / `list` / `fallback`，`Borrow` 兼容 `&str` 查 `String`）替换四条 HashMap；`config_by_kind` 按算子族反查配置派生策略链，未登记退回 `[Reference]`。不改公共路径，rstest 真值表保持。
 - **验证**：门禁 10 阶段全绿，222 passed / 0 failed；clippy 0 warning；orphans 无残留。
 
+#### F6 registry 测试桩重复收敛
+
+- **现象**：`StubKernel` 与 `FlakyKernel` 结构同构，仅 forward 是否返回派发错误不同，两套 `Operator` / `Kernel` impl 重复；5 处测试内联重复构造 `OpDef` / `OpKey`。
+- **判定**：失败是桩的一个布尔配置轴，不是独立类型；定义与选核键构造应收口到测试助手。
+- **处置**：合并为单一 `StubKernel { def, key, fail }`，forward 按 `fail` 分支；新增 `stub_def_key` / `stub_kernel` 助手，测试构造改走助手。仅动 `#[cfg(test)]` 代码，生产路径与真值表不变。
+- **验证**：门禁全绿，222 passed / 0 failed；registry 测试段 −48 行，exact 重复单元 190→186。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
+
+### P2 — 本轮评估后搁置的 pipeline 候选（附取舍，不在骨架期预埋）
+
+- **精度单态分发助手**：`bridge::forward` 与 `mul_grad` 各有一份 f32/f64 下钻 match。Rust 泛型闭包不能携带类型形参，统一需 trait 回调或宏；当前仅两标量、方法与自由函数混用，抽取会引入间接层，待新增第三种原生精度（f16/bf16 单态路径）时再收口。
+- **Add/Mul 二元参考内核合并**：前向模板同形，但一族一内核的对应更清晰，且 adjoint 规则不同；合并收益有限，保持每族独立结构体。
+- **`KernelRegistry::run/run_named` 中立化**：便捷执行需读 `Context::capability()`，而中立 `ExecutionContext` 接缝刻意只暴露 `device()`；把能力画像回灌中立接口违反 F2 分层决策，保留 `&Context` 形参。
+- **`MemoryPool` 容量上限 / 释放记账**：`cap()` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`；真实指针 / VA 由 framework 适配托管，待设备侧存储落地再补。
+- **`Context::stream()` 锁中毒口径**：当前 `read().ok()?` 把 poison 静默降级为 `None`；与 `graph.rs` 显式报错口径不一致，但该访问器暂无生产调用方，待多流并发落地时一并改 `Result`。
+- **`config_by_kind` 索引化**：族选核反查配置当前线性扫描；骨架配置数极少，待算子清单增长后再建 kind→config 索引。
 
 ## 4. 正向结论（保持不变）
 

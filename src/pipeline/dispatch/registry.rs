@@ -476,37 +476,14 @@ mod tests {
     use crate::pipeline::dispatch::Operator;
     use crate::prof::operator::OpDef;
 
+    /// 测试桩内核：`fail` 为真时 forward 返回派发错误，模拟候选顺延场景。
     struct StubKernel {
-        def: OpDef,
-        key: OpKey,
-    }
-
-    impl Operator for StubKernel {
-        fn def(&self) -> &OpDef {
-            &self.def
-        }
-        fn forward(
-            &self,
-            _ctx: &dyn ExecutionContext,
-            _inputs: &[TensorView],
-        ) -> Result<Vec<TensorView>> {
-            Ok(Vec::new())
-        }
-    }
-
-    impl Kernel for StubKernel {
-        fn key(&self) -> OpKey {
-            self.key.clone()
-        }
-    }
-
-    struct FlakyKernel {
         def: OpDef,
         key: OpKey,
         fail: bool,
     }
 
-    impl Operator for FlakyKernel {
+    impl Operator for StubKernel {
         fn def(&self) -> &OpDef {
             &self.def
         }
@@ -527,10 +504,28 @@ mod tests {
         }
     }
 
-    impl Kernel for FlakyKernel {
+    impl Kernel for StubKernel {
         fn key(&self) -> OpKey {
             self.key.clone()
         }
+    }
+
+    /// 构造同名自定义算子的定义与选核键（测试样板单一入口）。
+    fn stub_def_key(name: &str) -> (OpDef, OpKey) {
+        let kind = OpKind::Custom(name.into());
+        let def = OpDef::new(kind.clone(), name);
+        let key = OpKey {
+            kind,
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        (def, key)
+    }
+
+    fn stub_kernel(name: &str, fail: bool) -> Arc<StubKernel> {
+        let (def, key) = stub_def_key(name);
+        Arc::new(StubKernel { def, key, fail })
     }
 
     fn stub_config(name: &str, fallback: Vec<String>, enabled: bool) -> OperatorConfig {
@@ -553,14 +548,7 @@ mod tests {
         ));
 
         // ② 内核按名绑定到注册表。
-        let def = OpDef::new(OpKind::Custom("moe_route_v2".into()), "moe_route_v2");
-        let key = OpKey {
-            kind: OpKind::Custom("moe_route_v2".into()),
-            device: DeviceId::cpu(),
-            dtype: DType::F32,
-            layout: MemoryLayout::RowMajor,
-        };
-        let kernel = Arc::new(StubKernel { def, key });
+        let kernel = stub_kernel("moe_route_v2", false);
         dispatcher.bind_named("moe_route_v2".into(), kernel);
 
         // ③ 按名选核命中已绑内核。
@@ -618,14 +606,7 @@ mod tests {
         cfg.dtypes = vec![DType::F32];
         dispatcher.register_config(cfg);
 
-        let def = OpDef::new(OpKind::Custom("row_add".into()), "row_add");
-        let key = OpKey {
-            kind: OpKind::Custom("row_add".into()),
-            device: DeviceId::cpu(),
-            dtype: DType::F32,
-            layout: MemoryLayout::RowMajor,
-        };
-        dispatcher.bind_named("row_add".into(), Arc::new(StubKernel { def, key }));
+        dispatcher.bind_named("row_add".into(), stub_kernel("row_add", false));
 
         let result = dispatcher.select_name(
             "row_add",
@@ -650,19 +631,8 @@ mod tests {
         let mut dispatcher = Dispatcher::new();
         dispatcher.register_config(stub_config("flaky_add", Vec::new(), true));
 
-        let def = OpDef::new(OpKind::Custom("flaky_add".into()), "flaky_add");
-        let key = OpKey {
-            kind: OpKind::Custom("flaky_add".into()),
-            device: DeviceId::cpu(),
-            dtype: DType::F32,
-            layout: MemoryLayout::RowMajor,
-        };
-        let first = Arc::new(FlakyKernel {
-            def: def.clone(),
-            key: key.clone(),
-            fail: true,
-        });
-        let second = Arc::new(FlakyKernel { def, key, fail: false });
+        let first = stub_kernel("flaky_add", true);
+        let second = stub_kernel("flaky_add", false);
         dispatcher.bind_named("flaky_add".into(), first);
         dispatcher.bind_named("flaky_add".into(), second);
 
@@ -677,19 +647,8 @@ mod tests {
         let mut dispatcher = Dispatcher::new();
         dispatcher.register_config(stub_config("always_fail", Vec::new(), true));
 
-        let def = OpDef::new(OpKind::Custom("always_fail".into()), "always_fail");
-        let key = OpKey {
-            kind: OpKind::Custom("always_fail".into()),
-            device: DeviceId::cpu(),
-            dtype: DType::F32,
-            layout: MemoryLayout::RowMajor,
-        };
-        let a = Arc::new(FlakyKernel {
-            def: def.clone(),
-            key: key.clone(),
-            fail: true,
-        });
-        let b = Arc::new(FlakyKernel { def, key, fail: true });
+        let a = stub_kernel("always_fail", true);
+        let b = stub_kernel("always_fail", true);
         dispatcher.bind_named("always_fail".into(), a);
         dispatcher.bind_named("always_fail".into(), b);
 
@@ -710,14 +669,7 @@ mod tests {
         let mut dispatcher = Dispatcher::new();
         dispatcher.register_config(cfg);
 
-        let def = OpDef::new(OpKind::Custom("tc_matmul".into()), "tc_matmul");
-        let key = OpKey {
-            kind: OpKind::Custom("tc_matmul".into()),
-            device: DeviceId::cpu(),
-            dtype: DType::F32,
-            layout: MemoryLayout::RowMajor,
-        };
-        dispatcher.bind_named("tc_matmul".into(), Arc::new(StubKernel { def, key }));
+        dispatcher.bind_named("tc_matmul".into(), stub_kernel("tc_matmul", false));
 
         // 主机参考上下文无能力画像；声明需要 tensor_core 的候选被资格谓词拒掉。
         let ctx = Context::new(DeviceId::cpu(), Framework::native());
