@@ -266,7 +266,7 @@ mod generic_stub {
     impl CpuBackend {
         pub(crate) fn new() -> Self {
             Self {
-                ctx: Context::new(DeviceId::cpu(), Framework::Native),
+                ctx: Context::new(DeviceId::cpu(), Framework::native()),
             }
         }
     }

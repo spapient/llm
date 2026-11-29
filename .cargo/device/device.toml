@@ -29,7 +29,7 @@ framework = "native"
 kind = "cpu"
 vendor = "intel"
 model = "Intel Core / Xeon"
-frameworks = ["odnn", "zdnn", "qdnn"]
+frameworks = ["odnn", "zdnn", "qdnn", "ov"]
 optimal_framework = "odnn"
 arch = "x86-64"
 dtypes = ["f32", "i32", "i8"]
@@ -206,7 +206,7 @@ optimal_isa = "neon"
 kind = "apu"
 vendor = "qualcomm"
 model = "Hexagon NPU v69"
-frameworks = ["vulkan"]
+frameworks = ["vulkan", "qnn"]
 arch = "v69"
 dtypes = ["f32", "i8", "qint8", "q4_k"]
 isas = ["vendor"]
@@ -239,5 +239,25 @@ model = "Meta MTIA"
 frameworks = ["mtia"]
 arch = "mtia-v1"
 dtypes = ["f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "npu"
+vendor = "aws"
+model = "Trainium2 (Trn2)"
+frameworks = ["neuron"]
+arch = "trn2"
+dtypes = ["f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "accelerator"
+vendor = "tenstorrent"
+model = "Wormhole BH"
+frameworks = ["ttnn"]
+arch = "wh"
+dtypes = ["f32", "f16", "i8"]
 isas = ["vendor"]
 optimal_dtype = "f16"

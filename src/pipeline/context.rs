@@ -123,7 +123,7 @@ impl Context {
         let adapter = profile.active_adapter();
         Self::with_adapter(
             profile.device.device.clone(),
-            profile.device.framework,
+            profile.device.framework.clone(),
             adapter,
         )
     }
@@ -133,7 +133,7 @@ impl Context {
     }
 
     pub fn framework(&self) -> Framework {
-        self.framework
+        self.framework.clone()
     }
 
     /// 档案解析出的框架适配（能力画像 / 原生句柄查询入口）。
@@ -180,9 +180,9 @@ mod tests {
         let profile = ProfileConfig::load_device_file(&path)
             .expect("shipped device.toml loads and validates");
         let ctx = Context::from_profile(&profile);
-        assert_eq!(ctx.framework(), Framework::Native);
+        assert_eq!(ctx.framework(), Framework::native());
         let adapter = ctx.adapter().expect("active adapter bound to context");
-        assert_eq!(adapter.framework(), Framework::Native);
+        assert_eq!(adapter.framework(), Framework::native());
         let capability = ctx.capability().expect("host capability profile");
         assert!(!capability.tensor_core);
     });

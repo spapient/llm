@@ -4,7 +4,7 @@
 //!   [`DeviceEntry::model`]（型号 SKU）。序号只属于运行时实例 [`crate::device::DeviceId`]：
 //!   同一型号画像可被多个物理实例（多 CPU / 多 GPU / 多 NPU）按序号共享，目录不按卡复制条目。
 //! - 软件轴：[`DeviceEntry::frameworks`] 支持栈清单 + [`DeviceEntry::optimal_framework`]
-//!   最优栈；栈名合法性由 [`Framework::from_name`] 枚举把关，不建独立框架登记表。
+//!   最优栈；栈名开放登记（代码不维护封闭枚举），是否随编译启用由 feature 门控把关。
 //! - 画像轴：架构代号、精度 / 指令集集合与偏好、容量、算力。
 //!
 //! 厂商只是设备上的分类标签，不建独立厂商表；厂商→设备、框架→设备等反向关系全部派生，
@@ -81,7 +81,7 @@ impl DeviceArchive {
                     .ok_or_else(|| FrameError::Format("active.device: unknown device".into()))?;
                 let framework = extract(active, "framework")
                     .and_then(Framework::from_name)
-                    .unwrap_or(Framework::Native);
+                    .unwrap_or(Framework::native());
                 DeviceConfig { device, framework }
             }
             None => DeviceConfig::default(),
@@ -149,7 +149,7 @@ impl DeviceArchive {
         names
     }
 
-    /// 身份键唯一；框架名命中枚举；最优框架 / 精度 / 指令集必须落在各自支持清单内。
+    /// 身份键唯一；框架名非空（开放登记，不维护封闭枚举）；最优框架 / 精度 / 指令集必须落在各自支持清单内。
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::new();
         for entry in &self.devices {
@@ -165,9 +165,9 @@ impl DeviceArchive {
                 )));
             }
             for framework in &entry.frameworks {
-                if Framework::from_name(framework).is_none() {
+                if framework.trim().is_empty() {
                     return Err(FrameError::InvalidState(format!(
-                        "device {} {}: unknown framework {framework}",
+                        "device {} {}: framework name must not be empty",
                         entry.vendor, entry.model
                     )));
                 }
@@ -349,12 +349,12 @@ optimal_isa = "vendor"
         let table: Table = parse(SAMPLE).expect("sample TOML parses");
         let archive = DeviceArchive::from_table(&table).expect("archive validates");
         assert_eq!(archive.active.device, DeviceId::cpu());
-        assert_eq!(archive.active.framework, Framework::Native);
+        assert_eq!(archive.active.framework, Framework::native());
         assert_eq!(archive.devices.len(), 1);
 
         let id = DeviceId::new(
             DeviceKind::Accelerator,
-            Vendor::Generic(Box::from("hygon")),
+            Vendor::new("hygon"),
             0,
         );
         let dcu = archive.find(&id).expect("device present");
@@ -385,8 +385,9 @@ frameworks = ["cuda"]
         let archive = DeviceArchive::from_table(&table).expect("one profile registered");
         assert_eq!(archive.devices.len(), 1);
         // 同型号两张物理卡：运行时实例序号 0 / 1 共享同一份目录画像。
-        let first = DeviceId::gpu(Vendor::Nvidia, 0);
-        let second = DeviceId::gpu(Vendor::Nvidia, 1);
+        let nvidia = Vendor::from_name("nvidia").expect("nvidia vendor");
+        let first = DeviceId::gpu(nvidia.clone(), 0);
+        let second = DeviceId::gpu(nvidia, 1);
         let profile_first = archive.find(&first).expect("instance 0 matches profile");
         let profile_second = archive.find(&second).expect("instance 1 matches profile");
         assert_eq!(profile_first.key(), profile_second.key());
@@ -442,16 +443,30 @@ frameworks = ["native"]
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
-    crate::rstest!(archive_unknown_framework_rejected, [] {
+    crate::rstest!(archive_blank_framework_rejected, [] {
         let bad = r#"
 [[devices]]
 kind = "gpu"
 vendor = "v"
 model = "M"
-frameworks = ["ghost"]
+frameworks = ["  "]
 "#;
         let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(archive_open_framework_accepted, [] {
+        // 未在代码登记的新栈名作为开放标签接受；是否可用由编译门控与适配器装配决定。
+        let sample = r#"
+[[devices]]
+kind = "npu"
+vendor = "future_chip"
+model = "FC-1"
+frameworks = ["future_rt"]
+"#;
+        let table: Table = parse(sample).expect("toml parses");
+        let archive = DeviceArchive::from_table(&table).expect("open framework accepted");
+        assert_eq!(archive.devices[0].frameworks, vec!["future_rt".to_string()]);
     });
 
     crate::rstest!(archive_optimal_framework_outside_list_rejected, [] {

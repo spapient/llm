@@ -37,7 +37,7 @@ impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
             device: DeviceId::cpu(),
-            framework: Framework::Native,
+            framework: Framework::native(),
         }
     }
 }
@@ -564,7 +564,7 @@ impl Default for ProfileConfig {
             // 设备默认值由装配层按探测结果覆写；此处给主机 CPU 占位。
             device: DeviceConfig {
                 device: DeviceId::cpu(),
-                framework: Framework::Native,
+                framework: Framework::native(),
             },
             precision: PrecisionConfig::default(),
             parallel: ParallelConfig::default(),
@@ -625,7 +625,7 @@ impl ProfileConfig {
     /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。
     pub fn active_adapter(&self) -> Option<Arc<dyn FrameworkAdapter>> {
         self.registry()
-            .resolve(&self.device.device, self.device.framework)
+            .resolve(&self.device.device, self.device.framework.clone())
     }
 }
 
@@ -714,7 +714,7 @@ mod tests {
         assert!(models.contains(&"Ascend 910B"));
         assert!(models.contains(&"Dimensity 9300 APU"));
         assert!(models.contains(&"Hygon DCU3"));
-        assert_eq!(profile.archive.devices.len(), 20);
+        assert_eq!(profile.archive.devices.len(), 22);
         // 单栈 / 单一项省略最优字段时，由清单唯一项兜底。
         let t600 = profile.archive.devices.iter().find(|d| d.model == "T600").unwrap();
         assert_eq!(t600.optimal_framework, Some("cuda".to_string()));
@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(ane.accelerator, Some("ane".to_string()));
         // 档案装配到注册表：活动设备（cpu / native）解析到 CPU 参考路径适配。
         let adapter = profile.active_adapter().expect("active device resolves an adapter");
-        assert_eq!(adapter.framework(), Framework::Native);
+        assert_eq!(adapter.framework(), Framework::native());
     });
 
     crate::rstest!(dtype_preference_filter, [] {

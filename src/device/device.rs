@@ -1,6 +1,10 @@
 //! 设备标识：种类 + 厂商 + 索引。设备只描述“在哪”，具体调用由 [`super::framework`] 适配。
 
 /// 加速器大类。
+///
+/// 大类是有代码行为的结构轴（如 [`DeviceKind::is_cpu`] 判定主机参考路径），保留封闭枚举；
+/// 厂商 / 型号 / 栈归属等硬件事实全部由设备档案 [`crate::device::registry::DeviceArchive`] 登记，
+/// 不在代码里维护厂商表。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     /// 主机 CPU 处理器。
@@ -46,93 +50,30 @@ impl std::fmt::Display for DeviceKind {
     }
 }
 
-/// 芯片 / 厂商归属。
+/// 芯片 / 厂商归属标签。
 ///
-/// 一线厂商保留为具名变体（可穷尽匹配、走专用优化路径）；其余通过配置档案登记的
-/// 厂商统一收进 [`Vendor::Generic`]，值为规范名——新增厂商不必改枚举。CPU 是
-/// [`DeviceKind`] 大类，不在此列；目录里 CPU 也登记真实厂商（Intel / AMD / ARM），
-/// `"generic"` 仅作为运行时尚未探测主机时的内部占位，不进目录档案。
+/// 开放字符串标识：厂商事实只存在于设备档案，代码不保留具名厂商枚举。新增厂商在
+/// `device.toml` 登记即可，无需改代码。值做小写归一；`"cpu"` 是设备大类，不是厂商名。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Vendor {
-    /// AMD Radeon GPU（ROCm / HIP 栈）。
-    Amd,
-    /// Apple Silicon GPU（Metal 栈，含神经引擎 ANE）。
-    Apple,
-    /// Arm IP：Mali GPU / Ethos NPU。
-    Arm,
-    /// 字节跳动自研加速设备 / 算子栈。
-    Bytedance,
-    /// 寒武纪思元 MLU（数据中心 / 边缘 NPU）。
-    Cambricon,
-    /// 地平线旭日 / 征程 BPU（车载 / 边缘 NPU）。
-    Horizon,
-    /// 华为昇腾 Ascend NPU（CANN 栈）。
-    Huawei,
-    /// Intel 核显 / 独显 Arc（oneAPI SYCL、OpenCL 栈）。
-    Intel,
-    /// 联发科天玑 GPU / APU。
-    MediaTek,
-    /// Meta 自研 AI 加速卡（MTIA）。
-    Meta,
-    /// 摩尔线程 MUSA GPU。
-    MooreThreads,
-    /// NVIDIA GPU（CUDA / cuBLAS 栈）。
-    Nvidia,
-    /// 高通 Adreno GPU / Hexagon NPU（骁龙）。
-    Qualcomm,
-    /// 配置档案登记的其他厂商；值为规范名（小写归一）。未探测主机占位为 `"generic"`。
-    Generic(Box<str>),
-}
+pub struct Vendor(Box<str>);
 
 impl Vendor {
-    /// 从规范名解析：具名厂商命中枚举；其余非空名字归一化为 [`Vendor::Generic`]。
-    /// 空串 / 纯空白 / `"cpu"` 返回 `None`（`cpu` 是大类，不是厂商）。
+    /// 从规范名解析：空串 / 纯空白 / 大类名 `"cpu"` 返回 `None`；其余小写归一为开放标签。
     pub fn from_name(name: &str) -> Option<Self> {
         let name = name.trim().to_ascii_lowercase();
         if name.is_empty() || name == "cpu" {
             return None;
         }
-        Some(match name.as_str() {
-            "amd" => Vendor::Amd,
-            "apple" => Vendor::Apple,
-            "arm" => Vendor::Arm,
-            "bytedance" => Vendor::Bytedance,
-            "cambricon" => Vendor::Cambricon,
-            "horizon" => Vendor::Horizon,
-            "huawei" => Vendor::Huawei,
-            "intel" => Vendor::Intel,
-            "mediatek" => Vendor::MediaTek,
-            "meta" => Vendor::Meta,
-            "moore_threads" => Vendor::MooreThreads,
-            "nvidia" => Vendor::Nvidia,
-            "qualcomm" => Vendor::Qualcomm,
-            other => Vendor::Generic(Box::from(other)),
-        })
+        Some(Self(Box::from(name)))
     }
 
-    /// 规范名：具名变体返回固定拼写，兜底返回登记名。
+    /// 直接构造（内部占位 / 档案装配用）；调用方保证为规范名。
+    pub fn new(name: impl Into<Box<str>>) -> Self {
+        Self(name.into())
+    }
+
     pub fn as_str(&self) -> &str {
-        match self {
-            Vendor::Amd => "amd",
-            Vendor::Apple => "apple",
-            Vendor::Arm => "arm",
-            Vendor::Bytedance => "bytedance",
-            Vendor::Cambricon => "cambricon",
-            Vendor::Horizon => "horizon",
-            Vendor::Huawei => "huawei",
-            Vendor::Intel => "intel",
-            Vendor::MediaTek => "mediatek",
-            Vendor::Meta => "meta",
-            Vendor::MooreThreads => "moore_threads",
-            Vendor::Nvidia => "nvidia",
-            Vendor::Qualcomm => "qualcomm",
-            Vendor::Generic(name) => name.as_ref(),
-        }
-    }
-
-    /// 是否为配置登记的其他厂商（含未探测主机 `"generic"` 占位）。
-    pub fn is_generic(&self) -> bool {
-        matches!(self, Vendor::Generic(_))
+        &self.0
     }
 }
 
@@ -177,7 +118,7 @@ impl DeviceId {
     pub fn cpu() -> Self {
         Self {
             kind: DeviceKind::Cpu,
-            vendor: Vendor::Generic(Box::from("generic")),
+            vendor: Vendor::new("generic"),
             index: 0,
         }
     }
@@ -214,49 +155,34 @@ mod tests {
     use super::*;
 
     crate::rstest!(vendor_name_roundtrip, [] {
-        let cases = [
-            ("amd", Vendor::Amd),
-            ("apple", Vendor::Apple),
-            ("arm", Vendor::Arm),
-            ("bytedance", Vendor::Bytedance),
-            ("cambricon", Vendor::Cambricon),
-            ("horizon", Vendor::Horizon),
-            ("huawei", Vendor::Huawei),
-            ("intel", Vendor::Intel),
-            ("mediatek", Vendor::MediaTek),
-            ("meta", Vendor::Meta),
-            ("moore_threads", Vendor::MooreThreads),
-            ("nvidia", Vendor::Nvidia),
-            ("qualcomm", Vendor::Qualcomm),
-            ("generic", Vendor::Generic(Box::from("generic"))),
-        ];
-        for (name, vendor) in cases {
-            assert_eq!(Vendor::from_name(name), Some(vendor.clone()));
+        let cases = ["amd", "apple", "arm", "bytedance", "cambricon", "horizon", "huawei", "intel", "mediatek", "meta", "moore_threads", "nvidia", "qualcomm", "generic"];
+        for name in cases {
+            let vendor = Vendor::from_name(name).expect("vendor name parses");
             assert_eq!(vendor.as_str(), name);
+            assert_eq!(Vendor::from_name(name), Some(vendor.clone()));
         }
-        // `cpu` 是设备大类，不是厂商名；厂商位由 Generic 占位。
+        // `cpu` 是设备大类，不是厂商名；主机占位厂商标签为 `generic`。
         assert!(Vendor::from_name("cpu").is_none());
         assert!(Vendor::from_name("  ").is_none());
         assert!(DeviceId::parse("cpu").is_some());
         let cpu_intel = DeviceId::parse("cpu:intel:0").expect("cpu vendor index parses");
         assert_eq!(cpu_intel.kind, DeviceKind::Cpu);
-        assert_eq!(cpu_intel.vendor, Vendor::Intel);
+        assert_eq!(cpu_intel.vendor.as_str(), "intel");
         assert_eq!(cpu_intel.index, 0);
     });
 
-    crate::rstest!(vendor_generic_open_registry, [] {
-        // 配置登记的其他厂商走 Generic 兜底：名字小写归一，无需改枚举。
+    crate::rstest!(vendor_open_registry, [] {
+        // 配置登记的其他厂商走开放标签：名字小写归一，无需改代码。
         let vendor = Vendor::from_name("FutureChip").expect("configured vendor accepted");
-        assert!(vendor.is_generic());
         assert_eq!(vendor.as_str(), "futurechip");
         assert_eq!(
             Vendor::from_name("futurechip"),
-            Some(Vendor::Generic(Box::from("futurechip")))
+            Some(Vendor::new("futurechip"))
         );
 
         let device = DeviceId::parse("gpu:future_chip:2").expect("configured device parses");
         assert_eq!(device.kind, DeviceKind::Gpu);
-        assert_eq!(device.vendor, Vendor::Generic(Box::from("future_chip")));
+        assert_eq!(device.vendor, Vendor::new("future_chip"));
         assert_eq!(device.index, 2);
         assert_eq!(device.to_string(), "gpu:future_chip:2");
     });

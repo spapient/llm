@@ -5,11 +5,9 @@
 //! [`DeviceArchive`] 为唯一事实源，本层不重复登记厂商映射；代码只固定 feature 编译门控与
 //! 选择路径。真实 FFI / 句柄注册属 P2。
 //!
-//! 覆盖清单（按用户给定）：
-//! - CPU：`Odnn`（自研 CPU 算子库）、`Zdnn`、`Qdnn`（量化 CPU 栈）
-//! - GPU：`Cuda`、`Metal`、`Rocm`、`Hip`、`OpenCl`、`Sycl`、`Vulkan`、`Cann`、`Musa`
-//! - NPU / 专用加速器：`Coreml`（Apple ANE）、`Neuware`（寒武纪）、`OpenExplorer`（地平线）、
-//!   `Mtia`（Meta）、`Ethos`（Arm Ethos）
+//! 栈名为开放字符串：随仓档案已登记 CPU 自研 / 量化栈、CUDA / Metal / ROCm / HIP / OpenCL /
+//! SYCL / Vulkan / CANN / MUSA / CoreML / Neuware / OpenExplorer / MTIA / Ethos 等；新增栈在
+//! 档案 `frameworks` 段登记即可，代码不保留具名栈枚举。编译期仅对六条栈挂 feature 门控。
 
 use crate::device::registry::{DeviceArchive, DeviceEntry};
 use crate::device::{DeviceId, DeviceKind};
@@ -18,80 +16,45 @@ use crate::std::error::Result;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// 原生框架栈枚举。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Framework {
-    // CPU 栈
-    Odnn,
-    Zdnn,
-    Qdnn,
-    // GPU / 加速器栈
-    Cuda,
-    Metal,
-    Rocm,
-    Hip,
-    OpenCl,
-    Sycl,
-    Vulkan,
-    Cann,
-    Musa,
-    // NPU / 专用加速器栈
-    Coreml,
-    Neuware,
-    OpenExplorer,
-    Mtia,
-    Ethos,
-    /// 纯 Rust 回退路径（无第三方库时的参考实现）。
-    Native,
-}
+/// 原生框架栈标识。
+///
+/// 开放字符串：栈归属（哪台设备走哪条栈）与能力画像由设备档案登记，代码不维护具名栈枚举；
+/// 新增栈在 `device.toml` 登记即可。代码只保留编译期 feature 门控（见 [`compiled`]）这一
+/// 与构建相关的结构轴。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Framework(Box<str>);
 
 impl Framework {
-    /// 规范小写名。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Framework::Odnn => "odnn",
-            Framework::Zdnn => "zdnn",
-            Framework::Qdnn => "qdnn",
-            Framework::Cuda => "cuda",
-            Framework::Metal => "metal",
-            Framework::Rocm => "rocm",
-            Framework::Hip => "hip",
-            Framework::OpenCl => "opencl",
-            Framework::Sycl => "sycl",
-            Framework::Vulkan => "vulkan",
-            Framework::Cann => "cann",
-            Framework::Musa => "musa",
-            Framework::Coreml => "coreml",
-            Framework::Neuware => "neuware",
-            Framework::OpenExplorer => "openexplorer",
-            Framework::Mtia => "mtia",
-            Framework::Ethos => "ethos",
-            Framework::Native => "native",
-        }
+    /// 纯 Rust 参考回退路径（无第三方库时的参考实现）。
+    pub const NATIVE: &'static str = "native";
+
+    /// 主机参考路径栈。
+    pub fn native() -> Self {
+        Self(Box::from(Self::NATIVE))
     }
 
+    /// 从规范名解析：空串 / 纯空白返回 `None`；其余小写归一为开放栈名。
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.trim() {
-            "odnn" => Framework::Odnn,
-            "zdnn" => Framework::Zdnn,
-            "qdnn" => Framework::Qdnn,
-            "cuda" => Framework::Cuda,
-            "metal" => Framework::Metal,
-            "rocm" => Framework::Rocm,
-            "hip" => Framework::Hip,
-            "opencl" => Framework::OpenCl,
-            "sycl" => Framework::Sycl,
-            "vulkan" => Framework::Vulkan,
-            "cann" => Framework::Cann,
-            "musa" => Framework::Musa,
-            "coreml" => Framework::Coreml,
-            "neuware" => Framework::Neuware,
-            "openexplorer" => Framework::OpenExplorer,
-            "mtia" => Framework::Mtia,
-            "ethos" => Framework::Ethos,
-            "native" => Framework::Native,
-            _ => return None,
-        })
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        Some(Self(Box::from(name)))
+    }
+
+    /// 直接构造（内部占位 / 档案装配用）；调用方保证为规范名。
+    pub fn new(name: impl Into<Box<str>>) -> Self {
+        Self(name.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Framework {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -134,7 +97,7 @@ struct Adapter {
 
 impl FrameworkAdapter for Adapter {
     fn framework(&self) -> Framework {
-        self.framework
+        self.framework.clone()
     }
 
     fn supports(&self, device: &DeviceId) -> bool {
@@ -185,17 +148,16 @@ fn entry_capability(entry: &DeviceEntry) -> Capability {
 }
 
 /// 某条栈是否随本编译启用：feature 只控制编译 / 链接，档案控制设备归属，两层正交。
-fn compiled(framework: Framework) -> bool {
-    match framework {
-        Framework::Metal => cfg!(feature = "metal"),
-        Framework::Cuda => cfg!(feature = "cuda"),
-        Framework::OpenCl => cfg!(feature = "opencl"),
-        Framework::Sycl => cfg!(feature = "sycl"),
-        Framework::Vulkan => cfg!(feature = "vulkan"),
-        Framework::Rocm => cfg!(feature = "rocm"),
-        // 其余栈（cann / musa / coreml / neuware / …）真实接入属 P2，骨架期不编译占位适配。
-        _ => false,
-    }
+/// 门控映射是唯一留在代码里的栈→构建关系；未列名的栈（cann / musa / coreml / …）
+/// 真实接入属 P2，骨架期不编译占位适配。
+fn compiled(framework: &Framework) -> bool {
+    let name = framework.as_str();
+    (name == "metal" && cfg!(feature = "metal"))
+        || (name == "cuda" && cfg!(feature = "cuda"))
+        || (name == "opencl" && cfg!(feature = "opencl"))
+        || (name == "sycl" && cfg!(feature = "sycl"))
+        || (name == "vulkan" && cfg!(feature = "vulkan"))
+        || (name == "rocm" && cfg!(feature = "rocm"))
 }
 
 /// 注册表：启动时把各厂商适配装入，运行时按设备解析。强引用持有全部适配，选核即取匹配项的 `Arc` 克隆。
@@ -220,7 +182,7 @@ impl FrameworkRegistry {
     pub fn from_archive(archive: &Arc<DeviceArchive>) -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(Adapter {
-            framework: Framework::Native,
+            framework: Framework::native(),
             archive: None,
         }));
 
@@ -233,7 +195,7 @@ impl FrameworkRegistry {
                 let Some(framework) = Framework::from_name(name) else {
                     continue;
                 };
-                if !compiled(framework) || !seen.insert(framework) {
+                if !compiled(&framework) || !seen.insert(framework.clone()) {
                     continue;
                 }
                 registry.register(Arc::new(Adapter {
@@ -342,47 +304,51 @@ isas = ["neon", "vendor"]
         }
     }
 
+    fn vendor(name: &str) -> Vendor {
+        Vendor::from_name(name).expect("vendor name parses")
+    }
+
+    fn framework(name: &str) -> Framework {
+        Framework::from_name(name).expect("framework name parses")
+    }
+
     crate::rstest!(host_adapter_matches_cpu_only, [] {
         let archive = archive().expect("sample archive valid");
         let registry = FrameworkRegistry::from_archive(&archive);
         let selected = registry.select(&DeviceId::cpu()).expect("cpu adapter");
-        assert_eq!(selected.framework(), Framework::Native);
+        assert_eq!(selected.framework(), Framework::native());
     });
 
     crate::rstest!(archive_adapter_supports_listed_vendor, [] {
         let archive = archive().expect("sample archive valid");
-        let cuda = adapter(&archive, Framework::Cuda);
-        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        let cuda = adapter(&archive, framework("cuda"));
+        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
         assert!(cuda.supports(&nvidia));
-        assert!(!cuda.supports(&DeviceId::gpu(Vendor::Amd, 0)));
+        assert!(!cuda.supports(&DeviceId::gpu(vendor("amd"), 0)));
         assert!(!cuda.supports(&DeviceId::cpu()));
     });
 
     crate::rstest!(rocm_adapter_covers_multiple_vendors, [] {
         let archive = archive().expect("sample archive valid");
-        let rocm = adapter(&archive, Framework::Rocm);
+        let rocm = adapter(&archive, framework("rocm"));
         // 档案里 rocm 同时归属 amd GPU 与 hygon DCU3；归属由条目清单派生，不靠代码写死单厂商。
-        assert!(rocm.supports(&DeviceId::gpu(Vendor::Amd, 0)));
-        let hygon = DeviceId::new(
-            DeviceKind::Accelerator,
-            Vendor::from_name("hygon").expect("hygon vendor"),
-            0,
-        );
+        assert!(rocm.supports(&DeviceId::gpu(vendor("amd"), 0)));
+        let hygon = DeviceId::new(DeviceKind::Accelerator, vendor("hygon"), 0);
         assert!(rocm.supports(&hygon));
-        assert!(!rocm.supports(&DeviceId::gpu(Vendor::Nvidia, 0)));
+        assert!(!rocm.supports(&DeviceId::gpu(vendor("nvidia"), 0)));
     });
 
     crate::rstest!(capability_derived_from_entry_profile, [] {
         let archive = archive().expect("sample archive valid");
-        let cuda = adapter(&archive, Framework::Cuda);
-        let capability = cuda.capability(&DeviceId::gpu(Vendor::Nvidia, 0));
+        let cuda = adapter(&archive, framework("cuda"));
+        let capability = cuda.capability(&DeviceId::gpu(vendor("nvidia"), 0));
         assert!(capability.fp16);
         assert!(capability.bf16);
         assert!(capability.int8);
         assert!(capability.tensor_core);
 
-        let rocm = adapter(&archive, Framework::Rocm);
-        let amd = rocm.capability(&DeviceId::gpu(Vendor::Amd, 0));
+        let rocm = adapter(&archive, framework("rocm"));
+        let amd = rocm.capability(&DeviceId::gpu(vendor("amd"), 0));
         assert!(amd.fp16);
         assert!(!amd.bf16);
         assert!(!amd.int8);
@@ -393,9 +359,10 @@ isas = ["neon", "vendor"]
         let archive = archive().expect("sample archive valid");
         let registry = FrameworkRegistry::from_archive(&archive);
         // 注册结果与编译门控一致：启用 cuda 才为 nvidia 设备装 cuda 适配，未启用则回退空。
-        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
         let available = registry.frameworks_for(&nvidia);
-        assert_eq!(available.contains(&Framework::Cuda), compiled(Framework::Cuda));
+        let cuda = framework("cuda");
+        assert_eq!(available.contains(&cuda), compiled(&cuda));
         // CPU 参考路径常驻，不受 feature 影响。
         assert!(registry.select(&DeviceId::cpu()).is_some());
     });
@@ -405,14 +372,15 @@ isas = ["neon", "vendor"]
         let registry = FrameworkRegistry::from_archive(&archive);
         // 声明栈与管理适配一致：CPU 命中 Native 参考路径。
         let cpu = registry
-            .resolve(&DeviceId::cpu(), Framework::Native)
+            .resolve(&DeviceId::cpu(), Framework::native())
             .expect("cpu resolves native");
-        assert_eq!(cpu.framework(), Framework::Native);
+        assert_eq!(cpu.framework(), Framework::native());
         // 是否命中与编译门控一致：启用 cuda 则解析到 cuda 适配，未启用则退回后仍未命中。
-        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
+        let cuda = framework("cuda");
         assert_eq!(
-            registry.resolve(&nvidia, Framework::Cuda).is_some(),
-            compiled(Framework::Cuda)
+            registry.resolve(&nvidia, cuda).is_some(),
+            compiled(&framework("cuda"))
         );
     });
 }
