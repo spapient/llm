@@ -1,7 +1,7 @@
 # 算子链路架构优化：设计模式 × 配置文件深度分析
 
 > 范围：`llm2` 骨架仓的算子注册、资格判定、策略选核、回退链、候选变体与调优缓存。
-> 方法：先联网对标 PyTorch / ONNX Runtime / TVM / TensorRT / CUTLASS / SGLang / vLLM / Burn 与 Rust 静态注册表实践，再回读本仓 `prof/operator.rs`、`config/operator.rs`、`config/policy.rs`、`pipeline/dispatch.rs`、`device/framework.rs`、`operators.toml`，逐条映射到可落地的类型与字段。
+> 方法：先联网对标 PyTorch / ONNX Runtime / TVM / TensorRT / CUTLASS / SGLang / vLLM / Burn 与 Rust 静态注册表实践，再回读本仓 `prof/operator.rs`、`config/operator.rs`、`config/policy.rs`、`pipeline/dispatch/`、`device/framework.rs`、`operators.toml`，逐条映射到可落地的类型与字段。
 > 立场：骨架期不引新依赖；P0 改动全部为纯结构体 + 纯函数，可被现有 `rstest` 真值表穷举；P1/P2 标注前置条件，不把占位当已实现。
 
 ---
@@ -126,7 +126,7 @@
 - 契约层 `prof/operator.rs`：`OpKind`（21 内置族 + `Custom(String)`）、`AttrMap/AttrValue`（i64/f32/bool/str/shape + 五类访问器）、`OpDef{kind,name,inputs,outputs,attrs}`、单态 `KernelOp<B,E>`、擦除态 `Operator`。
 - 配置层 `config/operator.rs`：`TensorSpec{rank,dims,dtype,layout}`、`ToleranceSpec`、`BenchSpec{name,m,k,n,fill,sample_size,measure_secs,ops,bytes}`、`OperatorConfig`、`OperatorSetConfig`（按名合并 + 唯一性/回退存在性/环路校验）。
 - 策略 `config/policy.rs`：`KernelStrategy{Reference,Vectorized,Blas,Vendor}`、`KernelPolicy{strategy,tile_m,tile_n,tile_k,threads,isa}`。
-- 调度 `pipeline/dispatch.rs`：`OpKey{kind,device,dtype,layout}`、`Kernel`（`key/strategy/autotune_cost`）、`Dispatcher`；`select_name` 先取 cfg 偏好覆盖设备/精度/布局，再按 `accepts_dtype` 过滤，`pick_best` 按策略位次 → 代价排序，随后 `named_fallback` → `fallback` 名链降级。
+- 调度 `pipeline/dispatch/`：`OpKey{kind,device,dtype,layout}`、`Kernel`（`key/strategy/autotune_cost`）、`Dispatcher`；`select_name` 先取 cfg 偏好覆盖设备/精度/布局，再按 `accepts_dtype` 过滤，`pick_best` 按策略位次 → 代价排序，随后 `named_fallback` → `fallback` 名链降级。
 - 适配 `device/framework.rs`：`Capability{fp16,bf16,fp8,int8,tensor_core,shared_mem_bytes,max_threads}`、`FrameworkAdapter`、`FrameworkRegistry{register,select,resolve,frameworks_for}`、`compiled()` 六条 feature 门控。
 - 档案 `operators.toml`：21 算子；`matmul` 链 `[Reference,Blas,Vendor]`；`gemv/attention` 回退 `[matmul]`；rms_norm `eps=1e-5`；基准档与容差按 dtype 登记。
 

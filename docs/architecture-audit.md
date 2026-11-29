@@ -62,16 +62,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：删除 `CommunicatorOf<E>` 及其 `Numeric` 边界；prelude 只导出 `Communicator / ReduceOp`；`tensor.rs` 测试桩移除 `StubComm` 与泛型边界 `C: CommunicatorOf<E>`；README §4.1 双层表移除通信行，模块清单注明类型化通道留 P2。
 - **验证**：`check --workspace --all-targets` 无 warning；门禁全绿；grep 无 `CommunicatorOf` 残留。
 
-### P1 — 候选改进（边界清晰，建议后续纯搬迁）
+#### F4 大文件职责聚合偏厚，按职责拆子模块
 
-#### F4 大文件职责聚合偏厚（可选拆分，不改行为）
-
-| 文件 | 行数 | 混合职责 | 建议子模块 |
-| --- | --- | --- | --- |
-| `src/pipeline/reference.rs` | 797 | `HostScalar` 编解码 + `Slice` 视图/索引 + 6 个 oracle 内核 + `ReferenceKernel/HostKernel` 适配桥 | `reference/host_scalar`（编解码+视图）、`reference/kernels`（oracle 数学）、`reference/bridge`（注册表装配） |
-| `src/pipeline/dispatch.rs` | 769 | `Operator/Kernel/KernelRegistry` 契约 trait + `Dispatcher` 结构 + 候选解析/资格过滤/redispatch | `dispatch/contract.rs`（trait 与 `OpKey`）、`dispatch/registry.rs`（`Dispatcher` 装配与选核顺延） |
-
-- 拆分准则：只搬代码、不合并语义；模块名沿现有蛇形约定；先补/保持现有 rstest 真值表不变。
+- **现象**：`reference.rs` 约 797 行混合标量编解码 / 物化视图 / 纯数学 / oracle 内核 / 装配桥；`dispatch.rs` 约 769 行混合契约 trait 与 `Dispatcher` 装配选核。
+- **判定**：契约定义与装配实现是两个变化轴；主机边界、内核实现、装配桥三类职责应分文件；跨模块项收 `pub(crate)`，不外泄到上层。
+- **处置**：`dispatch/` 拆 `contract`（`Operator`/`Kernel`/`OpKey`/`KernelRegistry`）+ `registry`（`Dispatcher`/候选解析/资格过滤/redispatch），`mod.rs` 再导出保持 `crate::pipeline::dispatch::{…}` 公共路径不变；`reference/` 拆 `host`（`HostScalar`/`Slice`/数学 helper）+ `kernels`（`ReferenceKernel`/各族 oracle/adjoint）+ `bridge`（`HostKernel` 装配桥/`register_reference`）；rstest 真值表原样搬迁，不改行为。
+- **验证**：门禁全绿，222 passed / 0 failed；外部公共路径与导入点不变；orphans 无残留。
 
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
