@@ -12,20 +12,21 @@ pub const SCHEMA_VERSION: u32 = 1;
 const META_KEYS: &[&str] = &["schema_version"];
 
 /// 校验可选 `[meta]` 段：键白名单 + 版本必须命中当前支持版本。段缺失视为按当前版本。
-pub fn validate_meta(meta: Option<&Table>, archive: &str) -> Result<()> {
+/// `owner` 为档案标识，仅用于错误消息前缀。
+pub fn validate_meta(meta: Option<&Table>, owner: &str) -> Result<()> {
     let Some(meta) = meta else {
         return Ok(());
     };
     for key in meta.keys() {
         if !META_KEYS.contains(&key.as_str()) {
             return Err(FrameError::Format(format!(
-                "{archive}: meta unknown key '{key}'"
+                "{owner}: meta unknown key '{key}'"
             )));
         }
     }
     match extract::<u32>(meta, "schema_version") {
         Some(version) if version != SCHEMA_VERSION => Err(FrameError::Format(format!(
-            "{archive}: schema_version {version} unsupported (current {SCHEMA_VERSION})"
+            "{owner}: schema_version {version} unsupported (current {SCHEMA_VERSION})"
         ))),
         _ => Ok(()),
     }

@@ -25,7 +25,7 @@ pub enum DType {
     U64,
     Bool,
     // ── 量化块类型（block 内权重数 / 块字节数见 `quant_block`）──
-    QInt8,
+    Q8_0,
     Q4_0,
     Q4_K,
     Q6_K,
@@ -57,8 +57,7 @@ impl DType {
             DType::F64 | DType::I64 | DType::U64 => 8,
             DType::F32 | DType::I32 | DType::U32 => 4,
             DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
-            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 => 1,
-            DType::Bool => 0,
+            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::Bool => 1,
             _ => 0,
         }
     }
@@ -81,7 +80,7 @@ impl DType {
             DType::U32 => "u32",
             DType::U64 => "u64",
             DType::Bool => "bool",
-            DType::QInt8 => "qint8",
+            DType::Q8_0 => "q8_0",
             DType::Q4_0 => "q4_0",
             DType::Q4_K => "q4_k",
             DType::Q6_K => "q6_k",
@@ -106,7 +105,7 @@ impl DType {
             "u32" => DType::U32,
             "u64" => DType::U64,
             "bool" => DType::Bool,
-            "qint8" => DType::QInt8,
+            "q8_0" => DType::Q8_0,
             "q4_0" => DType::Q4_0,
             "q4_k" => DType::Q4_K,
             "q6_k" => DType::Q6_K,
@@ -159,8 +158,47 @@ mod tests {
         assert!(DType::Q4_K.is_quantized());
     });
 
-    crate::rstest!(quant_byte_len_blocks, [32, 18] {
+    crate::rstest!(dtype_name_roundtrip, [] {
+        let all = [
+            DType::F32,
+            DType::F64,
+            DType::F16,
+            DType::BF16,
+            DType::F8E4M3,
+            DType::F8E5M2,
+            DType::I8,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::U8,
+            DType::U16,
+            DType::U32,
+            DType::U64,
+            DType::Bool,
+            DType::Q8_0,
+            DType::Q4_0,
+            DType::Q4_K,
+            DType::Q6_K,
+        ];
+        for dtype in all {
+            assert_eq!(
+                DType::from_name(dtype.as_str()),
+                Some(dtype),
+                "{}",
+                dtype.as_str()
+            );
+        }
+    });
+
+    crate::rstest!(quant_byte_len_blocks, [] {
         // Q4_0: 32 权重/块，18B/块；64 权重 = 2 块 = 36B。
         assert_eq!(DType::Q4_0.byte_len(64), 36);
+        // Q8_0: 32 权重/块，34B/块；64 权重 = 2 块 = 68B。
+        assert_eq!(DType::Q8_0.byte_len(32), 34);
+        assert_eq!(DType::Q8_0.byte_len(64), 68);
+        assert_eq!(DType::Q8_0.scalar_bytes(), 1);
+        assert_eq!(DType::Q4_0.scalar_bytes(), 0);
+        assert_eq!(DType::Bool.scalar_bytes(), 1);
+        assert_eq!(DType::Bool.byte_len(3), 3);
     });
 }

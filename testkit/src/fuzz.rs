@@ -76,7 +76,7 @@ fn mutate(rng: &mut Rng, data: &mut Vec<u8>, round: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::config::archive::parse_operators;
+    use llm2::config::loader::parse_operators;
     use llm2::device::framework::Framework;
     use llm2::device::{DeviceKind, IsaPreference, Vendor};
     use llm2::dtype::DType;
@@ -98,11 +98,11 @@ mod tests {
     }
 
     /// 算子档案解析：任意文本不得在 TOML 解析路径上 panic。
-    struct OperatorArchive;
+    struct OperatorLoader;
 
-    impl FuzzTarget for OperatorArchive {
+    impl FuzzTarget for OperatorLoader {
         fn name(&self) -> &str {
-            "archive::parse_operators"
+            "loader::parse_operators"
         }
 
         fn feed(&self, data: &[u8]) -> StdResult<()> {
@@ -164,8 +164,8 @@ mod tests {
         assert!(!report.target.is_empty() && report.fed > 0);
     });
 
-    rstest!(fuzz_operator_archive, [] {
-        let report = run_target(&OperatorArchive, &SEEDS, 8);
+    rstest!(fuzz_operator_loader, [] {
+        let report = run_target(&OperatorLoader, &SEEDS, 8);
         assert!(!report.target.is_empty() && report.fed > 0);
     });
 

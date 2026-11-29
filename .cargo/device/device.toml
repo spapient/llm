@@ -127,7 +127,7 @@ model = "Apple Neural Engine"
 frameworks = ["coreml"]
 arch = "ane"
 accelerator = "ane"
-dtypes = ["f16", "i8", "qint8"]
+dtypes = ["f16", "i8", "q8_0"]
 isas = ["vendor"]
 optimal_dtype = "f16"
 
@@ -158,7 +158,7 @@ vendor = "arm"
 model = "Ethos NPU"
 frameworks = ["ethos"]
 arch = "ethos-u"
-dtypes = ["i8", "qint8"]
+dtypes = ["i8", "q8_0"]
 isas = ["vendor"]
 optimal_dtype = "i8"
 
@@ -170,7 +170,7 @@ frameworks = ["cann"]
 arch = "da-vinci"
 memory_mb = 65536
 compute_tops = 640
-dtypes = ["f16", "i8", "qint8"]
+dtypes = ["f16", "i8", "q8_0"]
 isas = ["vendor"]
 optimal_dtype = "f16"
 
@@ -200,7 +200,7 @@ vendor = "mediatek"
 model = "Dimensity 9300 APU"
 frameworks = ["vulkan"]
 arch = "armv9.2"
-dtypes = ["f32", "f16", "i8", "qint8"]
+dtypes = ["f32", "f16", "i8", "q8_0"]
 isas = ["neon", "vendor"]
 optimal_dtype = "f16"
 optimal_isa = "neon"
@@ -212,7 +212,7 @@ model = "Hexagon NPU v69"
 frameworks = ["vulkan", "qnn"]
 optimal_framework = "qnn"
 arch = "v69"
-dtypes = ["f32", "i8", "qint8", "q4_k"]
+dtypes = ["f32", "i8", "q8_0", "q4_k"]
 isas = ["vendor"]
 optimal_dtype = "i8"
 
@@ -232,7 +232,7 @@ vendor = "horizon"
 model = "Journey 5 BPU"
 frameworks = ["openexplorer"]
 arch = "bpu-5"
-dtypes = ["i8", "qint8"]
+dtypes = ["i8", "q8_0"]
 isas = ["vendor"]
 optimal_dtype = "i8"
 

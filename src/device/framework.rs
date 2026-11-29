@@ -170,7 +170,7 @@ fn entry_capability(entry: &DeviceEntry) -> Capability {
             DType::F16 => capability.fp16 = true,
             DType::BF16 => capability.bf16 = true,
             DType::F8E4M3 | DType::F8E5M2 => capability.fp8 = true,
-            DType::I8 | DType::QInt8 => capability.int8 = true,
+            DType::I8 | DType::Q8_0 => capability.int8 = true,
             _ => {}
         }
     }
@@ -277,54 +277,19 @@ impl FrameworkRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::archive_paths;
     use crate::device::Vendor;
-    use crate::std::toml::parse;
+    use crate::dtype::DType;
+    use crate::std::toml::load_table;
 
-    const SAMPLE: &str = r#"
-[[devices]]
-kind = "cpu"
-vendor = "intel"
-model = "Xeon"
-frameworks = ["odnn"]
-dtypes = ["f32"]
-isas = ["avx2"]
-
-[[devices]]
-kind = "gpu"
-vendor = "nvidia"
-model = "T600"
-frameworks = ["cuda"]
-accelerator = "tensor_core"
-dtypes = ["f32", "f16", "bf16", "i8"]
-isas = ["vendor"]
-
-[[devices]]
-kind = "gpu"
-vendor = "amd"
-model = "RX7900"
-frameworks = ["rocm"]
-dtypes = ["f32", "f16"]
-isas = ["vendor"]
-
-[[devices]]
-kind = "accelerator"
-vendor = "hygon"
-model = "DCU3"
-frameworks = ["rocm"]
-dtypes = ["f32", "f16"]
-isas = ["vendor"]
-
-[[devices]]
-kind = "apu"
-vendor = "mediatek"
-model = "Dimensity"
-frameworks = ["vulkan"]
-dtypes = ["f32", "f16"]
-isas = ["neon", "vendor"]
-"#;
-
+    /// 直接装载随仓生产设备档案，不在测试内联第二份 TOML；档案条目即配置事实源，
+    /// 断言期望一律回查条目自身字段派生，避免测试画像与档案漂移。路径回查项目配置锚点。
     fn archive() -> Result<Arc<DeviceArchive>> {
-        let table = parse(SAMPLE)?;
+        let path = archive_paths()
+            .device
+            .to_str()
+            .ok_or_else(|| crate::std::error::FrameError::Format("device path not utf-8".into()))?;
+        let table = load_table(path)?;
         Ok(Arc::new(DeviceArchive::from_table(&table)?))
     }
 
@@ -343,47 +308,86 @@ isas = ["neon", "vendor"]
         Framework::from_name(name).expect("framework name parses")
     }
 
+    /// 按厂商标签从档案取条目并构造运行时实例标识；设备大类与画像来自档案，不在测试写死。
+    fn archive_id(archive: &DeviceArchive, vendor_label: &str) -> DeviceId {
+        let entry = archive
+            .devices
+            .iter()
+            .find(|entry| entry.vendor == vendor_label)
+            .expect("archive entry present");
+        DeviceId::new(entry.kind, vendor(&entry.vendor), 0)
+    }
+
     crate::rstest!(host_adapter_matches_cpu_only, [] {
-        let archive = archive().expect("sample archive valid");
+        let archive = archive().expect("shipped archive valid");
         let registry = FrameworkRegistry::from_archive(&archive);
         let selected = registry.select(&DeviceId::cpu()).expect("cpu adapter");
         assert_eq!(selected.framework(), Framework::native());
     });
 
     crate::rstest!(archive_adapter_supports_listed_vendor, [] {
-        let archive = archive().expect("sample archive valid");
+        let archive = archive().expect("shipped archive valid");
+        // 归属以档案条目 `frameworks` 清单为准：逐条对照，不在代码写死厂商→栈映射。
+        for entry in &archive.devices {
+            if entry.kind == DeviceKind::Cpu {
+                continue;
+            }
+            let id = DeviceId::new(entry.kind, vendor(&entry.vendor), 0);
+            for name in &entry.frameworks {
+                let adapter = adapter(&archive, framework(name));
+                assert!(
+                    adapter.supports(&id),
+                    "{} entry should list {}",
+                    entry.vendor, name
+                );
+            }
+        }
+        // 反例：cuda 不管 amd GPU 与 CPU（档案清单均未登记 cuda）。
         let cuda = adapter(&archive, framework("cuda"));
-        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
-        assert!(cuda.supports(&nvidia));
-        assert!(!cuda.supports(&DeviceId::gpu(vendor("amd"), 0)));
+        assert!(!cuda.supports(&archive_id(&archive, "amd")));
         assert!(!cuda.supports(&DeviceId::cpu()));
     });
 
     crate::rstest!(rocm_adapter_covers_multiple_vendors, [] {
-        let archive = archive().expect("sample archive valid");
+        let archive = archive().expect("shipped archive valid");
         let rocm = adapter(&archive, framework("rocm"));
-        // 档案里 rocm 同时归属 amd GPU 与 hygon DCU3；归属由条目清单派生，不靠代码写死单厂商。
-        assert!(rocm.supports(&DeviceId::gpu(vendor("amd"), 0)));
-        let hygon = DeviceId::new(DeviceKind::Accelerator, vendor("hygon"), 0);
-        assert!(rocm.supports(&hygon));
-        assert!(!rocm.supports(&DeviceId::gpu(vendor("nvidia"), 0)));
+        // rocm 归属以档案登记为准：覆盖清单内全部厂商，且至少跨两类设备；未登记 rocm 的
+        // 厂商不被管理。归属厂商名从条目派生，不在测试写死映射。
+        let rocm_entries: Vec<_> = archive
+            .devices
+            .iter()
+            .filter(|entry| entry.frameworks.iter().any(|f| f == "rocm"))
+            .collect();
+        assert!(rocm_entries.len() >= 2, "rocm covers multiple vendors in archive");
+        for entry in &rocm_entries {
+            let id = DeviceId::new(entry.kind, vendor(&entry.vendor), 0);
+            assert!(rocm.supports(&id), "{} should be managed by rocm", entry.vendor);
+        }
+        let nvidia = archive
+            .devices
+            .iter()
+            .find(|entry| entry.vendor == "nvidia")
+            .expect("nvidia entry in archive");
+        let nvidia_id = DeviceId::new(nvidia.kind, vendor(&nvidia.vendor), 0);
+        assert!(!rocm.supports(&nvidia_id));
     });
 
     crate::rstest!(capability_derived_from_entry_profile, [] {
-        let archive = archive().expect("sample archive valid");
-        let cuda = adapter(&archive, framework("cuda"));
-        let capability = cuda.capability(&DeviceId::gpu(vendor("nvidia"), 0));
-        assert!(capability.fp16);
-        assert!(capability.bf16);
-        assert!(capability.int8);
-        assert!(capability.tensor_core);
-
-        let rocm = adapter(&archive, framework("rocm"));
-        let amd = rocm.capability(&DeviceId::gpu(vendor("amd"), 0));
-        assert!(amd.fp16);
-        assert!(!amd.bf16);
-        assert!(!amd.int8);
-        assert!(!amd.tensor_core);
+        let archive = archive().expect("shipped archive valid");
+        // 能力标志由条目 dtypes / accelerator 派生；期望值回查条目自身字段，不手写画像。
+        for entry in &archive.devices {
+            let capability = entry_capability(entry);
+            assert_eq!(capability.fp16, entry.dtypes.contains(&DType::F16));
+            assert_eq!(capability.bf16, entry.dtypes.contains(&DType::BF16));
+            assert_eq!(
+                capability.int8,
+                entry.dtypes.contains(&DType::I8) || entry.dtypes.contains(&DType::Q8_0)
+            );
+            assert_eq!(
+                capability.tensor_core,
+                entry.accelerator.as_deref() == Some("tensor_core")
+            );
+        }
     });
 
     crate::rstest!(capability_flag_roundtrip, [] {
@@ -399,10 +403,10 @@ isas = ["neon", "vendor"]
     });
 
     crate::rstest!(registry_respects_compile_gate, [] {
-        let archive = archive().expect("sample archive valid");
+        let archive = archive().expect("shipped archive valid");
         let registry = FrameworkRegistry::from_archive(&archive);
         // 注册结果与编译门控一致：启用 cuda 才为 nvidia 设备装 cuda 适配，未启用则回退空。
-        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
+        let nvidia = archive_id(&archive, "nvidia");
         let available = registry.frameworks_for(&nvidia);
         let cuda = framework("cuda");
         assert_eq!(available.contains(&cuda), compiled(&cuda));
@@ -411,7 +415,7 @@ isas = ["neon", "vendor"]
     });
 
     crate::rstest!(resolve_honours_declared_framework_then_fallback, [] {
-        let archive = archive().expect("sample archive valid");
+        let archive = archive().expect("shipped archive valid");
         let registry = FrameworkRegistry::from_archive(&archive);
         // 声明栈与管理适配一致：CPU 命中 Native 参考路径。
         let cpu = registry
@@ -419,7 +423,7 @@ isas = ["neon", "vendor"]
             .expect("cpu resolves native");
         assert_eq!(cpu.framework(), Framework::native());
         // 是否命中与编译门控一致：启用 cuda 则解析到 cuda 适配，未启用则退回后仍未命中。
-        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
+        let nvidia = archive_id(&archive, "nvidia");
         let cuda = framework("cuda");
         assert_eq!(
             registry.resolve(&nvidia, cuda).is_some(),

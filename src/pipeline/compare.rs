@@ -174,8 +174,10 @@ fn read_f64(view: &TensorView, bytes: &[u8], index: usize) -> Result<f64> {
     Ok(match dtype {
         DType::F32 => f32::from_le_bytes(le(chunk)) as f64,
         DType::F64 => f64::from_le_bytes(le(chunk)),
-        DType::F16 => crate::std::half::half_to_f32(u16::from_le_bytes(le(chunk))) as f64,
-        DType::BF16 => f32::from_bits((u16::from_le_bytes(le(chunk)) as u32) << 16) as f64,
+        DType::F16 => crate::dtype::float::f16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
+        DType::BF16 => crate::dtype::float::bf16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
+        DType::F8E4M3 => crate::dtype::float::e4m3_to_f32(chunk[0]) as f64,
+        DType::F8E5M2 => crate::dtype::float::e5m2_to_f32(chunk[0]) as f64,
         DType::I8 => chunk[0] as i8 as f64,
         DType::U8 => chunk[0] as f64,
         DType::I16 => i16::from_le_bytes(le(chunk)) as f64,
@@ -218,6 +220,25 @@ mod tests {
         TensorView::contiguous(storage, Shape::new(&[elems.len()])).expect("view")
     }
 
+    fn view_fp8(dtype: DType, bits: &[u8]) -> TensorView {
+        let storage = Storage::from_host(bits.to_vec(), dtype, DeviceId::cpu());
+        TensorView::contiguous(storage, Shape::new(&[bits.len()])).expect("view")
+    }
+
+    fn view_bool(elems: &[bool]) -> TensorView {
+        let bytes: Vec<u8> = elems.iter().map(|&b| b as u8).collect();
+        let storage = Storage::from_host(bytes, DType::Bool, DeviceId::cpu());
+        TensorView::contiguous(storage, Shape::new(&[elems.len()])).expect("view")
+    }
+
+    crate::rstest!(compare_fp8_decodes, [] {
+        // E4M3 0x38 与 E5M2 0x3C 均解码为 1.0，自比对应通过。
+        let e4 = view_fp8(DType::F8E4M3, &[0x38]);
+        assert!(compare(&e4, &e4, None).expect("compare").matched);
+        let e5 = view_fp8(DType::F8E5M2, &[0x3C]);
+        assert!(compare(&e5, &e5, None).expect("compare").matched);
+    });
+
     crate::rstest!(compare_identical_f32_matches, [] {
         let a = view_f32(&[1.0, 2.0, 3.0]);
         let report = compare(&a, &a, None).expect("compare");
@@ -242,6 +263,14 @@ mod tests {
         let mismatch = report.first.expect("first mismatch");
         assert_eq!(mismatch.index, 1);
         assert!((mismatch.abs - 0.5).abs() < 1e-6);
+    });
+
+    crate::rstest!(compare_bool_exact, [] {
+        let e = view_bool(&[false, true, false]);
+        let a = view_bool(&[false, true, true]);
+        let report = compare(&e, &a, None).expect("compare");
+        assert!(!report.matched);
+        assert_eq!(report.first.expect("mismatch").index, 2);
     });
 
     crate::rstest!(compare_integer_exact, [] {

@@ -34,3 +34,9 @@ rocm = []
 [workspace]
 members = ["xtask", "testkit"]
 resolver = "2"
+
+# 档案布局锚点：相对仓根定位；源码只从 `[package.metadata.paths]` 取相对路径，不在代码拼目录段。
+# 缺段 / 缺键回退内置约定路径（见 `config::paths`）。cargo 本身忽略 metadata 下的自定义键。
+[package.metadata.paths]
+device_archive = ".cargo/device/device.toml"
+operators_archive = ".cargo/device/operators.toml"

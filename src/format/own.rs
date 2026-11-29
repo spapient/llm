@@ -87,15 +87,18 @@ impl L2mFormat {
     /// 把权重包条目转成 L2M 条目描述（偏移在写出时回填）。
     pub fn describe(bag: &WeightBag) -> Vec<L2mEntry> {
         bag.entries()
-            .map(|(name, entry)| L2mEntry {
-                name: name.clone(),
-                dtype: entry.tensor.dtype(),
-                shape: entry.tensor.shape().dims().to_vec(),
-                block_len: entry.quant.as_ref().map(|q| q.block_len).unwrap_or(0),
-                block_bytes: entry.quant.as_ref().map(|q| q.block_bytes).unwrap_or(0),
-                group_size: entry.quant.as_ref().map(|q| q.group_size).unwrap_or(0),
-                offsets: [0, 0],
-                checksum: 0,
+            .map(|(name, entry)| {
+                let meta = QuantMeta::from(entry);
+                L2mEntry {
+                    name: name.clone(),
+                    dtype: entry.tensor.dtype(),
+                    shape: entry.tensor.shape().dims().to_vec(),
+                    block_len: meta.block_len,
+                    block_bytes: meta.block_bytes,
+                    group_size: meta.group_size,
+                    offsets: [0, 0],
+                    checksum: 0,
+                }
             })
             .collect()
     }
@@ -157,11 +160,14 @@ impl From<&QuantMeta> for L2mEntry {
 
 impl From<&WeightEntry> for QuantMeta {
     fn from(e: &WeightEntry) -> Self {
-        e.quant.clone().unwrap_or(QuantMeta {
-            dtype: e.tensor.dtype(),
-            block_len: 0,
-            block_bytes: 0,
-            group_size: 0,
-        })
+        e.quant
+            .clone()
+            .or_else(|| QuantMeta::for_dtype(e.tensor.dtype(), 0))
+            .unwrap_or(QuantMeta {
+                dtype: e.tensor.dtype(),
+                block_len: 0,
+                block_bytes: 0,
+                group_size: 0,
+            })
     }
 }

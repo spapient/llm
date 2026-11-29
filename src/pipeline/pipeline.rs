@@ -121,8 +121,7 @@ mod tests {
     use crate::tensor::TensorView;
 
     crate::rstest!(assemble_wires_reference_fallback, [] {
-        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
-        let profile = ProfileConfig::load_device_file(&path).expect("archives load");
+        let profile = ProfileConfig::load_shipped().expect("archives load");
         let dispatcher = assemble_dispatcher(&profile);
         let ctx = Context::from_profile(&profile);
 

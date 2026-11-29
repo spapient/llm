@@ -2,7 +2,6 @@
 
 pub mod convert;
 pub mod error;
-pub mod half;
 pub mod name;
 pub mod scalar;
 pub mod shape;

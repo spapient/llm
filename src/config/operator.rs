@@ -1,15 +1,15 @@
 //! 算子声明式配置：签名约束、精度集合、内核策略、偏好设备 / 精度 / 布局与回退链。
 
-use crate::config::policy::KernelPolicy;
 use crate::device::framework::{Capability, CapabilityFlag};
-use crate::device::DeviceId;
+use crate::device::{DeviceId, IsaPreference};
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-/// 张量签名：秩、维度、精度、布局约束。维度为空表示该轴长度任意。
+/// 张量签名画像：秩、维度、精度、布局约束。维度为空表示该轴长度任意。
+/// 仅存声明与纯判定，不持有运行时视图；视图 ↔ 签名的对账由装配 / 选核边界拆解后调用 [`Self::matches`]。
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TensorSpec {
     pub rank: usize,
@@ -28,7 +28,8 @@ impl TensorSpec {
         }
     }
 
-    /// 与运行时视图做宽松对账：秩必须一致；维度非空时逐轴比对；精度 / 布局在登记时比对。
+    /// 宽松对账（纯判定，入参由调用边界从运行时视图拆解）：秩必须一致；
+    /// 维度非空时逐轴比对；精度 / 布局在登记时比对。
     pub fn matches(&self, rank: usize, dims: &[usize], dtype: DType, layout: MemoryLayout) -> bool {
         if self.rank != rank {
             return false;
@@ -93,7 +94,7 @@ impl ToleranceSpec {
                 atol: 1e-2,
                 rtol: 5e-2,
             },
-            DType::QInt8 | DType::Q4_0 | DType::Q4_K | DType::Q6_K => Self {
+            DType::Q8_0 | DType::Q4_0 | DType::Q4_K | DType::Q6_K => Self {
                 atol: 1e-2,
                 rtol: 1e-3,
             },
@@ -149,7 +150,7 @@ impl BenchSpec {
 /// 内核资格谓词：声明候选可处理的精度 / 布局 / 形状下界 / 必备能力；空集合表示该维度不限制。
 ///
 /// 纯数据 + 纯判定，不依赖后端 trait；选核前用它过滤候选，替代散落的单点条件。
-/// 布局与形状下界暂由档案 v2 段接入，骨架期空集合放行；能力画像缺失（`None`）时
+/// 布局集合与形状下界待装配期从算子签名派生，骨架期空集合放行；能力画像缺失（`None`）时
 /// 凡声明了必备能力即视为不满足，保守拒绝。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KernelEligibility {
@@ -207,6 +208,81 @@ impl KernelEligibility {
     }
 }
 
+/// 内核实现策略档位；dispatch 按 [`KernelPolicy::strategy`] 偏好链择优。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KernelStrategy {
+    /// 主机朴素参考实现（对拍基准）。
+    Reference,
+    /// 向量化标量内核（SIMD 自动向量化 / 手写 intrinsics）。
+    Vectorized,
+    /// 接入厂商 BLAS / 算子库。
+    Blas,
+    /// 厂商专属加速内核（tensor core / NPU 指令等）。
+    Vendor,
+}
+
+crate::name_enum!(KernelStrategy {
+    Reference => "reference",
+    Vectorized => "vectorized",
+    Blas => "blas",
+    Vendor => "vendor",
+});
+
+/// 内核调优策略：偏好档位链、分块尺寸、线程数、指令集。`0` 表示取内核 / 后端默认。
+#[derive(Clone, Debug)]
+pub struct KernelPolicy {
+    /// 策略偏好顺序（从优到次）；空表等价于 `[Reference]`。
+    pub strategy: Vec<KernelStrategy>,
+    pub tile_m: usize,
+    pub tile_n: usize,
+    pub tile_k: usize,
+    /// 线程数；0 = 自动。
+    pub threads: usize,
+    pub isa: IsaPreference,
+}
+
+impl Default for KernelPolicy {
+    fn default() -> Self {
+        Self {
+            strategy: Vec::new(),
+            tile_m: 0,
+            tile_n: 0,
+            tile_k: 0,
+            threads: 0,
+            isa: IsaPreference::Auto,
+        }
+    }
+}
+
+impl KernelPolicy {
+    /// 有效策略链：空表退回参考档。
+    pub fn strategy_chain(&self) -> &[KernelStrategy] {
+        if self.strategy.is_empty() {
+            &[KernelStrategy::Reference]
+        } else {
+            &self.strategy
+        }
+    }
+}
+
+impl crate::config::Config for KernelPolicy {
+    fn validate(&self) -> Result<()> {
+        for (name, tile) in [
+            ("tile_m", self.tile_m),
+            ("tile_n", self.tile_n),
+            ("tile_k", self.tile_k),
+        ] {
+            if tile == 0 {
+                continue;
+            }
+            if tile == usize::MAX {
+                return Err(FrameError::InvalidState(format!("{name} overflow")));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 单个算子的配置描述：签名约束、精度集合、内核策略、偏好设备 / 精度 / 布局与回退链。
 ///
 /// 新增算子时先在此声明（名字、内置族或自定义、签名、策略、回退），再把具体内核按名
@@ -239,8 +315,8 @@ pub struct OperatorConfig {
     pub fallback: Vec<String>,
     /// 是否启用；禁用算子在选核时直接跳过。
     pub enabled: bool,
-    /// 跨后端对拍容差；缺省取 dtype 全局基线。
-    pub tolerance: Option<ToleranceSpec>,
+    /// 按精度登记的跨后端对拍容差；未登记精度回 [`ToleranceSpec::for_dtype`] 分级基线。
+    pub tolerances: HashMap<DType, ToleranceSpec>,
     /// 基准档清单。
     pub bench: Vec<BenchSpec>,
 }
@@ -252,7 +328,8 @@ impl OperatorConfig {
             .unwrap_or_else(|| OpKind::from_name(&self.name))
     }
 
-    /// 派生资格谓词：精度 / 能力集合来自配置；布局 / 形状下界骨架期不限制（档案 v2 接入）。
+    /// 派生资格谓词：精度 / 能力集合来自配置；签名段（`inputs`/`outputs`）已入档，
+    /// 布局集合与形状下界待装配期从签名派生，骨架期留空放行。
     pub fn eligibility(&self) -> KernelEligibility {
         KernelEligibility {
             dtypes: self.dtypes.clone(),
@@ -287,37 +364,55 @@ impl OperatorSetConfig {
     }
 }
 
-/// Option 字段：overlay 为 `Some` 才覆盖，`None` 保留基线。
-fn merge_option<T: Clone>(base: &mut Option<T>, overlay: &Option<T>) {
-    if overlay.is_some() {
-        *base = overlay.clone();
+/// 配置 overlay 叠加：基线被覆写层按类型规则合并；叠加规则挂在实现类型上，
+/// 新增子结构时为其实现 [`OverlayMerge`]，不在装配侧逐字段写条件。
+trait OverlayMerge {
+    /// 用 `overlay` 覆盖基线。
+    fn overlay(&mut self, overlay: &Self);
+}
+
+/// 可选字段：覆写层为 `Some` 才覆盖，`None` 保留基线。
+impl<T: Clone> OverlayMerge for Option<T> {
+    fn overlay(&mut self, overlay: &Self) {
+        if overlay.is_some() {
+            *self = overlay.clone();
+        }
     }
 }
 
-/// 集合字段：overlay 非空才覆盖，空表保留基线。
-fn merge_nonempty<T: Clone>(base: &mut Vec<T>, overlay: &[T]) {
-    if !overlay.is_empty() {
-        *base = overlay.to_vec();
+/// 集合字段：覆写层非空才覆盖，空表保留基线。
+impl<T: Clone> OverlayMerge for Vec<T> {
+    fn overlay(&mut self, overlay: &Self) {
+        if !overlay.is_empty() {
+            *self = overlay.clone();
+        }
     }
+}
+
+/// 登记精度是否落在算子精度集合内；集合为空（随输入精度）时不限。
+fn dtype_in_scope(op: &OperatorConfig, dtype: DType) -> bool {
+    op.dtypes.is_empty() || op.dtypes.contains(&dtype)
 }
 
 fn merge_operator(base: &mut OperatorConfig, overlay: &OperatorConfig) {
-    merge_option(&mut base.kind, &overlay.kind);
-    merge_nonempty(&mut base.dtypes, &overlay.dtypes);
-    merge_nonempty(&mut base.requires, &overlay.requires);
-    merge_nonempty(&mut base.inputs, &overlay.inputs);
-    merge_nonempty(&mut base.outputs, &overlay.outputs);
+    base.kind.overlay(&overlay.kind);
+    base.dtypes.overlay(&overlay.dtypes);
+    base.requires.overlay(&overlay.requires);
+    base.inputs.overlay(&overlay.inputs);
+    base.outputs.overlay(&overlay.outputs);
     if !overlay.attrs.is_empty() {
         base.attrs = overlay.attrs.clone();
     }
     base.policy = overlay.policy.clone();
-    merge_option(&mut base.device, &overlay.device);
-    merge_option(&mut base.dtype, &overlay.dtype);
-    merge_option(&mut base.layout, &overlay.layout);
-    merge_nonempty(&mut base.fallback, &overlay.fallback);
+    base.device.overlay(&overlay.device);
+    base.dtype.overlay(&overlay.dtype);
+    base.layout.overlay(&overlay.layout);
+    base.fallback.overlay(&overlay.fallback);
     base.enabled = overlay.enabled;
-    merge_option(&mut base.tolerance, &overlay.tolerance);
-    merge_nonempty(&mut base.bench, &overlay.bench);
+    if !overlay.tolerances.is_empty() {
+        base.tolerances = overlay.tolerances.clone();
+    }
+    base.bench.overlay(&overlay.bench);
 }
 
 impl crate::config::Config for OperatorSetConfig {
@@ -333,6 +428,24 @@ impl crate::config::Config for OperatorSetConfig {
             op.policy.validate()?;
             for bench in &op.bench {
                 bench.validate()?;
+            }
+            for spec in op.inputs.iter().chain(op.outputs.iter()) {
+                if let Some(d) = spec.dtype {
+                    if !dtype_in_scope(op, d) {
+                        return Err(FrameError::InvalidState(format!(
+                            "operator {} signature dtype {d} not in dtypes",
+                            op.name
+                        )));
+                    }
+                }
+            }
+            for d in op.tolerances.keys() {
+                if !dtype_in_scope(op, *d) {
+                    return Err(FrameError::InvalidState(format!(
+                        "operator {} tolerance dtype {d} not in dtypes",
+                        op.name
+                    )));
+                }
             }
             for next in &op.fallback {
                 if self.get(next).is_none() {
@@ -363,6 +476,7 @@ impl crate::config::Config for OperatorSetConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn sample_bench(sample_size: usize, measure_secs: f32) -> BenchSpec {
         BenchSpec {
@@ -377,6 +491,17 @@ mod tests {
             bytes: 1,
         }
     }
+
+    crate::rstest!(strategy_name_roundtrip, [] {
+        for v in [
+            KernelStrategy::Reference,
+            KernelStrategy::Vectorized,
+            KernelStrategy::Blas,
+            KernelStrategy::Vendor,
+        ] {
+            assert_eq!(KernelStrategy::from_name(v.as_str()), Some(v));
+        }
+    });
 
     crate::rstest!(bench_rejects_zero_sample_size, [] {
         assert!(sample_bench(0, 5.0).validate().is_err());
@@ -451,5 +576,78 @@ mod tests {
         assert!(e
             .explain(DType::I8, MemoryLayout::ColMajor, &[], None)
             .is_none());
+    });
+
+    crate::rstest!(rejects_signature_dtype_out_of_scope, [] {
+        let set = OperatorSetConfig {
+            ops: vec![OperatorConfig {
+                name: "x".into(),
+                dtypes: vec![DType::F32],
+                inputs: vec![TensorSpec {
+                    rank: 2,
+                    dims: vec![2, 2],
+                    dtype: Some(DType::F16),
+                    layout: None,
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(set.validate().is_err());
+    });
+
+    crate::rstest!(rejects_tolerance_dtype_out_of_scope, [] {
+        let mut tolerances = HashMap::new();
+        tolerances.insert(DType::I8, ToleranceSpec::default());
+        let set = OperatorSetConfig {
+            ops: vec![OperatorConfig {
+                name: "x".into(),
+                dtypes: vec![DType::F32],
+                tolerances,
+                ..Default::default()
+            }],
+        };
+        assert!(set.validate().is_err());
+    });
+
+    crate::rstest!(overlay_merge_field_rules, [] {
+        let base = OperatorConfig {
+            name: "a".into(),
+            dtypes: vec![DType::F32],
+            dtype: None,
+            fallback: vec!["old".into()],
+            bench: vec![sample_bench(100, 5.0)],
+            ..Default::default()
+        };
+        let overlay = OperatorConfig {
+            name: "a".into(),
+            dtypes: vec![DType::F16],
+            dtype: Some(DType::F32),
+            fallback: Vec::new(),
+            bench: Vec::new(),
+            ..Default::default()
+        };
+        let set = OperatorSetConfig::merge(
+            &OperatorSetConfig { ops: vec![base] },
+            &OperatorSetConfig { ops: vec![overlay] },
+        );
+        let a = set.get("a").expect("merged present");
+        // 集合字段：覆写层非空才覆盖，空表保留基线。
+        assert_eq!(a.dtypes, vec![DType::F16]);
+        assert_eq!(a.fallback, vec!["old"]);
+        assert_eq!(a.bench.len(), 1);
+        // 可选字段：覆写层为 `Some` 才覆盖，`None` 保留基线。
+        assert_eq!(a.dtype, Some(DType::F32));
+
+        // 新条目直接并入，不参与字段合并。
+        let fresh = OperatorConfig {
+            name: "b".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let merged = OperatorSetConfig::merge(
+            &set,
+            &OperatorSetConfig { ops: vec![fresh] },
+        );
+        assert_eq!(merged.ops.len(), 2);
     });
 }

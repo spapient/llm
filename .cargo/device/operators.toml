@@ -48,6 +48,12 @@ tile_n = 32
 tile_k = 32
 threads = 0
 isa = "auto"
+# a [M, K]，b [K, N]；代表形状仅描述秩/精度契约，轴长对账随符号维度在装配期接入。
+inputs = [
+    { dims = [2, 2], layout = "row_major" },
+    { dims = [2, 2], layout = "row_major" },
+]
+outputs = [{ dims = [2, 2], layout = "row_major" }]
 
 [[operator.bench]]
 name = "square_256"

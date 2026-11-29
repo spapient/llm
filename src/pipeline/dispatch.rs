@@ -627,9 +627,8 @@ mod tests {
     });
 
     crate::rstest!(dispatcher_loaded_from_profile, [] {
-        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
         let profile =
-            crate::config::ProfileConfig::load_device_file(&path).expect("archives load and validate");
+            crate::config::ProfileConfig::load_shipped().expect("archives load and validate");
         let dispatcher = Dispatcher::from_profile(&profile);
         assert!(dispatcher.config("matmul").expect("matmul registered").enabled);
         assert!(dispatcher.config("route_topk").is_some());

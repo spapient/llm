@@ -6,39 +6,90 @@
 //!   的键值表；编译期字段齐备，启动期 [`Config::validate`] 校验不变量。
 //! - **三层合并**：内置默认值 → 档案覆盖 → 运行时覆写，[`ProfileConfig::merge`] 按层
 //!   解析；算子条目按名合并，不整表冲掉。
-//! - **策略可执行**：[`policy::KernelPolicy`] 把参考档案里预留的 `strategy / tile /
+//! - **策略可执行**：[`operator::KernelPolicy`] 把参考档案里预留的 `strategy / tile /
 //!   threads / isa` 落成真实字段，dispatch 选核时按偏好链择优；回退是有向链，启动期
 //!   做存在性与环路校验。
-//! - **签名可对账**：[`operator::TensorSpec`] 登记输入输出的秩 / 维度 / 精度 / 布局，
-//!   供图校验与跨后端对拍比对；档案与内核签名漂移在启动期暴露。
+//! - **签名画像与纯判定**：[`operator::TensorSpec`] 登记输入输出的秩 / 维度 / 精度 / 布局；
+//!   config 层只存画像与不依赖运行时视图的纯判定，视图 ↔ 签名的对账编排归内核装配 / 选核边界。
 //!
 //! 编解码：设备档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
-//! “表 → typed 结构”；算子 TOML 档案装配器见 [`archive`]；JSON codec 仍为适配点。
+//! “表 → typed 结构”；算子 TOML 档案装载器见 [`loader`]；JSON codec 仍为适配点。
 
-pub mod archive;
-pub mod engine;
 pub mod meta;
 pub mod operator;
-pub mod parallel;
-pub mod policy;
-pub mod precision;
-pub mod quant;
+pub mod loader;
+pub mod profile;
 
-pub use engine::EngineConfig;
-pub use operator::{BenchSpec, OperatorConfig, OperatorSetConfig, TensorSpec, ToleranceSpec};
-pub use parallel::{ParallelConfig, ParallelDim};
-pub use policy::{KernelPolicy, KernelStrategy};
-pub use precision::PrecisionConfig;
-pub use quant::{QuantConfig, QuantScheme};
+pub use operator::{
+    BenchSpec, KernelPolicy, KernelStrategy, OperatorConfig, OperatorSetConfig, TensorSpec,
+    ToleranceSpec,
+};
+pub use profile::{
+    EngineConfig, ParallelConfig, ParallelDim, PrecisionConfig, QuantConfig, QuantScheme,
+};
 
 use crate::device::framework::FrameworkRegistry;
 use crate::device::{DeviceArchive, DeviceConfig, FrameworkAdapter};
 use crate::std::error::{FrameError, Result};
-use std::sync::Arc;
+use crate::std::toml::{extract, load_table, Table};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// 配置校验契约：所有配置在构建上下文前过一遍。
 pub trait Config: Sized {
     fn validate(&self) -> Result<()>;
+}
+
+/// 内置约定相对路径（清单缺键兜底）；与随仓档案布局一致。
+const DEFAULT_DEVICE: &str = ".cargo/device/device.toml";
+const DEFAULT_OPERATORS: &str = ".cargo/device/operators.toml";
+
+/// 仓根目录：主 crate 清单目录即仓根；外部成员经本层入口取绝对路径，不各自回溯 manifest。
+fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// 档案布局锚点：设备 / 算子档案绝对路径。相对路径由清单 `[package.metadata.paths]` 声明。
+#[derive(Clone, Debug)]
+pub struct ArchivePaths {
+    /// 设备档案绝对路径。
+    pub device: PathBuf,
+    /// 算子档案绝对路径。
+    pub operators: PathBuf,
+}
+
+impl ArchivePaths {
+    /// 从清单表装配；`package.metadata.paths` 段缺失或键非字符串时回退约定相对路径。
+    fn from_table(table: &Table) -> Self {
+        let paths = extract::<&Table>(table, "package")
+            .and_then(|pkg| extract::<&Table>(pkg, "metadata"))
+            .and_then(|meta| extract::<&Table>(meta, "paths"));
+        let device = paths
+            .and_then(|paths| extract::<&str>(paths, "device_archive"))
+            .unwrap_or(DEFAULT_DEVICE);
+        let operators = paths
+            .and_then(|paths| extract::<&str>(paths, "operators_archive"))
+            .unwrap_or(DEFAULT_OPERATORS);
+        let root = workspace_root();
+        Self {
+            device: root.join(device),
+            operators: root.join(operators),
+        }
+    }
+
+    /// 读清单装配；清单缺失时按空表处理，回退约定路径。
+    fn load() -> Self {
+        let manifest = workspace_root().join("Cargo.toml");
+        let table = load_table(manifest.to_str().unwrap_or_default()).unwrap_or_default();
+        Self::from_table(&table)
+    }
+}
+
+static PATHS: OnceLock<ArchivePaths> = OnceLock::new();
+
+/// 取只读缓存的档案布局锚点；首次调用时装配。
+pub fn archive_paths() -> &'static ArchivePaths {
+    PATHS.get_or_init(ArchivePaths::load)
 }
 
 /// 顶层运行画像：各子配置 + 算子清单。`resolve` 在装配上下文前统一过校验。
@@ -87,17 +138,21 @@ impl ProfileConfig {
         Ok(self)
     }
 
-    /// 从设备档案文件装配：读 TOML 设备表 + 同目录算子画像档案 → 叠到默认 profile → 统一校验。
-    /// 设备档案路径由装配层给定（骨架默认指向 `.cargo/device/device.toml`）；算子档案取同目录
-    /// 的 `operators.toml`，缺失时退空清单（档案可选）。
-    pub fn load_device_file(path: &str) -> Result<Self> {
-        let table = crate::std::toml::load_table(path)?;
+    /// 从档案布局锚点装配：读设备表 + 算子画像档案 → 叠到默认 profile → 统一校验。
+    /// 两档案路径由 [`ArchivePaths`] 显式声明（`Cargo.toml` 的 `[package.metadata.paths]`），不再按同目录推导；
+    /// 算子档案缺失时退空清单（档案可选）。
+    pub fn load_device_file(paths: &ArchivePaths) -> Result<Self> {
+        let device_path = paths
+            .device
+            .to_str()
+            .ok_or_else(|| FrameError::Format("device archive path is not utf-8".into()))?;
+        let table = crate::std::toml::load_table(device_path)?;
         let archive = DeviceArchive::from_table(&table)?;
-        let ops_path = match path.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/operators.toml"),
-            None => "operators.toml".to_string(),
-        };
-        let operators = archive::load_operators_file(&ops_path)?;
+        let operators_path = paths
+            .operators
+            .to_str()
+            .ok_or_else(|| FrameError::Format("operators archive path is not utf-8".into()))?;
+        let operators = loader::load_operators_file(operators_path)?;
         let overlay = Self {
             device: archive.active.clone(),
             precision: PrecisionConfig::default(),
@@ -108,6 +163,11 @@ impl ProfileConfig {
             archive,
         };
         Self::merge(&Self::default(), &overlay).resolve()
+    }
+
+    /// 取项目配置锚定的随仓档案装配；测试、夹具与装配入口共用同一路径事实源。
+    pub fn load_shipped() -> Result<Self> {
+        Self::load_device_file(archive_paths())
     }
 
     /// 由设备档案装配框架注册表：加速器栈仅注册本机已编译对应 feature 的栈。
@@ -130,6 +190,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::prof::operator::OpKind;
     use crate::std::shape::MemoryLayout;
+    use crate::std::toml::parse;
 
     crate::rstest!(profile_defaults_valid, [] {
         let profile = ProfileConfig::default();
@@ -185,8 +246,7 @@ mod tests {
     });
 
     crate::rstest!(shipped_device_archive_loads, [] {
-        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
-        let profile = ProfileConfig::load_device_file(&path)
+        let profile = ProfileConfig::load_shipped()
             .expect("shipped device.toml loads and validates");
         let models: Vec<&str> = profile.archive.devices.iter().map(|d| d.model.as_str()).collect();
         assert!(models.contains(&"Intel Core / Xeon"));
@@ -223,9 +283,8 @@ mod tests {
         assert_eq!(adapter.framework(), Framework::native());
     });
 
-    crate::rstest!(shipped_operator_archive_loads, [] {
-        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
-        let profile = ProfileConfig::load_device_file(&path)
+    crate::rstest!(shipped_operator_loader_loads, [] {
+        let profile = ProfileConfig::load_shipped()
             .expect("shipped device + operator archives load and validate");
         assert_eq!(profile.operators.ops.len(), 21);
 
@@ -250,12 +309,9 @@ mod tests {
         assert_eq!(attention.bench.len(), 1);
 
         // 随仓 TOML 档案可独立解析：条目数与基准档数量和装配结果一致。
-        let ops_path = format!(
-            "{}/.cargo/device/operators.toml",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let text = std::fs::read_to_string(&ops_path).expect("ops file reads");
-        let set = archive::parse_operators(&text).expect("shipped archive parses");
+        let ops_path = archive_paths().operators.clone();
+        let text = std::fs::read_to_string(ops_path).expect("ops file reads");
+        let set = loader::parse_operators(&text).expect("shipped archive parses");
         assert_eq!(set.ops.len(), profile.operators.ops.len());
         for original in &profile.operators.ops {
             let restored = set.get(&original.name).expect("name present in archive");
@@ -276,5 +332,38 @@ mod tests {
         assert!(!op
             .eligibility()
             .matches(DType::F16, MemoryLayout::RowMajor, &[], None));
+    });
+
+    crate::rstest!(shipped_config_resolves_under_workspace_root, [] {
+        let paths = archive_paths();
+        assert!(paths.device.starts_with(workspace_root()));
+        assert!(paths.operators.starts_with(workspace_root()));
+        assert!(paths.device.ends_with("device.toml"));
+        assert!(paths.operators.ends_with("operators.toml"));
+    });
+
+    crate::rstest!(empty_table_falls_back_to_default_paths, [] {
+        let paths = ArchivePaths::from_table(&Table::new());
+        assert_eq!(paths.device, workspace_root().join(DEFAULT_DEVICE));
+        assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
+    });
+
+    crate::rstest!(metadata_paths_section_overrides_defaults, [] {
+        let table: Table = parse(
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\noperators_archive = \"data/custom-ops.toml\"\n",
+        )
+        .expect("toml parses");
+        let paths = ArchivePaths::from_table(&table);
+        assert_eq!(paths.device, workspace_root().join("data/custom-device.toml"));
+        assert_eq!(paths.operators, workspace_root().join("data/custom-ops.toml"));
+    });
+
+    crate::rstest!(absolute_path_is_preserved, [] {
+        let table: Table =
+            parse("[package.metadata.paths]\ndevice_archive = \"/var/lib/device.toml\"\n")
+                .expect("toml parses");
+        let paths = ArchivePaths::from_table(&table);
+        assert_eq!(paths.device, PathBuf::from("/var/lib/device.toml"));
+        assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
     });
 }

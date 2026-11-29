@@ -6,8 +6,8 @@
 //! 取值导航（[`value`]）与转换契约（[`crate::std::convert::FromSource`]）解耦；本模块只承担
 //! `toml::Value → T` 的上层适配，不把中性转换契约绑死在 TOML 上。
 //!
-//! 路径边界：档案目录约定是编译期锚点（`CARGO_MANIFEST_DIR` 下的 `.cargo/…`），底层原语
-//! 不反向依赖上层配置；目录覆盖与运行时路径解析属配置层职责，留 P2。
+//! 路径边界：底层原语只接收路径字符串，不反向依赖上层配置；档案布局锚点（相对路径声明、
+//! 仓根解析、只读缓存）归 `config` 配置层职责。
 
 use crate::std::convert::{from_many, from_source, FromSource};
 use crate::std::error::{FrameError, Result};

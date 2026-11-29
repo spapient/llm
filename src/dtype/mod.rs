@@ -4,6 +4,7 @@
 pub mod codec;
 #[allow(clippy::module_inception)]
 pub mod dtype;
+pub mod float;
 
 pub use codec::*;
 pub use dtype::*;

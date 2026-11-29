@@ -66,9 +66,9 @@ pub trait ParameterOptimizer<E: Float>: Send + Sync {
 }
 
 /// 构造标量（0 维）主机视图，作为逐元素内核的广播因子。
-fn scalar_view(value: f32, device: DeviceId) -> TensorView {
+fn scalar_view(value: f32, device: DeviceId) -> Result<TensorView> {
     let storage = Storage::from_host(value.to_le_bytes().to_vec(), DType::F32, device);
-    TensorView::contiguous(storage, Shape::new(&[])).expect("scalar view")
+    TensorView::contiguous(storage, Shape::new(&[]))
 }
 
 /// 取注册表执行的首个输出；无输出时返回不变量错误。
@@ -136,7 +136,7 @@ impl Optimizer for Sgd {
                 continue;
             };
             // p ← p − η·g：先按 −η 缩放梯度，再与参数相加；两个逐元素内核经注册表派发。
-            let factor = scalar_view(-cfg.lr, ctx.device());
+            let factor = scalar_view(-cfg.lr, ctx.device())?;
             let scaled = registry.run(OpKind::Mul, ctx, &[grad, factor], MemoryLayout::RowMajor)?;
             let delta = first_output(scaled, "grad scale")?;
             let updated = registry.run(

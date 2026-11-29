@@ -261,17 +261,16 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
     let model = toml::required_str(table, "model", "device")?;
 
     let frameworks = extract_array(table, "frameworks");
-    let optimal_framework =
-        extract(table, "optimal_framework").or_else(|| sole_or(&frameworks, None));
+    let optimal_framework = explicit_or_single(extract(table, "optimal_framework"), &frameworks);
     let dtypes = toml::enum_list(table, "dtypes", &model, "dtype", DType::from_name)?;
-    let optimal_dtype = sole_or(
-        &dtypes,
+    let optimal_dtype = explicit_or_single(
         toml::enum_opt(table, "optimal_dtype", &model, DType::from_name)?,
+        &dtypes,
     );
     let isas = toml::enum_list(table, "isas", &model, "isa", IsaPreference::from_name)?;
-    let optimal_isa = sole_or(
-        &isas,
+    let optimal_isa = explicit_or_single(
         toml::enum_opt(table, "optimal_isa", &model, IsaPreference::from_name)?,
+        &isas,
     );
 
     Ok(DeviceEntry {
@@ -293,7 +292,8 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
 }
 
 /// 最优值兜底：显式给定优先；省略时清单只有一项就取该项，空清单返回 `None`。
-fn sole_or<T: Clone>(list: &[T], explicit: Option<T>) -> Option<T> {
+/// 显式值优先；清单仅一项时取该项兜底，否则 `None`。
+fn explicit_or_single<T: Clone>(explicit: Option<T>, list: &[T]) -> Option<T> {
     explicit.or_else(|| (list.len() == 1).then(|| list[0].clone()))
 }
 

@@ -9,12 +9,15 @@
 //! 档案子集刻意保持窄：算子签名、策略、容差、基准档；参考张量用例属测试层，由测试档案
 //! 单独承载，不在此解析。
 
-use crate::config::operator::{BenchSpec, OperatorConfig, OperatorSetConfig, ToleranceSpec};
-use crate::config::policy::{KernelPolicy, KernelStrategy};
+use crate::config::operator::{
+    BenchSpec, KernelPolicy, KernelStrategy, OperatorConfig, OperatorSetConfig, TensorSpec,
+    ToleranceSpec,
+};
 use crate::device::framework::CapabilityFlag;
 use crate::device::{DeviceId, IsaPreference};
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
+use crate::std::convert::FromSource;
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
@@ -25,8 +28,11 @@ const ROOT_KEYS: &[&str] = &["operator", "tolerance", "meta"];
 /// 算子条目允许的键。
 const OPERATOR_KEYS: &[&str] = &[
     "name", "kind", "dtypes", "requires", "enabled", "fallback", "device", "dtype", "layout",
-    "strategy", "tile_m", "tile_n", "tile_k", "threads", "isa", "attrs", "bench",
+    "strategy", "tile_m", "tile_n", "tile_k", "threads", "isa", "attrs", "bench", "inputs",
+    "outputs",
 ];
+/// 张量签名槽位允许的键。
+const SPEC_KEYS: &[&str] = &["dims", "dtype", "layout"];
 /// 基准档允许的键。
 const BENCH_KEYS: &[&str] = &[
     "name",
@@ -59,13 +65,18 @@ pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
         .map(|table| parse_operator(table))
         .collect::<Result<Vec<_>>>()?;
 
-    // 容差按精度匹配到算子（算子精度集合为空时视为全精度接受）。
+    // 容差按精度关联到算子：精度集合非空时仅收交集，空集合视为全精度接受；
+    // 按键筛选，不依赖 HashMap 迭代序覆盖单值。
     for op in &mut ops {
-        for (dtype, tol) in &tolerances {
-            if op.dtypes.is_empty() || op.dtypes.contains(dtype) {
-                op.tolerance = Some(*tol);
-            }
-        }
+        op.tolerances = if op.dtypes.is_empty() {
+            tolerances.clone()
+        } else {
+            tolerances
+                .iter()
+                .filter(|(dtype, _)| op.dtypes.contains(dtype))
+                .map(|(dtype, tol)| (*dtype, *tol))
+                .collect()
+        };
     }
 
     Ok(OperatorSetConfig { ops })
@@ -81,6 +92,11 @@ pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
 }
 
 // ── 表装配 ──────────────────────────────────────────────────────────────
+
+/// 按键取标量；缺失或类型不符回退默认值。类型由目标字段回推。
+fn extract_or<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str, default: T) -> T {
+    extract(table, key).unwrap_or(default)
+}
 
 fn parse_operator(table: &Table) -> Result<OperatorConfig> {
     let name = toml::required_str(table, "name", "operator")?;
@@ -115,21 +131,23 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
         .into_iter()
         .map(parse_bench)
         .collect::<Result<Vec<_>>>()?;
+    let inputs = parse_specs(table, "inputs", &name)?;
+    let outputs = parse_specs(table, "outputs", &name)?;
 
     Ok(OperatorConfig {
         name,
         kind,
         dtypes,
         requires,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
+        inputs,
+        outputs,
         attrs: parse_attrs(extract::<&Table>(table, "attrs")),
         policy: KernelPolicy {
             strategy,
-            tile_m: extract(table, "tile_m").unwrap_or(0),
-            tile_n: extract(table, "tile_n").unwrap_or(0),
-            tile_k: extract(table, "tile_k").unwrap_or(0),
-            threads: extract(table, "threads").unwrap_or(0),
+            tile_m: extract_or(table, "tile_m", 0),
+            tile_n: extract_or(table, "tile_n", 0),
+            tile_k: extract_or(table, "tile_k", 0),
+            threads: extract_or(table, "threads", 0),
             isa,
         },
         device,
@@ -137,23 +155,43 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
         layout,
         fallback: extract_array::<String>(table, "fallback"),
         enabled: extract::<bool>(table, "enabled").unwrap_or(true),
-        tolerance: None,
+        tolerances: HashMap::new(),
         bench,
     })
+}
+
+/// 解析张量签名槽位清单（`inputs` / `outputs` 行内表数组或嵌套表数组）；秩由 `dims` 长度派生，
+/// `dims` 留空表示各轴长度不限，仅对账秩/精度/布局。
+fn parse_specs(table: &Table, key: &str, owner: &str) -> Result<Vec<TensorSpec>> {
+    table_array(table, key)
+        .iter()
+        .map(|spec| {
+            toml::reject_unknown(spec, SPEC_KEYS, &format!("{owner} {key}"))?;
+            let dims = extract_array::<usize>(spec, "dims");
+            let dtype = toml::enum_opt(spec, "dtype", owner, DType::from_name)?;
+            let layout = toml::enum_opt(spec, "layout", owner, MemoryLayout::from_name)?;
+            Ok(TensorSpec {
+                rank: dims.len(),
+                dims,
+                dtype,
+                layout,
+            })
+        })
+        .collect()
 }
 
 fn parse_bench(table: &Table) -> Result<BenchSpec> {
     toml::reject_unknown(table, BENCH_KEYS, "bench spec")?;
     Ok(BenchSpec {
-        name: extract::<String>(table, "name").unwrap_or_default(),
-        m: extract(table, "m").unwrap_or(0),
-        k: extract(table, "k").unwrap_or(0),
-        n: extract(table, "n").unwrap_or(0),
-        fill: extract(table, "fill").unwrap_or(0.0),
-        sample_size: extract(table, "sample_size").unwrap_or(100),
-        measure_secs: extract(table, "measure_secs").unwrap_or(5.0),
-        ops: extract(table, "ops").unwrap_or(0),
-        bytes: extract(table, "bytes").unwrap_or(0),
+        name: extract_or(table, "name", String::new()),
+        m: extract_or(table, "m", 0),
+        k: extract_or(table, "k", 0),
+        n: extract_or(table, "n", 0),
+        fill: extract_or(table, "fill", 0.0),
+        sample_size: extract_or(table, "sample_size", 100),
+        measure_secs: extract_or(table, "measure_secs", 5.0),
+        ops: extract_or(table, "ops", 0),
+        bytes: extract_or(table, "bytes", 0),
     })
 }
 
@@ -200,8 +238,8 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
         let dtype = DType::from_name(name)
             .ok_or_else(|| FrameError::Format(format!("tolerance: unknown dtype {name}")))?;
         toml::reject_unknown(tol_table, TOLERANCE_KEYS, &format!("tolerance '{name}'"))?;
-        let atol = extract(tol_table, "atol").unwrap_or(ToleranceSpec::default().atol);
-        let rtol = extract(tol_table, "rtol").unwrap_or(ToleranceSpec::default().rtol);
+        let atol = extract_or(tol_table, "atol", ToleranceSpec::default().atol);
+        let rtol = extract_or(tol_table, "rtol", ToleranceSpec::default().rtol);
         map.insert(dtype, ToleranceSpec { atol, rtol });
     }
     Ok(map)
@@ -228,6 +266,11 @@ tile_n = 32
 tile_k = 32
 threads = 4
 isa = "avx2"
+inputs = [
+    { dims = [2, 2], dtype = "f32" },
+    { dims = [2, 2], dtype = "f32" },
+]
+outputs = [{ dims = [2, 2], dtype = "f32" }]
 
 [operator.attrs]
 eps = 1e-5
@@ -265,7 +308,13 @@ layout = "row_major"
         assert_eq!(matmul.policy.isa, IsaPreference::Avx2);
         assert_eq!(matmul.attrs.f32("eps"), Some(1e-5));
         assert_eq!(matmul.attrs.i64("heads"), Some(8));
-        assert!(matmul.tolerance.is_some());
+        assert_eq!(matmul.inputs.len(), 2);
+        assert_eq!(matmul.inputs[0].rank, 2);
+        assert_eq!(matmul.inputs[0].dims, vec![2, 2]);
+        assert_eq!(matmul.inputs[0].dtype, Some(DType::F32));
+        assert_eq!(matmul.outputs.len(), 1);
+        assert_eq!(matmul.outputs[0].dims, vec![2, 2]);
+        assert!(matmul.tolerances.contains_key(&DType::F32));
         assert_eq!(matmul.bench.len(), 1);
 
         let route = set.get("moe_route_v2").expect("route present");
@@ -303,6 +352,14 @@ name = "x"
 [[operator.bench]]
 name = "b"
 duration = 5.0
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_spec_key, [] {
+        let bad = r#"[[operator]]
+name = "x"
+inputs = [{ dims = [2, 2], shape = "row" }]
 "#;
         assert!(parse_operators(bad).is_err());
     });

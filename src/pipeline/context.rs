@@ -184,8 +184,7 @@ mod tests {
     use crate::config::ProfileConfig;
 
     crate::rstest!(context_binds_active_adapter_from_profile, [] {
-        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
-        let profile = ProfileConfig::load_device_file(&path)
+        let profile = ProfileConfig::load_shipped()
             .expect("shipped device.toml loads and validates");
         let ctx = Context::from_profile(&profile);
         assert_eq!(ctx.framework(), Framework::native());

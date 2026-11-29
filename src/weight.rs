@@ -32,7 +32,8 @@ impl FormatKind {
     }
 }
 
-/// 量化块元信息。
+/// 量化块元信息。块布局字段从注册 [`QuantCodec`](crate::dtype::codec::QuantCodec)
+/// 派生，不在权重层手抄，避免与 codec 登记表漂移。
 #[derive(Clone, Debug)]
 pub struct QuantMeta {
     pub dtype: DType,
@@ -42,6 +43,18 @@ pub struct QuantMeta {
     pub block_bytes: usize,
     /// 分组量化的组大小（逐通道 / 组wise）。
     pub group_size: usize,
+}
+
+impl QuantMeta {
+    /// 按精度从 codec 注册表派生块元信息；非量化精度返回 `None`。
+    pub fn for_dtype(dtype: DType, group_size: usize) -> Option<Self> {
+        crate::dtype::codec::codec(dtype).map(|codec| Self {
+            dtype,
+            block_len: codec.block_len(),
+            block_bytes: codec.block_bytes(),
+            group_size,
+        })
+    }
 }
 
 /// 张量分片定位：沿 `dim` 切到 `rank/world` 份。
@@ -194,6 +207,14 @@ mod tests {
             WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
         );
         assert!(bag.slice_shard(0, 0, 0).is_err());
+    });
+
+    crate::rstest!(quant_meta_derived_from_codec, [] {
+        let meta = QuantMeta::for_dtype(DType::Q8_0, 64).expect("registered codec");
+        assert_eq!(meta.block_len, 32);
+        assert_eq!(meta.block_bytes, 34);
+        assert_eq!(meta.group_size, 64);
+        assert!(QuantMeta::for_dtype(DType::F32, 0).is_none());
     });
 
     crate::rstest!(slice_shard_rejects_rank_out_of_range, [] {

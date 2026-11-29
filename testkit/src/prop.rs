@@ -265,7 +265,7 @@ mod tests {
         DType::U32,
         DType::U64,
         DType::Bool,
-        DType::QInt8,
+        DType::Q8_0,
         DType::Q4_0,
         DType::Q4_K,
         DType::Q6_K,

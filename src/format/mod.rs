@@ -34,7 +34,9 @@ fn le_array<const N: usize>(
     if end > bytes.len() {
         return Err(FrameError::Format(format!("{what}: {truncated}")));
     }
-    Ok(bytes[at..end].try_into().unwrap())
+    let mut arr = [0u8; N];
+    arr.copy_from_slice(&bytes[at..end]);
+    Ok(arr)
 }
 
 /// 小端 u32 读取，越界返回格式错误，不在切片上 `unwrap`。对外暴露供 testkit fuzz 层回灌边界字节。

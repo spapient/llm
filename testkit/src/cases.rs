@@ -5,7 +5,7 @@
 //! 主机 CPU 参考路径，不触设备侧句柄。
 
 use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
-use llm2::config::archive::parse_operators;
+use llm2::config::loader::parse_operators;
 use llm2::device::DeviceId;
 use llm2::dtype::DType;
 use llm2::engine::paged_kv::{PagedKvConfig, PagedKvManager};
