@@ -13,9 +13,14 @@ pub trait Module: Send + Sync {
     /// 模块名（同级内唯一）。
     fn name(&self) -> &str;
 
-    fn parameters(&self) -> Vec<&Parameter>;
+    /// 直接持有的参数；叶子节点默认空，参数层覆写。
+    fn parameters(&self) -> Vec<&Parameter> {
+        Vec::new()
+    }
 
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter>;
+    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        Vec::new()
+    }
 
     /// 子模块清单；叶子节点默认空，组合容器覆写。
     fn children(&self) -> Vec<&dyn Module> {

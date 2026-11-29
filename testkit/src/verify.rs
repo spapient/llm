@@ -77,20 +77,20 @@ mod tests {
         Context::from_profile(&crate::unit::fixture_profile())
     }
 
-    fn f32_view(elems: &[f32]) -> TensorView {
+    fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
         let mut bytes = Vec::with_capacity(elems.len() * 4);
         for e in elems {
             bytes.extend_from_slice(&e.to_le_bytes());
         }
         let storage = Storage::from_host(bytes, DType::F32, DeviceId::cpu());
-        TensorView::contiguous(storage, Shape::new(&[elems.len()])).expect("view")
+        TensorView::contiguous(storage, Shape::new(dims)).expect("view")
     }
 
     rstest!(reference_dual_run_self_matches, [] {
         let ctx = ctx();
         let registry = reference_dispatcher();
-        let a = f32_view(&[1.0, 2.0, 3.0]);
-        let b = f32_view(&[4.0, 5.0, 6.0]);
+        let a = f32_view(&[3], &[1.0, 2.0, 3.0]);
+        let b = f32_view(&[3], &[4.0, 5.0, 6.0]);
         let oracle = registry
             .select(
                 OpKind::Add,
@@ -105,9 +105,77 @@ mod tests {
         assert!(all_matched(&reports));
     });
 
+    // 逐族自洽双跑：oracle 对同一输入跑两遍，覆盖各数值族的选核 → 前向 → 逐张量对账通路。
+    // 锁住各族输出形状与编解码闭环，作为未来接入硬件 / 库候选内核时的族覆盖基线；
+    // Embedding 首输入为 I32 索引，混精度下钻属既定边界，其查表通路由主 crate 参考档单测覆盖。
+    rstest!(reference_self_matches_across_families, [] {
+        let ctx = ctx();
+        let registry = reference_dispatcher();
+
+        let families: Vec<(OpKind, Vec<TensorView>)> = vec![
+            (
+                OpKind::Matmul,
+                vec![
+                    f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                    f32_view(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                ],
+            ),
+            (
+                OpKind::Add,
+                vec![
+                    f32_view(&[3], &[1.0, 2.0, 3.0]),
+                    f32_view(&[3], &[4.0, 5.0, 6.0]),
+                ],
+            ),
+            (
+                OpKind::Mul,
+                vec![
+                    f32_view(&[3], &[1.0, 2.0, 3.0]),
+                    f32_view(&[3], &[4.0, 5.0, 6.0]),
+                ],
+            ),
+            (OpKind::Silu, vec![f32_view(&[3], &[1.0, 2.0, 3.0])]),
+            (
+                OpKind::RmsNorm,
+                vec![
+                    f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                    f32_view(&[3], &[1.0, 1.0, 1.0]),
+                ],
+            ),
+            (
+                OpKind::LayerNorm,
+                vec![
+                    f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                    f32_view(&[3], &[1.0, 1.0, 1.0]),
+                ],
+            ),
+            (
+                OpKind::Softmax,
+                vec![f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])],
+            ),
+            (OpKind::Gelu, vec![f32_view(&[3], &[1.0, 2.0, 3.0])]),
+        ];
+
+        for (kind, inputs) in families {
+            let oracle = registry
+                .select(
+                    kind.clone(),
+                    ctx.device(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &inputs,
+                )
+                .expect("reference kernel");
+            let reports = dual_run(&ctx, oracle.as_ref(), oracle.as_ref(), &inputs, None)
+                .expect("dual run");
+            assert!(!reports.is_empty(), "family {kind:?} produced no output");
+            assert!(all_matched(&reports), "family {kind:?} self dual run mismatched");
+        }
+    });
+
     rstest!(drifted_candidate_reported, [] {
-        let expected = f32_view(&[0.0, 0.0, 0.0]);
-        let drifted = f32_view(&[0.5, 0.5, 0.5]);
+        let expected = f32_view(&[3], &[0.0, 0.0, 0.0]);
+        let drifted = f32_view(&[3], &[0.5, 0.5, 0.5]);
         // 候选产出整体抬高 0.5，超出 f32 默认容差，应判失配并定位到首个元素。
         let reports = compare_outputs(&[expected], &[drifted], None).expect("compare");
         assert!(!all_matched(&reports));
@@ -180,8 +248,8 @@ mod tests {
     rstest!(biased_candidate_reported_by_dual_run, [] {
         let ctx = ctx();
         let registry = reference_dispatcher();
-        let a = f32_view(&[1.0, 2.0, 3.0]);
-        let b = f32_view(&[4.0, 5.0, 6.0]);
+        let a = f32_view(&[3], &[1.0, 2.0, 3.0]);
+        let b = f32_view(&[3], &[4.0, 5.0, 6.0]);
         let oracle = registry
             .select(
                 OpKind::Add,

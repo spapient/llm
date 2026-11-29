@@ -293,14 +293,6 @@ impl Module for Softmax {
     fn name(&self) -> &str {
         &self.name
     }
-
-    fn parameters(&self) -> Vec<&Parameter> {
-        Vec::new()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        Vec::new()
-    }
 }
 
 /// GELU（erf 精确口径）激活；无参数。
@@ -328,14 +320,6 @@ impl Layer for Gelu {
 impl Module for Gelu {
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn parameters(&self) -> Vec<&Parameter> {
-        Vec::new()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        Vec::new()
     }
 }
 
@@ -379,14 +363,6 @@ impl Module for GatedMlp {
     }
 
     /// 组合层无直接参数；子线性层参数经 [`children`](Self::children) 递归收集，避免双份遍历。
-    fn parameters(&self) -> Vec<&Parameter> {
-        Vec::new()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        Vec::new()
-    }
-
     fn children(&self) -> Vec<&dyn Module> {
         vec![&self.gate, &self.up, &self.down]
     }
@@ -449,14 +425,6 @@ impl Module for Sequential {
     }
 
     /// 纯容器无直接参数；子层参数经 [`children`](Self::children) 递归收集，避免双份遍历。
-    fn parameters(&self) -> Vec<&Parameter> {
-        Vec::new()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        Vec::new()
-    }
-
     fn children(&self) -> Vec<&dyn Module> {
         self.layers
             .iter()
@@ -514,14 +482,6 @@ impl Module for Residual {
     }
 
     /// 包装器无直接参数；内层参数经 [`children`](Self::children) 递归收集。
-    fn parameters(&self) -> Vec<&Parameter> {
-        Vec::new()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        Vec::new()
-    }
-
     fn children(&self) -> Vec<&dyn Module> {
         vec![self.inner.as_ref() as &dyn Module]
     }

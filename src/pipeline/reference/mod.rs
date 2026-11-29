@@ -21,8 +21,9 @@ mod tests {
     use super::host::read_view;
     use super::kernels::ReferenceKernel;
     use super::kernels::{
-        MulAdjoint, RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm,
-        RefSilu, RefSoftmax,
+        AddAdjoint, EmbeddingAdjoint, LayerNormAdjoint, MatmulAdjoint, MulAdjoint, RefAdd,
+        RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm, RefSilu, RefSoftmax,
+        RmsNormAdjoint, SoftmaxAdjoint,
     };
     use crate::device::framework::Framework;
     use crate::device::DeviceId;
@@ -266,5 +267,90 @@ mod tests {
         let gy = read_f32(params.get("y").expect("y").grad().expect("grad"));
         assert_eq!(gx, &[3.0, 4.0]);
         assert_eq!(gy, &[1.0, 2.0]);
+    });
+
+    crate::rstest!(matmul_adjoint_chain_rule, [] {
+        let a = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let b = view_f32(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+        let gout = view_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let grads = MatmulAdjoint
+            .apply(&[gout], &[a, b])
+            .expect("matmul adjoint applies");
+        // grad_A = gout·Bᵀ = Bᵀ；grad_B = Aᵀ·gout = Aᵀ。
+        assert_eq!(read_f32(&grads[0]), &[5.0, 7.0, 6.0, 8.0]);
+        assert_eq!(read_f32(&grads[1]), &[1.0, 3.0, 2.0, 4.0]);
+    });
+
+    crate::rstest!(add_adjoint_reduces_broadcast_dim, [] {
+        let x = view_f32(&[2], &[1.0, 2.0]);
+        let y = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let gout = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let grads = AddAdjoint
+            .apply(&[gout], &[x, y])
+            .expect("add adjoint applies");
+        // x 为广播维：列方向求和归约到 [2]；y 直通。
+        assert_eq!(read_f32(&grads[0]), &[2.0, 2.0]);
+        assert_eq!(read_f32(&grads[1]), &[1.0, 1.0, 1.0, 1.0]);
+    });
+
+    crate::rstest!(mul_adjoint_reduces_broadcast_dim, [] {
+        let x = view_f32(&[2], &[2.0, 3.0]);
+        let y = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let gout = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let grads = MulAdjoint
+            .apply(&[gout], &[x, y])
+            .expect("mul adjoint applies");
+        // grad_x = gout·y 后按列归约；grad_y = gout·x 广播直通。
+        assert_eq!(read_f32(&grads[0]), &[2.0, 2.0]);
+        assert_eq!(read_f32(&grads[1]), &[2.0, 3.0, 2.0, 3.0]);
+    });
+
+    crate::rstest!(softmax_adjoint_residual_form, [] {
+        let y = view_f32(&[2], &[0.25, 0.75]);
+        let gout = view_f32(&[2], &[1.0, 0.0]);
+        let grads = SoftmaxAdjoint
+            .apply(&[gout], &[y])
+            .expect("softmax adjoint applies");
+        let grad = read_f32(&grads[0]);
+        assert!((grad[0] - 0.1875).abs() < 1e-6);
+        assert!((grad[1] + 0.1875).abs() < 1e-6);
+    });
+
+    crate::rstest!(rms_norm_adjoint_weight_grad, [] {
+        let x = view_f32(&[2], &[3.0, 4.0]);
+        let w = view_f32(&[2], &[1.0, 1.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = RmsNormAdjoint
+            .apply(&[gout], &[x, w])
+            .expect("rms_norm adjoint applies");
+        let grad_w = read_f32(&grads[1]);
+        // grad_w_j = Σ gout·xhat；xhat = x/√mean(x²)。
+        assert!((grad_w[0] - 0.8485281).abs() < 1e-5);
+        assert!((grad_w[1] - 1.1313708).abs() < 1e-5);
+    });
+
+    crate::rstest!(layer_norm_adjoint_weight_grad, [] {
+        let x = view_f32(&[3], &[3.0, 4.0, 5.0]);
+        let w = view_f32(&[3], &[1.0, 1.0, 1.0]);
+        let gout = view_f32(&[3], &[1.0, 0.0, 0.0]);
+        let grads = LayerNormAdjoint
+            .apply(&[gout], &[x, w])
+            .expect("layer_norm adjoint applies");
+        let grad_w = read_f32(&grads[1]);
+        assert!((grad_w[0] + 1.2247449).abs() < 1e-5);
+        assert!(grad_w[1].abs() < 1e-6);
+        assert!(grad_w[2].abs() < 1e-6);
+    });
+
+    crate::rstest!(embedding_adjoint_accumulates_rows, [] {
+        let weight = view_f32(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let ids = view_i32(&[2], &[0, 2]);
+        let gout = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let grads = EmbeddingAdjoint
+            .apply(&[gout], &[ids, weight])
+            .expect("embedding adjoint applies");
+        // 被引用行累加梯度，未引用行保持零；索引槽为零占位。
+        assert_eq!(read_f32(&grads[0]), &[0.0, 0.0]);
+        assert_eq!(read_f32(&grads[1]), &[1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
     });
 }
