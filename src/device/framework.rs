@@ -1,8 +1,9 @@
 //! 厂商框架适配层。
 //!
-//! 每个 `FrameworkAdapter` 封装一类原生栈的设备句柄创建、能力查询与底层调用入口；
-//! `FrameworkRegistry` 按设备查询可用适配。骨架阶段只登记能力与选择路径，
-//! 真实 FFI / 句柄注册属后续阶段。
+//! [`FrameworkAdapter`] 封装一类原生栈的设备句柄创建、能力查询与底层调用入口；
+//! [`FrameworkRegistry`] 按设备解析适配。归属（哪台设备走哪条栈）与能力画像以设备档案
+//! [`DeviceArchive`] 为唯一事实源，本层不重复登记厂商映射；代码只固定 feature 编译门控与
+//! 选择路径。真实 FFI / 句柄注册属 P2。
 //!
 //! 覆盖清单（按用户给定）：
 //! - CPU：`Odnn`（自研 CPU 算子库）、`Zdnn`、`Qdnn`（量化 CPU 栈）
@@ -10,8 +11,11 @@
 //! - NPU / 专用加速器：`Coreml`（Apple ANE）、`Neuware`（寒武纪）、`OpenExplorer`（地平线）、
 //!   `Mtia`（Meta）、`Ethos`（Arm Ethos）
 
-use crate::device::DeviceId;
+use crate::device::registry::{DeviceArchive, DeviceEntry};
+use crate::device::{DeviceId, DeviceKind};
+use crate::dtype::DType;
 use crate::std::error::Result;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// 原生框架栈枚举。
@@ -122,6 +126,78 @@ pub trait FrameworkAdapter: Send + Sync {
     fn capability(&self, device: &DeviceId) -> Capability;
 }
 
+/// 内置适配：`archive` 为 `None` 即 CPU 参考路径；`Some` 为档案驱动的原生栈。
+struct Adapter {
+    framework: Framework,
+    archive: Option<Arc<DeviceArchive>>,
+}
+
+impl FrameworkAdapter for Adapter {
+    fn framework(&self) -> Framework {
+        self.framework
+    }
+
+    fn supports(&self, device: &DeviceId) -> bool {
+        match &self.archive {
+            None => device.is_cpu(),
+            Some(archive) => archive
+                .find(device)
+                .map(|entry| {
+                    entry
+                        .frameworks
+                        .iter()
+                        .any(|f| f == self.framework.as_str())
+                })
+                .unwrap_or(false),
+        }
+    }
+
+    fn native_handle(&self, _device: &DeviceId) -> Result<NativeHandle> {
+        // P2：懒初始化原生上下文 / 命令队列；骨架期返回零句柄占位，不解引用。
+        Ok(NativeHandle { raw: 0 })
+    }
+
+    fn capability(&self, device: &DeviceId) -> Capability {
+        match &self.archive {
+            None => Capability::default(),
+            Some(archive) => archive
+                .find(device)
+                .map(entry_capability)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// 从档案条目静态画像导出能力标志；运行时实测能力（线程数 / 共享内存）留 P2 探测校正。
+fn entry_capability(entry: &DeviceEntry) -> Capability {
+    let mut capability = Capability::default();
+    for dtype in &entry.dtypes {
+        match dtype {
+            DType::F16 => capability.fp16 = true,
+            DType::BF16 => capability.bf16 = true,
+            DType::F8E4M3 | DType::F8E5M2 => capability.fp8 = true,
+            DType::I8 | DType::QInt8 => capability.int8 = true,
+            _ => {}
+        }
+    }
+    capability.tensor_core = entry.accelerator.as_deref() == Some("tensor_core");
+    capability
+}
+
+/// 某条栈是否随本编译启用：feature 只控制编译 / 链接，档案控制设备归属，两层正交。
+fn compiled(framework: Framework) -> bool {
+    match framework {
+        Framework::Metal => cfg!(feature = "metal"),
+        Framework::Cuda => cfg!(feature = "cuda"),
+        Framework::OpenCl => cfg!(feature = "opencl"),
+        Framework::Sycl => cfg!(feature = "sycl"),
+        Framework::Vulkan => cfg!(feature = "vulkan"),
+        Framework::Rocm => cfg!(feature = "rocm"),
+        // 其余栈（cann / musa / coreml / neuware / …）真实接入属 P2，骨架期不编译占位适配。
+        _ => false,
+    }
+}
+
 /// 注册表：启动时把各厂商适配装入，运行时按设备解析。强引用持有全部适配，选核即取匹配项的 `Arc` 克隆。
 pub struct FrameworkRegistry {
     adapters: Vec<Arc<dyn FrameworkAdapter>>,
@@ -138,6 +214,35 @@ impl FrameworkRegistry {
         Self {
             adapters: Vec::new(),
         }
+    }
+
+    /// 从设备档案装配：常驻 CPU 参考路径；遍历档案中出现的加速器栈，仅注册本机已编译对应 feature 的栈。
+    pub fn from_archive(archive: &Arc<DeviceArchive>) -> Self {
+        let mut registry = Self::new();
+        registry.register(Arc::new(Adapter {
+            framework: Framework::Native,
+            archive: None,
+        }));
+
+        let mut seen = HashSet::new();
+        for entry in &archive.devices {
+            if entry.kind == DeviceKind::Cpu {
+                continue;
+            }
+            for name in &entry.frameworks {
+                let Some(framework) = Framework::from_name(name) else {
+                    continue;
+                };
+                if !compiled(framework) || !seen.insert(framework) {
+                    continue;
+                }
+                registry.register(Arc::new(Adapter {
+                    framework,
+                    archive: Some(archive.clone()),
+                }));
+            }
+        }
+        registry
     }
 
     pub fn register(&mut self, adapter: Arc<dyn FrameworkAdapter>) {
@@ -157,4 +262,124 @@ impl FrameworkRegistry {
             .map(|a| a.framework())
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Vendor;
+    use crate::std::toml::parse;
+
+    const SAMPLE: &str = r#"
+[[devices]]
+kind = "cpu"
+vendor = "intel"
+model = "Xeon"
+frameworks = ["odnn"]
+dtypes = ["f32"]
+isas = ["avx2"]
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "T600"
+frameworks = ["cuda"]
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "bf16", "i8"]
+isas = ["vendor"]
+
+[[devices]]
+kind = "gpu"
+vendor = "amd"
+model = "RX7900"
+frameworks = ["rocm"]
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+
+[[devices]]
+kind = "accelerator"
+vendor = "hygon"
+model = "DCU3"
+frameworks = ["rocm"]
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+
+[[devices]]
+kind = "apu"
+vendor = "mediatek"
+model = "Dimensity"
+frameworks = ["vulkan"]
+dtypes = ["f32", "f16"]
+isas = ["neon", "vendor"]
+"#;
+
+    fn archive() -> Result<Arc<DeviceArchive>> {
+        let table = parse(SAMPLE)?;
+        Ok(Arc::new(DeviceArchive::from_table(&table)?))
+    }
+
+    fn adapter(archive: &Arc<DeviceArchive>, framework: Framework) -> Adapter {
+        Adapter {
+            framework,
+            archive: Some(archive.clone()),
+        }
+    }
+
+    crate::rstest!(host_adapter_matches_cpu_only, [] {
+        let archive = archive().expect("sample archive valid");
+        let registry = FrameworkRegistry::from_archive(&archive);
+        let selected = registry.select(&DeviceId::cpu()).expect("cpu adapter");
+        assert_eq!(selected.framework(), Framework::Native);
+    });
+
+    crate::rstest!(archive_adapter_supports_listed_vendor, [] {
+        let archive = archive().expect("sample archive valid");
+        let cuda = adapter(&archive, Framework::Cuda);
+        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        assert!(cuda.supports(&nvidia));
+        assert!(!cuda.supports(&DeviceId::gpu(Vendor::Amd, 0)));
+        assert!(!cuda.supports(&DeviceId::cpu()));
+    });
+
+    crate::rstest!(rocm_adapter_covers_multiple_vendors, [] {
+        let archive = archive().expect("sample archive valid");
+        let rocm = adapter(&archive, Framework::Rocm);
+        // 档案里 rocm 同时归属 amd GPU 与 hygon DCU3；归属由条目清单派生，不靠代码写死单厂商。
+        assert!(rocm.supports(&DeviceId::gpu(Vendor::Amd, 0)));
+        let hygon = DeviceId::new(
+            DeviceKind::Accelerator,
+            Vendor::from_name("hygon").expect("hygon vendor"),
+            0,
+        );
+        assert!(rocm.supports(&hygon));
+        assert!(!rocm.supports(&DeviceId::gpu(Vendor::Nvidia, 0)));
+    });
+
+    crate::rstest!(capability_derived_from_entry_profile, [] {
+        let archive = archive().expect("sample archive valid");
+        let cuda = adapter(&archive, Framework::Cuda);
+        let capability = cuda.capability(&DeviceId::gpu(Vendor::Nvidia, 0));
+        assert!(capability.fp16);
+        assert!(capability.bf16);
+        assert!(capability.int8);
+        assert!(capability.tensor_core);
+
+        let rocm = adapter(&archive, Framework::Rocm);
+        let amd = rocm.capability(&DeviceId::gpu(Vendor::Amd, 0));
+        assert!(amd.fp16);
+        assert!(!amd.bf16);
+        assert!(!amd.int8);
+        assert!(!amd.tensor_core);
+    });
+
+    crate::rstest!(registry_respects_compile_gate, [] {
+        let archive = archive().expect("sample archive valid");
+        let registry = FrameworkRegistry::from_archive(&archive);
+        // 注册结果与编译门控一致：启用 cuda 才为 nvidia 设备装 cuda 适配，未启用则回退空。
+        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        let available = registry.frameworks_for(&nvidia);
+        assert_eq!(available.contains(&Framework::Cuda), compiled(Framework::Cuda));
+        // CPU 参考路径常驻，不受 feature 影响。
+        assert!(registry.select(&DeviceId::cpu()).is_some());
+    });
 }

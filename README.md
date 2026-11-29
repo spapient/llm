@@ -117,8 +117,7 @@ archive   算子档案行式双向编解码
 | `storage` | `src/storage.rs` | `StorageKind`（Owned/Slice/Forest）、`MemoryBlock`、对齐与边界校验 |
 | `device` | `src/device/device.rs` | `DeviceKind`（Cpu/Gpu/Npu/Apu/Accelerator）/`Vendor`（具名 + `Generic` 兜底）/`DeviceId` |
 | `device::registry` | `src/device/registry.rs` | `DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
-| `framework` | `src/device/framework.rs` | `Framework`（odnn/zdnn/qdnn/cuda/metal/rocm/hip/opencl/sycl/vulkan/cann/musa/coreml/neuware/openexplorer/mtia/ethos/native）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry` |
-| `device::backend` | `src/device/backend/mod.rs` | 多后端统一装配：归属（哪台设备走哪条栈）与能力画像由设备档案 `DeviceArchive` 派生，代码不重复登记厂商映射；六栈 feature 编译门控（metal/cuda/opencl/sycl/vulkan/rocm）；`build_registry(archive)` 装适配，CPU 参考路径常驻，真实探测与 FFI 留 P2 |
+| `framework` | `src/device/framework.rs` | `Framework`（odnn/zdnn/qdnn/cuda/metal/rocm/hip/opencl/sycl/vulkan/cann/musa/coreml/neuware/openexplorer/mtia/ethos/native）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archive` 装配，六栈 feature 编译门控（metal/cuda/opencl/sycl/vulkan/rocm），CPU 参考路径常驻 |
 | `context` | `src/pipeline/context.rs` | `Stream`、`StreamQueue`、`MemoryPool`、`Context`（结果存取） |
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
@@ -178,7 +177,7 @@ TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `conv
 
 以下在骨架中是 trait 适配点 / 结构占位，未接真实实现：
 
-- 各 framework 的原生句柄、FFI 与内核注册：`device::backend` 按档案条目装配，六栈 feature 为编译门控（`backend-metal/cuda/opencl/sycl/vulkan/rocm`），后续按栈挂 optional 依赖（cuda→cudarc，metal→系统框架，opencl/sycl/vulkan/rocm→libloading），补运行时探测、上下文/队列/缓冲句柄与真实内核；
+- 各 framework 的原生句柄、FFI 与内核注册：`FrameworkRegistry::from_archive` 按档案条目装配，六栈 feature 为编译门控（`metal/cuda/opencl/sycl/vulkan/rocm`），后续按栈挂 optional 依赖（cuda→cudarc，metal→系统框架，opencl/sycl/vulkan/rocm→libloading），补运行时探测、上下文/队列/缓冲句柄与真实内核；
 - 逐元素 / 矩阵乘 / 注意力等真实内核及其设备/精度分派；
 - JSON/二进制编解码落地、mmap 视图构造、校验和算法；
 - 优化器逐元素张量更新（状态生命周期与衰减顺序已就位）；
