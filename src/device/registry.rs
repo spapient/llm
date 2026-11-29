@@ -16,7 +16,7 @@ use crate::device::framework::Framework;
 use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{section, str_array, str_field, table_array, u32_field, u64_field};
+use crate::std::toml::{extract, extract_array, table_array};
 use std::collections::HashSet;
 use toml::Table;
 
@@ -75,12 +75,12 @@ impl DeviceArchive {
     /// 从 TOML 表装配：`[active]` 绑定当前设备，`[[devices]]` 为设备登记表；
     /// 装配后过 [`Self::validate`] 不变量对账。
     pub fn from_table(table: &Table) -> Result<Self> {
-        let active = match section(table, "active") {
+        let active = match extract(table, "active") {
             Some(active) => {
-                let device = str_field(active, "device")
+                let device = extract(active, "device")
                     .and_then(DeviceId::parse)
                     .ok_or_else(|| FrameError::Format("active.device: unknown device".into()))?;
-                let framework = str_field(active, "framework")
+                let framework = extract(active, "framework")
                     .and_then(Framework::from_name)
                     .unwrap_or(Framework::Native);
                 DeviceConfig { device, framework }
@@ -241,17 +241,16 @@ fn merge_by_key<T: Clone, K: PartialEq>(
 }
 
 fn parse_device(table: &Table) -> Result<DeviceEntry> {
-    let kind = str_field(table, "kind")
+    let kind = extract(table, "kind")
         .and_then(DeviceKind::from_name)
         .ok_or_else(|| FrameError::Format("device: unknown device kind".into()))?;
     let vendor = required_str(table, "vendor", "device")?;
     let model = required_str(table, "model", "device")?;
 
-    let frameworks = str_array(table, "frameworks");
-    let optimal_framework = match str_field(table, "optimal_framework") {
-        Some(name) => Some(name.to_string()),
-        None => sole_or(&frameworks, None),
-    };
+    let frameworks = extract_array(table, "frameworks");
+    let optimal_framework = extract(table, "optimal_framework")
+        .map(str::to_string)
+        .or_else(|| sole_or(&frameworks, None));
     let dtypes = typed_list(table, "dtypes", "dtype", &model, DType::from_name)?;
     let optimal_dtype = sole_or(
         &dtypes,
@@ -269,15 +268,15 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
         model,
         frameworks,
         optimal_framework,
-        arch: str_field(table, "arch").map(str::to_string),
-        memory_mb: u64_field(table, "memory_mb"),
-        compute_units: u32_field(table, "compute_units"),
-        compute_tops: u32_field(table, "compute_tops"),
+        arch: extract(table, "arch").map(str::to_string),
+        memory_mb: extract(table, "memory_mb"),
+        compute_units: extract(table, "compute_units"),
+        compute_tops: extract(table, "compute_tops"),
         dtypes,
         isas,
         optimal_dtype,
         optimal_isa,
-        accelerator: str_field(table, "accelerator").map(str::to_string),
+        accelerator: extract(table, "accelerator").map(str::to_string),
     })
 }
 
@@ -294,7 +293,7 @@ fn typed_list<T>(
     model: &str,
     parse: fn(&str) -> Option<T>,
 ) -> Result<Vec<T>> {
-    str_array(table, key)
+    extract_array::<String>(table, key)
         .iter()
         .map(|name| {
             parse(name).ok_or_else(|| {
@@ -311,7 +310,7 @@ fn optimal_enum<T>(
     model: &str,
     parse: fn(&str) -> Option<T>,
 ) -> Result<Option<T>> {
-    match str_field(table, key) {
+    match extract(table, key) {
         Some(name) => parse(name)
             .map(Some)
             .ok_or_else(|| FrameError::Format(format!("device {model}: unknown {key} {name}"))),
@@ -320,7 +319,7 @@ fn optimal_enum<T>(
 }
 
 fn required_str(table: &Table, key: &str, marker: &str) -> Result<String> {
-    str_field(table, key)
+    extract(table, key)
         .map(str::to_string)
         .ok_or_else(|| FrameError::Format(format!("{marker} entry missing '{key}'")))
 }
