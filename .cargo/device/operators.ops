@@ -1,0 +1,202 @@
+# 算子画像档案（行式，解析器见 `std::parse::parse_operators`）。
+#
+# 与 `device.toml` 同目录：设备 / 栈归属由设备档案决定，本档案只登记算子签名、精度集合、
+# 内核策略偏好链、回退链与基准档；内核按名另行绑定到 `Dispatcher`，配置不绑实现。
+#
+# 区段：
+# - `[operator]` 算子条目；`[bench <name>]` 基准档归属同名算子；
+# - `[tolerance <dtype>]` 跨后端对拍容差，按算子精度集合匹配。
+#
+# 字段缺失由 `OperatorConfig` 默认值兜底；回退算子必须在本档案内声明（启动期校验存在性与环路）。
+
+[tolerance f32]
+atol = 1e-5
+rtol = 1e-5
+
+[tolerance f16]
+atol = 1e-3
+rtol = 1e-3
+
+[operator]
+name = matmul
+kind = matmul
+dtypes = f32, f16, bf16
+enabled = true
+strategy = reference, blas, vendor
+tile_m = 32
+tile_n = 32
+tile_k = 32
+threads = 0
+isa = auto
+
+[bench matmul]
+name = square_256
+m = 256
+k = 256
+n = 256
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 16777216
+bytes = 786432
+
+[operator]
+name = gemv
+kind = gemv
+dtypes = f32, f16
+enabled = true
+fallback = matmul
+strategy = reference, blas
+isa = auto
+
+[operator]
+name = add
+kind = add
+dtypes = f32, f16, bf16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = mul
+kind = mul
+dtypes = f32, f16, bf16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = scale
+kind = scale
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = rms_norm
+kind = rms_norm
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = layer_norm
+kind = layer_norm
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = softmax
+kind = softmax
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = silu
+kind = silu
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = gelu
+kind = gelu
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = attention
+kind = attention
+dtypes = f32, f16, bf16
+enabled = true
+strategy = reference, blas, vendor
+isa = auto
+
+[operator]
+name = rope
+kind = rope
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = embedding
+kind = embedding
+dtypes = f32, f16, bf16
+enabled = true
+strategy = reference, blas
+isa = auto
+
+[operator]
+name = gate
+kind = gate
+dtypes = f32, f16
+enabled = true
+strategy = reference, vectorized
+isa = auto
+
+[operator]
+name = route_topk
+kind = route_topk
+dtypes = f32, i8
+enabled = true
+strategy = reference, vendor
+isa = auto
+
+[operator]
+name = quantize
+kind = quantize
+dtypes = f32, i8
+enabled = true
+strategy = reference, vendor
+isa = auto
+
+[operator]
+name = dequantize
+kind = dequantize
+dtypes = i8, f32
+enabled = true
+strategy = reference, vendor
+isa = auto
+
+[operator]
+name = all_reduce
+kind = all_reduce
+dtypes = f32, f16
+enabled = true
+strategy = reference, vendor
+isa = auto
+
+[operator]
+name = all_gather
+kind = all_gather
+dtypes = f32, f16
+enabled = true
+strategy = reference, vendor
+isa = auto
+
+[operator]
+name = reduce_scatter
+kind = reduce_scatter
+dtypes = f32, f16
+enabled = true
+strategy = reference, vendor
+isa = auto
+
+[operator]
+name = broadcast
+kind = broadcast
+dtypes = f32, f16
+enabled = true
+strategy = reference, vendor
+isa = auto

@@ -600,18 +600,24 @@ impl ProfileConfig {
         Ok(self)
     }
 
-    /// 从设备档案文件装配：读 TOML → 解析三登记表 → 叠到默认 profile → 统一校验。
-    /// 档案路径由装配层给定（骨架默认指向 `.cargo/device/device.toml`）。
+    /// 从设备档案文件装配：读 TOML 设备表 + 同目录算子画像档案 → 叠到默认 profile → 统一校验。
+    /// 设备档案路径由装配层给定（骨架默认指向 `.cargo/device/device.toml`）；算子档案取同目录
+    /// 的 `operators.ops`，缺失时退空清单（档案可选）。
     pub fn load_device_file(path: &str) -> Result<Self> {
         let table = crate::std::toml::load_table(path)?;
         let archive = DeviceArchive::from_table(&table)?;
+        let ops_path = match path.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/operators.ops"),
+            None => "operators.ops".to_string(),
+        };
+        let operators = crate::std::parse::load_operators_file(&ops_path)?;
         let overlay = Self {
             device: archive.active.clone(),
             precision: PrecisionConfig::default(),
             parallel: ParallelConfig::default(),
             quant: QuantConfig::default(),
             engine: EngineConfig::default(),
-            operators: OperatorSetConfig::default(),
+            operators,
             archive,
         };
         Self::merge(&Self::default(), &overlay).resolve()
@@ -737,6 +743,25 @@ mod tests {
         // 档案装配到注册表：活动设备（cpu / native）解析到 CPU 参考路径适配。
         let adapter = profile.active_adapter().expect("active device resolves an adapter");
         assert_eq!(adapter.framework(), Framework::native());
+    });
+
+    crate::rstest!(shipped_operator_archive_loads, [] {
+        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
+        let profile = ProfileConfig::load_device_file(&path)
+            .expect("shipped device + operator archives load and validate");
+        assert_eq!(profile.operators.ops.len(), 21);
+
+        let matmul = profile.operators.get("matmul").expect("matmul present");
+        assert!(matmul.enabled);
+        assert_eq!(
+            matmul.policy.strategy,
+            vec![KernelStrategy::Reference, KernelStrategy::Blas, KernelStrategy::Vendor]
+        );
+        assert_eq!(matmul.bench.len(), 1);
+
+        // 回退链目标在档案内声明；存在性与环路由 resolve 的算子校验把关。
+        let gemv = profile.operators.get("gemv").expect("gemv present");
+        assert_eq!(gemv.fallback, vec!["matmul"]);
     });
 
     crate::rstest!(dtype_preference_filter, [] {

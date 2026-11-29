@@ -118,6 +118,15 @@ pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
     Ok(OperatorSetConfig { ops })
 }
 
+/// 读入算子档案文件；文件缺失返回空清单（档案可选），解析错误带路径上报。
+pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Ok(OperatorSetConfig::default());
+    };
+    parse_operators(&contents)
+        .map_err(|cause| FrameError::Format(format!("operators {path}: {cause}")))
+}
+
 /// 把算子清单渲染为规范行式文本。
 pub fn render_operators(set: &OperatorSetConfig) -> String {
     let mut out = String::new();

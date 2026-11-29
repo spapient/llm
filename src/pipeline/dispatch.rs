@@ -58,6 +58,13 @@ impl Dispatcher {
         Self::default()
     }
 
+    /// 从运行画像批量装入算子配置（签名 / 偏好 / 回退）；内核仍按名另行绑定。
+    pub fn from_profile(profile: &crate::config::ProfileConfig) -> Self {
+        let mut dispatcher = Self::new();
+        dispatcher.register_configs(&profile.operators);
+        dispatcher
+    }
+
     pub fn register(&mut self, kernel: Arc<dyn Kernel>) {
         let name = kernel.op_name();
         let key = kernel.key();
@@ -335,6 +342,16 @@ mod tests {
         dispatcher.register_configs(&set);
         assert!(dispatcher.config("moe_route_v2").unwrap().enabled);
         assert!(!dispatcher.config("ghost").unwrap().enabled);
+    });
+
+    crate::rstest!(dispatcher_loaded_from_profile, [] {
+        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
+        let profile =
+            crate::config::ProfileConfig::load_device_file(&path).expect("archives load and validate");
+        let dispatcher = Dispatcher::from_profile(&profile);
+        assert!(dispatcher.config("matmul").expect("matmul registered").enabled);
+        assert!(dispatcher.config("route_topk").is_some());
+        assert!(dispatcher.config("broadcast").is_some());
     });
 
     crate::rstest!(disabled_op_rejected, [] {
