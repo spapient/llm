@@ -136,19 +136,14 @@ impl WeightBag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceId;
-    use crate::std::shape::Shape;
-    use crate::storage::Storage;
-
-    fn view(shape: &[usize]) -> TensorView {
-        let numel: usize = shape.iter().product();
-        let storage = Storage::alloc(numel * 4, DType::F32, DeviceId::cpu(), 1).expect("storage");
-        TensorView::contiguous(storage, Shape::new(shape)).expect("view")
-    }
+    use crate::testkit::unit::{assert_dims, fixture_view};
 
     crate::rstest!(insert_and_lookup, [] {
         let mut bag = WeightBag::new(FormatKind::L2m);
-        bag.insert("weight", WeightEntry::new(view(&[2, 3])));
+        bag.insert(
+            "weight",
+            WeightEntry::new(fixture_view(&[2, 3]).expect("view")),
+        );
         assert!(bag.get("weight").is_some());
         assert!(bag.names().any(|n| n == "weight"));
     });
@@ -161,15 +156,18 @@ mod tests {
 
     crate::rstest!(slice_shard_split_first_dim, [] {
         let mut bag = WeightBag::new(FormatKind::L2m);
-        bag.insert("w", WeightEntry::new(view(&[4, 2])));
+        bag.insert(
+            "w",
+            WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
+        );
 
         let rank0 = bag.slice_shard(0, 0, 2).expect("shard 0");
         let rank1 = bag.slice_shard(0, 1, 2).expect("shard 1");
 
         let e0 = rank0.get("w").expect("entry 0");
         let e1 = rank1.get("w").expect("entry 1");
-        assert_eq!(e0.tensor.shape().dims(), &[2, 2]);
-        assert_eq!(e1.tensor.shape().dims(), &[2, 2]);
+        assert_dims(&e0.tensor, &[2, 2]);
+        assert_dims(&e1.tensor, &[2, 2]);
         assert_eq!(e0.shard.expect("shard").rank, 0);
         assert_eq!(e1.shard.expect("shard").world, 2);
     });

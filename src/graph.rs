@@ -148,6 +148,16 @@ pub struct Executable {
 }
 
 impl Executable {
+    /// 装配编译产物：内核表 + 指令流。图 lowering（`Graph → Executable` 的指令发射）
+    /// 仍为 P2，本构造器供装配层与测试回路直接绑定已选内核。
+    pub fn new(kernels: Vec<Arc<dyn Kernel>>, code: Vec<VMInstruction>) -> Self {
+        Self {
+            kernels,
+            code,
+            constants: HashMap::new(),
+        }
+    }
+
     pub fn code(&self) -> &[VMInstruction] {
         &self.code
     }

@@ -159,7 +159,7 @@ archive   算子档案行式双向编解码
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    74 passed / 0 failed（lib 69 + xtask 5）
+$ cargo test --workspace --all-targets    86 passed / 0 failed（lib 81 + xtask 5）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。
@@ -173,7 +173,8 @@ $ cargo test --workspace --all-targets    74 passed / 0 failed（lib 69 + xtask 
 （22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.ops` 装载校验（21 个内置族算子，回退链可解析、无环）；
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`/`CommunicatorOf`/`ParameterOptimizer`）。
-测试统一走自研 `rstest!` 宏（`src/testkit/test.rs`），无裸 `#[test]`。
+属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路。
+测试统一走自研 `rstest!` 宏（`src/testkit/test.rs`）登记，无裸 `#[test]`；`src/testkit/` 分四层：`unit` 共享夹具与断言、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路。后三层仅 `cfg(test)` 编译；libfuzzer 进程 / 覆盖率反馈与设备侧真实执行留 P2。
 
 ## 7. 边界与后续（P2）
 
