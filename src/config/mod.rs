@@ -13,7 +13,7 @@
 //!   供图校验与跨后端对拍比对；档案与内核签名漂移在启动期暴露。
 //!
 //! 编解码：设备档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
-//! “表 → typed 结构”；算子行式档案解析器见 [`archive`]；JSON codec 仍为适配点。
+//! “表 → typed 结构”；算子 TOML 档案装配器见 [`archive`]；JSON codec 仍为适配点。
 
 pub mod archive;
 pub mod engine;
@@ -80,13 +80,13 @@ impl ProfileConfig {
 
     /// 从设备档案文件装配：读 TOML 设备表 + 同目录算子画像档案 → 叠到默认 profile → 统一校验。
     /// 设备档案路径由装配层给定（骨架默认指向 `.cargo/device/device.toml`）；算子档案取同目录
-    /// 的 `operators.ops`，缺失时退空清单（档案可选）。
+    /// 的 `operators.toml`，缺失时退空清单（档案可选）。
     pub fn load_device_file(path: &str) -> Result<Self> {
         let table = crate::std::toml::load_table(path)?;
         let archive = DeviceArchive::from_table(&table)?;
         let ops_path = match path.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/operators.ops"),
-            None => "operators.ops".to_string(),
+            Some((dir, _)) => format!("{dir}/operators.toml"),
+            None => "operators.toml".to_string(),
         };
         let operators = archive::load_operators_file(&ops_path)?;
         let overlay = Self {
@@ -253,19 +253,16 @@ mod tests {
         assert_eq!(gemv.bench.len(), 1);
         assert_eq!(attention.bench.len(), 1);
 
-        // 随仓档案经渲染回写后再次解析：条目数、属性与基准档不丢失。
+        // 随仓 TOML 档案可独立解析：条目数与基准档数量和装配结果一致。
         let ops_path = format!(
-            "{}/.cargo/device/operators.ops",
+            "{}/.cargo/device/operators.toml",
             env!("CARGO_MANIFEST_DIR")
         );
         let text = std::fs::read_to_string(&ops_path).expect("ops file reads");
         let set = archive::parse_operators(&text).expect("shipped archive parses");
-        let back = archive::parse_operators(&archive::render_operators(&set))
-            .expect("rendered archive parses back");
-        assert_eq!(back.ops.len(), set.ops.len());
-        for original in &set.ops {
-            let restored = back.get(&original.name).expect("name survives render");
-            assert_eq!(restored.attrs.entries().len(), original.attrs.entries().len());
+        assert_eq!(set.ops.len(), profile.operators.ops.len());
+        for original in &profile.operators.ops {
+            let restored = set.get(&original.name).expect("name present in archive");
             assert_eq!(restored.bench.len(), original.bench.len());
         }
     });

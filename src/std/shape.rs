@@ -143,7 +143,7 @@ pub enum MemoryLayout {
 }
 
 impl MemoryLayout {
-    /// 规范名（档案 / 日志统一锚点）；`Blocked` 不参与行式档案解析。
+    /// 规范名（档案 / 日志统一锚点）；`Blocked` 不参与档案解析。
     pub fn as_str(&self) -> &'static str {
         match self {
             MemoryLayout::RowMajor => "row_major",

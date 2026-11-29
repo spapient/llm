@@ -32,7 +32,7 @@ impl ShapeArithmetic {
     }
 }
 
-/// 算子行式档案解析（文本一次性载入，每轮解析）。
+/// 算子 TOML 档案解析（文本一次性载入，每轮解析）。
 pub struct ArchiveParse {
     text: String,
 }

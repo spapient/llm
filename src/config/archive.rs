@@ -1,111 +1,40 @@
-//! 算子行式档案：清单 / 内核策略 / 容差 / 基准档的零依赖解析与渲染。
+//! 算子画像档案（标准 TOML）：清单 / 内核策略 / 容差 / 基准档的表装配。
 //!
-//! 参考内核层的 TOML 档案把 `[kernel]` 策略段留作未读预留；本模块把同样的信息落成
-//! **typed struct ↔ 档案文本双向 round-trip**：
+//! 与设备档案同一套装载边界（[`crate::std::toml`]）：根表 `[[operator]]` 条目、
+//! 嵌套 `[[operator.bench]]` 基准档、`[operator.attrs]` 属性子表、`[tolerance.<dtype>]`
+//! 容差表。表 → typed struct 装配，未知精度 / 策略 / 布局 / 设备名在解析期报错，不把拼写
+//! 漂移带进运行时；装配结果再过 [`crate::config::Config::validate`]（回退存在性、环路、
+//! 策略不变量）。
 //!
-//! - [`parse_operators`]：行式文本 → [`OperatorSetConfig`]，未知精度 / 策略 / 布局名
-//!   在解析期报错，不把拼写漂移带进运行时；
-//! - [`render_operators`]：配置清单 → 规范文本，便于版本比对、代码审查与跨仓同步；
-//! - 解析结果在装配前再过 [`crate::config::Config::validate`]（回退存在性、环路、策略不变量）。
-//!
-//! 档案子集刻意保持窄：算子签名、策略、容差、基准档；参考张量用例属测试层，由测试
-//! 档案单独承载，不在此解析。
+//! 档案子集刻意保持窄：算子签名、策略、容差、基准档；参考张量用例属测试层，由测试档案
+//! 单独承载，不在此解析。
 
 use crate::config::operator::{BenchSpec, OperatorConfig, OperatorSetConfig, ToleranceSpec};
 use crate::config::policy::{KernelPolicy, KernelStrategy};
 use crate::device::{DeviceId, IsaPreference};
 use crate::dtype::DType;
-use crate::prof::operator::{AttrMap, AttrValue};
+use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
+use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
 use std::collections::HashMap;
 
-/// 解析期区段。
-enum Section {
-    None,
-    Operator(usize),
-    Bench(String, BenchSpec),
-    Tolerance(DType),
-}
-
-/// 解析算子清单档案。
+/// 解析算子清单档案文本（标准 TOML）。
 ///
 /// # Errors
 ///
-/// 区段头未知、必填 `name` 缺失、精度 / 策略 / 布局 / 设备名无法解析，或数值字段格式
-/// 非法时返回 [`FrameError::Format`]。
+/// TOML 语法非法、必填 `name` 缺失、精度 / 策略 / 布局 / 设备名无法解析，或数值字段类型
+/// 不符时返回 [`FrameError::Format`]。
 pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
-    let mut ops: Vec<OperatorConfig> = Vec::new();
-    let mut benches: Vec<(String, BenchSpec)> = Vec::new();
-    let mut tolerances: HashMap<DType, ToleranceSpec> = HashMap::new();
-    let mut section = Section::None;
+    let root = toml::parse(text)?;
+    let tolerances = parse_tolerances(extract::<&Table>(&root, "tolerance"))?;
 
-    for (line_no, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    let mut ops: Vec<OperatorConfig> = table_array(&root, "operator")
+        .iter()
+        .map(|table| parse_operator(table))
+        .collect::<Result<Vec<_>>>()?;
 
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            // 区段切换前先把上一条基准档落盘。
-            flush_bench(&mut section, &mut benches);
-            section = match header.trim() {
-                "operator" => {
-                    ops.push(default_op());
-                    Section::Operator(ops.len() - 1)
-                }
-                bench if bench.starts_with("bench ") => Section::Bench(
-                    bench["bench ".len()..].trim().to_string(),
-                    BenchSpec {
-                        name: String::new(),
-                        m: 0,
-                        k: 0,
-                        n: 0,
-                        fill: 0.0,
-                        sample_size: 100,
-                        measure_secs: 5.0,
-                        ops: 0,
-                        bytes: 0,
-                    },
-                ),
-                tol if tol.starts_with("tolerance ") => {
-                    let dtype = DType::from_name(tol["tolerance ".len()..].trim())
-                        .ok_or_else(|| format_err(line_no, "unknown dtype in tolerance"))?;
-                    Section::Tolerance(dtype)
-                }
-                other => return Err(format_err(line_no, &format!("unknown section [{other}]"))),
-            };
-            continue;
-        }
-
-        let (key, value) = split_key_value(line, line_no)?;
-        match section {
-            Section::Operator(index) => apply_operator(&mut ops[index], key, value, line_no)?,
-            Section::Bench(_, ref mut bench) => parse_bench(bench, key, value, line_no)?,
-            Section::Tolerance(dtype) => {
-                let entry = tolerances.entry(dtype).or_default();
-                match key {
-                    "atol" => entry.atol = parse_f32(value, line_no)?,
-                    "rtol" => entry.rtol = parse_f32(value, line_no)?,
-                    other => {
-                        return Err(format_err(
-                            line_no,
-                            &format!("unknown tolerance key {other}"),
-                        ))
-                    }
-                }
-            }
-            Section::None => return Err(format_err(line_no, "key-value before any section")),
-        }
-    }
-    flush_bench(&mut section, &mut benches);
-
-    // 基准档按归属算子名并入；容差按精度匹配到算子（算子精度集合为空时视为全精度接受）。
-    for (owner, bench) in benches {
-        if let Some(op) = ops.iter_mut().find(|o| o.name == owner) {
-            op.bench.push(bench);
-        }
-    }
+    // 容差按精度匹配到算子（算子精度集合为空时视为全精度接受）。
     for op in &mut ops {
         for (dtype, tol) in &tolerances {
             if op.dtypes.is_empty() || op.dtypes.contains(dtype) {
@@ -126,283 +55,183 @@ pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
         .map_err(|cause| FrameError::Format(format!("operators {path}: {cause}")))
 }
 
-/// 把算子清单渲染为规范行式文本。
-pub fn render_operators(set: &OperatorSetConfig) -> String {
-    let mut out = String::new();
-    for op in &set.ops {
-        out.push_str("[operator]\n");
-        out.push_str(&format!("name = {}\n", op.name));
-        if let Some(kind) = &op.kind {
-            out.push_str(&format!("kind = {}\n", kind.as_str()));
-        }
-        if !op.dtypes.is_empty() {
-            let list = op.dtypes.iter().map(DType::as_str).collect::<Vec<_>>();
-            out.push_str(&format!("dtypes = {}\n", list.join(", ")));
-        }
-        out.push_str(&format!("enabled = {}\n", op.enabled));
-        if !op.fallback.is_empty() {
-            out.push_str(&format!("fallback = {}\n", op.fallback.join(", ")));
-        }
-        if let Some(device) = &op.device {
-            out.push_str(&format!("device = {device}\n"));
-        }
-        if let Some(dtype) = op.dtype {
-            out.push_str(&format!("dtype = {}\n", dtype.as_str()));
-        }
-        if let Some(layout) = op.layout {
-            out.push_str(&format!("layout = {}\n", layout.as_str()));
-        }
-        if !op.policy.strategy.is_empty() {
-            let list = op
-                .policy
-                .strategy
-                .iter()
-                .map(KernelStrategy::as_str)
-                .collect::<Vec<_>>();
-            out.push_str(&format!("strategy = {}\n", list.join(", ")));
-        }
-        out.push_str(&format!("tile_m = {}\n", op.policy.tile_m));
-        out.push_str(&format!("tile_n = {}\n", op.policy.tile_n));
-        out.push_str(&format!("tile_k = {}\n", op.policy.tile_k));
-        out.push_str(&format!("threads = {}\n", op.policy.threads));
-        out.push_str(&format!("isa = {}\n", op.policy.isa.as_str()));
-        for (key, value) in op.attrs.entries() {
-            if let Some(line) = render_attr(key, value) {
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-        if let Some(tol) = op.tolerance {
-            out.push_str(&format!("atol = {}\n", tol.atol));
-            out.push_str(&format!("rtol = {}\n", tol.rtol));
-        }
-        for bench in &op.bench {
-            out.push_str(&format!("[bench {}]\n", op.name));
-            out.push_str(&format!("name = {}\n", bench.name));
-            out.push_str(&format!("m = {}\n", bench.m));
-            out.push_str(&format!("k = {}\n", bench.k));
-            out.push_str(&format!("n = {}\n", bench.n));
-            out.push_str(&format!("fill = {}\n", bench.fill));
-            out.push_str(&format!("sample_size = {}\n", bench.sample_size));
-            out.push_str(&format!("measure_secs = {}\n", bench.measure_secs));
-            out.push_str(&format!("ops = {}\n", bench.ops));
-            out.push_str(&format!("bytes = {}\n", bench.bytes));
-        }
-        out.push('\n');
-    }
-    out
-}
+// ── 表装配 ──────────────────────────────────────────────────────────────
 
-// ── 解析内部 ──────────────────────────────────────────────────────────
+fn parse_operator(table: &Table) -> Result<OperatorConfig> {
+    let name = extract::<String>(table, "name")
+        .ok_or_else(|| FrameError::Format("operator entry missing 'name'".into()))?;
+    let kind = extract::<String>(table, "kind").map(|raw| OpKind::from_name(&raw));
+    let dtypes = typed_list(table, "dtypes", "dtype", &name, DType::from_name)?;
+    let strategy = typed_list(
+        table,
+        "strategy",
+        "strategy",
+        &name,
+        KernelStrategy::from_name,
+    )?;
+    let layout = optional_enum(table, "layout", &name, MemoryLayout::from_name)?;
+    let dtype = optional_enum(table, "dtype", &name, DType::from_name)?;
+    let isa = optional_enum(table, "isa", &name, IsaPreference::from_name)?.unwrap_or_default();
+    let device =
+        match extract::<String>(table, "device") {
+            Some(raw) => Some(DeviceId::parse(&raw).ok_or_else(|| {
+                FrameError::Format(format!("operator {name}: unknown device {raw}"))
+            })?),
+            None => None,
+        };
+    let bench = table_array(table, "bench")
+        .into_iter()
+        .map(parse_bench)
+        .collect::<Result<Vec<_>>>()?;
 
-fn default_op() -> OperatorConfig {
-    OperatorConfig {
-        name: String::new(),
-        kind: None,
-        dtypes: Vec::new(),
+    Ok(OperatorConfig {
+        name,
+        kind,
+        dtypes,
         inputs: Vec::new(),
         outputs: Vec::new(),
-        attrs: AttrMap::default(),
-        policy: KernelPolicy::default(),
-        device: None,
-        dtype: None,
-        layout: None,
-        fallback: Vec::new(),
-        enabled: true,
+        attrs: parse_attrs(extract::<&Table>(table, "attrs")),
+        policy: KernelPolicy {
+            strategy,
+            tile_m: extract(table, "tile_m").unwrap_or(0),
+            tile_n: extract(table, "tile_n").unwrap_or(0),
+            tile_k: extract(table, "tile_k").unwrap_or(0),
+            threads: extract(table, "threads").unwrap_or(0),
+            isa,
+        },
+        device,
+        dtype,
+        layout,
+        fallback: extract_array::<String>(table, "fallback"),
+        enabled: extract::<bool>(table, "enabled").unwrap_or(true),
         tolerance: None,
-        bench: Vec::new(),
-    }
+        bench,
+    })
 }
 
-fn apply_operator(op: &mut OperatorConfig, key: &str, value: &str, line_no: usize) -> Result<()> {
-    match key {
-        "name" => op.name = value.to_string(),
-        "kind" => op.kind = Some(crate::prof::operator::OpKind::from_name(value)),
-        "dtypes" => {
-            op.dtypes = parse_list(value, DType::from_name)
-                .ok_or_else(|| format_err(line_no, "unknown dtype in dtypes"))?;
-        }
-        "enabled" => op.enabled = parse_bool(value, line_no)?,
-        "fallback" => {
-            op.fallback = split_csv(value).into_iter().map(str::to_string).collect();
-        }
-        "device" => {
-            op.device =
-                Some(DeviceId::parse(value).ok_or_else(|| format_err(line_no, "unknown device"))?);
-        }
-        "dtype" => {
-            op.dtype =
-                Some(DType::from_name(value).ok_or_else(|| format_err(line_no, "unknown dtype"))?);
-        }
-        "layout" => {
-            op.layout = Some(
-                MemoryLayout::from_name(value)
-                    .ok_or_else(|| format_err(line_no, "unknown layout"))?,
-            );
-        }
-        "strategy" => {
-            op.policy.strategy = parse_list(value, KernelStrategy::from_name)
-                .ok_or_else(|| format_err(line_no, "unknown strategy"))?;
-        }
-        "tile_m" => op.policy.tile_m = parse_usize(value, line_no)?,
-        "tile_n" => op.policy.tile_n = parse_usize(value, line_no)?,
-        "tile_k" => op.policy.tile_k = parse_usize(value, line_no)?,
-        "threads" => op.policy.threads = parse_usize(value, line_no)?,
-        "isa" => {
-            op.policy.isa = IsaPreference::from_name(value)
-                .ok_or_else(|| format_err(line_no, "unknown isa"))?;
-        }
-        "atol" | "rtol" => {
-            let tol = op.tolerance.get_or_insert(ToleranceSpec::default());
-            if key == "atol" {
-                tol.atol = parse_f32(value, line_no)?;
-            } else {
-                tol.rtol = parse_f32(value, line_no)?;
-            }
-        }
-        other if other.starts_with("attr.") => {
-            let attr_key = other["attr.".len()..].to_string();
-            op.attrs.set(attr_key, parse_attr(value));
-        }
-        other => {
-            return Err(format_err(
-                line_no,
-                &format!("unknown operator key {other}"),
-            ))
-        }
-    }
-    Ok(())
+fn parse_bench(table: &Table) -> Result<BenchSpec> {
+    Ok(BenchSpec {
+        name: extract::<String>(table, "name").unwrap_or_default(),
+        m: extract(table, "m").unwrap_or(0),
+        k: extract(table, "k").unwrap_or(0),
+        n: extract(table, "n").unwrap_or(0),
+        fill: extract(table, "fill").unwrap_or(0.0),
+        sample_size: extract(table, "sample_size").unwrap_or(100),
+        measure_secs: extract(table, "measure_secs").unwrap_or(5.0),
+        ops: extract(table, "ops").unwrap_or(0),
+        bytes: extract(table, "bytes").unwrap_or(0),
+    })
 }
 
-/// 把一条基准档从当前区段落盘到待并入清单。
-fn flush_bench(section: &mut Section, benches: &mut Vec<(String, BenchSpec)>) {
-    if let Section::Bench(owner, bench) = std::mem::replace(section, Section::None) {
-        benches.push((owner, bench));
-    }
-}
-
-/// 解析基准档字段并累积到当前档；字段缺失由默认值兜底。
-fn parse_bench(bench: &mut BenchSpec, key: &str, value: &str, line_no: usize) -> Result<()> {
-    match key {
-        "name" => bench.name = value.to_string(),
-        "m" => bench.m = parse_usize(value, line_no)?,
-        "k" => bench.k = parse_usize(value, line_no)?,
-        "n" => bench.n = parse_usize(value, line_no)?,
-        "fill" => bench.fill = parse_f32(value, line_no)?,
-        "sample_size" => bench.sample_size = parse_usize(value, line_no)?,
-        "measure_secs" => bench.measure_secs = parse_f32(value, line_no)?,
-        "ops" => {
-            bench.ops = value
-                .parse()
-                .map_err(|_| format_err(line_no, "ops overflow"))?
-        }
-        "bytes" => {
-            bench.bytes = value
-                .parse()
-                .map_err(|_| format_err(line_no, "bytes overflow"))?
-        }
-        _ => return Err(format_err(line_no, &format!("unknown bench key {key}"))),
-    }
-    Ok(())
-}
-
-/// 属性条目回写文本；结构形状值档案行式语法不可重建，回环时跳过。
-fn render_attr(key: &str, value: &AttrValue) -> Option<String> {
-    let text = match value {
-        AttrValue::I64(v) => format!("{v}"),
-        AttrValue::F32(v) => {
-            let mut text = format!("{v}");
-            if !text.contains('.') && !text.contains('e') && !text.contains('E') {
-                text.push_str(".0");
-            }
-            text
-        }
-        AttrValue::Bool(v) => format!("{v}"),
-        AttrValue::Str(v) => v.clone(),
-        AttrValue::Shape(_) => return None,
+fn parse_attrs(table: Option<&Table>) -> AttrMap {
+    let mut attrs = AttrMap::default();
+    let Some(table) = table else {
+        return attrs;
     };
-    Some(format!("attr.{key} = {text}"))
+    for (key, value) in table {
+        if let Some(attr) = attr_value(value) {
+            attrs.set(key.clone(), attr);
+        }
+    }
+    attrs
 }
 
-fn parse_attr(value: &str) -> AttrValue {
-    if let Ok(v) = value.parse::<i64>() {
-        return AttrValue::I64(v);
+fn attr_value(value: &Value) -> Option<AttrValue> {
+    match value {
+        Value::Integer(v) => Some(AttrValue::I64(*v)),
+        Value::Float(v) => Some(AttrValue::F32(*v as f32)),
+        Value::Boolean(v) => Some(AttrValue::Bool(*v)),
+        Value::String(v) => Some(AttrValue::Str(v.clone())),
+        Value::Array(arr) => {
+            let dims = arr
+                .iter()
+                .filter_map(Value::as_integer)
+                .filter_map(|v| usize::try_from(v).ok())
+                .collect();
+            Some(AttrValue::Shape(dims))
+        }
+        Value::Table(_) | Value::Datetime(_) => None,
     }
-    if let Ok(v) = value.parse::<f32>() {
-        return AttrValue::F32(v);
-    }
-    if let Ok(v) = value.parse::<bool>() {
-        return AttrValue::Bool(v);
-    }
-    AttrValue::Str(value.to_string())
 }
 
-fn split_key_value(line: &str, line_no: usize) -> Result<(&str, &str)> {
-    let Some((key, value)) = line.split_once('=') else {
-        return Err(format_err(line_no, "expected key = value"));
+fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpec>> {
+    let mut map = HashMap::new();
+    let Some(table) = table else {
+        return Ok(map);
     };
-    Ok((key.trim(), value.trim()))
+    for (name, value) in table {
+        let Some(tol_table) = value.as_table() else {
+            continue;
+        };
+        let dtype = DType::from_name(name)
+            .ok_or_else(|| FrameError::Format(format!("tolerance: unknown dtype {name}")))?;
+        let atol = extract(tol_table, "atol").unwrap_or(ToleranceSpec::default().atol);
+        let rtol = extract(tol_table, "rtol").unwrap_or(ToleranceSpec::default().rtol);
+        map.insert(dtype, ToleranceSpec { atol, rtol });
+    }
+    Ok(map)
 }
 
-fn split_csv(value: &str) -> Vec<&str> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// 字符串数组 → 枚举清单；未知名报错。
+fn typed_list<T>(
+    table: &Table,
+    key: &str,
+    marker: &str,
+    owner: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Vec<T>> {
+    extract_array::<String>(table, key)
+        .iter()
+        .map(|name| {
+            parse(name).ok_or_else(|| {
+                FrameError::Format(format!("operator {owner}: unknown {marker} {name}"))
+            })
+        })
         .collect()
 }
 
-fn parse_list<T>(value: &str, parse: fn(&str) -> Option<T>) -> Option<Vec<T>> {
-    split_csv(value).iter().map(|s| parse(s)).collect()
-}
-
-fn parse_bool(value: &str, line_no: usize) -> Result<bool> {
-    value
-        .parse::<bool>()
-        .map_err(|_| format_err(line_no, "expected bool"))
-}
-
-fn parse_usize(value: &str, line_no: usize) -> Result<usize> {
-    value
-        .parse::<usize>()
-        .map_err(|_| format_err(line_no, "expected usize"))
-}
-
-fn parse_f32(value: &str, line_no: usize) -> Result<f32> {
-    value
-        .parse::<f32>()
-        .map_err(|_| format_err(line_no, "expected f32"))
-}
-
-fn format_err(line_no: usize, message: &str) -> FrameError {
-    FrameError::Format(format!("archive line {line_no}: {message}"))
+/// 单值可选枚举字段；缺失返回 `None`，未知名报错。
+fn optional_enum<T>(
+    table: &Table,
+    key: &str,
+    owner: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>> {
+    match extract::<String>(table, key) {
+        Some(name) => Ok(Some(parse(&name).ok_or_else(|| {
+            FrameError::Format(format!("operator {owner}: unknown {key} {name}"))
+        })?)),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = r"# 算子档案样例
-[operator]
-name = matmul
-kind = matmul
-dtypes = f32, i32
+    const SAMPLE: &str = r#"
+[tolerance.f32]
+atol = 1e-5
+rtol = 1e-5
+
+[[operator]]
+name = "matmul"
+kind = "matmul"
+dtypes = ["f32", "i32"]
 enabled = true
-strategy = reference, blas
+strategy = ["reference", "blas"]
 tile_m = 32
 tile_n = 32
 tile_k = 32
 threads = 4
-isa = avx2
-attr.eps = 1e-5
-attr.heads = 8
+isa = "avx2"
 
-[tolerance f32]
-atol = 1e-5
-rtol = 1e-5
+[operator.attrs]
+eps = 1e-5
+heads = 8
 
-[bench matmul]
-name = square_256
+[[operator.bench]]
+name = "square_256"
 m = 256
 k = 256
 n = 256
@@ -412,21 +241,26 @@ measure_secs = 5.0
 ops = 16777216
 bytes = 786432
 
-[operator]
-name = moe_route_v2
-fallback = matmul
-dtype = f32
-layout = row_major
-";
+[[operator]]
+name = "moe_route_v2"
+fallback = ["matmul"]
+dtype = "f32"
+layout = "row_major"
+"#;
 
     crate::rstest!(archive_parse_operators, [] {
         let set = parse_operators(SAMPLE).expect("sample archive parses");
         assert_eq!(set.ops.len(), 2);
         let matmul = set.get("matmul").expect("matmul present");
         assert_eq!(matmul.dtypes, vec![DType::F32, DType::I32]);
-        assert_eq!(matmul.policy.strategy, vec![KernelStrategy::Reference, KernelStrategy::Blas]);
+        assert_eq!(
+            matmul.policy.strategy,
+            vec![KernelStrategy::Reference, KernelStrategy::Blas]
+        );
         assert_eq!(matmul.policy.tile_m, 32);
         assert_eq!(matmul.policy.isa, IsaPreference::Avx2);
+        assert_eq!(matmul.attrs.f32("eps"), Some(1e-5));
+        assert_eq!(matmul.attrs.i64("heads"), Some(8));
         assert!(matmul.tolerance.is_some());
         assert_eq!(matmul.bench.len(), 1);
 
@@ -435,24 +269,11 @@ layout = row_major
         assert_eq!(route.layout, Some(MemoryLayout::RowMajor));
     });
 
-    crate::rstest!(archive_round_trip, [] {
-        let set = parse_operators(SAMPLE).expect("parse");
-        let rendered = render_operators(&set);
-        let back = parse_operators(&rendered).expect("rendered archive parses back");
-        assert_eq!(back.ops.len(), set.ops.len());
-        for original in &set.ops {
-            let restored = back.get(&original.name).expect("name survives");
-            assert_eq!(restored.fallback, original.fallback);
-            assert_eq!(restored.dtypes, original.dtypes);
-            assert_eq!(restored.policy.strategy, original.policy.strategy);
-            assert_eq!(restored.policy.tile_m, original.policy.tile_m);
-            assert_eq!(restored.attrs.f32("eps"), original.attrs.f32("eps"));
-            assert_eq!(restored.attrs.i64("heads"), original.attrs.i64("heads"));
-        }
-    });
-
     crate::rstest!(archive_rejects_unknown_dtype, [] {
-        let bad = "[operator]\nname = x\ndtypes = f99\n";
+        let bad = r#"[[operator]]
+name = "x"
+dtypes = ["f99"]
+"#;
         assert!(parse_operators(bad).is_err());
     });
 }

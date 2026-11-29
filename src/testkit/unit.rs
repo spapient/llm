@@ -30,10 +30,13 @@ pub fn assert_dims(view: &TensorView, expected: &[usize]) {
     assert_eq!(view.shape().dims(), expected);
 }
 
-/// 随仓算子行式档案文本；基准 / 模糊 / 回路用例共用同一份装载入口。
+/// 随仓算子 TOML 档案文本；基准 / 模糊 / 回路用例共用同一份装载入口。
 pub fn fixture_operators_text() -> String {
-    let path = format!("{}/.cargo/device/operators.ops", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).expect("operators.ops readable")
+    let path = format!(
+        "{}/.cargo/device/operators.toml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).expect("operators.toml readable")
 }
 
 /// 随仓设备档案装配出的画像配置；基准 / 回路用例共用同一份装载入口。

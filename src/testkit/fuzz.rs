@@ -92,7 +92,7 @@ impl FuzzTarget for DetectFormat {
     }
 }
 
-/// 算子档案解析：任意文本不得在行式解析路径上 panic。
+/// 算子档案解析：任意文本不得在 TOML 解析路径上 panic。
 struct OperatorArchive;
 
 impl FuzzTarget for OperatorArchive {

@@ -28,7 +28,7 @@ dtype     精度与量化块尺寸
 scalar    标量能力分层 trait 栈（Numeric/Arithmetic/Comparable/Float）
 convert   中性转换契约：FromSource<'a,S> trait，不绑定具体值模型；具体值适配由上层模块实现
 toml      TOML 取值一类职责：解析入口 + 导航 value + 组合 extract/extract_array/table_array + lang 文案取值；外部 crate 仅本模块直连
-archive   算子档案行式双向编解码
+archive   算子档案 TOML 表装配
 ```
 
 ## 2. 业界调研 → 骨架落点对照
@@ -98,9 +98,9 @@ archive   算子档案行式双向编解码
 - **启动期对账校验**：算子名唯一、回退引用可解析、回退链无环路、策略分块/线程合法、精度名可解析；档案与内核签名漂移在启动期暴露。
 - **厂商 / 栈开放登记**：厂商与框架栈都是档案登记的开放字符串标签（`Vendor` / `Framework` 为归一化 newtype），代码不维护具名厂商或栈枚举；只有设备大类 `DeviceKind`（结构轴，含 `is_cpu` 判定）与六条 feature 编译门控留在代码里。厂商只是设备分类标签，不建独立厂商表；栈归属由设备条目 `frameworks` 清单派生，不重复存字段。设备条目登记所属厂商标签、支持框架清单 `frameworks` 与最优框架 `optimal_framework`；厂商 → 设备、框架 → 设备、厂商 → 框架的反查全部由清单派生。`validate()` 查目录身份键（大类 + 厂商 + 型号）唯一、框架名非空、最优框架 / 精度 / 指令集落在支持清单内；`merge()` 按身份键整条覆盖、新条目并入。新增厂商 / 设备 / 栈 = 档案加一条，不碰代码匹配分支。运行时身份哈希键只留 `大类+厂商+序号`，型号是目录画像、框架是偏好选择，均不进哈希键。设备身份本身不做泛型参数化——缓存键与 dyn 分派边界需要稳定类型，后端扩展点仍由 `FrameworkAdapter` trait 承担。
 - **设备型号能力画像**：`DeviceEntry` 登记支持框架清单 `frameworks` 与最优框架 `optimal_framework`、精度集合 `dtypes`、指令集集合 `isas`、最优计算精度 `optimal_dtype` 与最优指令集 `optimal_isa`（各最优值必须落在对应集合内，启动期对账；最优值省略且清单仅一项时自动取该项兜底，单栈设备无需重复写最优框架）。ISA 集合：CPU 为 SIMD 指令集（avx2/avx512/neon），GPU/NPU/APU 为厂商原生指令路径（`vendor`），代际记在 `arch`。另附架构代号 `arch`（如 `sm86` / `gfx942` / `armv9.2`）、板载容量 `memory_mb`、核数 `compute_units` 与峰值算力 `compute_tops`（NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）作目录元数据；可选加速器单元名 `accelerator`（如 `tensor_core` / `ane`），精度、核数、代际复用设备字段，加速器段不重复登记。运行时实测能力（fp16/bf16/int8 标志、tensor core、线程与共享内存）由适配器上报到 `framework::Capability`，静态目录与运行时探测两层不混。
-- **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；取值导航与组合收敛在 `std::toml`（`load_table` / `extract::<T>` / `extract_array::<T>` / `table_array`），`Value → T` 转换契约归 `std::convert`，toml 上层实现适配，元素类型由目标位置回推，装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；同目录并列装载算子画像档案 `operators.ops`，叠到默认 profile 后统一 `resolve()` 校验。
+- **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；取值导航与组合收敛在 `std::toml`（`load_table` / `extract::<T>` / `extract_array::<T>` / `table_array`），`Value → T` 转换契约归 `std::convert`，toml 上层实现适配，元素类型由目标位置回推，装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；同目录并列装载算子画像档案 `operators.toml`，叠到默认 profile 后统一 `resolve()` 校验。
 - **消息文案外置 i18n 字典**：代码只持有点状稳定键（`error.*` / `xtask.*`），模板落在 `.cargo/i18n/<lang>.toml`；`std::toml::lang(locale, key)` 按键取值、缺键回退 `en`，`std::toml::render(locale, key, args)` 取值并替换 `{name}` 占位符。机器身份（错误类别、算子名、设备键）不进翻译字典。环境语言自动解析、字典缓存与目录配置覆盖留 P2。
-- **算子档案 round-trip**（`config/archive.rs`）：行式档案 ↔ typed struct 互转；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.ops` 登记 21 个内置族算子的精度集合、策略偏好链、回退链、内核属性（`attr.*` 标量常量）与代表形状基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
+- **算子档案装配**（`config/archive.rs`）：标准 TOML 表 → typed struct；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.toml` 登记 21 个内置族算子的精度集合、策略偏好链、回退链、内核属性（`[operator.attrs]` 标量子表）与代表形状基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
 - 设备、精度、三维并行、量化、引擎预算集中在 `config`，策略（调度、采样、优化器）以枚举切换。
 
 ### 4.3 其余原则
@@ -127,7 +127,7 @@ archive   算子档案行式双向编解码
 | `config` | `src/config/` | 按子配置拆分子模块：`engine`/`precision`/`parallel`/`quant`/`policy`/`operator`/`archive`；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
-| `config::archive` | `src/config/archive.rs` | 算子档案行式 ↔ typed struct 解析/渲染，round-trip |
+| `config::archive` | `src/config/archive.rs` | 算子档案 TOML 表 → typed struct 装配 |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
 | `dispatch` | `src/pipeline/dispatch.rs` | 擦除 `Operator` 契约、`OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链 + 代价择优 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
@@ -159,7 +159,7 @@ archive   算子档案行式双向编解码
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    87 passed + 10 ignored / 0 failed（lib 87 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
+$ cargo test --workspace --all-targets    86 passed + 10 ignored / 0 failed（lib 86 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。
@@ -170,7 +170,7 @@ $ cargo test --workspace --all-targets    87 passed + 10 ignored / 0 failed（li
 `cpu` 非厂商名拒绝、未登记厂商按开放标签归一；设备档案单表装配、同型号多实例共享一份画像与
 关系派生查询、未知大类 / 精度拒绝、框架名非空校验、身份键重复拒绝、
 最优框架/精度/指令集越出支持清单拒绝、单一项省略最优值时自动兜底、加速器单元名装配与空名拒绝，随仓 `device.toml` 装配校验
-（22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.ops` 装载校验（21 个内置族算子，回退链可解析、无环）；
+（22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（21 个内置族算子，回退链可解析、无环）；
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`/`CommunicatorOf`/`ParameterOptimizer`）。
 属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别六个纯逻辑入口，报均值 / 最优 ns/iter 与吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别四个入口，固定轮次无暖身，报 min / median / mean / max 纳秒分布档位；覆盖率层登记六个纯逻辑边界场景并按 55% 行覆盖下限做计数、比例与裁决纯函数。

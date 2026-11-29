@@ -1,0 +1,285 @@
+# 算子画像档案（标准 TOML，toml crate 解析）。
+#
+# 与 `device.toml` 同目录：设备 / 栈归属由设备档案决定，本档案只登记算子签名、精度集合、
+# 内核策略偏好链、回退链、内核属性与基准档；内核按名另行绑定到 `Dispatcher`，配置不绑实现。
+#
+# 区段：
+# - `[[operator]]` 算子条目；嵌套 `[[operator.bench]]` 基准档归属同名算子；
+# - `[operator.attrs]` 下沉到内核的标量常量（i64 / f32 / bool / str / 整型数组）；
+# - `[tolerance.<dtype>]` 跨后端对拍容差，按算子精度集合匹配。
+#
+# 条目字段：
+# - `dtypes` 允许精度集合；`strategy` 内核择优链（reference → vectorized → blas → vendor）；
+# - `tile_m / tile_n / tile_k` 分块提示（0 取内核默认）；`threads` 线程提示（0 自动）；
+# - `isa` 指令集偏好；`fallback` 回退链（目标必须在本档案内声明，启动期校验存在性与环路）；
+# - `[bench]` 代表形状基准：`m / k / n`、`fill`、`sample_size`、`measure_secs`、
+#   `ops`（MAC 数）、`bytes`（输入输出字节数）。
+#
+# 字段缺失由 `OperatorConfig` 默认值兜底。
+
+[tolerance.f32]
+atol = 1e-5
+rtol = 1e-5
+
+[tolerance.f16]
+atol = 1e-3
+rtol = 1e-3
+
+[tolerance.bf16]
+atol = 2e-2
+rtol = 2e-2
+
+[tolerance.i8]
+atol = 0
+rtol = 0
+
+[[operator]]
+name = "matmul"
+kind = "matmul"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "blas", "vendor"]
+tile_m = 32
+tile_n = 32
+tile_k = 32
+threads = 0
+isa = "auto"
+
+[[operator.bench]]
+name = "square_256"
+m = 256
+k = 256
+n = 256
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 16777216
+bytes = 786432
+
+[[operator]]
+name = "gemv"
+kind = "gemv"
+dtypes = ["f32", "f16"]
+enabled = true
+fallback = ["matmul"]
+layout = "row_major"
+strategy = ["reference", "blas"]
+tile_m = 32
+tile_k = 32
+isa = "auto"
+
+[[operator.bench]]
+name = "vec_256"
+m = 256
+k = 256
+n = 1
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 65536
+bytes = 264192
+
+[[operator]]
+name = "add"
+kind = "add"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "mul"
+kind = "mul"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "scale"
+kind = "scale"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "rms_norm"
+kind = "rms_norm"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[operator.attrs]
+eps = 1e-5
+
+[[operator]]
+name = "layer_norm"
+kind = "layer_norm"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[operator.attrs]
+eps = 1e-5
+
+[[operator]]
+name = "softmax"
+kind = "softmax"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[operator.attrs]
+axis = -1
+
+[[operator]]
+name = "silu"
+kind = "silu"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "gelu"
+kind = "gelu"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[operator.attrs]
+approx = "erf"
+
+[[operator]]
+name = "attention"
+kind = "attention"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+fallback = ["matmul"]
+layout = "row_major"
+strategy = ["reference", "blas", "vendor"]
+tile_m = 128
+tile_n = 128
+tile_k = 64
+isa = "auto"
+
+[operator.attrs]
+num_heads = 8
+head_dim = 128
+
+[[operator.bench]]
+name = "qk_512"
+m = 512
+k = 64
+n = 512
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 16777216
+bytes = 1314816
+
+[[operator]]
+name = "rope"
+kind = "rope"
+dtypes = ["f32", "f16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[operator.attrs]
+head_dim = 128
+theta = 10000.0
+
+[[operator]]
+name = "embedding"
+kind = "embedding"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "blas"]
+isa = "auto"
+
+[operator.attrs]
+pad_id = 0
+
+[[operator]]
+name = "gate"
+kind = "gate"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[operator.attrs]
+act = "silu"
+
+[[operator]]
+name = "route_topk"
+kind = "route_topk"
+dtypes = ["f32", "i8"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+[operator.attrs]
+k = 2
+group_size = 64
+
+[[operator]]
+name = "quantize"
+kind = "quantize"
+dtypes = ["f32", "i8"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+[operator.attrs]
+mode = "symmetric"
+qmin = -127
+qmax = 127
+
+[[operator]]
+name = "dequantize"
+kind = "dequantize"
+dtypes = ["i8", "f32"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+[[operator]]
+name = "all_reduce"
+kind = "all_reduce"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+[[operator]]
+name = "all_gather"
+kind = "all_gather"
+dtypes = ["f32", "f16"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+[[operator]]
+name = "reduce_scatter"
+kind = "reduce_scatter"
+dtypes = ["f32", "f16"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+[[operator]]
+name = "broadcast"
+kind = "broadcast"
+dtypes = ["f32", "f16"]
+enabled = true
+strategy = ["reference", "vendor"]
+isa = "auto"

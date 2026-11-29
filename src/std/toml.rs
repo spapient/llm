@@ -11,10 +11,9 @@
 
 use crate::std::convert::{from_many, from_source, FromSource};
 use crate::std::error::{FrameError, Result};
-use toml::Value;
 
-/// 档案表节点类型：由本边界模块对外再导出，上层只依赖 `std::toml`，不直连外部解析 crate。
-pub(crate) use toml::Table;
+/// 档案表 / 值节点类型：由本边界模块对外再导出，上层只依赖 `std::toml`，不直连外部解析 crate。
+pub(crate) use toml::{Table, Value};
 
 /// 解析档案文本；非法 TOML 报 [`FrameError::Format`]。
 pub(crate) fn parse(text: &str) -> Result<Table> {
@@ -80,6 +79,30 @@ impl FromSource<'_, Value> for u32 {
 impl FromSource<'_, Value> for u64 {
     fn from_source(source: &Value) -> Option<Self> {
         integer(source)
+    }
+}
+
+impl FromSource<'_, Value> for i64 {
+    fn from_source(source: &Value) -> Option<Self> {
+        Value::as_integer(source)
+    }
+}
+
+impl FromSource<'_, Value> for usize {
+    fn from_source(source: &Value) -> Option<Self> {
+        integer(source)
+    }
+}
+
+impl FromSource<'_, Value> for bool {
+    fn from_source(source: &Value) -> Option<Self> {
+        Value::as_bool(source)
+    }
+}
+
+impl FromSource<'_, Value> for f32 {
+    fn from_source(source: &Value) -> Option<Self> {
+        Value::as_float(source).map(|value| value as f32)
     }
 }
 
