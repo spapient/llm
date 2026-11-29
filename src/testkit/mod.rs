@@ -1,6 +1,6 @@
 //! 测试工具：自研 `rstest!` 宏（仅登记本模块，禁止裸 `#[test]`）。
 //!
-//! `bench` / `fuzz` / `e2e` 属 P2 预留，暂不编入 lib；fuzz 契约使用本地
-//! `Failure` / `RejectKind`，不绑定外部错误库。
+//! 基准对比、模糊契约、端到端样例属 P2；需要时再按现有 `FrameError` / 自研测试树接入，
+//! 不在 lib 内保留未编译的占位草稿。
 
 pub mod test;

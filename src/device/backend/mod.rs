@@ -1,263 +1,260 @@
-//! 多后端统一接入骨架。
+//! 多后端统一装配层。
 //!
-//! 每类原生栈由一份 [`AdapterDescriptor`] 声明「框架枚举 / 厂商归属 / 是否广谱兜底 /
-//! 能力画像」，装配时统一构造成 [`NativeAdapter`] 装入 [`FrameworkRegistry`]。真实库探测、
-//! 原生上下文 / 队列 / 缓冲句柄与 FFI 调用属 P2；此处只固定栈的编译位、归属与选择路径。
+//! 归属与能力以设备档案 [`DeviceArchive`] 为唯一事实源：哪个厂商 / 大类走哪条栈、
+//! 支持哪些精度、有无张量核，全部由档案条目派生，代码里不重复登记厂商映射。本模块只固定：
 //!
-//! 接入约定：
-//! - 厂商原生栈（`backend-cuda` / `backend-metal` / `backend-rocm`）按厂商精确归属；
-//! - 可移植栈（`backend-opencl` / `backend-sycl` / `backend-vulkan`）为广谱兜底，命中任意加速器；
-//! - CPU 参考路径（`Framework::Native`）始终编译，不挂 feature。
+//! - **编译门控**：每条原生栈对应一个 cargo feature，未启用则整栈不参与装配（[`compiled`]）；
+//! - **选择路径**：档案驱动的 [`ArchiveAdapter`] 按条目 `frameworks` 清单判定是否管理设备，
+//!   并从条目 `dtypes` / `accelerator` 导出 [`Capability`]；
+//! - **CPU 参考路径**：[`HostAdapter`] 常驻，匹配主机设备，不挂 feature。
+//!
+//! 真实库探测、原生上下文 / 队列 / 缓冲句柄与 FFI 调用属 P2；骨架期句柄返回零值占位，不解引用。
 
 use crate::device::framework::{
     Capability, Framework, FrameworkAdapter, FrameworkRegistry, NativeHandle,
 };
-use crate::device::{DeviceId, Vendor};
+use crate::device::registry::{DeviceArchive, DeviceEntry};
+use crate::device::{DeviceId, DeviceKind};
+use crate::dtype::DType;
 use crate::std::error::Result;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-/// 一类原生栈的静态装配描述：归属与能力在声明位固定，运行时只做选择。
-#[derive(Clone, Debug)]
-struct AdapterDescriptor {
-    /// 对外框架枚举。
-    framework: Framework,
-    /// 精确归属厂商；广谱兜底时忽略。
-    vendor: Vendor,
-    /// CPU 参考路径：只匹配主机设备。
-    host: bool,
-    /// 可移植兜底：匹配任意非主机设备。
-    broad: bool,
-    /// 能力画像（精度 / 张量核 / 共享内存 / 线程上限）。
-    capability: Capability,
-}
+/// CPU 参考路径适配：只管理主机设备，不依赖档案条目。
+struct HostAdapter;
 
-/// 通用骨架适配：持有栈描述；原生资源在 P2 落地后替换为本栈具体实现。
-struct NativeAdapter {
-    desc: AdapterDescriptor,
-}
-
-impl NativeAdapter {
-    fn new(desc: AdapterDescriptor) -> Self {
-        Self { desc }
-    }
-}
-
-impl FrameworkAdapter for NativeAdapter {
+impl FrameworkAdapter for HostAdapter {
     fn framework(&self) -> Framework {
-        self.desc.framework
+        Framework::Native
     }
 
     fn supports(&self, device: &DeviceId) -> bool {
-        let desc = &self.desc;
-        if desc.host {
-            return device.is_cpu();
-        }
-        if desc.broad {
-            return !device.is_cpu();
-        }
-        device.vendor == desc.vendor
+        device.is_cpu()
     }
 
     fn native_handle(&self, _device: &DeviceId) -> Result<NativeHandle> {
-        // P2：懒初始化原生上下文 / 命令队列；骨架期返回零句柄占位，不解引用。
-        Ok(NativeHandle { raw: 0 })
+        placeholder_handle()
     }
 
     fn capability(&self, _device: &DeviceId) -> Capability {
-        self.desc.capability
+        Capability::default()
     }
 }
 
-/// 装配注册表：始终挂 CPU 参考路径；按编译启用的 feature 挂对应原生栈适配。
-pub fn build_registry() -> FrameworkRegistry {
+/// 档案驱动的原生栈适配：归属与能力都从档案按设备查表派生。
+struct ArchiveAdapter {
+    framework: Framework,
+    archive: Arc<DeviceArchive>,
+}
+
+impl ArchiveAdapter {
+    fn entry(&self, device: &DeviceId) -> Option<&DeviceEntry> {
+        self.archive.find(device)
+    }
+}
+
+impl FrameworkAdapter for ArchiveAdapter {
+    fn framework(&self) -> Framework {
+        self.framework
+    }
+
+    fn supports(&self, device: &DeviceId) -> bool {
+        self.entry(device)
+            .map(|entry| {
+                entry
+                    .frameworks
+                    .iter()
+                    .any(|f| f == self.framework.as_str())
+            })
+            .unwrap_or(false)
+    }
+
+    fn native_handle(&self, _device: &DeviceId) -> Result<NativeHandle> {
+        placeholder_handle()
+    }
+
+    fn capability(&self, device: &DeviceId) -> Capability {
+        self.entry(device).map(entry_capability).unwrap_or_default()
+    }
+}
+
+/// 骨架期占位句柄：P2 落地原生上下文 / 命令队列后由各栈适配器替换，返回前不解引用。
+fn placeholder_handle() -> Result<NativeHandle> {
+    Ok(NativeHandle { raw: 0 })
+}
+
+/// 从档案条目静态画像导出能力标志；运行时实测能力（线程数 / 共享内存）留 P2 探测校正。
+fn entry_capability(entry: &DeviceEntry) -> Capability {
+    let mut capability = Capability::default();
+    for dtype in &entry.dtypes {
+        match dtype {
+            DType::F16 => capability.fp16 = true,
+            DType::BF16 => capability.bf16 = true,
+            DType::F8E4M3 | DType::F8E5M2 => capability.fp8 = true,
+            DType::I8 | DType::QInt8 => capability.int8 = true,
+            _ => {}
+        }
+    }
+    capability.tensor_core = entry.accelerator.as_deref() == Some("tensor_core");
+    capability
+}
+
+/// 某条栈是否随本编译启用：feature 只控制编译 / 链接，档案控制设备归属，两层正交。
+fn compiled(framework: Framework) -> bool {
+    match framework {
+        Framework::Metal => cfg!(feature = "backend-metal"),
+        Framework::Cuda => cfg!(feature = "backend-cuda"),
+        Framework::OpenCl => cfg!(feature = "backend-opencl"),
+        Framework::Sycl => cfg!(feature = "backend-sycl"),
+        Framework::Vulkan => cfg!(feature = "backend-vulkan"),
+        Framework::Rocm => cfg!(feature = "backend-rocm"),
+        // 其余栈（cann / musa / coreml / neuware / …）真实接入属 P2，骨架期不编译占位适配。
+        _ => false,
+    }
+}
+
+/// 装配注册表：常驻 CPU 参考路径；遍历档案中出现的加速器栈，仅注册本机已编译对应 feature 的栈。
+pub fn build_registry(archive: &Arc<DeviceArchive>) -> FrameworkRegistry {
     let mut registry = FrameworkRegistry::new();
-    for desc in providers() {
-        registry.register(Arc::new(NativeAdapter::new(desc)));
+    registry.register(Arc::new(HostAdapter));
+
+    let mut seen = HashSet::new();
+    for entry in &archive.devices {
+        if entry.kind == DeviceKind::Cpu {
+            continue;
+        }
+        for name in &entry.frameworks {
+            let Some(framework) = Framework::from_name(name) else {
+                continue;
+            };
+            if !compiled(framework) || !seen.insert(framework) {
+                continue;
+            }
+            registry.register(Arc::new(ArchiveAdapter {
+                framework,
+                archive: archive.clone(),
+            }));
+        }
     }
     registry
-}
-
-/// 当前编译集下的全部栈描述；未启用的栈整段不参与编译。
-fn providers() -> Vec<AdapterDescriptor> {
-    // `mut` 仅在对应 feature 启用、追加栈描述时需要；默认集下无追加。
-    #[allow(unused_mut)]
-    let mut list = vec![cpu_native()];
-
-    #[cfg(feature = "backend-metal")]
-    list.push(metal());
-    #[cfg(feature = "backend-cuda")]
-    list.push(cuda());
-    #[cfg(feature = "backend-opencl")]
-    list.push(opencl());
-    #[cfg(feature = "backend-sycl")]
-    list.push(sycl());
-    #[cfg(feature = "backend-vulkan")]
-    list.push(vulkan());
-    #[cfg(feature = "backend-rocm")]
-    list.push(rocm());
-
-    list
-}
-
-fn cpu_native() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::Native,
-        vendor: Vendor::Generic(Box::from("generic")),
-        host: true,
-        broad: false,
-        capability: Capability::default(),
-    }
-}
-
-#[cfg(feature = "backend-metal")]
-fn metal() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::Metal,
-        vendor: Vendor::Apple,
-        host: false,
-        broad: false,
-        capability: Capability {
-            fp16: true,
-            int8: true,
-            ..Capability::default()
-        },
-    }
-}
-
-#[cfg(feature = "backend-cuda")]
-fn cuda() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::Cuda,
-        vendor: Vendor::Nvidia,
-        host: false,
-        broad: false,
-        capability: Capability {
-            fp16: true,
-            bf16: true,
-            int8: true,
-            tensor_core: true,
-            ..Capability::default()
-        },
-    }
-}
-
-#[cfg(feature = "backend-opencl")]
-fn opencl() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::OpenCl,
-        vendor: Vendor::Generic(Box::from("generic")),
-        host: false,
-        broad: true,
-        capability: Capability {
-            int8: true,
-            ..Capability::default()
-        },
-    }
-}
-
-#[cfg(feature = "backend-sycl")]
-fn sycl() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::Sycl,
-        vendor: Vendor::Intel,
-        host: false,
-        broad: true,
-        capability: Capability {
-            fp16: true,
-            int8: true,
-            ..Capability::default()
-        },
-    }
-}
-
-#[cfg(feature = "backend-vulkan")]
-fn vulkan() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::Vulkan,
-        vendor: Vendor::Generic(Box::from("generic")),
-        host: false,
-        broad: true,
-        capability: Capability {
-            int8: true,
-            ..Capability::default()
-        },
-    }
-}
-
-#[cfg(feature = "backend-rocm")]
-fn rocm() -> AdapterDescriptor {
-    AdapterDescriptor {
-        framework: Framework::Rocm,
-        vendor: Vendor::Amd,
-        host: false,
-        broad: false,
-        capability: Capability {
-            fp16: true,
-            int8: true,
-            ..Capability::default()
-        },
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::Vendor;
+    use crate::std::toml::parse;
 
-    fn gpu(vendor: Vendor) -> DeviceId {
-        DeviceId::gpu(vendor, 0)
+    const SAMPLE: &str = r#"
+[[devices]]
+kind = "cpu"
+vendor = "intel"
+model = "Xeon"
+frameworks = ["odnn"]
+dtypes = ["f32"]
+isas = ["avx2"]
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "T600"
+frameworks = ["cuda"]
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "bf16", "i8"]
+isas = ["vendor"]
+
+[[devices]]
+kind = "gpu"
+vendor = "amd"
+model = "RX7900"
+frameworks = ["rocm"]
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+
+[[devices]]
+kind = "accelerator"
+vendor = "hygon"
+model = "DCU3"
+frameworks = ["rocm"]
+dtypes = ["f32", "f16"]
+isas = ["vendor"]
+
+[[devices]]
+kind = "apu"
+vendor = "mediatek"
+model = "Dimensity"
+frameworks = ["vulkan"]
+dtypes = ["f32", "f16"]
+isas = ["neon", "vendor"]
+"#;
+
+    fn archive() -> Result<Arc<DeviceArchive>> {
+        let table = parse(SAMPLE)?;
+        Ok(Arc::new(DeviceArchive::from_table(&table)?))
     }
 
-    fn adapter(framework: Framework, vendor: Vendor, broad: bool) -> NativeAdapter {
-        NativeAdapter::new(AdapterDescriptor {
+    fn adapter(archive: &Arc<DeviceArchive>, framework: Framework) -> ArchiveAdapter {
+        ArchiveAdapter {
             framework,
-            vendor,
-            host: false,
-            broad,
-            capability: Capability::default(),
-        })
+            archive: archive.clone(),
+        }
     }
 
-    crate::rstest!(cpu_native_matches_host_only, [] {
-        let registry = build_registry();
-        let adapter = registry.select(&DeviceId::cpu()).expect("cpu adapter");
-        assert_eq!(adapter.framework(), Framework::Native);
+    crate::rstest!(host_adapter_matches_cpu_only, [] {
+        let archive = archive().expect("sample archive valid");
+        let registry = build_registry(&archive);
+        let selected = registry.select(&DeviceId::cpu()).expect("cpu adapter");
+        assert_eq!(selected.framework(), Framework::Native);
     });
 
-    crate::rstest!(cuda_descriptor_matches_nvidia_only, [] {
-        let adapter = adapter(Framework::Cuda, Vendor::Nvidia, false);
-        assert!(adapter.supports(&gpu(Vendor::Nvidia)));
-        assert!(!adapter.supports(&gpu(Vendor::Apple)));
-        assert!(!adapter.supports(&DeviceId::cpu()));
+    crate::rstest!(archive_adapter_supports_listed_vendor, [] {
+        let archive = archive().expect("sample archive valid");
+        let cuda = adapter(&archive, Framework::Cuda);
+        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        assert!(cuda.supports(&nvidia));
+        assert!(!cuda.supports(&DeviceId::gpu(Vendor::Amd, 0)));
+        assert!(!cuda.supports(&DeviceId::cpu()));
     });
 
-    crate::rstest!(portable_stack_matches_any_accelerator, [] {
-        let adapter = adapter(Framework::OpenCl, Vendor::Generic(Box::from("generic")), true);
-        assert!(adapter.supports(&gpu(Vendor::Nvidia)));
-        assert!(adapter.supports(&gpu(Vendor::Amd)));
-        assert!(!adapter.supports(&DeviceId::cpu()));
+    crate::rstest!(rocm_adapter_covers_multiple_vendors, [] {
+        let archive = archive().expect("sample archive valid");
+        let rocm = adapter(&archive, Framework::Rocm);
+        // 档案里 rocm 同时归属 amd GPU 与 hygon DCU3；归属由条目清单派生，不靠代码写死单厂商。
+        assert!(rocm.supports(&DeviceId::gpu(Vendor::Amd, 0)));
+        let hygon = DeviceId::new(
+            DeviceKind::Accelerator,
+            Vendor::from_name("hygon").expect("hygon vendor"),
+            0,
+        );
+        assert!(rocm.supports(&hygon));
+        assert!(!rocm.supports(&DeviceId::gpu(Vendor::Nvidia, 0)));
     });
 
-    crate::rstest!(rocm_matches_amd_only, [] {
-        let adapter = adapter(Framework::Rocm, Vendor::Amd, false);
-        assert!(adapter.supports(&gpu(Vendor::Amd)));
-        assert!(!adapter.supports(&gpu(Vendor::Nvidia)));
+    crate::rstest!(capability_derived_from_entry_profile, [] {
+        let archive = archive().expect("sample archive valid");
+        let cuda = adapter(&archive, Framework::Cuda);
+        let capability = cuda.capability(&DeviceId::gpu(Vendor::Nvidia, 0));
+        assert!(capability.fp16);
+        assert!(capability.bf16);
+        assert!(capability.int8);
+        assert!(capability.tensor_core);
+
+        let rocm = adapter(&archive, Framework::Rocm);
+        let amd = rocm.capability(&DeviceId::gpu(Vendor::Amd, 0));
+        assert!(amd.fp16);
+        assert!(!amd.bf16);
+        assert!(!amd.int8);
+        assert!(!amd.tensor_core);
     });
 
-    crate::rstest!(metal_capability_flags, [] {
-        let desc = AdapterDescriptor {
-            framework: Framework::Metal,
-            vendor: Vendor::Apple,
-            host: false,
-            broad: false,
-            capability: Capability {
-                fp16: true,
-                int8: true,
-                ..Capability::default()
-            },
-        };
-        let adapter = NativeAdapter::new(desc);
-        let device = gpu(Vendor::Apple);
-        assert!(adapter.capability(&device).fp16);
-        assert!(!adapter.capability(&device).tensor_core);
+    crate::rstest!(registry_respects_compile_gate, [] {
+        let archive = archive().expect("sample archive valid");
+        let registry = build_registry(&archive);
+        // 注册结果与编译门控一致：启用 cuda 才为 nvidia 设备装 cuda 适配，未启用则回退空。
+        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        let available = registry.frameworks_for(&nvidia);
+        assert_eq!(available.contains(&Framework::Cuda), compiled(Framework::Cuda));
+        // CPU 参考路径常驻，不受 feature 影响。
+        assert!(registry.select(&DeviceId::cpu()).is_some());
     });
 }

@@ -12,8 +12,7 @@
 
 use crate::device::DeviceId;
 use crate::std::error::Result;
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// 原生框架栈枚举。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,10 +122,9 @@ pub trait FrameworkAdapter: Send + Sync {
     fn capability(&self, device: &DeviceId) -> Capability;
 }
 
-/// 注册表：启动时把各厂商适配装入，运行时按设备解析。
+/// 注册表：启动时把各厂商适配装入，运行时按设备解析。强引用持有全部适配，选核即取匹配项的 `Arc` 克隆。
 pub struct FrameworkRegistry {
     adapters: Vec<Arc<dyn FrameworkAdapter>>,
-    by_device: HashMap<DeviceId, Weak<dyn FrameworkAdapter>>,
 }
 
 impl Default for FrameworkRegistry {
@@ -139,7 +137,6 @@ impl FrameworkRegistry {
     pub fn new() -> Self {
         Self {
             adapters: Vec::new(),
-            by_device: HashMap::new(),
         }
     }
 
@@ -147,13 +144,8 @@ impl FrameworkRegistry {
         self.adapters.push(adapter);
     }
 
-    /// 为设备选择适配；先精确匹配，再退回 `Framework::Native`。
+    /// 为设备选择首个声明管理该设备的适配；CPU 参考路径兜底由装配顺序保证在列。
     pub fn select(&self, device: &DeviceId) -> Option<Arc<dyn FrameworkAdapter>> {
-        if let Some(weak) = self.by_device.get(device) {
-            if let Some(arc) = weak.upgrade() {
-                return Some(arc);
-            }
-        }
         self.adapters.iter().find(|a| a.supports(device)).cloned()
     }
 
