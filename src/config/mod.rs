@@ -244,6 +244,30 @@ mod tests {
         // 回退链目标在档案内声明；存在性与环路由 resolve 的算子校验把关。
         let gemv = profile.operators.get("gemv").expect("gemv present");
         assert_eq!(gemv.fallback, vec!["matmul"]);
+        let attention = profile.operators.get("attention").expect("attention present");
+        assert_eq!(attention.fallback, vec!["matmul"]);
+
+        // 内核属性随档案下沉；基准档只挂在矩阵族代表形状上。
+        let rms = profile.operators.get("rms_norm").expect("rms_norm present");
+        assert_eq!(rms.attrs.f32("eps"), Some(1e-5));
+        assert_eq!(gemv.bench.len(), 1);
+        assert_eq!(attention.bench.len(), 1);
+
+        // 随仓档案经渲染回写后再次解析：条目数、属性与基准档不丢失。
+        let ops_path = format!(
+            "{}/.cargo/device/operators.ops",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&ops_path).expect("ops file reads");
+        let set = archive::parse_operators(&text).expect("shipped archive parses");
+        let back = archive::parse_operators(&archive::render_operators(&set))
+            .expect("rendered archive parses back");
+        assert_eq!(back.ops.len(), set.ops.len());
+        for original in &set.ops {
+            let restored = back.get(&original.name).expect("name survives render");
+            assert_eq!(restored.attrs.entries().len(), original.attrs.entries().len());
+            assert_eq!(restored.bench.len(), original.bench.len());
+        }
     });
 
     crate::rstest!(dtype_preference_filter, [] {

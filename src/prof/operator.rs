@@ -143,6 +143,17 @@ impl AttrMap {
             _ => None,
         }
     }
+
+    /// 按键名升序遍历属性条目；档案渲染借此产出稳定顺序文本。
+    pub fn entries(&self) -> Vec<(&str, &AttrValue)> {
+        let mut entries: Vec<_> = self
+            .inner
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect();
+        entries.sort_by_key(|(key, _)| *key);
+        entries
+    }
 }
 
 /// 算子签名：输入 / 输出形状引用 + 属性。

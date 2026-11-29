@@ -166,6 +166,12 @@ pub fn render_operators(set: &OperatorSetConfig) -> String {
         out.push_str(&format!("tile_k = {}\n", op.policy.tile_k));
         out.push_str(&format!("threads = {}\n", op.policy.threads));
         out.push_str(&format!("isa = {}\n", op.policy.isa.as_str()));
+        for (key, value) in op.attrs.entries() {
+            if let Some(line) = render_attr(key, value) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
         if let Some(tol) = op.tolerance {
             out.push_str(&format!("atol = {}\n", tol.atol));
             out.push_str(&format!("rtol = {}\n", tol.rtol));
@@ -300,6 +306,24 @@ fn parse_bench(bench: &mut BenchSpec, key: &str, value: &str, line_no: usize) ->
     Ok(())
 }
 
+/// 属性条目回写文本；结构形状值档案行式语法不可重建，回环时跳过。
+fn render_attr(key: &str, value: &AttrValue) -> Option<String> {
+    let text = match value {
+        AttrValue::I64(v) => format!("{v}"),
+        AttrValue::F32(v) => {
+            let mut text = format!("{v}");
+            if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+                text.push_str(".0");
+            }
+            text
+        }
+        AttrValue::Bool(v) => format!("{v}"),
+        AttrValue::Str(v) => v.clone(),
+        AttrValue::Shape(_) => return None,
+    };
+    Some(format!("attr.{key} = {text}"))
+}
+
 fn parse_attr(value: &str) -> AttrValue {
     if let Ok(v) = value.parse::<i64>() {
         return AttrValue::I64(v);
@@ -370,6 +394,8 @@ tile_n = 32
 tile_k = 32
 threads = 4
 isa = avx2
+attr.eps = 1e-5
+attr.heads = 8
 
 [tolerance f32]
 atol = 1e-5
@@ -420,6 +446,8 @@ layout = row_major
             assert_eq!(restored.dtypes, original.dtypes);
             assert_eq!(restored.policy.strategy, original.policy.strategy);
             assert_eq!(restored.policy.tile_m, original.policy.tile_m);
+            assert_eq!(restored.attrs.f32("eps"), original.attrs.f32("eps"));
+            assert_eq!(restored.attrs.i64("heads"), original.attrs.i64("heads"));
         }
     });
 

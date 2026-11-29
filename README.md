@@ -100,7 +100,7 @@ archive   算子档案行式双向编解码
 - **设备型号能力画像**：`DeviceEntry` 登记支持框架清单 `frameworks` 与最优框架 `optimal_framework`、精度集合 `dtypes`、指令集集合 `isas`、最优计算精度 `optimal_dtype` 与最优指令集 `optimal_isa`（各最优值必须落在对应集合内，启动期对账；最优值省略且清单仅一项时自动取该项兜底，单栈设备无需重复写最优框架）。ISA 集合：CPU 为 SIMD 指令集（avx2/avx512/neon），GPU/NPU/APU 为厂商原生指令路径（`vendor`），代际记在 `arch`。另附架构代号 `arch`（如 `sm86` / `gfx942` / `armv9.2`）、板载容量 `memory_mb`、核数 `compute_units` 与峰值算力 `compute_tops`（NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）作目录元数据；可选加速器单元名 `accelerator`（如 `tensor_core` / `ane`），精度、核数、代际复用设备字段，加速器段不重复登记。运行时实测能力（fp16/bf16/int8 标志、tensor core、线程与共享内存）由适配器上报到 `framework::Capability`，静态目录与运行时探测两层不混。
 - **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；取值导航与组合收敛在 `std::toml`（`load_table` / `extract::<T>` / `extract_array::<T>` / `table_array`），`Value → T` 转换契约归 `std::convert`，toml 上层实现适配，元素类型由目标位置回推，装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；同目录并列装载算子画像档案 `operators.ops`，叠到默认 profile 后统一 `resolve()` 校验。
 - **消息文案外置 i18n 字典**：代码只持有点状稳定键（`error.*` / `xtask.*`），模板落在 `.cargo/i18n/<lang>.toml`；`std::toml::lang(locale, key)` 按键取值、缺键回退 `en`，`std::toml::render(locale, key, args)` 取值并替换 `{name}` 占位符。机器身份（错误类别、算子名、设备键）不进翻译字典。环境语言自动解析、字典缓存与目录配置覆盖留 P2。
-- **算子档案 round-trip**（`config/archive.rs`）：行式档案 ↔ typed struct 互转；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.ops` 登记 21 个内置族算子的精度集合、策略偏好链、回退链与基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
+- **算子档案 round-trip**（`config/archive.rs`）：行式档案 ↔ typed struct 互转；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.ops` 登记 21 个内置族算子的精度集合、策略偏好链、回退链、内核属性（`attr.*` 标量常量）与代表形状基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
 - 设备、精度、三维并行、量化、引擎预算集中在 `config`，策略（调度、采样、优化器）以枚举切换。
 
 ### 4.3 其余原则

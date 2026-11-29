@@ -1,13 +1,21 @@
-# 算子画像档案（行式，解析器见 `std::parse::parse_operators`）。
+# 算子画像档案（行式，解析器见 `config::archive::parse_operators`）。
 #
 # 与 `device.toml` 同目录：设备 / 栈归属由设备档案决定，本档案只登记算子签名、精度集合、
-# 内核策略偏好链、回退链与基准档；内核按名另行绑定到 `Dispatcher`，配置不绑实现。
+# 内核策略偏好链、回退链、内核属性与基准档；内核按名另行绑定到 `Dispatcher`，配置不绑实现。
 #
 # 区段：
 # - `[operator]` 算子条目；`[bench <name>]` 基准档归属同名算子；
 # - `[tolerance <dtype>]` 跨后端对拍容差，按算子精度集合匹配。
 #
-# 字段缺失由 `OperatorConfig` 默认值兜底；回退算子必须在本档案内声明（启动期校验存在性与环路）。
+# 条目字段：
+# - `dtypes` 允许精度集合；`strategy` 内核择优链（reference → vectorized → blas → vendor）；
+# - `tile_m / tile_n / tile_k` 分块提示（0 取内核默认）；`threads` 线程提示（0 自动）；
+# - `isa` 指令集偏好；`fallback` 回退链（目标必须在本档案内声明，启动期校验存在性与环路）；
+# - `attr.<key>` 下沉到内核的标量常量（i64 / f32 / bool / str），骨架阶段由内核默认值兜底；
+# - `[bench <name>]` 代表形状基准：`m / k / n`、`fill`、`sample_size`、`measure_secs`、
+#   `ops`（MAC 数）、`bytes`（输入输出字节数）。
+#
+# 字段缺失由 `OperatorConfig` 默认值兜底。
 
 [tolerance f32]
 atol = 1e-5
@@ -17,11 +25,20 @@ rtol = 1e-5
 atol = 1e-3
 rtol = 1e-3
 
+[tolerance bf16]
+atol = 2e-2
+rtol = 2e-2
+
+[tolerance i8]
+atol = 0
+rtol = 0
+
 [operator]
 name = matmul
 kind = matmul
 dtypes = f32, f16, bf16
 enabled = true
+layout = row_major
 strategy = reference, blas, vendor
 tile_m = 32
 tile_n = 32
@@ -46,8 +63,22 @@ kind = gemv
 dtypes = f32, f16
 enabled = true
 fallback = matmul
+layout = row_major
 strategy = reference, blas
+tile_m = 32
+tile_k = 32
 isa = auto
+
+[bench gemv]
+name = vec_256
+m = 256
+k = 256
+n = 1
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 65536
+bytes = 264192
 
 [operator]
 name = add
@@ -68,7 +99,7 @@ isa = auto
 [operator]
 name = scale
 kind = scale
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
 isa = auto
@@ -76,31 +107,34 @@ isa = auto
 [operator]
 name = rms_norm
 kind = rms_norm
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
+attr.eps = 1e-5
 isa = auto
 
 [operator]
 name = layer_norm
 kind = layer_norm
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
+attr.eps = 1e-5
 isa = auto
 
 [operator]
 name = softmax
 kind = softmax
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
+attr.axis = -1
 isa = auto
 
 [operator]
 name = silu
 kind = silu
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
 isa = auto
@@ -108,9 +142,10 @@ isa = auto
 [operator]
 name = gelu
 kind = gelu
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
+attr.approx = erf
 isa = auto
 
 [operator]
@@ -118,8 +153,26 @@ name = attention
 kind = attention
 dtypes = f32, f16, bf16
 enabled = true
+fallback = matmul
+layout = row_major
 strategy = reference, blas, vendor
+tile_m = 128
+tile_n = 128
+tile_k = 64
+attr.num_heads = 8
+attr.head_dim = 128
 isa = auto
+
+[bench attention]
+name = qk_512
+m = 512
+k = 64
+n = 512
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 16777216
+bytes = 1314816
 
 [operator]
 name = rope
@@ -127,6 +180,8 @@ kind = rope
 dtypes = f32, f16
 enabled = true
 strategy = reference, vectorized
+attr.head_dim = 128
+attr.theta = 10000.0
 isa = auto
 
 [operator]
@@ -134,15 +189,18 @@ name = embedding
 kind = embedding
 dtypes = f32, f16, bf16
 enabled = true
+layout = row_major
 strategy = reference, blas
+attr.pad_id = 0
 isa = auto
 
 [operator]
 name = gate
 kind = gate
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vectorized
+attr.act = silu
 isa = auto
 
 [operator]
@@ -151,6 +209,8 @@ kind = route_topk
 dtypes = f32, i8
 enabled = true
 strategy = reference, vendor
+attr.k = 2
+attr.group_size = 64
 isa = auto
 
 [operator]
@@ -159,6 +219,9 @@ kind = quantize
 dtypes = f32, i8
 enabled = true
 strategy = reference, vendor
+attr.mode = symmetric
+attr.qmin = -127
+attr.qmax = 127
 isa = auto
 
 [operator]
@@ -172,7 +235,7 @@ isa = auto
 [operator]
 name = all_reduce
 kind = all_reduce
-dtypes = f32, f16
+dtypes = f32, f16, bf16
 enabled = true
 strategy = reference, vendor
 isa = auto
