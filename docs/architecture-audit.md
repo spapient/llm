@@ -83,6 +83,20 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：合并为单一 `StubKernel { def, key, fail }`，forward 按 `fail` 分支；新增 `stub_def_key` / `stub_kernel` 助手，测试构造改走助手。仅动 `#[cfg(test)]` 代码，生产路径与真值表不变。
 - **验证**：门禁全绿，222 passed / 0 failed；registry 测试段 −48 行，exact 重复单元 190→186。
 
+#### F7 删除装饰性泛型 `ParameterOptimizer<E: Float>`
+
+- **现象**：`ParameterOptimizer<E: Float>` 与擦除 `Optimizer` 方法表重复（`step` / `zero_grad` / `name`），但 `E` 未出现在任何方法签名（入参仍是擦除 `ParameterSet` / `&dyn KernelRegistry`），边界不承载单态化收益；无生产 impl，仅 `tensor.rs` 测试桩 `StubOpt` 与编译期断言引用。
+- **判定**：与 F3 `CommunicatorOf<E>` 同构——骨架期类型化优化器 / 逐元素内核未落地，预埋泛型 trait 是重复方法表这一独立变化轴；类型化对应物留 P2。
+- **处置**：删除 `ParameterOptimizer` trait 与未用 `Float` 导入；`StubOpt` 桩与断言 `P` 约束一并移除；`train/mod.rs` 导出清理。擦除 `Optimizer` 保留，生产 `Sgd` / `AdamW` 实现不变。
+- **验证**：门禁全绿，222 passed / 0 failed；`grep` 无 `ParameterOptimizer` 残留。
+
+#### F8 取首输出助手上收中立层，统一错误口径
+
+- **现象**：`nn.rs` 与 `optimizer.rs` 各有一份同构 `first_output`（取 `Vec<TensorView>` 首元素，空则报错），错误类型分叉为 `Internal` 与 `InvalidState`。
+- **判定**：“内核产出空输出”属内核契约不变量违约，应统一 `Internal`；该取值助手中立于 nn / train，归属 `tensor` 层符合依赖方向。
+- **处置**：新增 `crate::tensor::first_view(outs, label)`，统一 `FrameError::Internal`；两侧删本地副本改委托。
+- **验证**：门禁全绿，222 passed / 0 failed；净减重复，错误口径一致。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -99,7 +113,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 ## 4. 正向结论（保持不变）
 
 - **单一事实源**：封闭单元枚举的 `as_str` / `from_name` 由 `std::name::name_enum!` 同表生成，新增变体不会漏同步；算子/设备档案走键白名单与 schema 版本锚定。
-- **泛型核心 + 擦除 facade 双层**：`KernelOp<B,E>` / `Forward<B,E>` / `ParameterOptimizer<E>` 在装配边界单态化；dyn 注册表侧用擦除 `TensorView`，vtable 不分派泛型方法，边界清晰。通信当前只落擦除 `Communicator`，类型化对应物留 P2。
+- **泛型核心 + 擦除 facade 双层**：`KernelOp<B,E>` / `Forward<B,E>` 在装配边界单态化；dyn 注册表侧用擦除 `TensorView`，vtable 不分派泛型方法，边界清晰。通信当前只落擦除 `Communicator`，类型化对应物留 P2；优化器当前只落擦除 `Optimizer`，类型化单态对应物留 P2。
 - **配置化三层合并**：内置默认 → 档案覆盖 → 运行时覆写；资格判定收敛为 `KernelEligibility` 结构化谓词，选核先资格过滤、再策略档位、最后 autotune 代价；启动期对账拒绝漂移。
 - **测试纪律**：唯一登记入口 `rstest!`（主 crate）+ `bench!` / `iai!`（testkit），无裸 `#[test]`；脏字节路径只返回 `Result`。
 - **依赖单向**：工具层不被生产 lib 反向依赖；配置取值导航收敛在 `std::toml`，外部 `toml` crate 引用只在该模块直连。

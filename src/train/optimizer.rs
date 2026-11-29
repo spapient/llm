@@ -14,7 +14,6 @@ use crate::pipeline::dispatch::KernelRegistry;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::ParameterSet;
 use crate::std::error::{FrameError, Result};
-use crate::std::scalar::Float;
 use crate::std::shape::{MemoryLayout, Shape};
 use crate::storage::Storage;
 use crate::tensor::TensorView;
@@ -46,36 +45,10 @@ pub trait Optimizer: Send + Sync {
     fn name(&self) -> &str;
 }
 
-/// 标量泛型优化器：更新数学只依赖 `E` 的浮点能力（加减、乘、超越函数与单位元）。
-///
-/// 擦除 [`Optimizer`] 面向注册表 / 检查点；本 trait 在装配边界按精度单态化，状态与
-/// 逐元素内核绑定到具体 `E`，避免把浮点特有的 eps / 偏差校正用到整数精度上。
-pub trait ParameterOptimizer<E: Float>: Send + Sync {
-    fn step(
-        &mut self,
-        params: &mut ParameterSet,
-        ctx: &Context,
-        registry: &dyn KernelRegistry,
-    ) -> Result<()>;
-
-    fn zero_grad(&mut self, params: &mut ParameterSet) {
-        zero_grad_all(params);
-    }
-
-    fn name(&self) -> &str;
-}
-
 /// 构造标量（0 维）主机视图，作为逐元素内核的广播因子。
 fn scalar_view(value: f32, device: DeviceId) -> Result<TensorView> {
     let storage = Storage::from_host(value.to_le_bytes().to_vec(), DType::F32, device);
     TensorView::contiguous(storage, Shape::new(&[]))
-}
-
-/// 取注册表执行的首个输出；无输出时返回不变量错误。
-fn first_output(outs: Vec<TensorView>, label: &str) -> Result<TensorView> {
-    outs.into_iter()
-        .next()
-        .ok_or_else(|| FrameError::InvalidState(format!("{label} produced no output")))
 }
 
 // ── SGD ──────────────────────────────────────────────────────────────
@@ -138,14 +111,14 @@ impl Optimizer for Sgd {
             // p ← p − η·g：先按 −η 缩放梯度，再与参数相加；两个逐元素内核经注册表派发。
             let factor = scalar_view(-cfg.lr, ctx.device())?;
             let scaled = registry.run(OpKind::Mul, ctx, &[grad, factor], MemoryLayout::RowMajor)?;
-            let delta = first_output(scaled, "grad scale")?;
+            let delta = crate::tensor::first_view(scaled, "grad scale")?;
             let updated = registry.run(
                 OpKind::Add,
                 ctx,
                 &[p.tensor().clone(), delta],
                 MemoryLayout::RowMajor,
             )?;
-            p.set_tensor(first_output(updated, "sgd update")?);
+            p.set_tensor(crate::tensor::first_view(updated, "sgd update")?);
         }
         Ok(())
     }

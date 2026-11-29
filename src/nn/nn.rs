@@ -281,14 +281,7 @@ fn run_one<R: KernelRegistry>(
     label: &str,
 ) -> Result<TensorView> {
     let outs = registry.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
-    first_output(outs, label)
-}
-
-/// 取出内核返回的唯一输出；空结果按内部错误上报，算子名进错误信息便于定位。
-fn first_output(outs: Vec<TensorView>, op: &str) -> Result<TensorView> {
-    outs.into_iter()
-        .next()
-        .ok_or_else(|| FrameError::Internal(format!("{op} produced no output")))
+    crate::tensor::first_view(outs, label)
 }
 
 /// 按 state dict 名前缀批量取权重（供权重加载 / 检查点复用）。

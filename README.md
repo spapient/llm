@@ -86,7 +86,7 @@ archive   算子档案 TOML 表装配
   |---|---|---|
   | 算子 / 内核 | `KernelOp<B: Backend, E: Scalar>` | `Operator` / `Kernel` |
   | 模型层 | `Forward<B: Backend, E: Scalar>` | `Module` |
-  | 优化器 | `ParameterOptimizer<E: Float>` | `Optimizer` |
+  | 优化器 | —（类型化优化器留 P2） | `Optimizer` |
 
   通信契约当前只落擦除 `Communicator`（吃 `TensorView`）；类型化通道待真实后端与类型化缓冲落地后再补泛型核心对应物。
 
@@ -143,7 +143,7 @@ archive   算子档案 TOML 表装配
 | `nn` | `src/nn/nn.rs` | `Linear`/`Embedding`/`RmsNorm`/`GatedMlp` |
 | `graph` | `src/graph.rs` | `Graph`/`Node`/`Edge`、`Pass`/`PassPipeline`、`Executable`、`VMExecutor` |
 | `train::autodiff` | `src/train/autodiff.rs` | `GradFn`（= `prof::operator::Adjoint` 别名）/`GradNode`/`GradEdge`/`GradGraph`/`AccumulateGrad`；反向契约下沉到算子 trait 可选钩子，前向反向关联同一算子 |
-| `train::optimizer` | `src/train/optimizer.rs` | 擦除 `Optimizer`、泛型 `ParameterOptimizer<E: Float>`、`Sgd`、`AdamW`（解耦衰减）、状态快照；`step` 经 `&dyn KernelRegistry` 派发参数更新，SGD 纯量通路落注册表，未实现变体显式 `NotImplemented` |
+| `train::optimizer` | `src/train/optimizer.rs` | 擦除 `Optimizer`、`Sgd`、`AdamW`（解耦衰减）、状态快照；`step` 经 `&dyn KernelRegistry` 派发参数更新，SGD 纯量通路落注册表，未实现变体显式 `NotImplemented` |
 | `train::checkpoint` | `src/train/checkpoint.rs` | `Checkpoint`/`CheckpointIo` |
 | `comm` | `src/comm.rs` | 擦除 `Communicator`（all_reduce/all_gather/reduce_scatter/broadcast/send/recv/barrier）+ `ReduceOp`；并行基础设施契约，pipeline / train 单向依赖本模块；类型化通信通道留 P2 |
 | `tile::desc` | `src/tile/desc.rs` | `MemLevel`/`TileDim`/`ScheduleAnnot`/`TileBinding` |
@@ -181,7 +181,7 @@ $ cargo test --workspace --all-targets    222 passed（llm2 163 + testkit 52 + x
 最优框架/精度/指令集越出支持清单拒绝、单一项省略最优值时自动兜底、加速器单元名装配与空名拒绝、档案未知键与不兼容 schema 版本拒绝，随仓 `device.toml` 装配校验
 （22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（21 个内置族算子，回退链可解析、无环；未知键 / 不兼容版本拒绝）；子配置不变量（精度域、引擎预算范围、基准档正数）与量化方案 ↔ 存储精度族对账拒绝；
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
-后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`/`ParameterOptimizer`）。
+后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`）。
 属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；主机参考内核数值核对（matmul / add 尾部维广播 / mul / silu / rms_norm / embedding 查表，F16 等不支持精度显式拒绝）；注册表抽象层（`nn` / 流水 / 优化器只面向 `KernelRegistry` trait）、跨后端容差对拍比对器与双跑 harness、参考档装配桥、算子 `adjoint` 反向钩子、优化器经注册表派发参数更新、量化块元信息与去量化由 `QuantCodec` 注册表派生；图 IR 访问者模式：算子族计数只读遍历、死分支整图消除，经 `VisitorPass` 接入既有 Pass 流水线，新增优化不改 `Node` 结构；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别六个纯逻辑入口，暖身后防优化采样，报 min/mean 与 p50/p95/p99/p999 分位及 ops/s、GiB/s 吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别四个入口，固定轮次无暖身，报 min/median/mean/max 与标准分位档位；覆盖率层登记六个纯逻辑边界场景并按配置行覆盖下限做计数、比例与裁决纯函数；testkit `baseline` 模块解析基准报告行、TSV 建档并按预登记容差比例裁决延迟 / 吞吐回归，xtask `bench` 阶段复用同一套纯函数完成首跑建档与回归比对。
 测试统一走自研 `rstest!` / `bench!` / `iai!` 宏登记，无裸 `#[test]`；`rstest!` 原语留在主 crate `src/testkit/test.rs`（lib 内部测试树与外置 testkit 经 `use llm2::rstest;` 复用），`bench!` / `iai!` 与跨层 harness 外置到工作区成员 `testkit/`（单向依赖 llm2），分层为：`gate` 门禁口径配置（bench/iai 轮次、归档目录、回归容差、覆盖下限，从 `.cargo/test.toml` 装配）、`baseline` 基线归档（报告行解析、TSV 建档与容差回归裁决纯函数）、`unit` 主机 CPU 夹具（存储 / 连续视图构造与随仓档案装载，路径回查 `archive_paths` 锚点）、`cases` 两 harness 共用的基准边界夹具（统一实现 `Boundary` 契约）、`measure` 防优化采样、分位汇总、吞吐换算与 bootstrap 置信区间 / A/B 裁决原语、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路、`bench` release wall-clock 计时基准（`#[ignore]`，经 xtask `bench` 阶段触发）、`iai` 确定性基准（`#[ignore]`，`iai_` 前缀，经 xtask `iai` 阶段过滤器触发）、`cov` 覆盖率场景登记与阈值裁决（行覆盖统计本体走 xtask `cov` 阶段外部 llvm-cov）。外置 harness 用例装在各自 `mod tests` 内 `cfg(test)` 编译，主 crate 内部夹具仅随 `cfg(test)` 装配；`gate` / `baseline` 与 harness 同属 testkit 工具层，不进生产 lib。门禁口径缺档回退内置默认并在启动期校验不变量；基准轮次仍允许环境变量临时覆写，env 优先于档案。libfuzzer 进程、llvm-cov 产物解析与场景到源码行回挂、设备侧真实执行留 P2。
 

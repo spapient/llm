@@ -250,19 +250,23 @@ impl<B: Backend> BackendTensor<B> {
     }
 }
 
+/// 取内核输出列表的首个视图；空列表按内部不变量违约上报，算子标签进错误信息便于定位。
+pub(crate) fn first_view(outs: Vec<TensorView>, label: &str) -> Result<TensorView> {
+    outs.into_iter()
+        .next()
+        .ok_or_else(|| FrameError::Internal(format!("{label} produced no output")))
+}
+
 #[cfg(test)]
 mod generic_stub {
-    //! 测试桩后端：验证泛型核心 trait（`KernelOp` / `Forward` /
-    //! `ParameterOptimizer`）能在具体后端 + 精度上单态满足编译期约束。
+    //! 测试桩后端：验证泛型核心 trait（`KernelOp` / `Forward`）能在具体后端
+    //! + 精度上单态满足编译期约束。
 
     use super::*;
     use crate::device::DeviceId;
-    use crate::pipeline::context::Context;
     use crate::prof::module::Forward;
     use crate::prof::operator::{KernelOp, OpDef};
-    use crate::prof::parameter::ParameterSet;
     use crate::std::scalar::Float;
-    use crate::train::optimizer::ParameterOptimizer;
 
     pub(crate) struct CpuBackend;
 
@@ -323,35 +327,11 @@ mod generic_stub {
         }
     }
 
-    struct StubOpt;
-
-    impl ParameterOptimizer<f32> for StubOpt {
-        fn step(
-            &mut self,
-            _params: &mut ParameterSet,
-            _ctx: &Context,
-            _registry: &dyn crate::pipeline::dispatch::KernelRegistry,
-        ) -> Result<()> {
-            Ok(())
-        }
-
-        fn name(&self) -> &str {
-            "stub"
-        }
-    }
-
     /// 编译期断言：桩类型满足各泛型核心 trait 的后端 / 精度约束。
-    fn assert_generic_bounds<
-        B: Backend,
-        E: Float,
-        O: KernelOp<B, E>,
-        M: Forward<B, E>,
-        P: ParameterOptimizer<E>,
-    >() {
-    }
+    fn assert_generic_bounds<B: Backend, E: Float, O: KernelOp<B, E>, M: Forward<B, E>>() {}
 
     crate::rstest!(generic_core_bounds, [] {
-        assert_generic_bounds::<CpuBackend, f32, StubOp, StubModule, StubOpt>();
+        assert_generic_bounds::<CpuBackend, f32, StubOp, StubModule>();
         let _ = CpuBackend::new();
     });
 }
