@@ -4,7 +4,7 @@
 #         序号只属于运行时实例（DeviceId 地址串里的 <index>）：同型号多卡 / 多 CPU 共享一份
 #         画像，目录不按物理卡复制条目；实例由运行时探测按 kind+vendor+model 匹配画像、按序号区分。
 # 软件轴：frameworks 支持栈清单。optimal_framework 可省略：清单仅一项时自动取该项兜底，
-#         多清单才需显式指定最优栈。栈名由代码 Framework 枚举把关，不建独立框架表。
+#         多清单才需显式指定最优栈。栈名为开放标签（代码不维护封闭枚举），是否随编译启用由 feature 门控把关。
 # 画像轴：arch 架构代号（如 CUDA sm75/sm86、gfx942、metal4，归设备不归框架）；
 #         dtypes/isas 支持集合，optimal_dtype/optimal_isa 最优值——省略且清单仅一项时
 #         同样由该项兜底。CPU 的 ISA 是 SIMD 指令集（avx2/avx512/neon）；GPU/NPU/APU
@@ -207,6 +207,7 @@ kind = "apu"
 vendor = "qualcomm"
 model = "Hexagon NPU v69"
 frameworks = ["vulkan", "qnn"]
+optimal_framework = "qnn"
 arch = "v69"
 dtypes = ["f32", "i8", "qint8", "q4_k"]
 isas = ["vendor"]
