@@ -9,7 +9,7 @@
 //! 路径边界：档案目录约定是编译期锚点（`CARGO_MANIFEST_DIR` 下的 `.cargo/…`），底层原语
 //! 不反向依赖上层配置；目录覆盖与运行时路径解析属配置层职责，留 P2。
 
-use crate::std::convert::FromSource;
+use crate::std::convert::{from_many, from_source, FromSource};
 use crate::std::error::{FrameError, Result};
 use toml::{Table, Value};
 
@@ -68,16 +68,6 @@ impl<'a> FromSource<'a, Value> for String {
     }
 }
 
-/// 适配转换：任意 `&Value` → 目标类型；类型不符或越界返回 `None`。单态化、静态分派。
-pub(crate) fn from_value<'a, T: FromSource<'a, Value>>(value: &'a Value) -> Option<T> {
-    T::from_source(value)
-}
-
-/// 适配批量转换：值切片 → 目标类型清单；不符条目跳过，缺省为空。
-pub(crate) fn from_values<'a, T: FromSource<'a, Value>>(entries: &'a [Value]) -> Vec<T> {
-    entries.iter().filter_map(from_value).collect()
-}
-
 // ── 组合入口：导航 + 转换，供装配层直接调用 ────────────────────────────
 
 /// 取单值：按键导航后按目标类型抽取；缺失、类型不符或越界返回 `None`。
@@ -85,14 +75,12 @@ pub(crate) fn from_values<'a, T: FromSource<'a, Value>>(entries: &'a [Value]) ->
 /// 类型由目标位置回推：结构体字段类型、`.map(str::to_string)` / `.and_then(parse)` 的
 /// 自由函数签名，或 match 绑定值传入具体签名形参，均可锚定；无锚点处才需显式标注。
 pub(crate) fn extract<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str) -> Option<T> {
-    value(table, key).and_then(from_value)
+    value(table, key).and_then(from_source)
 }
 
 /// 取自有元素数组（`String` / `u32` / `u64` 等）；不符条目跳过，缺省为空。
 pub(crate) fn extract_array<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str) -> Vec<T> {
-    entries(table, key)
-        .map(|entries| from_values(entries))
-        .unwrap_or_default()
+    entries(table, key).map(from_many).unwrap_or_default()
 }
 
 /// 取子表数组（TOML `[[key]]` 条目）；非表条目跳过，缺省为空。
@@ -154,19 +142,21 @@ mod tests {
         assert!(extract::<u64>(&table, "missing").is_none());
     });
 
-    crate::rstest!(from_value_converts_bare_value, [] {
+    crate::rstest!(from_source_converts_bare_value, [] {
         let table: Table = toml::from_str(r#"name = "probe""#).expect("valid toml");
         let raw = value(&table, "name").expect("present");
-        assert_eq!(from_value::<&str>(raw), Some("probe"));
-        let tags: Vec<String> = from_values(&[]);
+        let out: Option<&str> = from_source(raw);
+        assert_eq!(out, Some("probe"));
+        let tags: Vec<String> = from_many(&[]);
         assert!(tags.is_empty());
     });
 
-    crate::rstest!(from_value_rejects_negative_integer, [] {
+    crate::rstest!(from_source_rejects_negative_integer, [] {
         let table: Table = toml::from_str("negative = -1").expect("valid toml");
         let raw = table.get("negative").expect("present");
-        assert!(from_value::<u32>(raw).is_none());
-        assert!(from_value::<u64>(raw).is_none());
+        let u: Option<u32> = from_source(raw);
+        let v: Option<u64> = from_source(raw);
+        assert!(u.is_none() && v.is_none());
     });
 
     crate::rstest!(lang_zh_reads_chinese, [] {
