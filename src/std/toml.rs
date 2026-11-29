@@ -48,9 +48,14 @@ fn entries<'a>(table: &'a Table, key: &str) -> Option<&'a [Value]> {
 
 // ── `toml::Value` 适配：实现中性转换契约 ──────────────────────────────
 
+/// 字符串访问主体：取出节点文本；非字符串回 `None`。
+fn text(source: &Value) -> Option<&str> {
+    Value::as_str(source)
+}
+
 impl<'a> FromSource<'a, Value> for &'a str {
     fn from_source(source: &'a Value) -> Option<Self> {
-        Value::as_str(source)
+        text(source)
     }
 }
 
@@ -60,21 +65,27 @@ impl<'a> FromSource<'a, Value> for &'a Table {
     }
 }
 
+/// 整数窄化主体：`i64` → 目标整数类型；越界或类型不符回 `None`。泛型复用一份，
+/// 各整数类型的 impl 只做编译期类型锚定；目标类型单态化，无运行时类型匹配。
+fn integer<T: TryFrom<i64>>(source: &Value) -> Option<T> {
+    Value::as_integer(source).and_then(|v| T::try_from(v).ok())
+}
+
 impl<'a> FromSource<'a, Value> for u32 {
     fn from_source(source: &Value) -> Option<Self> {
-        Value::as_integer(source).and_then(|v| u32::try_from(v).ok())
+        integer(source)
     }
 }
 
 impl<'a> FromSource<'a, Value> for u64 {
     fn from_source(source: &Value) -> Option<Self> {
-        Value::as_integer(source).and_then(|v| u64::try_from(v).ok())
+        integer(source)
     }
 }
 
 impl<'a> FromSource<'a, Value> for String {
     fn from_source(source: &Value) -> Option<Self> {
-        Value::as_str(source).map(str::to_owned)
+        text(source).map(str::to_owned)
     }
 }
 
