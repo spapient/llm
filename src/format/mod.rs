@@ -21,6 +21,28 @@ use crate::weight::WeightBag;
 
 pub use crate::weight::FormatKind;
 
+/// 小端 u32 读取，越界返回格式错误，不在切片上 `unwrap`。
+pub(crate) fn le_u32(bytes: &[u8], at: usize, what: &str) -> Result<u32> {
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| FrameError::Format(format!("{what}: offset overflow")))?;
+    if end > bytes.len() {
+        return Err(FrameError::Format(format!("{what}: truncated u32")));
+    }
+    Ok(u32::from_le_bytes(bytes[at..end].try_into().unwrap()))
+}
+
+/// 小端 u64 读取，越界返回格式错误，不在切片上 `unwrap`。
+pub(crate) fn le_u64(bytes: &[u8], at: usize, what: &str) -> Result<u64> {
+    let end = at
+        .checked_add(8)
+        .ok_or_else(|| FrameError::Format(format!("{what}: offset overflow")))?;
+    if end > bytes.len() {
+        return Err(FrameError::Format(format!("{what}: truncated u64")));
+    }
+    Ok(u64::from_le_bytes(bytes[at..end].try_into().unwrap()))
+}
+
 /// 格式编解码契约。
 pub trait WeightFormat: Send + Sync {
     fn kind(&self) -> FormatKind;
@@ -40,7 +62,7 @@ pub fn detect(bytes: &[u8]) -> Result<FormatKind> {
         return Ok(FormatKind::L2m);
     }
     // safetensors：前 8B 为小头 u64 头长，头字节应为 '{'。
-    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+    let header_len = le_u64(bytes, 0, "safetensors header")? as usize;
     if header_len > 0 && 8 + header_len <= bytes.len() && bytes[8] == b'{' {
         return Ok(FormatKind::SafeTensors);
     }
@@ -68,4 +90,41 @@ pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>
         FormatKind::Gguf => gguf::GgufFormat.write(bag, out),
         FormatKind::L2m => own::L2mFormat.write(bag, out),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(detect_gguf_by_magic, [] {
+        let mut bytes = vec![0u8; 16];
+        bytes[0..4].copy_from_slice(b"GGUF");
+        assert_eq!(detect(&bytes).expect("detect"), FormatKind::Gguf);
+    });
+
+    crate::rstest!(detect_l2mf_by_magic, [] {
+        let mut bytes = vec![0u8; 16];
+        bytes[0..4].copy_from_slice(b"L2MF");
+        assert_eq!(detect(&bytes).expect("detect"), FormatKind::L2m);
+    });
+
+    crate::rstest!(detect_safetensors_by_header, [] {
+        let mut bytes = vec![0u8; 10];
+        bytes[0..8].copy_from_slice(&2u64.to_le_bytes());
+        bytes[8] = b'{';
+        bytes[9] = b'}';
+        assert_eq!(detect(&bytes).expect("detect"), FormatKind::SafeTensors);
+    });
+
+    crate::rstest!(detect_unknown_rejected, [] {
+        assert!(detect(&[0u8; 8]).is_err());
+    });
+
+    crate::rstest!(l2mf_write_read_roundtrip, [] {
+        let bag = WeightBag::new(FormatKind::L2m);
+        let mut out = Vec::new();
+        write(FormatKind::L2m, &bag, &mut out).expect("write");
+        let back = read_as(FormatKind::L2m, &out).expect("read");
+        assert_eq!(back.format(), FormatKind::L2m);
+    });
 }

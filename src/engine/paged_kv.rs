@@ -21,12 +21,17 @@ pub struct PagedKvConfig {
 
 impl PagedKvConfig {
     /// 单块字节数：2(K/V) · block_size · heads · head_dim · layers · dtype 字节。
-    pub fn block_bytes(&self) -> usize {
-        2 * self.block_size
-            * self.num_kv_heads
-            * self.head_dim
-            * self.num_layers
-            * self.dtype.scalar_bytes().max(1)
+    /// 连乘溢出时返回错误，不回绕。
+    pub fn block_bytes(&self) -> Result<usize> {
+        let elem = self.dtype.scalar_bytes().max(1);
+        let bytes = 2usize
+            .checked_mul(self.block_size)
+            .and_then(|v| v.checked_mul(self.num_kv_heads))
+            .and_then(|v| v.checked_mul(self.head_dim))
+            .and_then(|v| v.checked_mul(self.num_layers))
+            .and_then(|v| v.checked_mul(elem))
+            .ok_or_else(|| FrameError::InvalidState("paged kv block_bytes overflow".into()))?;
+        Ok(bytes)
     }
 }
 
@@ -68,20 +73,24 @@ impl PagedKvManager {
     /// 为请求追加 `tokens` 个 token 的块；不足返回 OOM。
     pub fn alloc(&mut self, req: u64, tokens: usize) -> Result<Vec<usize>> {
         let filled = *self.filled.get(&req).unwrap_or(&0);
-        let needed_blocks = (filled + tokens).div_ceil(self.config.block_size);
+        let next = filled
+            .checked_add(tokens)
+            .ok_or_else(|| FrameError::InvalidState("token count overflow".into()))?;
+        let needed_blocks = next.div_ceil(self.config.block_size);
+        let block_bytes = self.config.block_bytes()?;
         let table = self.tables.entry(req).or_default();
         let mut allocated = Vec::new();
 
         while table.len() < needed_blocks {
             let block = self.pool.free.pop_front().ok_or(FrameError::OutOfMemory {
-                requested: self.config.block_bytes(),
+                requested: block_bytes,
                 available: 0,
             })?;
             self.pool.refcount.insert(block, 1);
             table.push(block);
             allocated.push(block);
         }
-        *self.filled.entry(req).or_insert(0) = filled + tokens;
+        *self.filled.entry(req).or_insert(0) = next;
         Ok(allocated)
     }
 
@@ -138,4 +147,50 @@ impl PagedKvManager {
     pub fn table(&self, req: u64) -> Option<&[usize]> {
         self.tables.get(&req).map(|v| v.as_slice())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(num_blocks: usize) -> PagedKvConfig {
+        PagedKvConfig {
+            block_size: 4,
+            num_blocks,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        }
+    }
+
+    crate::rstest!(block_bytes_checked, [] {
+        // 2(K/V) · block 4 · heads 1 · head_dim 1 · layers 1 · f32 4B = 32B。
+        assert_eq!(config(4).block_bytes().expect("block bytes"), 32);
+    });
+
+    crate::rstest!(alloc_rounds_up_to_blocks, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        let blocks = manager.alloc(1, 5).expect("alloc");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(manager.available(), 2);
+        assert_eq!(manager.slot_map(1).len(), 5);
+    });
+
+    crate::rstest!(fork_shares_block_until_both_freed, [] {
+        let mut manager = PagedKvManager::new(config(2));
+        manager.alloc(1, 4).expect("alloc src");
+        manager.fork(1, 2).expect("fork");
+        manager.free(1);
+        // 源释放后目标仍持有同一块，已分配块不得归还；未占用块仍在空闲池。
+        assert_eq!(manager.available(), 1);
+        assert_eq!(manager.table(2).expect("dst table").len(), 1);
+        manager.free(2);
+        assert_eq!(manager.available(), 2);
+    });
+
+    crate::rstest!(alloc_oom_when_pool_exhausted, [] {
+        let mut manager = PagedKvManager::new(config(1));
+        assert!(manager.alloc(1, 8).is_err());
+    });
 }

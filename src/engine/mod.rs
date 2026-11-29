@@ -17,7 +17,7 @@ use crate::engine::sampler::{GreedySampler, Sampler, SamplingConfig};
 use crate::engine::scheduler::{Batch, Scheduler, SchedulerConfig};
 use crate::engine::tokenizer::Tokenizer;
 use crate::pipeline::DevicePipeline;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use crate::weight::WeightBag;
 
 /// 单步输出：新 token + 文本片段 + 是否结束。
@@ -77,7 +77,7 @@ impl Engine {
         num_layers: usize,
     ) -> Result<Self> {
         let config = EngineConfig::default();
-        let blocks = Self::estimate_blocks(&config, num_kv_heads, head_dim, num_layers, kv_dtype);
+        let blocks = Self::estimate_blocks(&config, num_kv_heads, head_dim, num_layers, kv_dtype)?;
         let kv_config = PagedKvConfig {
             block_size: config.block_size,
             num_blocks: blocks,
@@ -101,12 +101,24 @@ impl Engine {
         head_dim: usize,
         layers: usize,
         dtype: crate::dtype::DType,
-    ) -> usize {
-        let block_bytes =
-            2 * config.block_size * heads * head_dim * layers * dtype.scalar_bytes().max(1);
+    ) -> Result<usize> {
+        let kv_config = PagedKvConfig {
+            block_size: config.block_size,
+            num_blocks: 0,
+            num_layers: layers,
+            num_kv_heads: heads,
+            head_dim,
+            dtype,
+        };
+        let block_bytes = kv_config.block_bytes()?;
+        if block_bytes == 0 {
+            return Err(FrameError::InvalidState(
+                "paged kv block_bytes must be > 0".into(),
+            ));
+        }
         // 骨架占位：可用显存 = 总显存 × 利用率 − 权重 − 激活；此处给固定下限。
-        let usable_mb = 1024;
-        (usable_mb * 1024 * 1024 / block_bytes).max(1)
+        let usable_bytes: u64 = 1024 * 1024 * 1024;
+        Ok((usable_bytes / block_bytes as u64).max(1) as usize)
     }
 
     /// 接入文本请求，返回请求 id。

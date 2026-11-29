@@ -80,13 +80,13 @@ impl GgufFormat {
         if bytes.len() < 24 {
             return Err(FrameError::Format("gguf: header too short".into()));
         }
-        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let magic = crate::format::le_u32(bytes, 0, "gguf magic")?;
         if magic != GGUF_MAGIC {
             return Err(FrameError::Format("gguf: bad magic".into()));
         }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let tensor_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        let kv_count = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let version = crate::format::le_u32(bytes, 4, "gguf version")?;
+        let tensor_count = crate::format::le_u64(bytes, 8, "gguf tensor_count")?;
+        let kv_count = crate::format::le_u64(bytes, 16, "gguf kv_count")?;
         Ok((version, tensor_count, kv_count))
     }
 

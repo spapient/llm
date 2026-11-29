@@ -7,7 +7,7 @@ use crate::prof::module::Module;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::Parameter;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::MemoryLayout;
+use crate::std::shape::{MemoryLayout, Shape};
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
@@ -21,16 +21,27 @@ pub struct Linear {
 }
 
 impl Linear {
-    pub fn new(name: impl Into<String>, weight: Parameter, bias: Option<Parameter>) -> Self {
-        let in_dim = weight.tensor().shape().dim(0);
-        let out_dim = weight.tensor().shape().dim(1);
-        Self {
+    pub fn new(
+        name: impl Into<String>,
+        weight: Parameter,
+        bias: Option<Parameter>,
+    ) -> Result<Self> {
+        let shape = weight.tensor().shape();
+        if shape.rank() != 2 {
+            return Err(FrameError::ShapeMismatch {
+                expected: Shape::new(&[2, 2]),
+                actual: shape.clone(),
+            });
+        }
+        let in_dim = shape.dim_checked(0)?;
+        let out_dim = shape.dim_checked(1)?;
+        Ok(Self {
             name: name.into(),
             weight,
             bias,
             in_dim,
             out_dim,
-        }
+        })
     }
 
     pub fn in_dim(&self) -> usize {
@@ -106,15 +117,22 @@ pub struct Embedding {
 }
 
 impl Embedding {
-    pub fn new(name: impl Into<String>, weight: Parameter) -> Self {
-        let vocab = weight.tensor().shape().dim(0);
-        let dim = weight.tensor().shape().dim(1);
-        Self {
+    pub fn new(name: impl Into<String>, weight: Parameter) -> Result<Self> {
+        let shape = weight.tensor().shape();
+        if shape.rank() != 2 {
+            return Err(FrameError::ShapeMismatch {
+                expected: Shape::new(&[2, 2]),
+                actual: shape.clone(),
+            });
+        }
+        let vocab = shape.dim_checked(0)?;
+        let dim = shape.dim_checked(1)?;
+        Ok(Self {
             name: name.into(),
             weight,
             vocab,
             dim,
-        }
+        })
     }
 
     pub fn vocab_size(&self) -> usize {

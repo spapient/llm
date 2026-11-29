@@ -37,8 +37,9 @@ impl TensorView {
         let dtype = storage.dtype();
         let device = storage.device();
         // 视图元素数不得超过存储可容纳的元素数（量化块类型按 1B 下限估算）。
+        let view_numel = shape.numel_checked()?;
         let storage_numel = storage.byte_len() / dtype.scalar_bytes().max(1);
-        if shape.numel() > storage_numel {
+        if view_numel > storage_numel {
             return Err(FrameError::ShapeMismatch {
                 expected: Shape::new(&[storage_numel]),
                 actual: shape.clone(),
@@ -86,8 +87,8 @@ impl TensorView {
         self.device.clone()
     }
 
-    pub fn numel(&self) -> usize {
-        self.shape.numel()
+    pub fn numel_checked(&self) -> Result<usize> {
+        self.shape.numel_checked()
     }
 
     pub fn storage(&self) -> &Arc<Storage> {
@@ -104,7 +105,7 @@ impl TensorView {
 
     /// 不改元素总数的 reshape；返回新视图。
     pub fn view(&self, shape: Shape) -> Result<Self> {
-        if shape.numel() != self.numel() {
+        if shape.numel_checked()? != self.numel_checked()? {
             return Err(FrameError::ShapeMismatch {
                 expected: self.shape.clone(),
                 actual: shape,
@@ -128,13 +129,18 @@ impl TensorView {
 
     /// 沿轴取一个切片视图（`start..end`），元素单位。
     pub fn slice(&self, axis: usize, start: usize, end: usize) -> Result<Self> {
-        if end > self.shape.dim(axis) || start > end {
+        let dim = self.shape.dim_checked(axis)?;
+        let stride = self.strides.get_checked(axis)?;
+        if end > dim || start > end {
             return Err(FrameError::InvalidState("slice out of range".into()));
         }
         let mut dims = self.shape.dims().to_vec();
         dims[axis] = end - start;
         let strides = self.strides.as_slice().to_vec();
-        let elem_offset = self.elem_offset + start * strides[axis];
+        let elem_offset = self
+            .elem_offset
+            .checked_add(start * stride)
+            .ok_or_else(|| FrameError::InvalidState("slice offset overflow".into()))?;
         Ok(Self {
             storage: self.storage.clone(),
             shape: Shape::new(&dims),

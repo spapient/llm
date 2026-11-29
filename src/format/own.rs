@@ -72,8 +72,8 @@ impl L2mFormat {
         if &bytes[0..4] != L2M_MAGIC {
             return Err(FrameError::Format("l2mf: bad magic".into()));
         }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let manifest_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let version = crate::format::le_u32(bytes, 4, "l2mf version")?;
+        let manifest_len = crate::format::le_u64(bytes, 8, "l2mf manifest_len")? as usize;
         if manifest_len as u64 > MAX_MANIFEST_BYTES {
             return Err(FrameError::Format("l2mf: manifest exceeds size cap".into()));
         }

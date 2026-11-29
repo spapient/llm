@@ -239,3 +239,32 @@ fn ensure_slot(frame: &mut Vec<Option<TensorView>>, slot: usize) {
         frame.resize_with(slot + 1, || None);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::framework::Framework;
+    use crate::device::DeviceId;
+    use crate::pipeline::context::Context;
+    use crate::prof::operator::{OpDef, OpKind};
+
+    crate::rstest!(graph_nodes_keep_construction_order, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(OpDef::new(OpKind::Add, "add"), Vec::new(), "add");
+        let b = graph.add_node(OpDef::new(OpKind::Mul, "mul"), vec![Edge { node: a, slot: 0 }], "mul");
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        assert_eq!(graph.nodes().len(), 2);
+        assert_eq!(graph.topo_order(), vec![a, b]);
+        assert_eq!(graph.outputs().len(), 1);
+    });
+
+    crate::rstest!(vm_empty_executable_returns_empty, [] {
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let mut executor = VMExecutor::new(ctx);
+        let outputs = executor
+            .run(&Executable::default(), &[])
+            .expect("empty executable runs");
+        assert!(outputs.is_empty());
+    });
+}

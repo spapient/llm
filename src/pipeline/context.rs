@@ -50,17 +50,24 @@ pub struct MemoryPool {
 
 impl MemoryPool {
     pub fn alloc(&mut self, bytes: usize, align: usize) -> Result<usize> {
+        if align == 0 {
+            return Err(FrameError::InvalidState("align must be > 0".into()));
+        }
         let class = size_class(bytes, align);
         if let Some(slot) = self.free.get_mut(&class).and_then(Vec::pop) {
             return Ok(slot);
         }
-        if self.allocated_bytes + bytes > Self::cap() {
+        let next = self
+            .allocated_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| FrameError::InvalidState("pool allocation overflow".into()))?;
+        if next > Self::cap() {
             return Err(FrameError::OutOfMemory {
                 requested: bytes,
                 available: Self::cap().saturating_sub(self.allocated_bytes),
             });
         }
-        self.allocated_bytes += bytes;
+        self.allocated_bytes = next;
         self.next_slot += 1;
         Ok(self.next_slot)
     }
@@ -81,6 +88,7 @@ impl MemoryPool {
 }
 
 fn size_class(bytes: usize, align: usize) -> usize {
+    let align = align.max(1);
     let aligned = bytes.div_ceil(align) * align;
     aligned.next_power_of_two().max(1)
 }

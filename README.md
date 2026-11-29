@@ -159,7 +159,7 @@ archive   算子档案行式双向编解码
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    56 passed / 0 failed（lib 51 + xtask 5）
+$ cargo test --workspace --all-targets    74 passed / 0 failed（lib 69 + xtask 5）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。

@@ -118,7 +118,7 @@ impl WeightBag {
     pub fn slice_shard(&self, dim: usize, rank: u32, world: u32) -> Result<WeightBag> {
         let mut out = WeightBag::new(self.format);
         for (name, entry) in &self.tensors {
-            let size = entry.tensor.shape().dim(dim);
+            let size = entry.tensor.shape().dim_checked(dim)?;
             let chunk = size.div_ceil(world as usize);
             let start = (rank as usize) * chunk;
             let end = (start + chunk).min(size);
@@ -131,4 +131,46 @@ impl WeightBag {
         out.metadata = self.metadata.clone();
         Ok(out)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceId;
+    use crate::std::shape::Shape;
+    use crate::storage::Storage;
+
+    fn view(shape: &[usize]) -> TensorView {
+        let numel: usize = shape.iter().product();
+        let storage = Storage::alloc(numel * 4, DType::F32, DeviceId::cpu(), 1).expect("storage");
+        TensorView::contiguous(storage, Shape::new(shape)).expect("view")
+    }
+
+    crate::rstest!(insert_and_lookup, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert("weight", WeightEntry::new(view(&[2, 3])));
+        assert!(bag.get("weight").is_some());
+        assert!(bag.names().any(|n| n == "weight"));
+    });
+
+    crate::rstest!(metadata_roundtrip, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.set_metadata("arch", "test");
+        assert_eq!(bag.metadata("arch"), Some("test"));
+    });
+
+    crate::rstest!(slice_shard_split_first_dim, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert("w", WeightEntry::new(view(&[4, 2])));
+
+        let rank0 = bag.slice_shard(0, 0, 2).expect("shard 0");
+        let rank1 = bag.slice_shard(0, 1, 2).expect("shard 1");
+
+        let e0 = rank0.get("w").expect("entry 0");
+        let e1 = rank1.get("w").expect("entry 1");
+        assert_eq!(e0.tensor.shape().dims(), &[2, 2]);
+        assert_eq!(e1.tensor.shape().dims(), &[2, 2]);
+        assert_eq!(e0.shard.expect("shard").rank, 0);
+        assert_eq!(e1.shard.expect("shard").world, 2);
+    });
 }

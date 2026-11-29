@@ -8,7 +8,7 @@
 //! ```ignore
 //! rstest!(shape_numel, [[2, 3, 4], 24] {
 //!     let shape = Shape::new(&[2, 3, 4]);
-//!     assert_eq!(shape.numel(), 24);
+//!     assert_eq!(shape.numel_checked().expect("numel"), 24);
 //! });
 //! ```
 

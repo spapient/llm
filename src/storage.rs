@@ -59,6 +59,9 @@ impl Storage {
         device: DeviceId,
         align: usize,
     ) -> Result<Arc<Self>> {
+        if align == 0 {
+            return Err(FrameError::InvalidState("storage align must be > 0".into()));
+        }
         if device.is_cpu() {
             let bytes = vec![0u8; byte_len];
             Ok(Arc::new(Self {
@@ -141,4 +144,48 @@ impl Storage {
             StorageKind::Foreign { .. } => None,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceId;
+    use crate::dtype::DType;
+
+    struct Bytes(Vec<u8>);
+
+    impl MemoryBlock for Bytes {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    crate::rstest!(alloc_cpu_owned, [] {
+        let storage = Storage::alloc(16, DType::F32, DeviceId::cpu(), 1).expect("alloc");
+        assert_eq!(storage.byte_len(), 16);
+        assert_eq!(storage.dtype(), DType::F32);
+        assert!(storage.host_bytes().is_some());
+    });
+
+    crate::rstest!(alloc_zero_align_rejected, [] {
+        assert!(Storage::alloc(16, DType::F32, DeviceId::cpu(), 0).is_err());
+    });
+
+    crate::rstest!(from_block_within_bounds, [] {
+        let base = Arc::new(Bytes(vec![0u8; 32]));
+        let slice =
+            Storage::from_block(base, 8, 16, DType::F32, DeviceId::cpu()).expect("slice");
+        assert_eq!(slice.byte_len(), 16);
+    });
+
+    crate::rstest!(from_block_out_of_bounds_rejected, [] {
+        let base = Arc::new(Bytes(vec![0u8; 16]));
+        assert!(
+            Storage::from_block(base, 8, 16, DType::F32, DeviceId::cpu()).is_err()
+        );
+    });
 }

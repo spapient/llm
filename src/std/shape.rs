@@ -24,6 +24,8 @@ impl Shape {
         self.dims.len()
     }
 
+    /// 原始轴访问；调用方必须保证 `axis < rank`（内部迭代路径用）。对外入口走
+    /// [`dim_checked`](Self::dim_checked)。
     pub fn dim(&self, axis: usize) -> usize {
         self.dims[axis]
     }
@@ -32,19 +34,38 @@ impl Shape {
         &self.dims
     }
 
-    /// 元素总数（各维乘积）；标量为 1。
-    pub fn numel(&self) -> usize {
-        self.dims.iter().product()
+    /// 轴访问越界时返回 [`FrameError::ShapeMismatch`]。
+    pub fn dim_checked(&self, axis: usize) -> Result<usize> {
+        self.dims
+            .get(axis)
+            .copied()
+            .ok_or_else(|| FrameError::ShapeMismatch {
+                expected: Shape::new(&[axis + 1]),
+                actual: self.clone(),
+            })
+    }
+
+    /// 元素总数（各维乘积）；标量为 1。乘积溢出时返回错误，不回绕。
+    pub fn numel_checked(&self) -> Result<usize> {
+        let mut total = 1usize;
+        for &d in &self.dims {
+            total = total
+                .checked_mul(d)
+                .ok_or_else(|| FrameError::InvalidState("tensor numel overflow".into()))?;
+        }
+        Ok(total)
     }
 
     pub fn is_scalar(&self) -> bool {
         self.dims.is_empty() || (self.dims.len() == 1 && self.dims[0] == 1)
     }
 
-    pub fn with_axis(&self, axis: usize, size: usize) -> Shape {
+    /// 沿指定轴替换尺寸；轴越界返回错误。
+    pub fn with_axis_checked(&self, axis: usize, size: usize) -> Result<Shape> {
+        self.dim_checked(axis)?;
         let mut d = self.dims.clone();
         d[axis] = size;
-        Shape::new(&d)
+        Ok(Shape::new(&d))
     }
 
     pub fn matches(&self, other: &Shape) -> bool {
@@ -58,7 +79,7 @@ mod tests {
 
     crate::rstest!(numel_row_major, [[2, 3, 4], 24] {
         let shape = Shape::new(&[2, 3, 4]);
-        assert_eq!(shape.numel(), 24);
+        assert_eq!(shape.numel_checked().expect("numel"), 24);
         let s = Strides::row_major(&shape);
         assert!(s.is_contiguous(&shape, MemoryLayout::RowMajor));
         assert_eq!(s.get(0), 12);
@@ -169,8 +190,21 @@ impl Strides {
         Self { strides: s }
     }
 
+    /// 原始步长访问；调用方必须保证 `axis < rank`。对外入口走
+    /// [`get_checked`](Self::get_checked)。
     pub fn get(&self, axis: usize) -> usize {
         self.strides[axis]
+    }
+
+    /// 步长轴访问越界时返回 [`FrameError::ShapeMismatch`]。
+    pub fn get_checked(&self, axis: usize) -> Result<usize> {
+        self.strides
+            .get(axis)
+            .copied()
+            .ok_or_else(|| FrameError::ShapeMismatch {
+                expected: Shape::new(&[axis + 1]),
+                actual: Shape::new(&[]),
+            })
     }
 
     pub fn as_slice(&self) -> &[usize] {

@@ -39,7 +39,7 @@ impl SafeTensorsFormat {
         if bytes.len() < 8 {
             return Err(FrameError::Format("safetensors: header too short".into()));
         }
-        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        let header_len = crate::format::le_u64(bytes, 0, "safetensors header")? as usize;
         if header_len as u64 > MAX_HEADER_BYTES {
             return Err(FrameError::Format(
                 "safetensors: header exceeds size cap".into(),
