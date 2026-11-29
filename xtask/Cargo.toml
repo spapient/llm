@@ -1,0 +1,14 @@
+[package]
+name = "llm2-xtask"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Workspace gate orchestration: stage selection, dry-run and command spawn"
+license = "MIT"
+
+[[bin]]
+name = "xtask"
+path = "main.rs"
+
+[dependencies]
+llm2 = { path = ".." }

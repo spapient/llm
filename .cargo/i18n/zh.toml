@@ -25,4 +25,5 @@
 "xtask.bench_regression" = "回归 {id}（{kind}）：{ratio}"
 "xtask.summary_ok" = "全部 {n} 个阶段通过"
 "xtask.summary_failed" = "{n} 个阶段失败：{ids}"
-"xtask.list_row" = "{id} [{category}/{status}/{default}] {program} {args}"
+"xtask.list_row" = "{id} [{category}/{default}] {program} {args}"
+"xtask.no_members" = "未发现工作区库成员：{id}"

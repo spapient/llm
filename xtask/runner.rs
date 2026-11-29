@@ -1,19 +1,17 @@
 //! 阶段执行：dry-run、耗时计量、入口缺失归类与失败聚合。
 //!
 //! 所选阶段全部跑完再汇总，不因首条失败短路；退出码 `0` 全过、`1` 有失败、
-//! `2` 为参数或注册表自洽缺陷。面向人的提示一律经 i18n 消息键渲染。
+//! `2` 为参数或阶段表自洽缺陷。提示文案统一经 `llm2::std::toml::render` 取字典。
 
-use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
-use diagnostic::config::{self, RegistryStatus};
+use llm2::std::toml::render;
 
-use crate::bench;
-use crate::i18n;
 use crate::stage::{Selection, Stage};
 
 /// 工作区库成员：目录名即包名；`both_targets` 表示同包并存 lib 与 bin 入口。
+#[derive(Clone, Debug)]
 pub(crate) struct Member {
     pub(crate) name: String,
     pub(crate) both_targets: bool,
@@ -40,7 +38,7 @@ fn library_packages() -> Vec<Member> {
 }
 
 /// 单阶段执行结果；`passed` 为是否通过。
-pub struct Outcome {
+pub(crate) struct Outcome {
     pub(crate) stage: &'static Stage,
     pub(crate) passed: bool,
 }
@@ -56,19 +54,15 @@ impl Runner {
         Self { dry_run }
     }
 
-    /// 注册表自洽校验：阶段归属的分类与工具必须命中注册表闭集，默认集只挂 active。
+    /// 阶段表自洽校验：id 唯一，且分类 / 工具 / 入口字段非空。外部注册表接入留 P2。
     pub fn registry_health() -> Result<(), &'static str> {
+        let mut seen = std::collections::HashSet::new();
         for stage in crate::stage::STAGES {
-            if !config::category_exists(stage.category) {
-                return Err("unknown-category");
+            if stage.program.is_empty() || stage.category.is_empty() || stage.tool.is_empty() {
+                return Err("empty-stage-field");
             }
-            if !config::tool_exists(stage.tool) {
-                return Err("unknown-tool");
-            }
-            if stage.default
-                && config::category_status(stage.category) == Some(RegistryStatus::Reserved)
-            {
-                return Err("default-reserved");
+            if !seen.insert(stage.id) {
+                return Err("duplicate-stage-id");
             }
         }
         Ok(())
@@ -89,20 +83,9 @@ impl Runner {
         summarize(&outcomes)
     }
 
-    /// 执行单个阶段：启动行 → 预留分类提示 → dry-run 或真实 spawn。
+    /// 执行单个阶段：启动行 → dry-run 回显或真实 spawn。
     fn execute(&self, stage: &'static Stage) -> Outcome {
         announce(stage);
-        if config::category_status(stage.category) == Some(RegistryStatus::Reserved)
-            && let Some(note) = config::category_note(stage.category)
-        {
-            println!(
-                "{}",
-                i18n::render(
-                    "xtask_reserved",
-                    &[("kind", stage.category), ("note", note)]
-                )
-            );
-        }
         let passed = if self.dry_run {
             dry_run(stage)
         } else {
@@ -116,8 +99,9 @@ impl Runner {
 fn announce(stage: &Stage) {
     println!(
         "{}",
-        i18n::render(
-            "xtask_launch",
+        render(
+            "en",
+            "xtask.launch",
             &[("category", stage.category), ("id", stage.id)]
         )
     );
@@ -128,8 +112,9 @@ fn dry_run(stage: &Stage) -> bool {
     let args = stage.args.join(" ");
     println!(
         "    {}",
-        i18n::render(
-            "xtask_dry_run",
+        render(
+            "en",
+            "xtask.dry_run",
             &[("program", stage.program), ("args", &args)]
         )
     );
@@ -155,7 +140,6 @@ pub(crate) fn package_extra(member: &Member) -> Vec<String> {
 }
 
 /// 构造单阶段命令：入口程序与参数序列（阶段原参在前，追加包参数在后）；spawn 交由 [`launch_one`]。
-/// 命令拼装与执行分离，展开规则可在测试树直接复核。
 pub(crate) fn command_line(stage: &Stage, extra: &[String]) -> (String, Vec<String>) {
     let mut args = stage
         .args
@@ -170,7 +154,10 @@ pub(crate) fn command_line(stage: &Stage, extra: &[String]) -> (String, Vec<Stri
 fn launch_per_package(stage: &Stage) -> bool {
     let members = library_packages();
     if members.is_empty() {
-        eprintln!("    {}: no workspace library members found", stage.id);
+        eprintln!(
+            "    {}",
+            render("en", "xtask.no_members", &[("id", stage.id)])
+        );
         return false;
     }
     members.into_iter().all(|member| {
@@ -181,78 +168,37 @@ fn launch_per_package(stage: &Stage) -> bool {
 }
 
 /// 单条命令执行：计时并按退出状态归类成败；入口缺失与非零退出分别记录。
-/// 基准阶段捕获输出以归档对比，其余阶段输出继承终端流式回显。
 fn launch_one(stage: &Stage, extra: &[String]) -> bool {
     let started = Instant::now();
     let (program, args) = command_line(stage, extra);
-    let status = if stage.id == "bench" {
-        run_bench(program, args)
-    } else {
-        Command::new(program).args(args).status()
-    };
+    let status = Command::new(program).args(args).status();
     let elapsed = format_elapsed(started);
     match status {
         Ok(status) if status.success() => {
-            println!("    {}", i18n::render("xtask_ok", &[("elapsed", &elapsed)]));
+            println!("    {}", render("en", "xtask.ok", &[("elapsed", &elapsed)]));
             true
         }
         Ok(status) => {
             let code = status
                 .code()
                 .map_or_else(|| "?".to_owned(), |c| c.to_string());
-            eprintln!("    {}", i18n::render("xtask_exit_failed", &[("code", &code)]));
+            eprintln!(
+                "    {}",
+                render("en", "xtask.exit_failed", &[("code", &code)])
+            );
             false
         }
         Err(error) => {
             eprintln!(
                 "    {}",
-                i18n::render(
-                    "xtask_spawn_failed",
+                render(
+                    "en",
+                    "xtask.spawn_failed",
                     &[("program", stage.program), ("error", &error.to_string())]
                 )
             );
             false
         }
-    }
-}
-
-/// 基准阶段：捕获 stdout/stderr 并原样透传，成功后归档自研报告行并比对基线；不阻断阶段成败。
-fn run_bench(program: String, args: Vec<String>) -> std::io::Result<std::process::ExitStatus> {
-    let output = Command::new(program).args(args).output()?;
-    let _ = std::io::stdout().write_all(&output.stdout);
-    let _ = std::io::stderr().write_all(&output.stderr);
-    if output.status.success() {
-        let text = capture_text(&output.stdout, &output.stderr);
-        report_regressions(&text);
-    }
-    Ok(output.status)
-}
-
-/// 合并捕获的标准输出与错误输出为解析文本；非 UTF-8 字节按替换字符无损降级。
-fn capture_text(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut text = String::from_utf8_lossy(stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(stderr));
-    text
-}
-
-/// 读取 measure 归档配置，比对当前报告与上一基线，逐条打印回归告警；归档写入失败不阻断。
-fn report_regressions(text: &str) {
-    let archive = config::tool_config_string("measure", "archive").unwrap_or("target/bench");
-    let criterion_dir =
-        config::tool_config_string("criterion", "output_dir").unwrap_or("target/criterion");
-    let limit = config::tool_config_float("measure", "regression_limit").unwrap_or(0.20);
-    for regression in bench::archive_with_criterion(text, criterion_dir, archive, limit) {
-        eprintln!(
-            "    {}",
-            i18n::render(
-                "xtask_bench_regression",
-                &[
-                    ("id", &regression.id),
-                    ("kind", regression.kind.label()),
-                    ("ratio", &format!("{:.2}", regression.ratio)),
-                ]
-            )
-        );
     }
 }
 
@@ -265,37 +211,40 @@ pub(crate) fn summarize(outcomes: &[Outcome]) -> i32 {
         .collect();
     if failed.is_empty() {
         let total = outcomes.len().to_string();
-        println!("{}", i18n::render("xtask_summary_ok", &[("n", &total)]));
+        println!("{}", render("en", "xtask.summary_ok", &[("n", &total)]));
         0
     } else {
         let total = failed.len().to_string();
         let ids = failed.join(", ");
         eprintln!(
             "{}",
-            i18n::render("xtask_summary_failed", &[("n", &total), ("ids", &ids)])
+            render(
+                "en",
+                "xtask.summary_failed",
+                &[("n", &total), ("ids", &ids)]
+            )
         );
         1
     }
 }
 
-/// 打印阶段表：id、分类、状态、默认标记与命令。
+/// 打印阶段表：id、分类、默认标记与命令。
 fn print_table(stages: &[&Stage]) {
     for stage in stages {
-        let status = config::category_status(stage.category).map_or("?", RegistryStatus::as_str);
         let default = if stage.default { "default" } else { "ondemand" };
         let args = stage.args.join(" ");
         println!(
             "{}",
-            i18n::render(
-                "xtask_list_row",
+            render(
+                "en",
+                "xtask.list_row",
                 &[
                     ("id", stage.id),
                     ("category", stage.category),
-                    ("status", status),
                     ("default", default),
                     ("program", stage.program),
-                    ("args", &args),
-                ],
+                    ("args", &args)
+                ]
             )
         );
     }

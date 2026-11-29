@@ -1,25 +1,24 @@
 //! 本地与 CI 统一门禁编排入口。
 //!
-//! 阶段命令事实源对齐 `.config/rstest.toml` 注册表与 `agent.md` 验证矩阵；
-//! 本地开发与 CI 工作流都经此入口选择阶段，不另造平行的弱命令序列。本入口只做编排，
-//! 不在此重新实现各项检查逻辑。
+//! 阶段命令事实源对齐 [`stage`] 表；本地开发与 CI 都经此入口选择阶段，不另造平行的弱
+//! 命令序列。本入口只做编排，不在此重新实现各项检查逻辑。提示文案经
+//! `llm2::std::toml::render` 取自随仓 `.cargo/i18n` 字典。
 
-mod bench;
-mod i18n;
 mod runner;
 mod stage;
 
 #[cfg(test)]
 mod test;
 
+use llm2::std::toml::render;
 use runner::Runner;
-use stage::{Unknown, parse};
+use stage::{parse, Unknown};
 
 fn main() {
     std::process::exit(run(std::env::args().skip(1).collect()));
 }
 
-/// 解析参数并执行；注册表自洽缺陷、未知阶段与门禁失败分别映射到退出码。
+/// 解析参数并执行；阶段表自洽缺陷、未知阶段与门禁失败分别映射到退出码 `2` / `2` / `1`。
 fn run(args: Vec<String>) -> i32 {
     if let Err(reason) = Runner::registry_health() {
         eprintln!("internal registry inconsistency: {reason}");
@@ -35,7 +34,7 @@ fn run(args: Vec<String>) -> i32 {
                 .join(", ");
             eprintln!(
                 "{}",
-                i18n::render("xtask_unknown", &[("id", &id), ("list", &list)])
+                render("en", "xtask.unknown", &[("id", &id), ("list", &list)])
             );
             2
         }

@@ -141,6 +141,37 @@ fn read(dir: &str, lang: &str, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// 取文案并把模板里的 `{name}` 占位符按参数表替换；缺键回退键名本身。
+///
+/// 环境语言自动解析、目录配置覆盖与字典解析缓存留 P2；骨架期语言由入参固定。
+pub fn render(locale: &str, key: &str, args: &[(&str, &str)]) -> String {
+    let template = lang(locale, key).unwrap_or_else(|| key.to_owned());
+    substitute(&template, args)
+}
+
+/// 替换模板占位符；未提供参数的占位符原样保留，便于暴露缺参。
+fn substitute(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open + 1..].find('}') else {
+            out.push_str(rest);
+            break;
+        };
+        let name = &rest[open + 1..open + 1 + close];
+        match args.iter().find(|(candidate, _)| *candidate == name) {
+            Some((_, value)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(value);
+            }
+            None => out.push_str(&rest[..open + 1 + close + 1]),
+        }
+        rest = &rest[open + 1 + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +231,16 @@ mod tests {
 
     crate::rstest!(lang_unknown_key_returns_none, [] {
         assert!(lang("en", "no.such.key").is_none());
+    });
+
+    crate::rstest!(render_substitutes_placeholders, [] {
+        assert_eq!(
+            render("en", "error.not_found", &[("key", "weights.bin")]),
+            "not found: weights.bin"
+        );
+    });
+
+    crate::rstest!(render_missing_key_falls_back_to_name, [] {
+        assert_eq!(render("en", "no.such.key", &[]), "no.such.key");
     });
 }

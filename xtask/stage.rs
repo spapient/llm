@@ -1,7 +1,7 @@
 //! 门禁阶段定义与选择展开。
 //!
-//! 阶段的 `category`/`tool` 键命中 `.config/rstest.toml` 注册表闭集；命令口径
-//! （`program`/`args`）只在此表声明，新增门禁追加一行即可，执行逻辑保持不变。
+//! 阶段命令口径（`program`/`args`）与归属键（`category`/`tool`）只在此表声明，
+//! 新增门禁追加一行即可，执行逻辑保持不变；自有 TOML 注册表接入留 P2。
 //! 选择层为纯函数：默认集、`all`、分类展开与单阶段命中都可在测试树直接复核。
 
 /// 一个门禁阶段：原生命令 + 注册表归属键。
@@ -230,16 +230,17 @@ fn expand(picks: &[String]) -> Result<Vec<&'static Stage>, Unknown> {
     for pick in picks {
         match pick.as_str() {
             "all" => return Ok(STAGES.iter().collect()),
-            id => match by_id(id) {
-                Some(hit) => push_unique(&mut stages, &[hit]),
-                None => {
+            id => {
+                let Some(hit) = by_id(id) else {
                     let group = by_category(id);
                     if group.is_empty() {
                         return Err(Unknown(id.to_owned()));
                     }
                     push_unique(&mut stages, &group);
-                }
-            },
+                    continue;
+                };
+                push_unique(&mut stages, &[hit]);
+            }
         }
     }
     Ok(stages)
