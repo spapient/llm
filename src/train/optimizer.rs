@@ -13,7 +13,7 @@ use crate::pipeline::context::Context;
 use crate::pipeline::dispatch::KernelRegistry;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::ParameterSet;
-use crate::std::error::{FrameError, Result};
+use crate::std::error::Result;
 use crate::std::shape::Shape;
 use crate::storage::Storage;
 use crate::tensor::TensorView;
@@ -51,6 +51,26 @@ fn scalar_view(value: f32, device: DeviceId) -> Result<TensorView> {
     TensorView::contiguous(storage, Shape::new(&[]))
 }
 
+/// 与视图同形的零张量（优化器状态缓冲初始化用，F32 主机路径）。
+fn zero_like(view: &TensorView) -> Result<TensorView> {
+    let numel = view.numel_checked()?;
+    let bytes = vec![0u8; numel * 4];
+    let storage = Storage::from_host(bytes, DType::F32, view.device());
+    TensorView::contiguous(storage, view.shape().clone())
+}
+
+/// 经注册表按标量乘缩放张量；标签进错误定位。
+fn scale_view(
+    ctx: &Context,
+    registry: &dyn KernelRegistry,
+    x: &TensorView,
+    value: f32,
+    label: &str,
+) -> Result<TensorView> {
+    let factor = scalar_view(value, ctx.device())?;
+    crate::pipeline::run_one(ctx, registry, OpKind::Scale, &[x.clone(), factor], label)
+}
+
 // ── SGD ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug)]
@@ -74,13 +94,23 @@ impl Default for SgdConfig {
     }
 }
 
+/// SGD 每参数动量缓冲（速度项）。
+#[derive(Clone, Debug, Default)]
+struct SgdState {
+    velocity: Option<TensorView>,
+}
+
 pub struct Sgd {
     config: SgdConfig,
+    state: HashMap<String, SgdState>,
 }
 
 impl Sgd {
     pub fn new(config: SgdConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            state: HashMap::new(),
+        }
     }
 
     pub fn config(&self) -> &SgdConfig {
@@ -96,11 +126,6 @@ impl Optimizer for Sgd {
         registry: &dyn KernelRegistry,
     ) -> Result<()> {
         let cfg = self.config;
-        if cfg.momentum != 0.0 || cfg.weight_decay != 0.0 || cfg.nesterov {
-            return Err(FrameError::NotImplemented(
-                "sgd momentum / weight-decay / nesterov update kernel",
-            ));
-        }
         for p in params.iter_mut() {
             if !p.requires_grad() {
                 continue;
@@ -108,20 +133,64 @@ impl Optimizer for Sgd {
             let Some(grad) = p.grad().cloned() else {
                 continue;
             };
-            // p ← p − η·g：先按 −η 缩放梯度，再与参数相加；两个逐元素内核经注册表派发。
-            let factor = scalar_view(-cfg.lr, ctx.device())?;
-            let delta = crate::pipeline::run_one(
-                ctx,
-                registry,
-                OpKind::Mul,
-                &[grad, factor],
-                "grad scale",
-            )?;
+            let param = p.tensor().clone();
+
+            // 耦合权重衰减：g ← g + λ·p（对齐 PyTorch SGD 的 weight_decay 口径）。
+            let mut g = grad;
+            if cfg.weight_decay != 0.0 {
+                let wd_term = scale_view(ctx, registry, &param, cfg.weight_decay, "sgd wd")?;
+                g = crate::pipeline::run_one(
+                    ctx,
+                    registry,
+                    OpKind::Add,
+                    &[g, wd_term],
+                    "sgd wd grad",
+                )?;
+            }
+
+            // 动量缓冲：v ← μ·v + (1−dampening)·g；动量为零时直通梯度。
+            let entry = self.state.entry(p.name().to_string()).or_default();
+            let buf = if cfg.momentum != 0.0 {
+                let vel = entry
+                    .velocity
+                    .get_or_insert(zero_like(&param)?)
+                    .clone();
+                let vel_scaled = scale_view(ctx, registry, &vel, cfg.momentum, "momentum vel")?;
+                let g_scaled =
+                    scale_view(ctx, registry, &g, 1.0 - cfg.dampening, "momentum grad")?;
+                let next = crate::pipeline::run_one(
+                    ctx,
+                    registry,
+                    OpKind::Add,
+                    &[vel_scaled, g_scaled],
+                    "momentum buf",
+                )?;
+                entry.velocity = Some(next.clone());
+                next
+            } else {
+                g.clone()
+            };
+
+            // Nesterov：方向 = g + μ·v；否则方向取缓冲本身。
+            let direction = if cfg.nesterov && cfg.momentum != 0.0 {
+                let mom = scale_view(ctx, registry, &buf, cfg.momentum, "nesterov")?;
+                crate::pipeline::run_one(
+                    ctx,
+                    registry,
+                    OpKind::Add,
+                    &[g, mom],
+                    "nesterov direction",
+                )?
+            } else {
+                buf
+            };
+
+            let step = scale_view(ctx, registry, &direction, cfg.lr, "sgd step")?;
             let updated = crate::pipeline::run_one(
                 ctx,
                 registry,
-                OpKind::Add,
-                &[p.tensor().clone(), delta],
+                OpKind::Sub,
+                &[param, step],
                 "sgd update",
             )?;
             p.set_tensor(updated);
@@ -195,8 +264,8 @@ impl Optimizer for AdamW {
     fn step(
         &mut self,
         params: &mut ParameterSet,
-        _ctx: &Context,
-        _registry: &dyn KernelRegistry,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
     ) -> Result<()> {
         let cfg = self.config;
         for p in params.iter_mut() {
@@ -206,6 +275,7 @@ impl Optimizer for AdamW {
             let Some(grad) = p.grad().cloned() else {
                 continue;
             };
+            let param = p.tensor().clone();
             let entry = self
                 .state
                 .entry(p.name().to_string())
@@ -217,18 +287,104 @@ impl Optimizer for AdamW {
                 });
             entry.step += 1;
             let t = entry.step;
+
+            let m = entry.m.get_or_insert(zero_like(&param)?).clone();
+            let v = entry.v.get_or_insert(zero_like(&param)?).clone();
+
+            // 一阶 / 二阶矩：m ← β1·m + (1−β1)·g；v ← β2·v + (1−β2)·g²。
+            let g2 = crate::pipeline::run_one(
+                ctx,
+                registry,
+                OpKind::Mul,
+                &[grad.clone(), grad.clone()],
+                "adamw g²",
+            )?;
+            let new_m = {
+                let m_scaled = scale_view(ctx, registry, &m, cfg.beta1, "adamw m β")?;
+                let g_scaled =
+                    scale_view(ctx, registry, &grad, 1.0 - cfg.beta1, "adamw m (1−β)")?;
+                crate::pipeline::run_one(ctx, registry, OpKind::Add, &[m_scaled, g_scaled], "adamw m")?
+            };
+            let new_v = {
+                let v_scaled = scale_view(ctx, registry, &v, cfg.beta2, "adamw v β")?;
+                let g2_scaled =
+                    scale_view(ctx, registry, &g2, 1.0 - cfg.beta2, "adamw v (1−β)")?;
+                crate::pipeline::run_one(ctx, registry, OpKind::Add, &[v_scaled, g2_scaled], "adamw v")?
+            };
+            entry.m = Some(new_m.clone());
+            entry.v = Some(new_v.clone());
+
+            // 偏差校正：m̂ = m/(1−β1^t)，v̂ = v/(1−β2^t)。
             let bc1 = bias_correction(cfg.beta1, t);
             let bc2 = bias_correction(cfg.beta2, t);
+            let mhat = scale_view(ctx, registry, &new_m, 1.0 / bc1, "adamw m̂")?;
+            let vhat = scale_view(ctx, registry, &new_v, 1.0 / bc2, "adamw v̂")?;
 
-            // 状态生命周期与偏差校正系数是真实计算；矩估计 / 预条件器 / 参数步长所需的
-            // 逐元素内核（平方、除、开方、收缩）尚未在参考档登记，到此显式停在边界，
-            // 不再以 `let _ =` 静默丢弃。
-            let _ = (bc1, bc2, cfg.eps, cfg.amsgrad, cfg.weight_decay);
-            let _ = entry.m.replace(grad.clone());
-            let _ = entry.v.replace(grad);
-            return Err(FrameError::NotImplemented(
-                "adamW moment/preconditioner update kernel",
-            ));
+            // AMSGrad：维护 vmax = max(vmax, v̂)，以 vmax 替代 v̂ 进入预条件器。
+            let vhat = if cfg.amsgrad {
+                let prev = entry
+                    .vmax
+                    .get_or_insert(zero_like(&param)?)
+                    .clone();
+                let capped = crate::pipeline::run_one(
+                    ctx,
+                    registry,
+                    OpKind::Maximum,
+                    &[prev, vhat],
+                    "amsgrad vmax",
+                )?;
+                entry.vmax = Some(capped.clone());
+                capped
+            } else {
+                vhat
+            };
+
+            // 预条件器：1/(√v̂ + ε)；参数步长 = m̂·预条件器。
+            let sq = crate::pipeline::run_one(ctx, registry, OpKind::Sqrt, &[vhat], "adamw sqrt")?;
+            let eps_view = scalar_view(cfg.eps, ctx.device())?;
+            let denom = crate::pipeline::run_one(
+                ctx,
+                registry,
+                OpKind::Add,
+                &[sq, eps_view],
+                "adamw denom",
+            )?;
+            let precond = crate::pipeline::run_one(
+                ctx,
+                registry,
+                OpKind::Recip,
+                &[denom],
+                "adamw preconditioner",
+            )?;
+            let step = crate::pipeline::run_one(
+                ctx,
+                registry,
+                OpKind::Mul,
+                &[mhat, precond],
+                "adamw step",
+            )?;
+
+            // 解耦权重衰减：先乘性收缩参数，再减学习率步长；衰减不进矩估计。
+            let decayed = if cfg.weight_decay != 0.0 {
+                scale_view(
+                    ctx,
+                    registry,
+                    &param,
+                    1.0 - cfg.lr * cfg.weight_decay,
+                    "adamw decay",
+                )?
+            } else {
+                param
+            };
+            let lr_step = scale_view(ctx, registry, &step, cfg.lr, "adamw lr step")?;
+            let updated = crate::pipeline::run_one(
+                ctx,
+                registry,
+                OpKind::Sub,
+                &[decayed, lr_step],
+                "adamw update",
+            )?;
+            p.set_tensor(updated);
         }
         Ok(())
     }

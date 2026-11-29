@@ -1,8 +1,9 @@
 //! 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表，并登记参考档回退实现。
 
 use super::kernels::{
-    RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm, RefSilu,
-    RefSoftmax, ReferenceKernel,
+    RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMaximum, RefMul, RefRecip,
+    RefRmsNorm,
+    RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub, ReferenceKernel,
 };
 use crate::config::KernelStrategy;
 use crate::device::DeviceId;
@@ -80,7 +81,12 @@ pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
     let kernels: Vec<Arc<dyn Kernel>> = vec![
         Arc::new(HostKernel::new(RefMatmul, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefAdd, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefSub, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefMul, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefScale, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefSqrt, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefRecip, device.clone(), dtype, layout)),
+        Arc::new(HostKernel::new(RefMaximum, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefSilu, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefRmsNorm, device.clone(), dtype, layout)),
         Arc::new(HostKernel::new(RefLayerNorm, device.clone(), dtype, layout)),

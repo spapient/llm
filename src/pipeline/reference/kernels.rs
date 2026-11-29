@@ -6,7 +6,7 @@
 use super::host::{
     arity, binary, embedding, embedding_grad, gelu, gelu_grad, layer_norm, layer_norm_grad, matmul,
     matmul_grad_a, matmul_grad_b, read_ids, read_view, reduce_to, rms_norm, rms_norm_grad, silu,
-    silu_grad, softmax, softmax_grad, write_view, HostScalar, Slice,
+    silu_grad, softmax, softmax_grad, unary, write_view, HostScalar, Slice,
 };
 use crate::dtype::DType;
 use crate::exec::ExecutionContext;
@@ -154,6 +154,114 @@ impl ReferenceKernel for RefMul {
 
     fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
         Some(Box::new(MulAdjoint))
+    }
+}
+
+pub(crate) struct RefSub;
+
+impl ReferenceKernel for RefSub {
+    fn kind(&self) -> OpKind {
+        OpKind::Sub
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x, y] = inputs else {
+            return Err(arity("sub", 2, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let b = read_view::<E>(y)?;
+        let out = binary(&a, &b, |l, r| l - r)?;
+        Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefScale;
+
+impl ReferenceKernel for RefScale {
+    fn kind(&self) -> OpKind {
+        OpKind::Scale
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x, scalar] = inputs else {
+            return Err(arity("scale", 2, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let s = read_view::<E>(scalar)?;
+        let out = binary(&a, &s, |l, r| l * r)?;
+        Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefSqrt;
+
+impl ReferenceKernel for RefSqrt {
+    fn kind(&self) -> OpKind {
+        OpKind::Sqrt
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x] = inputs else {
+            return Err(arity("sqrt", 1, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let out = unary(&a, |v| v.sqrt());
+        Ok(vec![write_view(&a.dims, &out.elems, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefMaximum;
+
+impl ReferenceKernel for RefMaximum {
+    fn kind(&self) -> OpKind {
+        OpKind::Maximum
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x, y] = inputs else {
+            return Err(arity("maximum", 2, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let b = read_view::<E>(y)?;
+        let out = binary(&a, &b, |l, r| if l > r { l } else { r })?;
+        Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+    }
+}
+
+pub(crate) struct RefRecip;
+
+impl ReferenceKernel for RefRecip {
+    fn kind(&self) -> OpKind {
+        OpKind::Recip
+    }
+
+    fn run_typed<E: HostScalar>(
+        &self,
+        inputs: &[TensorView],
+        ctx: &dyn ExecutionContext,
+    ) -> Result<Vec<TensorView>> {
+        let [x] = inputs else {
+            return Err(arity("recip", 1, inputs.len()));
+        };
+        let a = read_view::<E>(x)?;
+        let out = unary(&a, |v| E::one() / v);
+        Ok(vec![write_view(&a.dims, &out.elems, ctx.device())?])
     }
 }
 

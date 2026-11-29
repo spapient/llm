@@ -204,6 +204,14 @@ pub(crate) fn binary<E: HostScalar>(
     })
 }
 
+/// 一元逐元素：`x → op(x)`，形状不变。
+pub(crate) fn unary<E: HostScalar>(x: &Slice<E>, op: fn(E) -> E) -> Slice<E> {
+    Slice {
+        dims: x.dims.clone(),
+        elems: x.elems.iter().map(|&v| op(v)).collect(),
+    }
+}
+
 fn broadcast_dims(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let rank = a.len().max(b.len());
     let mut dims = vec![0usize; rank];
