@@ -11,13 +11,28 @@
 //! 不在条目里重复存字段。登记表只承载装配期元数据；真实句柄、运行时能力画像与内核注册
 //! 属后续阶段。
 
-use crate::config::{DeviceConfig, IsaPreference};
 use crate::device::framework::Framework;
-use crate::device::{DeviceId, DeviceKind};
+use crate::device::{DeviceId, DeviceKind, IsaPreference};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 use crate::std::toml::{extract, extract_array, table_array, Table};
 use std::collections::HashSet;
+
+/// 活动设备绑定：运行时实例 + 选用框架栈。档案 `[active]` 段装配，属于设备目录侧概念。
+#[derive(Clone, Debug)]
+pub struct DeviceConfig {
+    pub device: DeviceId,
+    pub framework: Framework,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            device: DeviceId::cpu(),
+            framework: Framework::native(),
+        }
+    }
+}
 
 /// 设备登记条目：身份 + 软件栈 + 型号目录画像。
 ///

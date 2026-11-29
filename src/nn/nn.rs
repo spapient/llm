@@ -6,7 +6,7 @@ use crate::pipeline::dispatch::Dispatcher;
 use crate::prof::module::Module;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::Parameter;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
@@ -53,9 +53,7 @@ impl Linear {
             &[x.clone(), self.weight.tensor().clone()],
             MemoryLayout::RowMajor,
         )?;
-        let mut y = outs.into_iter().next().ok_or_else(|| {
-            crate::std::error::FrameError::Internal("matmul produced no output".into())
-        })?;
+        let mut y = first_output(outs, "matmul")?;
         if let Some(bias) = &self.bias {
             let outs = dispatcher.run(
                 OpKind::Add,
@@ -63,9 +61,7 @@ impl Linear {
                 &[y, bias.tensor().clone()],
                 MemoryLayout::RowMajor,
             )?;
-            y = outs.into_iter().next().ok_or_else(|| {
-                crate::std::error::FrameError::Internal("bias add produced no output".into())
-            })?;
+            y = first_output(outs, "bias add")?;
         }
         Ok(y)
     }
@@ -141,9 +137,7 @@ impl Embedding {
             &[ids.clone(), self.weight.tensor().clone()],
             MemoryLayout::RowMajor,
         )?;
-        outs.into_iter().next().ok_or_else(|| {
-            crate::std::error::FrameError::Internal("embedding produced no output".into())
-        })
+        first_output(outs, "embedding")
     }
 }
 
@@ -191,7 +185,7 @@ impl RmsNorm {
         dispatcher: &Dispatcher,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let mut outs = dispatcher.run(
+        let outs = dispatcher.run(
             OpKind::RmsNorm,
             ctx,
             &[x.clone(), self.weight.tensor().clone()],
@@ -199,9 +193,7 @@ impl RmsNorm {
         )?;
         // eps 通过属性下沉到内核；骨架阶段由内核默认值兜底。
         let _ = self.eps;
-        outs.pop().ok_or_else(|| {
-            crate::std::error::FrameError::Internal("rmsnorm produced no output".into())
-        })
+        first_output(outs, "rmsnorm")
     }
 }
 
@@ -254,13 +246,9 @@ impl GatedMlp {
         let g = self.gate.forward(ctx, dispatcher, x)?;
         let u = self.up.forward(ctx, dispatcher, x)?;
         let gated = dispatcher.run(OpKind::Silu, ctx, &[g], MemoryLayout::RowMajor)?;
-        let gated = gated.into_iter().next().ok_or_else(|| {
-            crate::std::error::FrameError::Internal("silu produced no output".into())
-        })?;
+        let gated = first_output(gated, "silu")?;
         let mixed = dispatcher.run(OpKind::Mul, ctx, &[gated, u], MemoryLayout::RowMajor)?;
-        let mixed = mixed.into_iter().next().ok_or_else(|| {
-            crate::std::error::FrameError::Internal("gate mix produced no output".into())
-        })?;
+        let mixed = first_output(mixed, "gate mix")?;
         self.down.forward(ctx, dispatcher, &mixed)
     }
 }
@@ -291,6 +279,13 @@ impl Module for GatedMlp {
     fn children_mut(&mut self) -> Vec<&mut dyn Module> {
         vec![&mut self.gate, &mut self.up, &mut self.down]
     }
+}
+
+/// 取出内核返回的唯一输出；空结果按内部错误上报，算子名进错误信息便于定位。
+fn first_output(outs: Vec<TensorView>, op: &str) -> Result<TensorView> {
+    outs.into_iter()
+        .next()
+        .ok_or_else(|| FrameError::Internal(format!("{op} produced no output")))
 }
 
 /// 按 state dict 名前缀批量取权重（供权重加载 / 检查点复用）。

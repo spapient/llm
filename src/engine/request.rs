@@ -12,7 +12,10 @@ pub enum RequestState {
     Aborted,
 }
 
-/// 一个生成请求：prompt  token 序列 + 已生成输出 + KV 块表 + 调度元信息。
+/// 一个生成请求：prompt token 序列 + 已生成输出 + 调度元信息。
+///
+/// 分页 KV 块表由 [`crate::engine::paged_kv::PagedKvManager`] 按请求 id 托管，
+/// 不在请求上重复保存，避免双份状态漂移。
 #[derive(Clone, Debug)]
 pub struct Request {
     pub id: u64,
@@ -20,8 +23,6 @@ pub struct Request {
     pub output: Vec<u32>,
     pub max_new_tokens: usize,
     pub state: RequestState,
-    /// 逻辑块 → 物理块 ID 的块表（分页 KV）。
-    pub block_table: Vec<usize>,
     /// 前缀缓存命中长度（cache-aware 调度排序依据）。
     pub prefix_match_len: usize,
     /// 调度优先级（policy=Priority 时使用）。
@@ -37,7 +38,6 @@ impl Request {
             output: Vec::new(),
             max_new_tokens,
             state: RequestState::Waiting,
-            block_table: Vec::new(),
             prefix_match_len: 0,
             priority: 0.0,
             sampling,

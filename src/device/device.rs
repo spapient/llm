@@ -50,6 +50,45 @@ impl std::fmt::Display for DeviceKind {
     }
 }
 
+/// 指令集 / 硬件路径偏好；`Auto` 由后端能力画像决定。
+///
+/// 属于硬件画像轴，随设备目录登记；内核策略配置只引用本枚举，不在配置层重复定义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum IsaPreference {
+    #[default]
+    Auto,
+    Neon,
+    Avx2,
+    Avx512,
+    Sse,
+    Vendor,
+}
+
+impl IsaPreference {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IsaPreference::Auto => "auto",
+            IsaPreference::Neon => "neon",
+            IsaPreference::Avx2 => "avx2",
+            IsaPreference::Avx512 => "avx512",
+            IsaPreference::Sse => "sse",
+            IsaPreference::Vendor => "vendor",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "auto" => IsaPreference::Auto,
+            "neon" => IsaPreference::Neon,
+            "avx2" => IsaPreference::Avx2,
+            "avx512" => IsaPreference::Avx512,
+            "sse" => IsaPreference::Sse,
+            "vendor" => IsaPreference::Vendor,
+            _ => return None,
+        })
+    }
+}
+
 /// 芯片 / 厂商归属标签。
 ///
 /// 开放字符串标识：厂商事实只存在于设备档案，代码不保留具名厂商枚举。新增厂商在

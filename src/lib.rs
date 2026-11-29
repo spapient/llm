@@ -61,6 +61,7 @@ pub use std::error::{FrameError, Result};
 
 // ── 核心类型统一再导出，上层 `use llm2::prelude::*;` 即可 ──────────────
 pub mod prelude {
+    pub use crate::config::archive::{parse_operators, render_operators};
     pub use crate::config::*;
     pub use crate::device::framework::{Framework, FrameworkRegistry};
     pub use crate::device::{DeviceArchive, DeviceEntry, DeviceId, DeviceKind, Vendor};
@@ -71,7 +72,6 @@ pub mod prelude {
     pub use crate::prof::module::{Forward, Module};
     pub use crate::prof::operator::{KernelOp, OpKind};
     pub use crate::prof::parameter::Parameter;
-    pub use crate::std::parse::{parse_operators, render_operators};
     pub use crate::std::scalar::{Arithmetic, Comparable, Float, Numeric, One, Scalar, Zero};
     pub use crate::std::shape::{MemoryLayout, Shape, Strides};
     pub use crate::storage::Storage;

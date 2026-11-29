@@ -8,7 +8,7 @@
 //! - [`VMExecutor`]：寄存器帧上执行指令流。
 
 use crate::pipeline::context::Context;
-use crate::pipeline::dispatch::{Dispatcher, Kernel};
+use crate::pipeline::dispatch::Kernel;
 use crate::prof::operator::OpDef;
 use crate::std::error::Result;
 use crate::tensor::TensorView;
@@ -157,18 +157,15 @@ impl Executable {
     }
 }
 
-/// 寄存器式执行器：帧 = 寄存器文件；Call 派发给内核，Ret 汇总输出。
+/// 寄存器式执行器：帧 = 寄存器文件；Call 派发给编译产物内绑定的内核，Ret 汇总输出。
 pub struct VMExecutor {
-    #[allow(dead_code)]
-    dispatcher: Dispatcher,
     context: Context,
     frame: Vec<Option<TensorView>>,
 }
 
 impl VMExecutor {
-    pub fn new(dispatcher: Dispatcher, context: Context) -> Self {
+    pub fn new(context: Context) -> Self {
         Self {
-            dispatcher,
             context,
             frame: Vec::new(),
         }

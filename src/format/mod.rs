@@ -1,8 +1,9 @@
 //! 权重格式适配层。
 //!
-//! - [`FormatKind`]：支持的格式族；
+//! - [`FormatKind`]：支持的格式族（定义在 [`crate::weight`]，本层只做编解码适配）；
 //! - [`WeightFormat`]：读 / 写契约，每种格式一个实现；
-//! - [`detect`]：按文件头魔数 / 结构特征自动识别。
+//! - [`detect`]：按文件头魔数 / 结构特征自动识别；
+//! - [`read`] / [`read_as`] / [`write`]：按格式族分派到具体实现。
 //!
 //! 主流格式对照（调研结论见 README）：
 //! - **safetensors**：8B 头长 + JSON 头 + 原始字节；无可执行代码、零拷贝 mmap、
@@ -18,23 +19,7 @@ pub mod safe_tensors;
 use crate::std::error::{FrameError, Result};
 use crate::weight::WeightBag;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum FormatKind {
-    #[default]
-    L2m,
-    SafeTensors,
-    Gguf,
-}
-
-impl FormatKind {
-    pub fn magic(self) -> Option<&'static [u8]> {
-        match self {
-            FormatKind::Gguf => Some(b"GGUF"),
-            FormatKind::L2m => Some(b"L2MF"),
-            FormatKind::SafeTensors => None,
-        }
-    }
-}
+pub use crate::weight::FormatKind;
 
 /// 格式编解码契约。
 pub trait WeightFormat: Send + Sync {
@@ -43,7 +28,7 @@ pub trait WeightFormat: Send + Sync {
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>;
 }
 
-/// 按字节头自动识别格式。识别失败返回 `FormatKind::L2m` 之外的显式错误。
+/// 按字节头自动识别格式。识别失败返回显式错误。
 pub fn detect(bytes: &[u8]) -> Result<FormatKind> {
     if bytes.len() < 8 {
         return Err(FrameError::Format("file too short to identify".into()));
@@ -60,4 +45,27 @@ pub fn detect(bytes: &[u8]) -> Result<FormatKind> {
         return Ok(FormatKind::SafeTensors);
     }
     Err(FrameError::Format("unknown weight format".into()))
+}
+
+/// 按文件头自动识别并读取。
+pub fn read(bytes: &[u8]) -> Result<WeightBag> {
+    read_as(detect(bytes)?, bytes)
+}
+
+/// 按指定格式族读取。
+pub fn read_as(kind: FormatKind, bytes: &[u8]) -> Result<WeightBag> {
+    match kind {
+        FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.read(bytes),
+        FormatKind::Gguf => gguf::GgufFormat.read(bytes),
+        FormatKind::L2m => own::L2mFormat.read(bytes),
+    }
+}
+
+/// 以指定格式族写出。
+pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
+    match kind {
+        FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.write(bag, out),
+        FormatKind::Gguf => gguf::GgufFormat.write(bag, out),
+        FormatKind::L2m => own::L2mFormat.write(bag, out),
+    }
 }

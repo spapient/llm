@@ -4,13 +4,33 @@
 //! - 作为模型 / 检查点与磁盘格式之间的中间表示；
 //! - 支持按并行维度切片加载（张量 / 流水并行分片）；
 //! - 惰性加载锚点：条目持有视图，字节段由格式层 mmap 托管。
+//!
+//! 本结构只承载中性数据；具体格式编解码契约与分派在 [`crate::format`]，避免 weight
+//! 与 format 双向直连。
 
 use crate::dtype::DType;
-use crate::format::{detect, FormatKind, WeightFormat};
-use crate::format::{gguf, own, safe_tensors};
 use crate::std::error::Result;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
+
+/// 支持的格式族；标签记录权重包的来源 / 目标格式，编解码实现见 [`crate::format`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FormatKind {
+    #[default]
+    L2m,
+    SafeTensors,
+    Gguf,
+}
+
+impl FormatKind {
+    pub fn magic(self) -> Option<&'static [u8]> {
+        match self {
+            FormatKind::Gguf => Some(b"GGUF"),
+            FormatKind::L2m => Some(b"L2MF"),
+            FormatKind::SafeTensors => None,
+        }
+    }
+}
 
 /// 量化块元信息。
 #[derive(Clone, Debug)]
@@ -110,28 +130,5 @@ impl WeightBag {
         }
         out.metadata = self.metadata.clone();
         Ok(out)
-    }
-
-    /// 按文件头自动识别并读取。
-    pub fn load(bytes: &[u8]) -> Result<WeightBag> {
-        let kind = detect(bytes)?;
-        Self::load_as(kind, bytes)
-    }
-
-    pub fn load_as(kind: FormatKind, bytes: &[u8]) -> Result<WeightBag> {
-        match kind {
-            FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.read(bytes),
-            FormatKind::Gguf => gguf::GgufFormat.read(bytes),
-            FormatKind::L2m => own::L2mFormat.read(bytes),
-        }
-    }
-
-    /// 以指定格式写出。
-    pub fn save(&self, kind: FormatKind, out: &mut Vec<u8>) -> Result<()> {
-        match kind {
-            FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.write(self, out),
-            FormatKind::Gguf => gguf::GgufFormat.write(self, out),
-            FormatKind::L2m => own::L2mFormat.write(self, out),
-        }
     }
 }

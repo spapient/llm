@@ -1,20 +1,19 @@
-//! 自有行式档案：算子清单 / 内核策略 / 容差 / 基准档的零依赖解析与渲染。
+//! 算子行式档案：清单 / 内核策略 / 容差 / 基准档的零依赖解析与渲染。
 //!
-//! 参考内核层的 TOML 档案把 `[kernel]` 策略段留作未读预留；本层把同样的信息落成
+//! 参考内核层的 TOML 档案把 `[kernel]` 策略段留作未读预留；本模块把同样的信息落成
 //! **typed struct ↔ 档案文本双向 round-trip**：
 //!
 //! - [`parse_operators`]：行式文本 → [`OperatorSetConfig`]，未知精度 / 策略 / 布局名
 //!   在解析期报错，不把拼写漂移带进运行时；
 //! - [`render_operators`]：配置清单 → 规范文本，便于版本比对、代码审查与跨仓同步；
-//! - 解析结果在装配前再过 [`Config::validate`]（回退存在性、环路、策略不变量）。
+//! - 解析结果在装配前再过 [`crate::config::Config::validate`]（回退存在性、环路、策略不变量）。
 //!
 //! 档案子集刻意保持窄：算子签名、策略、容差、基准档；参考张量用例属测试层，由测试
 //! 档案单独承载，不在此解析。
 
-use crate::config::{
-    BenchSpec, IsaPreference, KernelPolicy, KernelStrategy, OperatorConfig, OperatorSetConfig,
-    ToleranceSpec,
-};
+use crate::config::operator::{BenchSpec, OperatorConfig, OperatorSetConfig, ToleranceSpec};
+use crate::config::policy::{KernelPolicy, KernelStrategy};
+use crate::device::{DeviceId, IsaPreference};
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue};
 use crate::std::error::{FrameError, Result};
@@ -222,10 +221,8 @@ fn apply_operator(op: &mut OperatorConfig, key: &str, value: &str, line_no: usiz
             op.fallback = split_csv(value).into_iter().map(str::to_string).collect();
         }
         "device" => {
-            op.device = Some(
-                crate::device::DeviceId::parse(value)
-                    .ok_or_else(|| format_err(line_no, "unknown device"))?,
-            );
+            op.device =
+                Some(DeviceId::parse(value).ok_or_else(|| format_err(line_no, "unknown device"))?);
         }
         "dtype" => {
             op.dtype =

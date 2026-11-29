@@ -14,14 +14,19 @@ use crate::std::scalar::Float;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
+/// 清空参数集梯度槽（擦除态 / 单态 trait 共用，避免默认实现重复）。
+fn zero_grad_all(params: &mut ParameterSet) {
+    for p in params.iter_mut() {
+        p.zero_grad();
+    }
+}
+
 /// 优化器契约：每个 step 对参数集做一次更新；zero_grad 清空梯度槽。
 pub trait Optimizer: Send + Sync {
     fn step(&mut self, params: &mut ParameterSet, ctx: &Context) -> Result<()>;
 
     fn zero_grad(&mut self, params: &mut ParameterSet) {
-        for p in params.iter_mut() {
-            p.zero_grad();
-        }
+        zero_grad_all(params);
     }
 
     fn name(&self) -> &str;
@@ -35,9 +40,7 @@ pub trait ParameterOptimizer<E: Float>: Send + Sync {
     fn step(&mut self, params: &mut ParameterSet, ctx: &Context) -> Result<()>;
 
     fn zero_grad(&mut self, params: &mut ParameterSet) {
-        for p in params.iter_mut() {
-            p.zero_grad();
-        }
+        zero_grad_all(params);
     }
 
     fn name(&self) -> &str;
@@ -67,7 +70,6 @@ impl Default for SgdConfig {
 }
 
 pub struct Sgd {
-    #[allow(dead_code)]
     config: SgdConfig,
     velocity: HashMap<String, TensorView>,
 }
@@ -78,6 +80,10 @@ impl Sgd {
             config,
             velocity: HashMap::new(),
         }
+    }
+
+    pub fn config(&self) -> &SgdConfig {
+        &self.config
     }
 }
 

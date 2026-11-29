@@ -3,11 +3,10 @@
 //! `OpKind` 是算子族枚举；`Operator` 是可执行契约（forward）；
 //! 属性以 `AttrMap` 保存，形状约束写在 `OpDef` 里供 dispatch / 图校验使用。
 
-use crate::pipeline::context::Context;
 use crate::std::error::Result;
 use crate::std::scalar::Scalar;
 use crate::std::shape::Shape;
-use crate::tensor::{Backend, TensorView};
+use crate::tensor::Backend;
 use std::collections::HashMap;
 
 /// 算子族：内置枚举覆盖线性层、注意力、归一化、激活、路由 / 量化与集合通信；
@@ -166,23 +165,6 @@ impl OpDef {
             attrs: AttrMap::default(),
         }
     }
-}
-
-/// 可执行算子契约。内核实现位于各 framework 适配或 tile DSL lowering 产物。
-pub trait Operator: Send + Sync {
-    fn def(&self) -> &OpDef;
-
-    fn kind(&self) -> OpKind {
-        self.def().kind.clone()
-    }
-
-    /// 算子唯一名（默认取定义名；自定义算子与配置名对齐）。
-    fn op_name(&self) -> String {
-        self.def().name.clone()
-    }
-
-    /// 在给定上下文中执行；输入输出均为视图句柄。
-    fn forward(&self, ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>>;
 }
 
 /// 编译期单态算子：绑定后端 `B` 与元素精度 `E`。

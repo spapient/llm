@@ -8,12 +8,32 @@ use crate::config::{KernelStrategy, OperatorConfig, OperatorSetConfig};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::pipeline::context::Context;
-use crate::prof::operator::{OpKind, Operator};
+use crate::prof::operator::{OpDef, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// 可执行算子契约（擦除态）：输入输出均为视图句柄，在给定执行上下文中运行。
+///
+/// 单态编译期核心见 [`crate::prof::operator::KernelOp`]；本 trait 面向 dyn 注册表，
+/// 由装配桥在后端 / 精度边界把 `B::Tensor<E>` 转成 [`TensorView`]。
+pub trait Operator: Send + Sync {
+    fn def(&self) -> &OpDef;
+
+    fn kind(&self) -> OpKind {
+        self.def().kind.clone()
+    }
+
+    /// 算子唯一名（默认取定义名；自定义算子与配置名对齐）。
+    fn op_name(&self) -> String {
+        self.def().name.clone()
+    }
+
+    /// 在给定上下文中执行；输入输出均为视图句柄。
+    fn forward(&self, ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>>;
+}
 
 /// 选核键：算子族 + 设备 + 精度 + 布局。形状维度进入代价估算，不进键。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -100,7 +100,7 @@ archive   算子档案行式双向编解码
 - **设备型号能力画像**：`DeviceEntry` 登记支持框架清单 `frameworks` 与最优框架 `optimal_framework`、精度集合 `dtypes`、指令集集合 `isas`、最优计算精度 `optimal_dtype` 与最优指令集 `optimal_isa`（各最优值必须落在对应集合内，启动期对账；最优值省略且清单仅一项时自动取该项兜底，单栈设备无需重复写最优框架）。ISA 集合：CPU 为 SIMD 指令集（avx2/avx512/neon），GPU/NPU/APU 为厂商原生指令路径（`vendor`），代际记在 `arch`。另附架构代号 `arch`（如 `sm86` / `gfx942` / `armv9.2`）、板载容量 `memory_mb`、核数 `compute_units` 与峰值算力 `compute_tops`（NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）作目录元数据；可选加速器单元名 `accelerator`（如 `tensor_core` / `ane`），精度、核数、代际复用设备字段，加速器段不重复登记。运行时实测能力（fp16/bf16/int8 标志、tensor core、线程与共享内存）由适配器上报到 `framework::Capability`，静态目录与运行时探测两层不混。
 - **设备档案装配**：`ProfileConfig::load_device_file` 读取 `.cargo/device/device.toml`，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；取值导航与组合收敛在 `std::toml`（`load_table` / `extract::<T>` / `extract_array::<T>` / `table_array`），`Value → T` 转换契约归 `std::convert`，toml 上层实现适配，元素类型由目标位置回推，装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；同目录并列装载算子画像档案 `operators.ops`，叠到默认 profile 后统一 `resolve()` 校验。
 - **消息文案外置 i18n 字典**：代码只持有点状稳定键（`error.*` / `xtask.*`），模板落在 `.cargo/i18n/<lang>.toml`；`std::toml::lang(locale, key)` 按键取值、缺键回退 `en`，`std::toml::render(locale, key, args)` 取值并替换 `{name}` 占位符。机器身份（错误类别、算子名、设备键）不进翻译字典。环境语言自动解析、字典缓存与目录配置覆盖留 P2。
-- **算子档案 round-trip**（`std/parse.rs`）：行式档案 ↔ typed struct 互转；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.ops` 登记 21 个内置族算子的精度集合、策略偏好链、回退链与基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
+- **算子档案 round-trip**（`config/archive.rs`）：行式档案 ↔ typed struct 互转；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.ops` 登记 21 个内置族算子的精度集合、策略偏好链、回退链与基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
 - 设备、精度、三维并行、量化、引擎预算集中在 `config`，策略（调度、采样、优化器）以枚举切换。
 
 ### 4.3 其余原则
@@ -116,20 +116,20 @@ archive   算子档案行式双向编解码
 |---|---|---|
 | `dtype` | `src/dtype/dtype.rs` | 浮点/整型/量化类型，位宽、标量字节、量化块尺寸、字节长度推算 |
 | `shape` | `src/std/shape.rs` | `Shape`、`Strides`、`MemoryLayout`（RowMajor/ColMajor/Blocked） |
-| `storage` | `src/storage.rs` | `StorageKind`（Owned/Slice/Forest）、`MemoryBlock`、对齐与边界校验 |
-| `device` | `src/device/device.rs` | `DeviceKind`（Cpu/Gpu/Npu/Apu/Accelerator，封闭结构轴）/`Vendor`（开放字符串标签）/`DeviceId` |
-| `device::registry` | `src/device/registry.rs` | `DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
+| `storage` | `src/storage.rs` | `StorageKind`（Owned/Slice/Foreign）、`MemoryBlock`、对齐与边界校验 |
+| `device` | `src/device/device.rs` | `DeviceKind`（Cpu/Gpu/Npu/Apu/Accelerator，封闭结构轴）/`Vendor`（开放字符串标签）/`DeviceId`/`IsaPreference`（指令集画像轴） |
+| `device::registry` | `src/device/registry.rs` | `DeviceConfig`（活动设备 + 框架绑定）/`DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
 | `framework` | `src/device/framework.rs` | `Framework`（开放字符串栈名，档案登记）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archive` 装配、`resolve(设备, 声明栈)` 优先命中声明框架再回退兜底，`ProfileConfig::active_adapter` 按 `[active]` 段解析活动适配；仅六栈挂 feature 编译门控（metal/cuda/opencl/sycl/vulkan/rocm），CPU 参考路径常驻 |
 | `context` | `src/pipeline/context.rs` | `Stream`、`StreamQueue`、`MemoryPool`、`Context`（绑定活动适配与能力画像、结果存取）；`Context::from_profile` 按画像 `[active]` 段装配 |
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
-| `config` | `src/config.rs` | 设备/精度/并行/量化/引擎配置与校验；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig`/`DeviceConfig`/`ProfileConfig` |
+| `config` | `src/config/` | 按子配置拆分子模块：`engine`/`precision`/`parallel`/`quant`/`policy`/`operator`/`archive`；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
-| `archive` | `src/std/parse.rs` | 算子档案行式 ↔ typed struct 解析/渲染，round-trip |
-| `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、擦除 `Operator`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
-| `dispatch` | `src/pipeline/dispatch.rs` | `OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链 + 代价择优 |
+| `config::archive` | `src/config/archive.rs` | 算子档案行式 ↔ typed struct 解析/渲染，round-trip |
+| `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
+| `dispatch` | `src/pipeline/dispatch.rs` | 擦除 `Operator` 契约、`OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链 + 代价择优 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
 | `nn` | `src/nn/nn.rs` | `Linear`/`Embedding`/`RmsNorm`/`GatedMlp` |
 | `graph` | `src/graph.rs` | `Graph`/`Node`/`Edge`、`Pass`/`PassPipeline`、`Executable`、`VMExecutor` |

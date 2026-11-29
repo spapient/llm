@@ -6,6 +6,6 @@ pub mod registry;
 #[allow(clippy::module_inception)]
 pub mod device;
 
-pub use device::{DeviceId, DeviceKind, Vendor};
+pub use device::{DeviceId, DeviceKind, IsaPreference, Vendor};
 pub use framework::{Capability, Framework, FrameworkAdapter, FrameworkRegistry, NativeHandle};
-pub use registry::{DeviceArchive, DeviceEntry};
+pub use registry::{DeviceArchive, DeviceConfig, DeviceEntry};

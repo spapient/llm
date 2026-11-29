@@ -34,9 +34,10 @@ impl Checkpoint {
 }
 
 /// 检查点读写契约：具体文件格式由实现选择（原生 L2MF / safetensors / gguf）。
-pub trait CheckpointIo {
+///
+/// 读写均以 provider 实例为接收者，保持对象安全与分派口径一致。
+pub trait CheckpointIo: Send + Sync {
     fn save(&self, checkpoint: &Checkpoint, path: &str) -> Result<()>;
-    fn load(path: &str) -> Result<Checkpoint>
-    where
-        Self: Sized;
+
+    fn load(&self, path: &str) -> Result<Checkpoint>;
 }
