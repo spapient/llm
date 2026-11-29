@@ -164,7 +164,7 @@ impl WeightBag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::unit::{assert_dims, fixture_view};
+    use crate::test::{assert_dims, fixture_view};
 
     crate::rstest!(insert_and_lookup, [] {
         let mut bag = WeightBag::new(FormatKind::L2m);

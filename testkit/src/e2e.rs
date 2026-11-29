@@ -16,29 +16,29 @@ use llm2::tensor::TensorView;
 use llm2::weight::WeightBag;
 use std::sync::Arc;
 
-/// 回路阶段报告：阶段名 + 是否通过。
+/// 回路阶段报告：阶段名、是否通过与失败原因（通过时为 `None`）。
 #[derive(Clone, Debug, Default)]
 pub struct Report {
-    stages: Vec<(String, bool)>,
+    stages: Vec<(String, bool, Option<String>)>,
 }
 
 impl Report {
-    fn stage(&mut self, name: &str, ok: bool) {
-        self.stages.push((name.to_string(), ok));
+    fn stage(&mut self, name: &str, ok: bool, reason: Option<String>) {
+        self.stages.push((name.to_string(), ok, reason));
     }
 
     /// 全部阶段通过。
     pub fn passed(&self) -> bool {
-        self.stages.iter().all(|(_, ok)| *ok)
+        self.stages.iter().all(|(_, ok, _)| *ok)
     }
 
     /// 阶段明细（失败报告展示用）。
-    pub fn stages(&self) -> &[(String, bool)] {
+    pub fn stages(&self) -> &[(String, bool, Option<String>)] {
         &self.stages
     }
 }
 
-/// 随仓档案装配：跑完整回路并产出阶段报告。
+/// 随仓档案装配：跑完整回路并产出阶段报告；各阶段失败回带原因，不提前中断整条回路。
 pub fn run() -> Result<Report> {
     let profile = crate::unit::fixture_profile();
     let mut report = Report::default();
@@ -46,31 +46,46 @@ pub fn run() -> Result<Report> {
     report.stage(
         "device + operator archives resolve",
         !profile.operators.ops.is_empty(),
+        None,
     );
 
     // ② 上下文绑定活动设备适配。
     let ctx = Context::from_profile(&profile);
-    report.stage("context binds active adapter", ctx.adapter().is_some());
+    report.stage(
+        "context binds active adapter",
+        ctx.adapter().is_some(),
+        None,
+    );
 
     // ③ 调度器按画像灌入算子配置，并登记主机参考档回退内核。
     let dispatcher = assemble_dispatcher(&profile);
     report.stage(
         "dispatcher loads operator configs",
         dispatcher.config("matmul").is_some(),
+        None,
     );
 
     // ④ 参考档回退内核在装配回路中可直接被选核执行。
-    report.stage(
-        "reference fallback kernel runs",
-        run_reference_fallback(&ctx, &dispatcher).is_ok(),
-    );
+    match run_reference_fallback(&ctx, &dispatcher) {
+        Ok(()) => report.stage("reference fallback kernel runs", true, None),
+        Err(e) => report.stage("reference fallback kernel runs", false, Some(e.to_string())),
+    }
 
     // ⑤ 权重包自有权重格式往返。
-    report.stage("weight bag l2mf roundtrip", weight_roundtrip().is_ok());
+    match weight_roundtrip() {
+        Ok(()) => report.stage("weight bag l2mf roundtrip", true, None),
+        Err(e) => report.stage("weight bag l2mf roundtrip", false, Some(e.to_string())),
+    }
 
     // ⑥ 图指令流经 VM 执行器派发桩内核（寄存器帧 / 指令派发链路）。
-    let outputs = run_passthrough_graph(&ctx)?;
-    report.stage("vm executes compiled graph", outputs.len() == 1);
+    match run_passthrough_graph(&ctx) {
+        Ok(outputs) => {
+            let ok = outputs.len() == 1;
+            let reason = (!ok).then(|| format!("output count {}", outputs.len()));
+            report.stage("vm executes compiled graph", ok, reason);
+        }
+        Err(e) => report.stage("vm executes compiled graph", false, Some(e.to_string())),
+    }
 
     Ok(report)
 }

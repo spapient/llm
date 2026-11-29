@@ -55,7 +55,7 @@ pub mod tile;
 pub mod train;
 pub mod weight;
 
-mod testkit;
+pub mod test;
 
 pub use std::error::{FrameError, Result};
 

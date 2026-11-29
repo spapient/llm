@@ -66,7 +66,8 @@ pub fn all_matched(reports: &[CompareReport]) -> bool {
 mod tests {
     use super::*;
     use llm2::dtype::DType;
-    use llm2::prof::operator::OpKind;
+    use llm2::pipeline::dispatch::{OpKey, Operator};
+    use llm2::prof::operator::{OpDef, OpKind};
     use llm2::rstest;
     use llm2::std::shape::{MemoryLayout, Shape};
     use llm2::storage::Storage;
@@ -110,5 +111,86 @@ mod tests {
         let reports = compare_outputs(&[expected], &[drifted], None).expect("compare");
         assert!(!all_matched(&reports));
         assert_eq!(reports[0].first.as_ref().expect("mismatch").index, 0);
+    });
+
+    /// 确定性偏置候选：首输入逐元素加固定偏置；用于走完整 `dual_run` 链路，
+    /// 验证 harness 能把独立候选内核相对 oracle 的数值偏离判成失配（而非只自对自）。
+    struct BiasKernel {
+        def: OpDef,
+        key: OpKey,
+        bias: f32,
+    }
+
+    impl BiasKernel {
+        fn new(device: DeviceId, layout: MemoryLayout, bias: f32) -> Self {
+            let kind = OpKind::Add;
+            let def = OpDef::new(kind.clone(), "verify_bias");
+            let key = OpKey {
+                kind,
+                device,
+                dtype: DType::F32,
+                layout,
+            };
+            Self { def, key, bias }
+        }
+    }
+
+    impl Operator for BiasKernel {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+
+        fn forward(&self, _ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+            let input = inputs
+                .first()
+                .ok_or_else(|| FrameError::InvalidState("bias kernel needs an input".into()))?;
+            let bytes = input
+                .storage()
+                .host_bytes()
+                .ok_or_else(|| FrameError::InvalidState("foreign device storage".into()))?;
+            let numel = input.numel_checked()?;
+            let mut out = Vec::with_capacity(numel);
+            for index in 0..numel {
+                let chunk: [u8; 4] = bytes[index * 4..index * 4 + 4]
+                    .try_into()
+                    .map_err(|_| FrameError::Format("truncated f32 element".into()))?;
+                out.push(f32::from_le_bytes(chunk) + self.bias);
+            }
+            let mut encoded = Vec::with_capacity(numel * 4);
+            for elem in &out {
+                encoded.extend_from_slice(&elem.to_le_bytes());
+            }
+            let storage = Storage::from_host(encoded, DType::F32, input.device());
+            let view = TensorView::contiguous(storage, input.shape().clone())?;
+            Ok(vec![view])
+        }
+    }
+
+    impl Kernel for BiasKernel {
+        fn key(&self) -> OpKey {
+            self.key.clone()
+        }
+    }
+
+    rstest!(biased_candidate_reported_by_dual_run, [] {
+        let ctx = ctx();
+        let registry = reference_dispatcher();
+        let a = f32_view(&[1.0, 2.0, 3.0]);
+        let b = f32_view(&[4.0, 5.0, 6.0]);
+        let oracle = registry
+            .select(
+                OpKind::Add,
+                ctx.device(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &[a.clone(), b.clone()],
+            )
+            .expect("reference add kernel");
+        let candidate = BiasKernel::new(ctx.device(), MemoryLayout::RowMajor, 0.5);
+        // oracle 产出 a+b，候选只对 a 加偏置；双跑后输出应超出默认容差并定位失配。
+        let reports = dual_run(&ctx, oracle.as_ref(), &candidate, &[a, b], None)
+            .expect("dual run");
+        assert!(!all_matched(&reports));
+        assert!(reports[0].first.is_some());
     });
 }

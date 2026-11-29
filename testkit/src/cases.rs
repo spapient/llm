@@ -47,12 +47,30 @@ pub struct BoundaryMeta {
 
 /// 已登记边界注册表；顺序即报告 / 场景展示顺序。
 pub const REGISTRY: &[BoundaryMeta] = &[
-    BoundaryMeta { name: ShapeArithmetic::LABEL, area: ShapeArithmetic::AREA },
-    BoundaryMeta { name: ArchiveParse::LABEL, area: ArchiveParse::AREA },
-    BoundaryMeta { name: DispatchSelect::LABEL, area: DispatchSelect::AREA },
-    BoundaryMeta { name: WeightShard::LABEL, area: WeightShard::AREA },
-    BoundaryMeta { name: PagedKvCycle::LABEL, area: PagedKvCycle::AREA },
-    BoundaryMeta { name: FormatDetect::LABEL, area: FormatDetect::AREA },
+    BoundaryMeta {
+        name: ShapeArithmetic::LABEL,
+        area: ShapeArithmetic::AREA,
+    },
+    BoundaryMeta {
+        name: ArchiveParse::LABEL,
+        area: ArchiveParse::AREA,
+    },
+    BoundaryMeta {
+        name: DispatchSelect::LABEL,
+        area: DispatchSelect::AREA,
+    },
+    BoundaryMeta {
+        name: WeightShard::LABEL,
+        area: WeightShard::AREA,
+    },
+    BoundaryMeta {
+        name: PagedKvCycle::LABEL,
+        area: PagedKvCycle::AREA,
+    },
+    BoundaryMeta {
+        name: FormatDetect::LABEL,
+        area: FormatDetect::AREA,
+    },
 ];
 
 const SHAPES: [&[usize]; 4] = [&[2, 3, 4], &[16, 32], &[1, 512, 7], &[8, 8, 8, 8]];
