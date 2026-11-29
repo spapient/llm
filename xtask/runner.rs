@@ -3,9 +3,11 @@
 //! 所选阶段全部跑完再汇总，不因首条失败短路；退出码 `0` 全过、`1` 有失败、
 //! `2` 为参数或阶段表自洽缺陷。提示文案统一经 `llm2::std::toml::render` 取字典。
 
+use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
+use llm2::baseline::{report_from_text, DEFAULT_ARCHIVE_DIR, DEFAULT_REGRESSION_LIMIT};
 use llm2::std::toml::render;
 
 use crate::stage::{Selection, Stage};
@@ -203,10 +205,15 @@ fn launch_per_package(stage: &Stage) -> bool {
 }
 
 /// 单条命令执行：计时并按退出状态归类成败；入口缺失与非零退出分别记录。
+/// 基准阶段捕获输出以归档对比，其余阶段输出继承终端流式回显。
 fn launch_one(stage: &Stage, extra: &[String]) -> bool {
     let started = Instant::now();
     let (program, args) = command_line(stage, extra);
-    let status = Command::new(program).args(args).status();
+    let status = if stage.id == "bench" {
+        run_bench(program, args)
+    } else {
+        Command::new(program).args(args).status()
+    };
     let elapsed = format_elapsed(started);
     match status {
         Ok(status) if status.success() => {
@@ -234,6 +241,44 @@ fn launch_one(stage: &Stage, extra: &[String]) -> bool {
             );
             false
         }
+    }
+}
+
+/// 基准阶段：捕获 stdout/stderr 并原样透传，成功后归档自研报告行并比对基线；回归只告警不阻断。
+fn run_bench(program: String, args: Vec<String>) -> std::io::Result<std::process::ExitStatus> {
+    let output = Command::new(program).args(args).output()?;
+    let _ = std::io::stdout().write_all(&output.stdout);
+    let _ = std::io::stderr().write_all(&output.stderr);
+    if output.status.success() {
+        let text = capture_text(&output.stdout, &output.stderr);
+        report_regressions(&text);
+    }
+    Ok(output.status)
+}
+
+/// 合并捕获的标准输出与错误输出为解析文本；非 UTF-8 字节按替换字符无损降级。
+fn capture_text(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
+}
+
+/// 解析当前报告行，读基线比对并覆写归档；逐条打印回归告警。归档写入失败不阻断阶段成败。
+fn report_regressions(text: &str) {
+    let regressions = report_from_text(text, DEFAULT_ARCHIVE_DIR, DEFAULT_REGRESSION_LIMIT);
+    for regression in regressions {
+        eprintln!(
+            "    {}",
+            render(
+                "en",
+                "xtask.bench_regression",
+                &[
+                    ("id", &regression.id),
+                    ("kind", regression.kind.label()),
+                    ("ratio", &format!("{:.2}", regression.ratio)),
+                ]
+            )
+        );
     }
 }
 

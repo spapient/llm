@@ -1,13 +1,20 @@
 //! 基准基线归档：报告行解析、TSV 建档与按容差比例的回归裁决。
 //!
-//! 本层把 harness 透出的报告行收敛为可比对的标量记录：延迟主指标取 p999 尾延迟（缺档回退
+//! 本模块为 lib 公共层，供 xtask 门禁编排复用；不依赖测试基座，也不持有设备句柄。
+//! harness 透出的报告行在此收敛为可比对的标量记录：延迟主指标取 p999 尾延迟（缺档回退
 //! mean），吞吐主指标取 ops/s；基线落 `target/bench`（`target/` 已 gitignore，不入库）。
 //! 解析与裁决均为纯函数，IO 仅为薄封装，便于在测试树固定耗时 / 固定样本核对口径。
 //!
 //! 跨机器数值不可直接比较：基线绑定同一机器画像解读；容差比例按预登记档位校准。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// 默认归档目录；`target/` 已 gitignore，基线不入库。
+pub const DEFAULT_ARCHIVE_DIR: &str = "target/bench";
+
+/// 默认回归容差比例：主指标越出 ±20% 记为回归。
+pub const DEFAULT_REGRESSION_LIMIT: f64 = 0.20;
 
 /// 基准指标类别。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,7 +188,6 @@ fn parse_row(line: &str) -> Option<Record> {
 }
 
 /// 读取归档 TSV；文件缺失或不可读返回空列表（首跑口径）。
-#[allow(dead_code)] // 归档编排由 xtask 基准阶段接入，测试树内暂不直接调用 IO。
 pub fn read_archive(path: &Path) -> Vec<Record> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -190,12 +196,31 @@ pub fn read_archive(path: &Path) -> Vec<Record> {
 }
 
 /// 全量覆写归档 TSV；建父目录。
-#[allow(dead_code)] // 归档编排由 xtask 基准阶段接入，测试树内暂不直接调用 IO。
 pub fn write_archive(path: &Path, records: &[Record]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, encode(records))
+}
+
+/// 归档文件名下划线分隔；同目录下按类别独立建档。
+fn archive_path(archive_dir: &str) -> PathBuf {
+    Path::new(archive_dir).join("measure.tsv")
+}
+
+/// 读旧基线比对当前记录，覆写新归档；归档写入失败不阻断，返回本轮回归告警。
+pub fn persist(current: &[Record], archive_dir: &str, limit: f64) -> Vec<Regression> {
+    let path = archive_path(archive_dir);
+    let baseline = read_archive(&path);
+    let regressions = compare(current, &baseline, limit);
+    let _ = write_archive(&path, current);
+    regressions
+}
+
+/// 从 harness 捕获的合并文本解析当前记录，归档并比对基线；返回本轮回归告警。
+pub fn report_from_text(text: &str, archive_dir: &str, limit: f64) -> Vec<Regression> {
+    let current: Vec<Record> = text.lines().filter_map(parse_line).collect();
+    persist(&current, archive_dir, limit)
 }
 
 #[cfg(test)]
@@ -300,5 +325,15 @@ mod tests {
         assert_eq!(decoded[0].id, "a");
         assert_eq!(decoded[0].kind, BenchKind::Latency);
         assert!((decoded[1].primary - 1.25e6).abs() < 1e-3);
+    });
+
+    crate::rstest!(report_from_text_first_run_archives_without_regression, [] {
+        let dir = std::env::temp_dir().join(format!("llm2-baseline-{}", std::process::id()));
+        let text = "[shape] n=1000 min=41ns mean=95ns p999=10.1µs\n[archive] 21429 ops/s 0.108 GiB/s";
+        let regressions = report_from_text(text, dir.to_str().expect("temp dir"), DEFAULT_REGRESSION_LIMIT);
+        assert!(regressions.is_empty());
+        let archived = read_archive(&dir.join("measure.tsv"));
+        assert_eq!(archived.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

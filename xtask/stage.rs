@@ -161,9 +161,17 @@ pub const STAGES: &[Stage] = &[
         program: "cargo",
         // 基准由 `testkit::bench` 的 `bench!` 宏生成到 test binary 并标 `#[ignore]`；
         // `cargo bench` 只收集 `benches/` target，跑不到这些用例，故入口对齐 release 下的
-        // ignored 测试。`--nocapture` 必须保留：自研 lat/thr harness 的报告行经 `eprintln!`
-        // 透出，默认测试捕获会在通过时丢弃该行，归档侧拿不到可解析记录。
-        args: &["test", "--release", "--", "--ignored", "--nocapture"],
+        // ignored 测试。末位过滤器 `bench` 只命中 `testkit::bench::cases::` 路径段，与
+        // `testkit::iai::cases::` 确定性用例分开触发；`--nocapture` 必须保留：自研 lat/thr
+        // harness 的报告行经 `eprintln!` 透出，默认测试捕获会在通过时丢弃该行，归档侧拿不到可解析记录。
+        args: &[
+            "test",
+            "--release",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "bench",
+        ],
         default: false,
         per_package: false,
     },

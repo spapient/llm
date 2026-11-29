@@ -3,7 +3,8 @@
 //! 对齐 xtask `bench` 阶段：基准用例登记为 `#[ignore]` 测试函数，常规 `cargo test` 跳过；
 //! `cargo test --release -- --ignored --nocapture` 逐例计时，报告行经 `eprintln!` 透出。
 //! 不引 criterion：样本经 [`measure::sample`] 防优化采集，分位 / 速率 / 区间统计归
-//! [`crate::testkit::measure`]；统计显著性与回归基线归档由 [`crate::testkit::baseline`] 承载。
+//! [`crate::testkit::measure`]；报告行解析、基线建档与回归裁决由公共层
+//! [`crate::baseline`] 承载，xtask 门禁阶段复用同一套纯函数。
 //!
 //! 待测边界夹具统一实现 [`crate::testkit::cases::Boundary`]，本层只保留报告模型与登记宏，
 //! 不为每个夹具重复书写 harness trait 实现。
