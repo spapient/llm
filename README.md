@@ -160,7 +160,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    123 passed + 10 ignored / 0 failed（lib 123 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
+$ cargo test --workspace --all-targets    147 passed + 10 ignored / 0 failed（lib 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 门禁单测）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。
@@ -174,8 +174,8 @@ $ cargo test --workspace --all-targets    123 passed + 10 ignored / 0 failed（l
 （22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（21 个内置族算子，回退链可解析、无环；未知键 / 不兼容版本拒绝）；子配置不变量（精度域、引擎预算范围、基准档正数）与量化方案 ↔ 存储精度族对账拒绝；
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`/`CommunicatorOf`/`ParameterOptimizer`）。
-属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别六个纯逻辑入口，报均值 / 最优 ns/iter 与吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别四个入口，固定轮次无暖身，报 min / median / mean / max 纳秒分布档位；覆盖率层登记六个纯逻辑边界场景并按 55% 行覆盖下限做计数、比例与裁决纯函数。
-测试统一走自研 `rstest!` / `bench!` / `iai!` 宏（`src/testkit/test.rs`、`src/testkit/bench.rs`、`src/testkit/iai.rs`）登记，无裸 `#[test]`；`src/testkit/` 分层为：`unit` 共享夹具与断言、`cases` 两 harness 共用的基准边界夹具、`measure` 轮次配置与时长样本统计原语、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路、`bench` release wall-clock 计时基准（`#[ignore]`，经 xtask `bench` 阶段触发）、`iai` 确定性基准（`#[ignore]`，`iai_` 前缀，经 xtask `iai` 阶段过滤器触发）、`cov` 覆盖率场景登记与阈值裁决（行覆盖统计本体走 xtask `cov` 阶段外部 llvm-cov）。除 `test` 登记原语外其余模块仅 `cfg(test)` 编译；libfuzzer 进程、llvm-cov 产物解析与场景到源码行回挂、基准统计显著性与回归基线、设备侧真实执行留 P2。
+属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别六个纯逻辑入口，暖身后防优化采样，报 min/mean 与 p50/p95/p99/p999 分位及 ops/s、GiB/s 吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别四个入口，固定轮次无暖身，报 min/median/mean/max 与标准分位档位；覆盖率层登记六个纯逻辑边界场景并按 55% 行覆盖下限做计数、比例与裁决纯函数；基线层解析基准报告行、TSV 建档并按预登记容差比例裁决延迟 / 吞吐回归。
+测试统一走自研 `rstest!` / `bench!` / `iai!` 宏（`src/testkit/test.rs`、`src/testkit/bench.rs`、`src/testkit/iai.rs`）登记，无裸 `#[test]`；`src/testkit/` 分层为：`unit` 共享夹具与断言、`cases` 两 harness 共用的基准边界夹具（统一实现 `Boundary` 契约）、`measure` 防优化采样、分位汇总、吞吐换算与 bootstrap 置信区间 / A/B 裁决原语、`baseline` 报告行解析、TSV 归档与容差回归裁决、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路、`bench` release wall-clock 计时基准（`#[ignore]`，经 xtask `bench` 阶段触发）、`iai` 确定性基准（`#[ignore]`，`iai_` 前缀，经 xtask `iai` 阶段过滤器触发）、`cov` 覆盖率场景登记与阈值裁决（行覆盖统计本体走 xtask `cov` 阶段外部 llvm-cov）。除 `test` 登记原语外其余模块仅 `cfg(test)` 编译；libfuzzer 进程、llvm-cov 产物解析与场景到源码行回挂、基线归档编排接入 xtask 阶段、设备侧真实执行留 P2。
 
 ## 7. 边界与后续（P2）
 

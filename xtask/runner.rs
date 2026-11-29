@@ -17,24 +17,59 @@ pub(crate) struct Member {
     pub(crate) both_targets: bool,
 }
 
-/// 枚举 `crates/` 下含 `Cargo.toml` 的库成员；纯 bin 的 xtask 不纳入模块树扫描。
+/// 枚举库成员；纯 bin 的 xtask 不纳入模块树扫描。
+///
+/// 多 crate 工作区取 `crates/` 下含 `Cargo.toml` 的目录；单 crate 工作区回退到根包
+/// （`src/lib.rs` 在位，包名取自根 `Cargo.toml`）。
 fn library_packages() -> Vec<Member> {
-    let Ok(entries) = std::fs::read_dir("crates") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter(|entry| entry.path().join("Cargo.toml").exists())
-        .map(|entry| {
-            let src = entry.path().join("src");
-            let both_targets = src.join("lib.rs").exists() && src.join("main.rs").exists();
-            Member {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                both_targets,
+    if let Ok(entries) = std::fs::read_dir("crates") {
+        return entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| entry.path().join("Cargo.toml").exists())
+            .map(|entry| {
+                let src = entry.path().join("src");
+                let both_targets = src.join("lib.rs").exists() && src.join("main.rs").exists();
+                Member {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    both_targets,
+                }
+            })
+            .collect();
+    }
+    if std::path::Path::new("src/lib.rs").exists() {
+        if let Some(name) = root_package_name() {
+            return vec![Member {
+                name,
+                both_targets: false,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// 读根 `Cargo.toml` 的 `[package]` 段 `name`；缺失返回 `None`。
+fn root_package_name() -> Option<String> {
+    let text = std::fs::read_to_string("Cargo.toml").ok()?;
+    let mut in_package = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        match trimmed {
+            "[package]" => in_package = true,
+            head if head.starts_with('[') => in_package = false,
+            _ if in_package => {
+                if let Some(value) = trimmed.strip_prefix("name").and_then(|rest| {
+                    rest.trim_start()
+                        .strip_prefix('=')
+                        .map(|v| v.trim().trim_matches('"'))
+                }) {
+                    return Some(value.to_owned());
+                }
             }
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    None
 }
 
 /// 单阶段执行结果；`passed` 为是否通过。

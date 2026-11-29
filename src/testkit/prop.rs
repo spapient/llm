@@ -34,10 +34,21 @@ impl Rng {
     }
 
     /// 取 `0..bound` 内的有界整数；`bound <= 1` 时返回 0。
+    ///
+    /// 拒绝采样剔除超出完整模数区间的尾段，消除取模在 `bound` 非 2 的幂时的分布偏置。
     pub fn below(&mut self, bound: usize) -> usize {
         match bound {
             0 | 1 => 0,
-            bound => (self.next_u64() % bound as u64) as usize,
+            bound => {
+                let bound = bound as u64;
+                let limit = u64::MAX - (u64::MAX % bound);
+                loop {
+                    let value = self.next_u64();
+                    if value < limit {
+                        return (value % bound) as usize;
+                    }
+                }
+            }
         }
     }
 

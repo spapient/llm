@@ -123,7 +123,7 @@ pub const STAGES: &[Stage] = &[
         category: "lint",
         tool: "typos",
         program: "typos",
-        args: &["crates", "xtask"],
+        args: &["src", "xtask"],
         default: true,
         per_package: false,
     },

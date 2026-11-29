@@ -1,0 +1,80 @@
+# cargo-deny 供应链策略（分类 `sec`：依赖漏洞、许可证、来源与依赖形态校验）。
+# 运行：`cargo deny check`（advisories / licenses / bans / sources 四项一并检查）。
+# 策略分级：
+#   deny  —— 阻断门禁，必须解决后才能合入；
+#   warn  —— 仅告警，记录并跟踪，不阻断；
+#   allow —— 放行。
+
+# 依赖图构造：不限制目标三元组，检查全部 target；不强制开启全部特性。
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+# ── 漏洞与公告 ──────────────────────────────────────────────────────────────
+# https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
+[advisories]
+# 内存不健全（unsound）公告：全依赖图阻断。
+unsound = "all"
+# 不再维护公告：仅当命中工作区直接依赖时报错；传递依赖告警跟踪。
+unmaintained = "workspace"
+# 被撤下（yanked）版本：告警。
+yanked = "warn"
+# 忽略名单留空；确需豁免时逐条写明公告 ID（或 crate@版本）与理由。
+ignore = []
+# ignore 中未命中的条目告警，防止名单腐化。
+unused-ignored-advisory = "warn"
+
+# ── 许可证 ─────────────────────────────────────────────────────────────────
+# https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
+[licenses]
+# 仅放行当前依赖实际使用的宽容型许可证；新增依赖若带其他许可证（含
+# copyleft：GPL/AGPL/LGPL/MPL 等），须逐条评审后再显式加入本列表。
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+# 许可证文本识别置信度阈值。
+confidence-threshold = 0.8
+# 按 crate 单独放行的例外；默认不用，需要时逐条登记 crate 与许可证。
+exceptions = []
+
+# 工作区内部 crate 尚未发布、未声明许可证，跳过许可证检查。
+[licenses.private]
+ignore = true
+registries = []
+
+# ── 依赖形态禁令 ────────────────────────────────────────────────────────────
+# https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
+[bans]
+# 同一 crate 出现多个版本：告警，推动收敛。
+multiple-versions = "warn"
+# 禁止外部依赖使用 `*` 通配版本；私有 crate 内的 path 依赖豁免。
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow-workspace = false
+# 显式放行 / 封禁名单默认留空。
+allow = []
+deny = []
+# 重复版本检测的跳过名单默认留空。
+skip = []
+skip-tree = []
+
+# ── 来源 ────────────────────────────────────────────────────────────────────
+# https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html
+[sources]
+# 非白名单注册表 / git 来源一律阻断。
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

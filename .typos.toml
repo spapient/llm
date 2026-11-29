@@ -1,0 +1,14 @@
+# typos 拼写检查配置：构建产物不参与检查；业务专有名词登记白名单。
+
+[files]
+extend-exclude = ["target"]
+
+[default.extend-words]
+# 华为 CANN 框架名（含大小写变体），非拼写错误。
+CANN = "CANN"
+cann = "cann"
+Cann = "Cann"
+# Apple Neural Engine 缩写（加速器单元名），非拼写错误。
+ane = "ane"
+# 分类缩写：thr 吞吐量（与 lat 延迟对仗）。
+thr = "thr"
