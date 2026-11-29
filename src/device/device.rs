@@ -20,29 +20,13 @@ pub enum DeviceKind {
     Accelerator,
 }
 
-impl DeviceKind {
-    /// 规范小写名。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DeviceKind::Cpu => "cpu",
-            DeviceKind::Gpu => "gpu",
-            DeviceKind::Npu => "npu",
-            DeviceKind::Apu => "apu",
-            DeviceKind::Accelerator => "accelerator",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.trim() {
-            "cpu" => DeviceKind::Cpu,
-            "gpu" => DeviceKind::Gpu,
-            "npu" => DeviceKind::Npu,
-            "apu" => DeviceKind::Apu,
-            "accelerator" => DeviceKind::Accelerator,
-            _ => return None,
-        })
-    }
-}
+crate::name_enum!(DeviceKind {
+    Cpu => "cpu",
+    Gpu => "gpu",
+    Npu => "npu",
+    Apu => "apu",
+    Accelerator => "accelerator",
+});
 
 impl std::fmt::Display for DeviceKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -64,30 +48,14 @@ pub enum IsaPreference {
     Vendor,
 }
 
-impl IsaPreference {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            IsaPreference::Auto => "auto",
-            IsaPreference::Neon => "neon",
-            IsaPreference::Avx2 => "avx2",
-            IsaPreference::Avx512 => "avx512",
-            IsaPreference::Sse => "sse",
-            IsaPreference::Vendor => "vendor",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.trim() {
-            "auto" => IsaPreference::Auto,
-            "neon" => IsaPreference::Neon,
-            "avx2" => IsaPreference::Avx2,
-            "avx512" => IsaPreference::Avx512,
-            "sse" => IsaPreference::Sse,
-            "vendor" => IsaPreference::Vendor,
-            _ => return None,
-        })
-    }
-}
+crate::name_enum!(IsaPreference {
+    Auto => "auto",
+    Neon => "neon",
+    Avx2 => "avx2",
+    Avx512 => "avx512",
+    Sse => "sse",
+    Vendor => "vendor",
+});
 
 /// 芯片 / 厂商归属标签。
 ///
@@ -216,6 +184,29 @@ mod tests {
         assert_eq!(cpu_intel.kind, DeviceKind::Cpu);
         assert_eq!(cpu_intel.vendor.as_str(), "intel");
         assert_eq!(cpu_intel.index, 0);
+    });
+
+    crate::rstest!(closed_enum_name_roundtrip, [] {
+        // 名表宏生成的双向映射必须往返一致；漏登记或错配在此被击穿。
+        for v in [
+            DeviceKind::Cpu,
+            DeviceKind::Gpu,
+            DeviceKind::Npu,
+            DeviceKind::Apu,
+            DeviceKind::Accelerator,
+        ] {
+            assert_eq!(DeviceKind::from_name(v.as_str()), Some(v));
+        }
+        for v in [
+            IsaPreference::Auto,
+            IsaPreference::Neon,
+            IsaPreference::Avx2,
+            IsaPreference::Avx512,
+            IsaPreference::Sse,
+            IsaPreference::Vendor,
+        ] {
+            assert_eq!(IsaPreference::from_name(v.as_str()), Some(v));
+        }
     });
 
     crate::rstest!(vendor_open_registry, [] {

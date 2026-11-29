@@ -3,19 +3,17 @@
 //! 对齐 xtask `bench` 阶段：基准用例登记为 `#[ignore]` 测试函数，常规 `cargo test` 跳过；
 //! `cargo test --release -- --ignored --nocapture` 逐例计时，报告行经 `eprintln!` 透出。
 //! 不引 criterion：样本经 [`measure::sample`] 防优化采集，分位 / 速率 / 区间统计归
-//! [`crate::testkit::measure`]；报告行解析、基线建档与回归裁决由公共层
+//! [`crate::measure`]；报告行解析、基线建档与回归裁决由
 //! [`crate::baseline`] 承载，xtask 门禁阶段复用同一套纯函数。
 //!
-//! 待测边界夹具统一实现 [`crate::testkit::cases::Boundary`]，本层只保留报告模型与登记宏，
+//! 待测边界夹具统一实现 [`crate::cases::Boundary`]，本层只保留报告模型与登记宏，
 //! 不为每个夹具重复书写 harness trait 实现。
 
 use std::time::Duration;
 
-use crate::testkit::cases::Boundary;
-use crate::testkit::measure::{self, fmt_duration, quantile_label, Summary, ThrReport, Workload};
-
-const DEFAULT_WARMUP: u64 = 100;
-const DEFAULT_ITERATIONS: u64 = 1000;
+use crate::cases::Boundary;
+use crate::gate::GateConfig;
+use crate::measure::{self, fmt_duration, quantile_label, Summary, ThrReport, Workload};
 
 /// 计时报告：分布汇总、吞吐速率与工作量口径。
 #[derive(Clone, Debug)]
@@ -34,8 +32,9 @@ pub struct BenchReport {
 
 /// 跑一个基准：先暖身不计入，再防优化采集计时样本，产出分布与吞吐报告；报告同时打到 stderr。
 pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
-    let warmup = measure::rounds("LLM2_BENCH_WARMUP", DEFAULT_WARMUP) as usize;
-    let iterations = measure::rounds("LLM2_BENCH_ITERS", DEFAULT_ITERATIONS) as usize;
+    let gate = GateConfig::resolved();
+    let warmup = measure::rounds("LLM2_BENCH_WARMUP", gate.bench.warmup) as usize;
+    let iterations = measure::rounds("LLM2_BENCH_ITERS", gate.bench.iterations) as usize;
 
     let mut iter = 0_u64;
     let samples = measure::sample(
@@ -73,7 +72,7 @@ macro_rules! bench {
         #[ignore = "release benchmark: cargo test --release -- --ignored --nocapture"]
         fn $name() {
             let mut case = $case;
-            $crate::testkit::bench::run(&mut case);
+            $crate::bench::run(&mut case);
         }
     };
 }
@@ -104,7 +103,7 @@ fn emit(report: &BenchReport) {
 
 #[cfg(test)]
 mod cases {
-    use crate::testkit::cases as boundary;
+    use crate::cases as boundary;
 
     crate::bench!(shape_arithmetic, boundary::ShapeArithmetic);
     crate::bench!(archive_parse, boundary::ArchiveParse::load());

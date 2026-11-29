@@ -12,3 +12,4 @@ path = "main.rs"
 
 [dependencies]
 llm2 = { path = ".." }
+testkit = { path = "../testkit" }

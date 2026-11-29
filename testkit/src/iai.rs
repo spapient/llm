@@ -1,19 +1,18 @@
 //! 确定性基准层（iai 口径）：固定轮次、无暖身，逐轮采样后出 min / median / mean / max 与分位。
 //!
-//! 与 [`crate::testkit::bench`] 的分工：bench 是 wall-clock harness——暖身 + 均值 / 最优 + 吞吐
+//! 与 [`crate::bench`] 的分工：bench 是 wall-clock harness——暖身 + 均值 / 最优 + 吞吐
 //! 推算；iai 口径贴近 iai 框架的确定性定位：不做统计回归、不按机器抖动选最优，固定样本量内
 //! 汇总分布档位（最小 / 中位 / 均值 / 最大），便于跨提交稳定对比极小操作。不引 iai crate，
-//! 计时与防优化采集归 [`crate::testkit::measure`]。
+//! 计时与防优化采集归 [`crate::measure`]。
 //!
-//! 待测边界夹具统一实现 [`crate::testkit::cases::Boundary`]；用例登记为 `#[ignore]` 测试
+//! 待测边界夹具统一实现 [`crate::cases::Boundary`]；用例登记为 `#[ignore]` 测试
 //! （`iai_` 前缀），常规 `cargo test` 跳过；release 下
 //! `cargo test --release -- --ignored --nocapture iai` 只跑本层用例，对齐 xtask `iai` 阶段。
 //! 用例只覆盖纯逻辑边界；设备侧内核时延依赖真实后端。
 
-use crate::testkit::cases::Boundary;
-use crate::testkit::measure::{self, fmt_duration, quantile_label, Summary};
-
-const DEFAULT_ITERS: u64 = 100;
+use crate::cases::Boundary;
+use crate::gate::GateConfig;
+use crate::measure::{self, fmt_duration, quantile_label, Summary};
 
 /// 确定性报告：固定样本量的分布档位，统一纳秒口径。
 #[derive(Clone, Debug)]
@@ -28,7 +27,8 @@ pub struct IaiReport {
 
 /// 跑一个基准：固定轮次逐轮防优化计时（不做暖身），汇总分布档位并把报告打到 stderr。
 pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
-    let iterations = measure::rounds("LLM2_IAI_ITERS", DEFAULT_ITERS) as usize;
+    let gate = GateConfig::resolved();
+    let iterations = measure::rounds("LLM2_IAI_ITERS", gate.iai.iterations) as usize;
 
     let mut iter = 0_u64;
     let samples = measure::sample(
@@ -59,7 +59,7 @@ macro_rules! iai {
         #[ignore = "release deterministic benchmark: cargo test --release -- --ignored --nocapture iai"]
         fn $name() {
             let mut case = $case;
-            $crate::testkit::iai::run(&mut case);
+            $crate::iai::run(&mut case);
         }
     };
 }
@@ -85,7 +85,7 @@ fn emit(report: &IaiReport) {
 
 #[cfg(test)]
 mod cases {
-    use crate::testkit::cases as boundary;
+    use crate::cases as boundary;
 
     crate::iai!(iai_shape_arithmetic, boundary::ShapeArithmetic);
     crate::iai!(iai_archive_parse, boundary::ArchiveParse::load());

@@ -1,20 +1,15 @@
 //! 基准基线归档：报告行解析、TSV 建档与按容差比例的回归裁决。
 //!
-//! 本模块为 lib 公共层，供 xtask 门禁编排复用；不依赖测试基座，也不持有设备句柄。
-//! harness 透出的报告行在此收敛为可比对的标量记录：延迟主指标取 p999 尾延迟（缺档回退
-//! mean），吞吐主指标取 ops/s；基线落 `target/bench`（`target/` 已 gitignore，不入库）。
+//! 本模块为 testkit 工具层，供 xtask 门禁编排与基准 harness 复用；不依赖 llm2 运行时，
+//! 也不持有设备句柄。harness 透出的报告行在此收敛为可比对的标量记录：延迟主指标取
+//! p999 尾延迟（缺档回退 mean），吞吐主指标取 ops/s；基线落 `target/bench`（`target/`
+//! 已 gitignore，不入库）。
 //! 解析与裁决均为纯函数，IO 仅为薄封装，便于在测试树固定耗时 / 固定样本核对口径。
 //!
 //! 跨机器数值不可直接比较：基线绑定同一机器画像解读；容差比例按预登记档位校准。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-/// 默认归档目录；`target/` 已 gitignore，基线不入库。
-pub const DEFAULT_ARCHIVE_DIR: &str = "target/bench";
-
-/// 默认回归容差比例：主指标越出 ±20% 记为回归。
-pub const DEFAULT_REGRESSION_LIMIT: f64 = 0.20;
 
 /// 基准指标类别。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,8 +221,9 @@ pub fn report_from_text(text: &str, archive_dir: &str, limit: f64) -> Vec<Regres
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm2::rstest;
 
-    crate::rstest!(parse_latency_line_takes_p999, [] {
+    rstest!(parse_latency_line_takes_p999, [] {
         let record = parse_line("[shape] min=10.0µs mean=12.0µs p50=11.0µs p999=18.0µs")
             .expect("latency row");
         assert_eq!(record.id, "shape");
@@ -235,25 +231,25 @@ mod tests {
         assert_eq!(record.primary, 18_000.0);
     });
 
-    crate::rstest!(parse_latency_line_falls_back_to_mean, [] {
+    rstest!(parse_latency_line_falls_back_to_mean, [] {
         let record = parse_line("[shape] mean=12.0ms").expect("latency row");
         assert_eq!(record.primary, 12_000_000.0);
     });
 
-    crate::rstest!(parse_throughput_line_takes_ops, [] {
+    rstest!(parse_throughput_line_takes_ops, [] {
         let record = parse_line("[archive] 1.250e6 ops/s 0.010 GiB/s").expect("thr row");
         assert_eq!(record.id, "archive");
         assert_eq!(record.kind, BenchKind::Throughput);
         assert_eq!(record.primary, 1.250e6);
     });
 
-    crate::rstest!(parse_rejects_noise_rows, [] {
+    rstest!(parse_rejects_noise_rows, [] {
         assert!(parse_line("test result: ok. 123 passed").is_none());
         assert!(parse_line("[broken]").is_none());
         assert!(parse_line("[x] mean=abc").is_none());
     });
 
-    crate::rstest!(compare_slower_latency_is_regressed, [] {
+    rstest!(compare_slower_latency_is_regressed, [] {
         let baseline = vec![Record {
             id: "a".into(),
             kind: BenchKind::Latency,
@@ -269,7 +265,7 @@ mod tests {
         assert_eq!(regressed[0].ratio, 1.3);
     });
 
-    crate::rstest!(compare_slower_throughput_is_regressed, [] {
+    rstest!(compare_slower_throughput_is_regressed, [] {
         let baseline = vec![Record {
             id: "b".into(),
             kind: BenchKind::Throughput,
@@ -284,7 +280,7 @@ mod tests {
         assert_eq!(regressed.len(), 1);
     });
 
-    crate::rstest!(compare_within_tolerance_is_clean, [] {
+    rstest!(compare_within_tolerance_is_clean, [] {
         let baseline = vec![Record {
             id: "c".into(),
             kind: BenchKind::Latency,
@@ -298,7 +294,7 @@ mod tests {
         assert!(compare(&current, &baseline, 0.20).is_empty());
     });
 
-    crate::rstest!(compare_missing_baseline_is_skipped, [] {
+    rstest!(compare_missing_baseline_is_skipped, [] {
         let current = vec![Record {
             id: "d".into(),
             kind: BenchKind::Latency,
@@ -307,7 +303,7 @@ mod tests {
         assert!(compare(&current, &[], 0.20).is_empty());
     });
 
-    crate::rstest!(tsv_round_trips_records, [] {
+    rstest!(tsv_round_trips_records, [] {
         let records = vec![
             Record {
                 id: "a".into(),
@@ -327,10 +323,10 @@ mod tests {
         assert!((decoded[1].primary - 1.25e6).abs() < 1e-3);
     });
 
-    crate::rstest!(report_from_text_first_run_archives_without_regression, [] {
+    rstest!(report_from_text_first_run_archives_without_regression, [] {
         let dir = std::env::temp_dir().join(format!("llm2-baseline-{}", std::process::id()));
         let text = "[shape] n=1000 min=41ns mean=95ns p999=10.1µs\n[archive] 21429 ops/s 0.108 GiB/s";
-        let regressions = report_from_text(text, dir.to_str().expect("temp dir"), DEFAULT_REGRESSION_LIMIT);
+        let regressions = report_from_text(text, dir.to_str().expect("temp dir"), 0.20);
         assert!(regressions.is_empty());
         let archived = read_archive(&dir.join("measure.tsv"));
         assert_eq!(archived.len(), 2);

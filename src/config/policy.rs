@@ -16,26 +16,12 @@ pub enum KernelStrategy {
     Vendor,
 }
 
-impl KernelStrategy {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            KernelStrategy::Reference => "reference",
-            KernelStrategy::Vectorized => "vectorized",
-            KernelStrategy::Blas => "blas",
-            KernelStrategy::Vendor => "vendor",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.trim() {
-            "reference" => KernelStrategy::Reference,
-            "vectorized" => KernelStrategy::Vectorized,
-            "blas" => KernelStrategy::Blas,
-            "vendor" => KernelStrategy::Vendor,
-            _ => return None,
-        })
-    }
-}
+crate::name_enum!(KernelStrategy {
+    Reference => "reference",
+    Vectorized => "vectorized",
+    Blas => "blas",
+    Vendor => "vendor",
+});
 
 /// 内核调优策略：偏好档位链、分块尺寸、线程数、指令集。`0` 表示取内核 / 后端默认。
 #[derive(Clone, Debug)]
@@ -90,4 +76,20 @@ impl crate::config::Config for KernelPolicy {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(strategy_name_roundtrip, [] {
+        for v in [
+            KernelStrategy::Reference,
+            KernelStrategy::Vectorized,
+            KernelStrategy::Blas,
+            KernelStrategy::Vendor,
+        ] {
+            assert_eq!(KernelStrategy::from_name(v.as_str()), Some(v));
+        }
+    });
 }

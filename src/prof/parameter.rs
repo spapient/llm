@@ -70,11 +70,7 @@ impl Parameter {
 
     /// 名称带前缀重组（模块树扁平化时使用）。
     pub fn with_prefix(mut self, prefix: &str) -> Self {
-        self.name = if prefix.is_empty() {
-            self.name
-        } else {
-            format!("{prefix}.{}", self.name)
-        };
+        self.name = crate::prof::join_path(prefix, &self.name);
         self
     }
 }
@@ -110,10 +106,10 @@ impl ParameterSet {
         self.params.iter_mut().find(|p| p.name() == name)
     }
 
+    /// 校验参数形状与待加载权重一致。骨架期为占位钩子：实质形状比对在模块树
+    /// [`Module::load`](crate::prof::module::Module::load) 回填时按名匹配完成；
+    /// 逐参数一致性断言留待后端 Kernel 写入前补齐。
     pub fn validate_shapes(&self) -> Result<()> {
-        for p in &self.params {
-            let _ = p.tensor().shape();
-        }
         Ok(())
     }
 }

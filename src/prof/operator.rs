@@ -130,39 +130,44 @@ impl AttrMap {
         self.inner.get(key)
     }
 
+    /// 按类型闭包抽取匹配属性；类型不符或缺失返回 `None`。
+    fn pick<'a, T>(&'a self, key: &str, f: fn(&'a AttrValue) -> Option<T>) -> Option<T> {
+        self.get(key).and_then(f)
+    }
+
     pub fn i64(&self, key: &str) -> Option<i64> {
-        match self.get(key) {
-            Some(AttrValue::I64(v)) => Some(*v),
+        self.pick(key, |v| match v {
+            AttrValue::I64(x) => Some(*x),
             _ => None,
-        }
+        })
     }
 
     pub fn f32(&self, key: &str) -> Option<f32> {
-        match self.get(key) {
-            Some(AttrValue::F32(v)) => Some(*v),
+        self.pick(key, |v| match v {
+            AttrValue::F32(x) => Some(*x),
             _ => None,
-        }
+        })
     }
 
     pub fn bool(&self, key: &str) -> Option<bool> {
-        match self.get(key) {
-            Some(AttrValue::Bool(v)) => Some(*v),
+        self.pick(key, |v| match v {
+            AttrValue::Bool(x) => Some(*x),
             _ => None,
-        }
+        })
     }
 
     pub fn str(&self, key: &str) -> Option<&str> {
-        match self.get(key) {
-            Some(AttrValue::Str(v)) => Some(v.as_str()),
+        self.pick(key, |v| match v {
+            AttrValue::Str(x) => Some(x.as_str()),
             _ => None,
-        }
+        })
     }
 
     pub fn shape(&self, key: &str) -> Option<&[usize]> {
-        match self.get(key) {
-            Some(AttrValue::Shape(v)) => Some(v.as_slice()),
+        self.pick(key, |v| match v {
+            AttrValue::Shape(x) => Some(x.as_slice()),
             _ => None,
-        }
+        })
     }
 }
 

@@ -123,7 +123,7 @@ pub const STAGES: &[Stage] = &[
         category: "lint",
         tool: "typos",
         program: "typos",
-        args: &["src", "xtask"],
+        args: &["src", "xtask", "testkit"],
         default: true,
         per_package: false,
     },
@@ -132,16 +132,9 @@ pub const STAGES: &[Stage] = &[
         category: "cov",
         tool: "llvm-cov",
         program: "cargo",
-        // 行覆盖下限 55%：基于本轮实测基线 55.98% 向下取整留缓冲，跌破即阻断；阈值口径与
-        // testkit 覆盖率层 `LINE_FLOOR_PCT` 对齐，事实命令在本表。
-        args: &[
-            "llvm-cov",
-            "nextest",
-            "--workspace",
-            "--summary-only",
-            "--fail-under-lines",
-            "55",
-        ],
+        // 行覆盖下限阈值不在此表写死：由 runner 按 `gate.cov.line_floor_pct` 注入
+        // `--fail-under-lines`，单一事实源为 `.cargo/test.toml`。
+        args: &["llvm-cov", "nextest", "--workspace", "--summary-only"],
         default: false,
         per_package: false,
     },
@@ -159,10 +152,10 @@ pub const STAGES: &[Stage] = &[
         category: "bench",
         tool: "criterion",
         program: "cargo",
-        // 基准由 `testkit::bench` 的 `bench!` 宏生成到 test binary 并标 `#[ignore]`；
+        // 基准由外置 `testkit` crate 的 `bench!` 宏登记到 test binary 并标 `#[ignore]`；
         // `cargo bench` 只收集 `benches/` target，跑不到这些用例，故入口对齐 release 下的
-        // ignored 测试。末位过滤器 `bench` 只命中 `testkit::bench::cases::` 路径段，与
-        // `testkit::iai::cases::` 确定性用例分开触发；`--nocapture` 必须保留：自研 lat/thr
+        // ignored 测试。末位过滤器 `bench` 只命中 `bench::cases::` 路径段，与
+        // `iai::cases::` 确定性用例分开触发；`--nocapture` 必须保留：自研 lat/thr
         // harness 的报告行经 `eprintln!` 透出，默认测试捕获会在通过时丢弃该行，归档侧拿不到可解析记录。
         args: &[
             "test",
@@ -180,7 +173,7 @@ pub const STAGES: &[Stage] = &[
         category: "bench",
         tool: "iai",
         program: "cargo",
-        // iai 口径用例由 `testkit::iai` 的 `iai!` 宏登记为 `iai_` 前缀 ignored 测试；末位过滤器
+        // iai 口径用例由外置 `testkit` crate 的 `iai!` 宏登记为 `iai_` 前缀 ignored 测试；末位过滤器
         // 只匹配本层用例，与 bench 层 wall-clock 用例分开触发。
         args: &["test", "--release", "--", "--ignored", "--nocapture", "iai"],
         default: false,

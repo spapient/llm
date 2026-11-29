@@ -128,7 +128,7 @@ mod tests {
     use crate::device::framework::Framework;
     use crate::device::IsaPreference;
     use crate::dtype::DType;
-    use crate::prof::operator::{AttrMap, OpKind};
+    use crate::prof::operator::OpKind;
     use crate::std::shape::MemoryLayout;
 
     crate::rstest!(profile_defaults_valid, [] {
@@ -156,37 +156,16 @@ mod tests {
             ops: vec![
                 OperatorConfig {
                     name: "moe_route_v2".into(),
-                    kind: None,
                     dtypes: vec![DType::F32],
-                    requires: Vec::new(),
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
-                    attrs: AttrMap::default(),
-                    policy: KernelPolicy::default(),
-                    device: None,
-                    dtype: None,
-                    layout: None,
                     fallback: vec!["route_topk".into()],
                     enabled: true,
-                    tolerance: None,
-                    bench: Vec::new(),
+                    ..Default::default()
                 },
                 OperatorConfig {
                     name: "route_topk".into(),
                     kind: Some(OpKind::RouteTopK),
-                    dtypes: Vec::new(),
-                    requires: Vec::new(),
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
-                    attrs: AttrMap::default(),
-                    policy: KernelPolicy::default(),
-                    device: None,
-                    dtype: None,
-                    layout: None,
-                    fallback: Vec::new(),
                     enabled: true,
-                    tolerance: None,
-                    bench: Vec::new(),
+                    ..Default::default()
                 },
             ],
         };
@@ -197,20 +176,9 @@ mod tests {
         let set = OperatorSetConfig {
             ops: vec![OperatorConfig {
                 name: "ghost".into(),
-                kind: None,
-                dtypes: Vec::new(),
-                requires: Vec::new(),
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                attrs: AttrMap::default(),
-                policy: KernelPolicy::default(),
-                device: None,
-                dtype: None,
-                layout: None,
                 fallback: vec!["no_such_op".into()],
                 enabled: true,
-                tolerance: None,
-                bench: Vec::new(),
+                ..Default::default()
             }],
         };
         assert!(set.validate().is_err());
@@ -298,20 +266,9 @@ mod tests {
     crate::rstest!(dtype_preference_filter, [] {
         let op = OperatorConfig {
             name: "qmatmul".into(),
-            kind: None,
             dtypes: vec![DType::F32, DType::I32],
-            requires: Vec::new(),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            attrs: AttrMap::default(),
-            policy: KernelPolicy::default(),
-            device: None,
-            dtype: None,
-            layout: None,
-            fallback: Vec::new(),
             enabled: true,
-            tolerance: None,
-            bench: Vec::new(),
+            ..Default::default()
         };
         assert!(op
             .eligibility()

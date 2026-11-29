@@ -102,7 +102,15 @@ impl FromSource<'_, Value> for bool {
 
 impl FromSource<'_, Value> for f32 {
     fn from_source(source: &Value) -> Option<Self> {
-        Value::as_float(source).map(|value| value as f32)
+        Value::as_float(source)
+            .map(|value| value as f32)
+            .or_else(|| Value::as_integer(source).map(|i| i as f32))
+    }
+}
+
+impl FromSource<'_, Value> for f64 {
+    fn from_source(source: &Value) -> Option<Self> {
+        Value::as_float(source).or_else(|| Value::as_integer(source).map(|i| i as f64))
     }
 }
 

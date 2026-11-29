@@ -4,15 +4,15 @@
 //! harness 经泛型 `B: Boundary` 装配报告，不为每个夹具各写一套 trait 实现。夹具一律落在
 //! 主机 CPU 参考路径，不触设备侧句柄。
 
-use crate::config::archive::parse_operators;
-use crate::device::DeviceId;
-use crate::dtype::DType;
-use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
-use crate::format::detect;
-use crate::pipeline::dispatch::Dispatcher;
-use crate::std::shape::{MemoryLayout, Shape, Strides};
-use crate::testkit::unit::{fixture_operators_text, fixture_profile, fixture_view};
-use crate::weight::{FormatKind, WeightBag, WeightEntry};
+use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
+use llm2::config::archive::parse_operators;
+use llm2::device::DeviceId;
+use llm2::dtype::DType;
+use llm2::engine::paged_kv::{PagedKvConfig, PagedKvManager};
+use llm2::format::detect;
+use llm2::pipeline::dispatch::Dispatcher;
+use llm2::std::shape::{MemoryLayout, Shape, Strides};
+use llm2::weight::{FormatKind, WeightBag, WeightEntry};
 
 /// 基准边界契约：待测操作 + 标签 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
 pub trait Boundary {

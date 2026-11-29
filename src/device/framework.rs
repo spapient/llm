@@ -93,28 +93,13 @@ pub enum CapabilityFlag {
     TensorCore,
 }
 
-impl CapabilityFlag {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            CapabilityFlag::Fp16 => "fp16",
-            CapabilityFlag::Bf16 => "bf16",
-            CapabilityFlag::Fp8 => "fp8",
-            CapabilityFlag::Int8 => "int8",
-            CapabilityFlag::TensorCore => "tensor_core",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.trim() {
-            "fp16" => CapabilityFlag::Fp16,
-            "bf16" => CapabilityFlag::Bf16,
-            "fp8" => CapabilityFlag::Fp8,
-            "int8" => CapabilityFlag::Int8,
-            "tensor_core" => CapabilityFlag::TensorCore,
-            _ => return None,
-        })
-    }
-}
+crate::name_enum!(CapabilityFlag {
+    Fp16 => "fp16",
+    Bf16 => "bf16",
+    Fp8 => "fp8",
+    Int8 => "int8",
+    TensorCore => "tensor_core",
+});
 
 /// 不透明原生句柄（指针 / 上下文 / 队列封装）。骨架用整数位保存。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -399,6 +384,18 @@ isas = ["neon", "vendor"]
         assert!(!amd.bf16);
         assert!(!amd.int8);
         assert!(!amd.tensor_core);
+    });
+
+    crate::rstest!(capability_flag_roundtrip, [] {
+        for v in [
+            CapabilityFlag::Fp16,
+            CapabilityFlag::Bf16,
+            CapabilityFlag::Fp8,
+            CapabilityFlag::Int8,
+            CapabilityFlag::TensorCore,
+        ] {
+            assert_eq!(CapabilityFlag::from_name(v.as_str()), Some(v));
+        }
     });
 
     crate::rstest!(registry_respects_compile_gate, [] {

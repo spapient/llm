@@ -3,3 +3,12 @@
 pub mod module;
 pub mod operator;
 pub mod parameter;
+
+/// 拼接点分路径前缀；空前缀不加点。state dict 路径与参数名前缀重组共用同一规则。
+pub(crate) fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}

@@ -4,16 +4,15 @@
 //! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、指令派发）在整条链路上成立。
 //! 设备侧内核仍是桩前向；真实后端执行、权重二进制加载与采样数值内核属 P2。
 
-use crate::config::ProfileConfig;
-use crate::format::{read_as, write, FormatKind};
-use crate::graph::{Executable, VMExecutor, VMInstruction};
-use crate::pipeline::context::Context;
-use crate::pipeline::dispatch::{Dispatcher, Kernel, OpKey, Operator};
-use crate::prof::operator::{OpDef, OpKind};
-use crate::std::error::Result;
-use crate::std::shape::MemoryLayout;
-use crate::tensor::TensorView;
-use crate::weight::WeightBag;
+use llm2::format::{read_as, write, FormatKind};
+use llm2::graph::{Executable, VMExecutor, VMInstruction};
+use llm2::pipeline::context::Context;
+use llm2::pipeline::dispatch::{Dispatcher, Kernel, OpKey, Operator};
+use llm2::prof::operator::{OpDef, OpKind};
+use llm2::std::error::Result;
+use llm2::std::shape::MemoryLayout;
+use llm2::tensor::TensorView;
+use llm2::weight::WeightBag;
 use std::sync::Arc;
 
 /// 回路阶段报告：阶段名 + 是否通过。
@@ -40,8 +39,7 @@ impl Report {
 
 /// 随仓档案装配：跑完整回路并产出阶段报告。
 pub fn run() -> Result<Report> {
-    let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
-    let profile = ProfileConfig::load_device_file(&path)?;
+    let profile = crate::unit::fixture_profile();
     let mut report = Report::default();
 
     report.stage(
@@ -102,7 +100,7 @@ impl Kernel for Passthrough {
 }
 
 fn run_passthrough_graph(ctx: &Context) -> Result<Vec<TensorView>> {
-    let input = crate::testkit::unit::fixture_view(&[2, 3])?;
+    let input = crate::unit::fixture_view(&[2, 3])?;
     let def = OpDef::new(OpKind::Add, "e2e_passthrough");
     let key = OpKey {
         kind: OpKind::Add,
@@ -129,8 +127,9 @@ fn run_passthrough_graph(ctx: &Context) -> Result<Vec<TensorView>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm2::rstest;
 
-    crate::rstest!(shipped_archive_assembly_loop, [] {
+    rstest!(shipped_archive_assembly_loop, [] {
         let report = run().expect("e2e assembly loop runs");
         assert!(report.passed(), "e2e stages: {:?}", report.stages());
     });

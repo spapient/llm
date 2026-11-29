@@ -444,12 +444,13 @@ fn two_tailed(sorted: &[Duration], confidence: f64) -> (Duration, Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm2::rstest;
 
     fn durations(samples: &[u64]) -> Vec<Duration> {
         samples.iter().map(|&n| Duration::from_nanos(n)).collect()
     }
 
-    crate::rstest!(percentile_matches_ranked_samples, [] {
+    rstest!(percentile_matches_ranked_samples, [] {
         let sorted = durations(&[10, 20, 30, 40, 50]);
         for (ratio, expected) in [(P50, 30), (P95, 48), (P99, 49), (P999, 49), (0.0, 10), (1.0, 50)] {
             assert_eq!(
@@ -460,13 +461,13 @@ mod tests {
         }
     });
 
-    crate::rstest!(percentile_empty_and_single, [] {
+    rstest!(percentile_empty_and_single, [] {
         assert_eq!(percentile(&[], P99), Duration::ZERO);
         let single = durations(&[42]);
         assert_eq!(percentile(&single, P99), Duration::from_nanos(42));
     });
 
-    crate::rstest!(summarize_keeps_min_mean_max_monotonic, [] {
+    rstest!(summarize_keeps_min_mean_max_monotonic, [] {
         let samples = durations(&[20, 10, 40, 30, 50]);
         let report = Summary::summarize_standard(&samples).expect("非空样本");
         assert_eq!(report.min, Duration::from_nanos(10));
@@ -477,18 +478,18 @@ mod tests {
         assert!(quantiles.windows(2).all(|w| w[0] <= w[1]));
     });
 
-    crate::rstest!(summarize_empty_is_none, [] {
+    rstest!(summarize_empty_is_none, [] {
         assert_eq!(Summary::summarize_standard(&[]), None);
     });
 
-    crate::rstest!(sample_runs_warmup_then_rounds, [] {
+    rstest!(sample_runs_warmup_then_rounds, [] {
         let mut calls = 0_u32;
         let samples = sample(|| calls += 1, 7, 3);
         assert_eq!(calls, 10);
         assert_eq!(samples.len(), 7);
     });
 
-    crate::rstest!(sample_black_boxes_return_value, [] {
+    rstest!(sample_black_boxes_return_value, [] {
         // 返回值被采集进样本外的黑盒；routine 产出不允许被消除。
         let mut acc = 0_u64;
         let samples = sample(|| {
@@ -499,7 +500,7 @@ mod tests {
         assert_eq!(acc, 6);
     });
 
-    crate::rstest!(rate_divides_work_by_elapsed, [] {
+    rstest!(rate_divides_work_by_elapsed, [] {
         let elapsed = Duration::from_secs(2);
         assert_eq!(ops_per_sec(40, elapsed), 20.0);
         assert_eq!(
@@ -510,7 +511,7 @@ mod tests {
         assert!(ops_per_sec(1, Duration::ZERO).is_infinite());
     });
 
-    crate::rstest!(thr_report_scales_workload, [] {
+    rstest!(thr_report_scales_workload, [] {
         let work = Workload { ops: 4, bytes: 8 };
         let report = report_thr(work, 3, Duration::from_secs(2));
         assert_eq!(report.ops_per_sec, 6.0);
@@ -518,7 +519,7 @@ mod tests {
         assert_eq!(report.gibibytes_per_sec, 12.0 / BYTES_PER_GIB);
     });
 
-    crate::rstest!(bootstrap_constant_degenerates_to_point, [] {
+    rstest!(bootstrap_constant_degenerates_to_point, [] {
         let samples = durations(&[500, 500, 500]);
         let ci = bootstrap_ci(&samples, median_stat, 100, 42, 0.95).expect("非空样本");
         assert_eq!(ci.estimate, Duration::from_nanos(500));
@@ -526,20 +527,20 @@ mod tests {
         assert_eq!(ci.high, ci.estimate);
     });
 
-    crate::rstest!(median_and_mean_statistics, [] {
+    rstest!(median_and_mean_statistics, [] {
         let samples = durations(&[10, 20, 30]);
         assert_eq!(median_stat(&samples), Duration::from_nanos(20));
         assert_eq!(mean_stat(&samples), Duration::from_nanos(20));
     });
 
-    crate::rstest!(bootstrap_same_seed_is_reproducible, [] {
+    rstest!(bootstrap_same_seed_is_reproducible, [] {
         let samples = durations(&[10, 20, 30, 20, 15]);
         let a = bootstrap_ci(&samples, median_stat, 64, 7, 0.95).expect("非空");
         let b = bootstrap_ci(&samples, median_stat, 64, 7, 0.95).expect("非空");
         assert_eq!(a, b);
     });
 
-    crate::rstest!(compare_faster_is_improved, [] {
+    rstest!(compare_faster_is_improved, [] {
         let baseline = durations(&[1000; 12]);
         let candidate = durations(&[100; 12]);
         let cmp = compare_latency(
@@ -556,7 +557,7 @@ mod tests {
         assert!(cmp.low_ns > 50);
     });
 
-    crate::rstest!(compare_slower_is_regressed, [] {
+    rstest!(compare_slower_is_regressed, [] {
         let baseline = durations(&[100; 12]);
         let candidate = durations(&[1000; 12]);
         let cmp = compare_latency(
@@ -573,7 +574,7 @@ mod tests {
         assert!(cmp.high_ns < -50);
     });
 
-    crate::rstest!(compare_overlapping_is_inconclusive, [] {
+    rstest!(compare_overlapping_is_inconclusive, [] {
         let mixed = durations(&[100, 1000, 100, 1000, 100, 1000]);
         let cmp = compare_latency(
             &mixed,
@@ -588,7 +589,7 @@ mod tests {
         assert_eq!(cmp.decision, Decision::Inconclusive);
     });
 
-    crate::rstest!(compare_empty_group_returns_none, [] {
+    rstest!(compare_empty_group_returns_none, [] {
         let one = durations(&[10]);
         assert!(compare_latency(&one, &[], median_stat, 8, 1, 0.95, Duration::ZERO).is_none());
     });

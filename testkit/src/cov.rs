@@ -4,14 +4,11 @@
 //! 复核的事：
 //! - [`Scenario`] 登记表：把测试基座已触达的纯逻辑边界按子系统归类，作为后续场景 ↔ 行覆盖
 //!   映射的锚点；
-//! - [`CoverageCounts`] / [`evaluate`]：覆盖计数、比例与下限裁决的纯函数，阈值口径与 xtask
-//!   `cov` 阶段 `--fail-under-lines` 对齐。
+//! - [`CoverageCounts`] / [`evaluate`]：覆盖计数、比例与下限裁决的纯函数；下限阈值口径由
+//!   [`crate::gate::CovGate`] 配置提供，与 xtask `cov` 阶段 `--fail-under-lines` 对齐。
 //!
 //! 边界：llvm-cov JSON / HTML 产物解析、场景到源文件行的回挂、覆盖率趋势基线属 P2；本层不
 //! 调外部工具、不读覆盖率产物。
-
-/// 行覆盖下限（百分比）：与 xtask `cov` 阶段 `--fail-under-lines 55` 同一事实口径。
-pub const LINE_FLOOR_PCT: f64 = 55.0;
 
 /// 覆盖计数：已覆盖行 / 未覆盖行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,8 +125,9 @@ pub fn scenarios_in(area: &str) -> Vec<&'static Scenario> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm2::rstest;
 
-    crate::rstest!(cov_percent_weighted, [] {
+    rstest!(cov_percent_weighted, [] {
         let counts = CoverageCounts {
             covered: 5598,
             missed: 4402,
@@ -138,16 +136,16 @@ mod tests {
         assert!((counts.percent() - 55.98).abs() < 1e-9);
     });
 
-    crate::rstest!(cov_empty_archive_scores_zero, [] {
+    rstest!(cov_empty_archive_scores_zero, [] {
         let counts = CoverageCounts {
             covered: 0,
             missed: 0,
         };
         assert_eq!(counts.percent(), 0.0);
-        assert!(!counts.passes(LINE_FLOOR_PCT));
+        assert!(!counts.passes(55.0));
     });
 
-    crate::rstest!(cov_evaluate_hits_floor, [] {
+    rstest!(cov_evaluate_hits_floor, [] {
         let above = CoverageCounts {
             covered: 60,
             missed: 40,
@@ -156,25 +154,25 @@ mod tests {
             covered: 50,
             missed: 50,
         };
-        assert!(evaluate(above, LINE_FLOOR_PCT).passed);
-        assert!(!evaluate(below, LINE_FLOOR_PCT).passed);
+        assert!(evaluate(above, 55.0).passed);
+        assert!(!evaluate(below, 55.0).passed);
     });
 
-    crate::rstest!(cov_parses_summary_row, [] {
+    rstest!(cov_parses_summary_row, [] {
         let counts = parse_counts("Lines 5598/10000 (55.98%)").expect("summary row");
         assert_eq!(counts.covered, 5598);
         assert_eq!(counts.missed, 4402);
         assert!((counts.percent() - 55.98).abs() < 1e-9);
     });
 
-    crate::rstest!(cov_rejects_malformed_rows, [] {
+    rstest!(cov_rejects_malformed_rows, [] {
         assert!(parse_counts("no fraction here").is_none());
         assert!(parse_counts("12/0").is_none());
         assert!(parse_counts("20/12").is_none());
         assert!(parse_counts("abc/12").is_none());
     });
 
-    crate::rstest!(cov_scenarios_registered_consistently, [] {
+    rstest!(cov_scenarios_registered_consistently, [] {
         let mut seen = std::collections::HashSet::new();
         for scenario in SCENARIOS {
             assert!(!scenario.name.is_empty(), "scenario name empty");

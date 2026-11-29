@@ -2,6 +2,7 @@
 
 pub mod convert;
 pub mod error;
+pub mod name;
 pub mod scalar;
 pub mod shape;
 pub mod toml;

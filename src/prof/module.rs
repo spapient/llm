@@ -9,15 +9,6 @@ use crate::std::scalar::Scalar;
 use crate::tensor::{Backend, TensorView};
 use std::collections::HashMap;
 
-/// 拼接点分路径前缀；空前缀不加点。
-fn join(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else {
-        format!("{prefix}.{name}")
-    }
-}
-
 pub trait Module: Send + Sync {
     /// 模块名（同级内唯一）。
     fn name(&self) -> &str;
@@ -46,18 +37,18 @@ pub trait Module: Send + Sync {
     // ── 内部递归 ──────────────────────────────────────────────
     fn collect(&self, prefix: &str, out: &mut HashMap<String, TensorView>) {
         for p in self.parameters() {
-            let key = join(prefix, p.name());
+            let key = crate::prof::join_path(prefix, p.name());
             out.insert(key, p.tensor().clone());
         }
         for c in self.children() {
-            let child_prefix = join(prefix, c.name());
+            let child_prefix = crate::prof::join_path(prefix, c.name());
             c.collect(&child_prefix, out);
         }
     }
 
     fn load(&mut self, prefix: &str, state: &HashMap<String, TensorView>) -> Result<()> {
         for p in self.parameters_mut() {
-            let key = join(prefix, p.name());
+            let key = crate::prof::join_path(prefix, p.name());
             if let Some(t) = state.get(&key) {
                 // 骨架：形状校验由后端 Kernel 在真正写入前完成。
                 if t.shape().matches(p.tensor().shape()) {
@@ -66,7 +57,7 @@ pub trait Module: Send + Sync {
             }
         }
         for c in self.children_mut() {
-            let child_prefix = join(prefix, c.name());
+            let child_prefix = crate::prof::join_path(prefix, c.name());
             c.load(&child_prefix, state)?;
         }
         Ok(())

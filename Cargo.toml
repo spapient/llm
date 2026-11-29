@@ -32,4 +32,5 @@ vulkan = []
 rocm = []
 
 [workspace]
-members = ["xtask"]
+members = ["xtask", "testkit"]
+resolver = "2"

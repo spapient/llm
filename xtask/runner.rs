@@ -7,8 +7,9 @@ use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
-use llm2::baseline::{report_from_text, DEFAULT_ARCHIVE_DIR, DEFAULT_REGRESSION_LIMIT};
 use llm2::std::toml::render;
+use testkit::baseline::report_from_text;
+use testkit::gate::GateConfig;
 
 use crate::stage::{Selection, Stage};
 
@@ -21,38 +22,41 @@ pub(crate) struct Member {
 
 /// 枚举库成员；纯 bin 的 xtask 不纳入模块树扫描。
 ///
-/// 多 crate 工作区取 `crates/` 下含 `Cargo.toml` 的目录；单 crate 工作区回退到根包
-/// （`src/lib.rs` 在位，包名取自根 `Cargo.toml`）。
+/// 根包（`src/lib.rs` 在位）加上根 `Cargo.toml` `[workspace] members` 中含 lib 入口的同级
+/// crate；成员通配展开留 P2。
 fn library_packages() -> Vec<Member> {
-    if let Ok(entries) = std::fs::read_dir("crates") {
-        return entries
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .filter(|entry| entry.path().join("Cargo.toml").exists())
-            .map(|entry| {
-                let src = entry.path().join("src");
-                let both_targets = src.join("lib.rs").exists() && src.join("main.rs").exists();
-                Member {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    both_targets,
-                }
-            })
-            .collect();
-    }
+    let mut members: Vec<Member> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    let mut add = |dir: Option<&std::path::Path>, manifest: &std::path::Path| {
+        let Some(name) = manifest_package_name(manifest) else {
+            return;
+        };
+        let src = dir
+            .map(|d| d.join("src"))
+            .unwrap_or_else(|| std::path::PathBuf::from("src"));
+        let both_targets = src.join("lib.rs").exists() && src.join("main.rs").exists();
+        if !seen.contains(&name) {
+            seen.push(name.clone());
+            members.push(Member { name, both_targets });
+        }
+    };
+
     if std::path::Path::new("src/lib.rs").exists() {
-        if let Some(name) = root_package_name() {
-            return vec![Member {
-                name,
-                both_targets: false,
-            }];
+        add(None, std::path::Path::new("Cargo.toml"));
+    }
+    for dir in workspace_member_dirs() {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.exists() && dir.join("src/lib.rs").exists() {
+            add(Some(&dir), &manifest);
         }
     }
-    Vec::new()
+    members
 }
 
-/// 读根 `Cargo.toml` 的 `[package]` 段 `name`；缺失返回 `None`。
-fn root_package_name() -> Option<String> {
-    let text = std::fs::read_to_string("Cargo.toml").ok()?;
+/// 读某 manifest 的 `[package]` 段 `name`；缺失返回 `None`。
+fn manifest_package_name(manifest: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).ok()?;
     let mut in_package = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -74,21 +78,62 @@ fn root_package_name() -> Option<String> {
     None
 }
 
+/// 解析根 manifest `[workspace] members` 内联目录条目；含通配符的条目跳过留 P2。
+fn workspace_member_dirs() -> Vec<std::path::PathBuf> {
+    let Ok(text) = std::fs::read_to_string("Cargo.toml") else {
+        return Vec::new();
+    };
+    let mut in_workspace = false;
+    let mut dirs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_workspace = trimmed == "[workspace]";
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("members") else {
+            continue;
+        };
+        let inner = rest
+            .trim_start()
+            .trim_start_matches('=')
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(rest.trim());
+        dirs.extend(
+            inner
+                .split(',')
+                .map(|part| part.trim().trim_matches('"').to_owned())
+                .filter(|entry| !entry.is_empty() && !entry.contains('*'))
+                .map(std::path::PathBuf::from),
+        );
+    }
+    dirs
+}
+
 /// 单阶段执行结果；`passed` 为是否通过。
 pub(crate) struct Outcome {
     pub(crate) stage: &'static Stage,
     pub(crate) passed: bool,
 }
 
-/// 门禁执行器；持有 dry-run 开关，阶段命令本身不持状态。
+/// 门禁执行器；持有 dry-run 开关与装载一次的门禁配置，阶段命令本身不持状态。
 pub struct Runner {
     dry_run: bool,
+    gate: GateConfig,
 }
 
 impl Runner {
-    /// 由选择结果构造执行器。
+    /// 由选择结果构造执行器；门禁配置从 `.cargo/test.toml` 装载一次，失败回退内置默认。
     pub fn new(dry_run: bool) -> Self {
-        Self { dry_run }
+        Self {
+            dry_run,
+            gate: GateConfig::resolved(),
+        }
     }
 
     /// 阶段表自洽校验：id 唯一，且分类 / 工具 / 入口字段非空。外部注册表接入留 P2。
@@ -124,9 +169,9 @@ impl Runner {
     fn execute(&self, stage: &'static Stage) -> Outcome {
         announce(stage);
         let passed = if self.dry_run {
-            dry_run(stage)
+            dry_run(stage, &self.gate)
         } else {
-            launch(stage)
+            launch(stage, &self.gate)
         };
         Outcome { stage, passed }
     }
@@ -144,9 +189,11 @@ fn announce(stage: &Stage) {
     );
 }
 
-/// dry-run：回显命令，不 spawn，记为通过。
-fn dry_run(stage: &Stage) -> bool {
-    let args = stage.args.join(" ");
+/// dry-run：回显最终命令（含注入阈值），不 spawn，记为通过。
+fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
+    let (_, mut args) = command_line(stage, &[]);
+    args = apply_gate_threshold(args, stage, gate);
+    let args = args.join(" ");
     println!(
         "    {}",
         render(
@@ -158,12 +205,12 @@ fn dry_run(stage: &Stage) -> bool {
     true
 }
 
-/// 真实 spawn：crate 级工具逐包展开，其余单命令执行。
-fn launch(stage: &Stage) -> bool {
+/// 真实 spawn：crate 级工具逐包展开，其余单命令执行；门禁配置随链下传以注入阶段阈值。
+fn launch(stage: &Stage, gate: &GateConfig) -> bool {
     if stage.per_package {
-        launch_per_package(stage)
+        launch_per_package(stage, gate)
     } else {
-        launch_one(stage, &[])
+        launch_one(stage, &[], gate)
     }
 }
 
@@ -188,7 +235,7 @@ pub(crate) fn command_line(stage: &Stage, extra: &[String]) -> (String, Vec<Stri
 }
 
 /// crate 级工具：对每个库成员追加 `-p <pkg>`（双 target 包补 `--lib`），任一成员失败即阶段失败。
-fn launch_per_package(stage: &Stage) -> bool {
+fn launch_per_package(stage: &Stage, gate: &GateConfig) -> bool {
     let members = library_packages();
     if members.is_empty() {
         eprintln!(
@@ -200,17 +247,18 @@ fn launch_per_package(stage: &Stage) -> bool {
     members.into_iter().all(|member| {
         let extra = package_extra(&member);
         println!("    └ {}", member.name);
-        launch_one(stage, &extra)
+        launch_one(stage, &extra, gate)
     })
 }
 
 /// 单条命令执行：计时并按退出状态归类成败；入口缺失与非零退出分别记录。
 /// 基准阶段捕获输出以归档对比，其余阶段输出继承终端流式回显。
-fn launch_one(stage: &Stage, extra: &[String]) -> bool {
+fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
     let started = Instant::now();
-    let (program, args) = command_line(stage, extra);
+    let (program, mut args) = command_line(stage, extra);
+    args = apply_gate_threshold(args, stage, gate);
     let status = if stage.id == "bench" {
-        run_bench(program, args)
+        run_bench(program, args, gate)
     } else {
         Command::new(program).args(args).status()
     };
@@ -244,14 +292,27 @@ fn launch_one(stage: &Stage, extra: &[String]) -> bool {
     }
 }
 
+/// 按门禁配置向命令行追加阶段专属阈值；其余阶段命令骨架保持不变。
+fn apply_gate_threshold(mut args: Vec<String>, stage: &Stage, gate: &GateConfig) -> Vec<String> {
+    if stage.id == "cov" {
+        args.push("--fail-under-lines".to_owned());
+        args.push(gate.cov.line_floor_pct.to_string());
+    }
+    args
+}
+
 /// 基准阶段：捕获 stdout/stderr 并原样透传，成功后归档自研报告行并比对基线；回归只告警不阻断。
-fn run_bench(program: String, args: Vec<String>) -> std::io::Result<std::process::ExitStatus> {
+fn run_bench(
+    program: String,
+    args: Vec<String>,
+    gate: &GateConfig,
+) -> std::io::Result<std::process::ExitStatus> {
     let output = Command::new(program).args(args).output()?;
     let _ = std::io::stdout().write_all(&output.stdout);
     let _ = std::io::stderr().write_all(&output.stderr);
     if output.status.success() {
         let text = capture_text(&output.stdout, &output.stderr);
-        report_regressions(&text);
+        report_regressions(&text, gate);
     }
     Ok(output.status)
 }
@@ -264,8 +325,8 @@ fn capture_text(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 /// 解析当前报告行，读基线比对并覆写归档；逐条打印回归告警。归档写入失败不阻断阶段成败。
-fn report_regressions(text: &str) {
-    let regressions = report_from_text(text, DEFAULT_ARCHIVE_DIR, DEFAULT_REGRESSION_LIMIT);
+fn report_regressions(text: &str, gate: &GateConfig) {
+    let regressions = report_from_text(text, &gate.bench.archive_dir, gate.bench.regression_limit);
     for regression in regressions {
         eprintln!(
             "    {}",

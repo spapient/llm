@@ -1,0 +1,15 @@
+[package]
+name = "testkit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Test and gate tooling: harness fixtures, property/fuzz/e2e/bench/iai/cov layers, gate config and baseline adjudication over the llm2 skeleton; one-way path dependency on llm2"
+license = "MIT"
+
+[lib]
+name = "testkit"
+path = "src/lib.rs"
+
+[dependencies]
+llm2 = { path = ".." }
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }

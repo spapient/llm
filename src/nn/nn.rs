@@ -26,15 +26,7 @@ impl Linear {
         weight: Parameter,
         bias: Option<Parameter>,
     ) -> Result<Self> {
-        let shape = weight.tensor().shape();
-        if shape.rank() != 2 {
-            return Err(FrameError::ShapeMismatch {
-                expected: Shape::new(&[2, 2]),
-                actual: shape.clone(),
-            });
-        }
-        let in_dim = shape.dim_checked(0)?;
-        let out_dim = shape.dim_checked(1)?;
+        let (in_dim, out_dim) = weight_dims2(&weight)?;
         Ok(Self {
             name: name.into(),
             weight,
@@ -110,15 +102,7 @@ pub struct Embedding {
 
 impl Embedding {
     pub fn new(name: impl Into<String>, weight: Parameter) -> Result<Self> {
-        let shape = weight.tensor().shape();
-        if shape.rank() != 2 {
-            return Err(FrameError::ShapeMismatch {
-                expected: Shape::new(&[2, 2]),
-                actual: shape.clone(),
-            });
-        }
-        let vocab = shape.dim_checked(0)?;
-        let dim = shape.dim_checked(1)?;
+        let (vocab, dim) = weight_dims2(&weight)?;
         Ok(Self {
             name: name.into(),
             weight,
@@ -271,6 +255,20 @@ impl Module for GatedMlp {
     fn children_mut(&mut self) -> Vec<&mut dyn Module> {
         vec![&mut self.gate, &mut self.up, &mut self.down]
     }
+}
+
+/// 二维权重形状校验：返回 `(dim0, dim1)`；秩非 2 或轴越界返回形状错误。
+fn weight_dims2(weight: &Parameter) -> Result<(usize, usize)> {
+    let shape = weight.tensor().shape();
+    if shape.rank() != 2 {
+        return Err(FrameError::ShapeMismatch {
+            expected: Shape::new(&[2, 2]),
+            actual: shape.clone(),
+        });
+    }
+    let dim0 = shape.dim_checked(0)?;
+    let dim1 = shape.dim_checked(1)?;
+    Ok((dim0, dim1))
 }
 
 /// 经调度器跑单输出算子（行主序）；标签进错误信息便于定位。

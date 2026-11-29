@@ -21,26 +21,40 @@ use crate::weight::WeightBag;
 
 pub use crate::weight::FormatKind;
 
-/// 小端 u32 读取，越界返回格式错误，不在切片上 `unwrap`。
-pub(crate) fn le_u32(bytes: &[u8], at: usize, what: &str) -> Result<u32> {
+/// 读取 `N` 字节小端正整数位；越界返回格式错误，不在切片上 `unwrap`。
+fn le_array<const N: usize>(
+    bytes: &[u8],
+    at: usize,
+    what: &str,
+    truncated: &str,
+) -> Result<[u8; N]> {
     let end = at
-        .checked_add(4)
+        .checked_add(N)
         .ok_or_else(|| FrameError::Format(format!("{what}: offset overflow")))?;
     if end > bytes.len() {
-        return Err(FrameError::Format(format!("{what}: truncated u32")));
+        return Err(FrameError::Format(format!("{what}: {truncated}")));
     }
-    Ok(u32::from_le_bytes(bytes[at..end].try_into().unwrap()))
+    Ok(bytes[at..end].try_into().unwrap())
 }
 
-/// 小端 u64 读取，越界返回格式错误，不在切片上 `unwrap`。
-pub(crate) fn le_u64(bytes: &[u8], at: usize, what: &str) -> Result<u64> {
-    let end = at
-        .checked_add(8)
-        .ok_or_else(|| FrameError::Format(format!("{what}: offset overflow")))?;
-    if end > bytes.len() {
-        return Err(FrameError::Format(format!("{what}: truncated u64")));
-    }
-    Ok(u64::from_le_bytes(bytes[at..end].try_into().unwrap()))
+/// 小端 u32 读取，越界返回格式错误，不在切片上 `unwrap`。对外暴露供 testkit fuzz 层回灌边界字节。
+pub fn le_u32(bytes: &[u8], at: usize, what: &str) -> Result<u32> {
+    Ok(u32::from_le_bytes(le_array::<4>(
+        bytes,
+        at,
+        what,
+        "truncated u32",
+    )?))
+}
+
+/// 小端 u64 读取，越界返回格式错误，不在切片上 `unwrap`。对外暴露供 testkit fuzz 层回灌边界字节。
+pub fn le_u64(bytes: &[u8], at: usize, what: &str) -> Result<u64> {
+    Ok(u64::from_le_bytes(le_array::<8>(
+        bytes,
+        at,
+        what,
+        "truncated u64",
+    )?))
 }
 
 /// 格式编解码契约。

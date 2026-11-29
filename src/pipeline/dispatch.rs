@@ -168,6 +168,19 @@ impl Dispatcher {
         self.select_name_inner(name, device, dtype, layout, inputs, &mut visited)
     }
 
+    /// 配置偏好覆盖：声明了设备 / 精度 / 布局则采用配置值，否则回退运行时入参。
+    fn resolve_prefs(
+        cfg: Option<&OperatorConfig>,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+    ) -> (DeviceId, DType, MemoryLayout) {
+        let device = cfg.and_then(|c| c.device.clone()).unwrap_or(device);
+        let dtype = cfg.and_then(|c| c.dtype).unwrap_or(dtype);
+        let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
+        (device, dtype, layout)
+    }
+
     fn select_name_inner(
         &self,
         name: &str,
@@ -185,9 +198,7 @@ impl Dispatcher {
                 reason: "operator disabled by config".into(),
             });
         }
-        let device = cfg.and_then(|c| c.device.clone()).unwrap_or(device);
-        let dtype = cfg.and_then(|c| c.dtype).unwrap_or(dtype);
-        let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
+        let (device, dtype, layout) = Self::resolve_prefs(cfg, device, dtype, layout);
         let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
         let (eligible, chain) = self.eligible_named(name, dtype, layout, shape, None);
 
@@ -223,9 +234,8 @@ impl Dispatcher {
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
         let cfg = self.op_configs.get(name);
-        let device = cfg.and_then(|c| c.device.clone()).unwrap_or(ctx.device());
-        let dtype = cfg.and_then(|c| c.dtype).unwrap_or(input_dtype(inputs));
-        let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
+        let (device, dtype, layout) =
+            Self::resolve_prefs(cfg, ctx.device(), input_dtype(inputs), layout);
         let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
         let capability = ctx.capability();
         let (eligible, chain) =
@@ -362,7 +372,7 @@ fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
 mod tests {
     use super::*;
     use crate::device::framework::{CapabilityFlag, Framework};
-    use crate::prof::operator::{AttrMap, OpDef};
+    use crate::prof::operator::OpDef;
 
     struct StubKernel {
         def: OpDef,
@@ -416,20 +426,9 @@ mod tests {
     fn stub_config(name: &str, fallback: Vec<String>, enabled: bool) -> OperatorConfig {
         OperatorConfig {
             name: name.into(),
-            kind: None,
-            dtypes: Vec::new(),
-            requires: Vec::new(),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            attrs: AttrMap::default(),
-            policy: crate::config::KernelPolicy::default(),
-            device: None,
-            dtype: None,
-            layout: None,
             fallback,
             enabled,
-            tolerance: None,
-            bench: Vec::new(),
+            ..Default::default()
         }
     }
 

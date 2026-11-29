@@ -66,6 +66,22 @@ impl Default for ToleranceSpec {
     }
 }
 
+/// 基准档：形状、填充值与采样口径；供 criterion / 自研 harness 复用同一工作量定义。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchSpec {
+    pub name: String,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub fill: f32,
+    pub sample_size: usize,
+    pub measure_secs: f32,
+    /// 估算算子工作量（乘加 / 元素）。
+    pub ops: u64,
+    /// 估算输入加输出缓冲字节。
+    pub bytes: u64,
+}
+
 impl BenchSpec {
     /// 采样轮次与计时时长必须为正；形状维度与工作量计数由无符号类型兜底非负。
     fn validate(&self) -> Result<()> {
@@ -83,22 +99,6 @@ impl BenchSpec {
         }
         Ok(())
     }
-}
-
-/// 基准档：形状、填充值与采样口径；供 criterion / 自研 harness 复用同一工作量定义。
-#[derive(Clone, Debug, PartialEq)]
-pub struct BenchSpec {
-    pub name: String,
-    pub m: usize,
-    pub k: usize,
-    pub n: usize,
-    pub fill: f32,
-    pub sample_size: usize,
-    pub measure_secs: f32,
-    /// 估算算子工作量（乘加 / 元素）。
-    pub ops: u64,
-    /// 估算输入加输出缓冲字节。
-    pub bytes: u64,
 }
 
 /// 内核资格谓词：声明候选可处理的精度 / 布局 / 形状下界 / 必备能力；空集合表示该维度不限制。
@@ -166,7 +166,7 @@ impl KernelEligibility {
 ///
 /// 新增算子时先在此声明（名字、内置族或自定义、签名、策略、回退），再把具体内核按名
 /// 绑到 dispatch 注册表；无需改动算子枚举的既有匹配逻辑。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct OperatorConfig {
     /// 唯一算子名（自定义算子即注册表键）。
     pub name: String,
@@ -242,45 +242,37 @@ impl OperatorSetConfig {
     }
 }
 
+/// Option 字段：overlay 为 `Some` 才覆盖，`None` 保留基线。
+fn merge_option<T: Clone>(base: &mut Option<T>, overlay: &Option<T>) {
+    if overlay.is_some() {
+        *base = overlay.clone();
+    }
+}
+
+/// 集合字段：overlay 非空才覆盖，空表保留基线。
+fn merge_nonempty<T: Clone>(base: &mut Vec<T>, overlay: &[T]) {
+    if !overlay.is_empty() {
+        *base = overlay.to_vec();
+    }
+}
+
 fn merge_operator(base: &mut OperatorConfig, overlay: &OperatorConfig) {
-    if overlay.kind.is_some() {
-        base.kind = overlay.kind.clone();
-    }
-    if !overlay.dtypes.is_empty() {
-        base.dtypes = overlay.dtypes.clone();
-    }
-    if !overlay.requires.is_empty() {
-        base.requires = overlay.requires.clone();
-    }
-    if !overlay.inputs.is_empty() {
-        base.inputs = overlay.inputs.clone();
-    }
-    if !overlay.outputs.is_empty() {
-        base.outputs = overlay.outputs.clone();
-    }
+    merge_option(&mut base.kind, &overlay.kind);
+    merge_nonempty(&mut base.dtypes, &overlay.dtypes);
+    merge_nonempty(&mut base.requires, &overlay.requires);
+    merge_nonempty(&mut base.inputs, &overlay.inputs);
+    merge_nonempty(&mut base.outputs, &overlay.outputs);
     if !overlay.attrs.is_empty() {
         base.attrs = overlay.attrs.clone();
     }
     base.policy = overlay.policy.clone();
-    if overlay.device.is_some() {
-        base.device = overlay.device.clone();
-    }
-    if overlay.dtype.is_some() {
-        base.dtype = overlay.dtype;
-    }
-    if overlay.layout.is_some() {
-        base.layout = overlay.layout;
-    }
-    if !overlay.fallback.is_empty() {
-        base.fallback = overlay.fallback.clone();
-    }
+    merge_option(&mut base.device, &overlay.device);
+    merge_option(&mut base.dtype, &overlay.dtype);
+    merge_option(&mut base.layout, &overlay.layout);
+    merge_nonempty(&mut base.fallback, &overlay.fallback);
     base.enabled = overlay.enabled;
-    if overlay.tolerance.is_some() {
-        base.tolerance = overlay.tolerance;
-    }
-    if !overlay.bench.is_empty() {
-        base.bench = overlay.bench.clone();
-    }
+    merge_option(&mut base.tolerance, &overlay.tolerance);
+    merge_nonempty(&mut base.bench, &overlay.bench);
 }
 
 impl crate::config::Config for OperatorSetConfig {

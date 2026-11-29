@@ -6,17 +6,12 @@
 //!
 //! 边界：真实 libfuzzer 进程、覆盖率反馈与 corpus 持久化由 xtask `fuzz` 阶段接外部工具
 //! 完成，属 P2；本层只固化 harness 契约，保证无第三方依赖下可被常规测试执行。被边界拒绝
-//!（返回 `Err`）属正常行为，不算失败；失败只指实现方在脏字节上 panic / 越界。
+//! （返回 `Err`）属正常行为，不算失败；失败只指实现方在脏字节上 panic / 越界。
 
-use crate::config::archive::parse_operators;
-use crate::device::framework::Framework;
-use crate::device::{DeviceKind, IsaPreference, Vendor};
-use crate::dtype::DType;
-use crate::format::{le_u32, le_u64};
-use crate::std::error::Result;
-use crate::testkit::prop::Rng;
+use crate::prop::Rng;
+use llm2::std::error::Result;
 
-/// 框架标准结果（错误类型已钉死在 [`FrameError`](crate::std::error::FrameError)）。
+/// 框架标准结果（错误类型已钉死在 [`FrameError`](llm2::std::error::FrameError)）。
 type StdResult<T> = Result<T>;
 
 /// 模糊目标：一段只接受字节、不触碰设备侧的纯逻辑入口。
@@ -78,102 +73,108 @@ fn mutate(rng: &mut Rng, data: &mut Vec<u8>, round: usize) {
     }
 }
 
-/// 格式识别：任意字节头不得在探测路径上 panic。
-struct DetectFormat;
-
-impl FuzzTarget for DetectFormat {
-    fn name(&self) -> &str {
-        "format::detect"
-    }
-
-    fn feed(&self, data: &[u8]) -> StdResult<()> {
-        let _ = crate::format::detect(data);
-        Ok(())
-    }
-}
-
-/// 算子档案解析：任意文本不得在 TOML 解析路径上 panic。
-struct OperatorArchive;
-
-impl FuzzTarget for OperatorArchive {
-    fn name(&self) -> &str {
-        "archive::parse_operators"
-    }
-
-    fn feed(&self, data: &[u8]) -> StdResult<()> {
-        let text = String::from_utf8_lossy(data);
-        let _ = parse_operators(&text);
-        Ok(())
-    }
-}
-
-/// 枚举名解析：任意字符串归 `None`，不得对未知名 panic。
-struct EnumNames;
-
-impl FuzzTarget for EnumNames {
-    fn name(&self) -> &str {
-        "enum name parsers"
-    }
-
-    fn feed(&self, data: &[u8]) -> StdResult<()> {
-        let text = String::from_utf8_lossy(data);
-        let _ = DType::from_name(&text);
-        let _ = DeviceKind::from_name(&text);
-        let _ = Framework::from_name(&text);
-        let _ = Vendor::from_name(&text);
-        let _ = IsaPreference::from_name(&text);
-        Ok(())
-    }
-}
-
-/// 小端定长读取：随机偏移越界必须返回格式错误，不允许切片 panic。
-struct LeReader;
-
-impl FuzzTarget for LeReader {
-    fn name(&self) -> &str {
-        "format le_u32/le_u64"
-    }
-
-    fn feed(&self, data: &[u8]) -> StdResult<()> {
-        let at = data
-            .first()
-            .map(|b| *b as usize % (data.len() + 1))
-            .unwrap_or(0);
-        let _ = le_u32(data, at, "fuzz u32");
-        let _ = le_u64(data, at, "fuzz u64");
-        Ok(())
-    }
-}
-
-const SEEDS: [&[u8]; 6] = [
-    &[],
-    &[0u8; 8],
-    b"GGUF",
-    b"L2MF",
-    b"safetensors",
-    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm2::config::archive::parse_operators;
+    use llm2::device::framework::Framework;
+    use llm2::device::{DeviceKind, IsaPreference, Vendor};
+    use llm2::dtype::DType;
+    use llm2::format::{le_u32, le_u64};
+    use llm2::rstest;
 
-    crate::rstest!(fuzz_detect_format, [] {
+    /// 格式识别：任意字节头不得在探测路径上 panic。
+    struct DetectFormat;
+
+    impl FuzzTarget for DetectFormat {
+        fn name(&self) -> &str {
+            "format::detect"
+        }
+
+        fn feed(&self, data: &[u8]) -> StdResult<()> {
+            let _ = llm2::format::detect(data);
+            Ok(())
+        }
+    }
+
+    /// 算子档案解析：任意文本不得在 TOML 解析路径上 panic。
+    struct OperatorArchive;
+
+    impl FuzzTarget for OperatorArchive {
+        fn name(&self) -> &str {
+            "archive::parse_operators"
+        }
+
+        fn feed(&self, data: &[u8]) -> StdResult<()> {
+            let text = String::from_utf8_lossy(data);
+            let _ = parse_operators(&text);
+            Ok(())
+        }
+    }
+
+    /// 枚举名解析：任意字符串归 `None`，不得对未知名 panic。
+    struct EnumNames;
+
+    impl FuzzTarget for EnumNames {
+        fn name(&self) -> &str {
+            "enum name parsers"
+        }
+
+        fn feed(&self, data: &[u8]) -> StdResult<()> {
+            let text = String::from_utf8_lossy(data);
+            let _ = DType::from_name(&text);
+            let _ = DeviceKind::from_name(&text);
+            let _ = Framework::from_name(&text);
+            let _ = Vendor::from_name(&text);
+            let _ = IsaPreference::from_name(&text);
+            Ok(())
+        }
+    }
+
+    /// 小端定长读取：随机偏移越界必须返回格式错误，不允许切片 panic。
+    struct LeReader;
+
+    impl FuzzTarget for LeReader {
+        fn name(&self) -> &str {
+            "format le_u32/le_u64"
+        }
+
+        fn feed(&self, data: &[u8]) -> StdResult<()> {
+            let at = data
+                .first()
+                .map(|b| *b as usize % (data.len() + 1))
+                .unwrap_or(0);
+            let _ = le_u32(data, at, "fuzz u32");
+            let _ = le_u64(data, at, "fuzz u64");
+            Ok(())
+        }
+    }
+
+    const SEEDS: [&[u8]; 6] = [
+        &[],
+        &[0u8; 8],
+        b"GGUF",
+        b"L2MF",
+        b"safetensors",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    ];
+
+    rstest!(fuzz_detect_format, [] {
         let report = run_target(&DetectFormat, &SEEDS, 8);
         assert!(!report.target.is_empty() && report.fed > 0);
     });
 
-    crate::rstest!(fuzz_operator_archive, [] {
+    rstest!(fuzz_operator_archive, [] {
         let report = run_target(&OperatorArchive, &SEEDS, 8);
         assert!(!report.target.is_empty() && report.fed > 0);
     });
 
-    crate::rstest!(fuzz_enum_names, [] {
+    rstest!(fuzz_enum_names, [] {
         let report = run_target(&EnumNames, &SEEDS, 8);
         assert!(!report.target.is_empty() && report.fed > 0);
     });
 
-    crate::rstest!(fuzz_le_reader, [] {
+    rstest!(fuzz_le_reader, [] {
         let report = run_target(&LeReader, &SEEDS, 8);
         assert!(!report.target.is_empty() && report.fed > 0);
     });

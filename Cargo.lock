@@ -90,6 +90,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "testkit"
+version = "0.1.0"
+dependencies = [
+ "llm2",
+ "toml",
+]
+
+[[package]]
 name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -145,4 +153,5 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "llm2",
+ "testkit",
 ]
