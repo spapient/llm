@@ -1,8 +1,9 @@
 //! 经典神经网络层组织。每一层只声明参数与前向契约，具体计算走
-//! `Dispatcher` 选核，层定义不绑定任何厂商后端。
+//! [`KernelRegistry`](crate::pipeline::dispatch::KernelRegistry) 抽象选核，
+//! 层定义不绑定具体注册表结构、设备内核或厂商后端。
 
 use crate::pipeline::context::Context;
-use crate::pipeline::dispatch::Dispatcher;
+use crate::pipeline::dispatch::KernelRegistry;
 use crate::prof::module::Module;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::Parameter;
@@ -44,15 +45,15 @@ impl Linear {
         self.out_dim
     }
 
-    pub fn forward(
+    pub fn forward<R: KernelRegistry>(
         &self,
         ctx: &Context,
-        dispatcher: &Dispatcher,
+        registry: &R,
         x: &TensorView,
     ) -> Result<TensorView> {
         let y = run_one(
             ctx,
-            dispatcher,
+            registry,
             OpKind::Matmul,
             &[x.clone(), self.weight.tensor().clone()],
             "matmul",
@@ -60,7 +61,7 @@ impl Linear {
         if let Some(bias) = &self.bias {
             return run_one(
                 ctx,
-                dispatcher,
+                registry,
                 OpKind::Add,
                 &[y, bias.tensor().clone()],
                 "bias add",
@@ -119,15 +120,15 @@ impl Embedding {
         self.dim
     }
 
-    pub fn forward(
+    pub fn forward<R: KernelRegistry>(
         &self,
         ctx: &Context,
-        dispatcher: &Dispatcher,
+        registry: &R,
         ids: &TensorView,
     ) -> Result<TensorView> {
         run_one(
             ctx,
-            dispatcher,
+            registry,
             OpKind::Embedding,
             &[ids.clone(), self.weight.tensor().clone()],
             "embedding",
@@ -165,17 +166,17 @@ impl RmsNorm {
         }
     }
 
-    pub fn forward(
+    pub fn forward<R: KernelRegistry>(
         &self,
         ctx: &Context,
-        dispatcher: &Dispatcher,
+        registry: &R,
         x: &TensorView,
     ) -> Result<TensorView> {
         // eps 通过属性下沉到内核；骨架阶段由内核默认值兜底。
         let _ = self.eps;
         run_one(
             ctx,
-            dispatcher,
+            registry,
             OpKind::RmsNorm,
             &[x.clone(), self.weight.tensor().clone()],
             "rmsnorm",
@@ -215,17 +216,17 @@ impl GatedMlp {
         }
     }
 
-    pub fn forward(
+    pub fn forward<R: KernelRegistry>(
         &self,
         ctx: &Context,
-        dispatcher: &Dispatcher,
+        registry: &R,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let g = self.gate.forward(ctx, dispatcher, x)?;
-        let u = self.up.forward(ctx, dispatcher, x)?;
-        let gated = run_one(ctx, dispatcher, OpKind::Silu, &[g], "silu")?;
-        let mixed = run_one(ctx, dispatcher, OpKind::Mul, &[gated, u], "gate mix")?;
-        self.down.forward(ctx, dispatcher, &mixed)
+        let g = self.gate.forward(ctx, registry, x)?;
+        let u = self.up.forward(ctx, registry, x)?;
+        let gated = run_one(ctx, registry, OpKind::Silu, &[g], "silu")?;
+        let mixed = run_one(ctx, registry, OpKind::Mul, &[gated, u], "gate mix")?;
+        self.down.forward(ctx, registry, &mixed)
     }
 }
 
@@ -271,15 +272,15 @@ fn weight_dims2(weight: &Parameter) -> Result<(usize, usize)> {
     Ok((dim0, dim1))
 }
 
-/// 经调度器跑单输出算子（行主序）；标签进错误信息便于定位。
-fn run_one(
+/// 经注册表抽象跑单输出算子（行主序）；标签进错误信息便于定位。
+fn run_one<R: KernelRegistry>(
     ctx: &Context,
-    dispatcher: &Dispatcher,
+    registry: &R,
     op: OpKind,
     inputs: &[TensorView],
     label: &str,
 ) -> Result<TensorView> {
-    let outs = dispatcher.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
+    let outs = registry.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
     first_output(outs, label)
 }
 

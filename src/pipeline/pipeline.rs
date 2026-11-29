@@ -4,10 +4,11 @@
 //! - 流水并行：多阶段分布在不同 rank，阶段间激活经 `Communicator` 传递；
 //! - 张量 / 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
-use crate::config::ParallelConfig;
+use crate::config::{ParallelConfig, ProfileConfig};
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::pipeline::context::Context;
-use crate::pipeline::dispatch::Dispatcher;
+use crate::pipeline::dispatch::{Dispatcher, KernelRegistry};
+use crate::pipeline::reference::register_reference;
 use crate::std::error::Result;
 use crate::tensor::TensorView;
 use crate::train::comm::Communicator;
@@ -29,6 +30,17 @@ impl PipelineStage {
             executable: None,
         }
     }
+}
+
+/// 装配生产调度器：画像算子配置 + 主机参考档回退内核。
+///
+/// 参考档是策略链末位 oracle：后端 / 厂商内核实现同一
+/// [`Kernel`](crate::pipeline::dispatch::Kernel) 后经 `register` 精确键登记，优先于
+/// 参考回退；未命中精确键时由参考内核兜底，保证同输入可复算。
+pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
+    let mut dispatcher = Dispatcher::from_profile(profile);
+    register_reference(&mut dispatcher, profile.device.device.clone());
+    dispatcher
 }
 
 /// 设备流水：阶段序列 + 共享调度器 + 并行配置。
@@ -62,9 +74,9 @@ impl DevicePipeline {
         &self.parallel
     }
 
-    /// 选核注册表：图编译（Graph → Executable）时按算子 / 设备 / 精度绑定内核，
-    /// 骨架阶段执行器直接复用 `Executable` 内已绑定的内核。
-    pub fn dispatcher(&self) -> &Dispatcher {
+    /// 选核注册表抽象：图编译（Graph → Executable）时按算子 / 设备 / 精度绑定内核；
+    /// 上层经 [`KernelRegistry`] 契约取核，不接触具体注册表结构。
+    pub fn registry(&self) -> &dyn KernelRegistry {
         &self.dispatcher
     }
 
@@ -93,4 +105,35 @@ impl DevicePipeline {
         }
         Ok(current)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtype::DType;
+    use crate::pipeline::context::Context;
+    use crate::prof::operator::OpKind;
+    use crate::std::shape::{MemoryLayout, Shape};
+    use crate::storage::Storage;
+    use crate::tensor::TensorView;
+
+    crate::rstest!(assemble_wires_reference_fallback, [] {
+        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
+        let profile = ProfileConfig::load_device_file(&path).expect("archives load");
+        let dispatcher = assemble_dispatcher(&profile);
+        let ctx = Context::from_profile(&profile);
+
+        let storage = Storage::from_host(vec![0u8; 2 * 3 * 4], DType::F32, ctx.device());
+        let input = TensorView::contiguous(storage, Shape::new(&[2, 3])).expect("view");
+        let outs = dispatcher
+            .run(
+                OpKind::Silu,
+                &ctx,
+                std::slice::from_ref(&input),
+                MemoryLayout::RowMajor,
+            )
+            .expect("reference fallback selected");
+        assert_eq!(outs.len(), 1);
+        assert!(outs[0].shape().matches(input.shape()));
+    });
 }

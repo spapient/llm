@@ -114,20 +114,14 @@ impl DType {
         )
     }
 
-    pub const fn is_quantized(&self) -> bool {
-        matches!(self, DType::QInt8 | DType::Q4_0 | DType::Q4_K | DType::Q6_K)
+    pub fn is_quantized(&self) -> bool {
+        crate::dtype::codec::codec(*self).is_some()
     }
 
     /// 量化块元信息：`(块内权重数, 块字节数)`。非量化返回 `None`。
-    /// 数值对齐 GGUF K-quant 常见块布局，骨架仅作尺寸推算锚点。
-    pub const fn quant_block(&self) -> Option<(usize, usize)> {
-        match self {
-            DType::QInt8 => Some((32, 33)),
-            DType::Q4_0 => Some((32, 18)),
-            DType::Q4_K => Some((256, 144)),
-            DType::Q6_K => Some((256, 210)),
-            _ => None,
-        }
+    /// 元信息由注册 [`crate::dtype::codec::QuantCodec`] 提供，新增变体只补 codec。
+    pub fn quant_block(&self) -> Option<(usize, usize)> {
+        crate::dtype::codec::codec(*self).map(|c| (c.block_len(), c.block_bytes()))
     }
 
     /// 按元素数推算磁盘 / 驻留字节数（量化类型按块向上取整）。

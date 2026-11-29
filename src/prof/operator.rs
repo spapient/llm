@@ -6,7 +6,7 @@
 use crate::std::error::Result;
 use crate::std::scalar::Scalar;
 use crate::std::shape::Shape;
-use crate::tensor::Backend;
+use crate::tensor::{Backend, TensorView};
 use std::collections::HashMap;
 
 /// 算子族：内置枚举覆盖线性层、注意力、归一化、激活、路由 / 量化与集合通信；
@@ -191,6 +191,20 @@ impl OpDef {
             attrs: AttrMap::default(),
         }
     }
+}
+
+/// 局部反向函数契约：与前向算子同族。
+///
+/// 前向内核可经 `Operator::adjoint` 挂出自身的 adjoint；反向图按拓扑逆序调用
+/// [`apply`](Self::apply)。前向 / 反向共用同一份算子族标识与精度上下文，避免两套
+/// 互不关联的算子抽象。
+pub trait Adjoint: Send + Sync {
+    /// adjoint 名（日志 / 图对账锚点）。
+    fn name(&self) -> &str;
+
+    /// `grad_out`：本节点各输出的上游梯度；`saved`：前向保存的输入 / 中间量。
+    /// 返回对各输入的梯度（顺序与节点入边一致）。
+    fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>>;
 }
 
 /// 编译期单态算子：绑定后端 `B` 与元素精度 `E`。

@@ -1,15 +1,16 @@
 //! 端到端装配回路：档案 → 画像 → 上下文 → 调度器 → 图 → VM 执行。
 //!
 //! 与 unit / prop 层的区别：本层不孤立校验单个纯函数，而是把骨架里真实存在的装配链路
-//! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、指令派发）在整条链路上成立。
-//! 设备侧内核仍是桩前向；真实后端执行、权重二进制加载与采样数值内核属 P2。
+//! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、参考档回退、指令派发）在
+//! 整条链路上成立。图寄存器帧路径仍走桩前向；真实设备内核执行、权重二进制加载属 P2。
 
 use llm2::format::{read_as, write, FormatKind};
 use llm2::graph::{Executable, VMExecutor, VMInstruction};
+use llm2::pipeline::assemble_dispatcher;
 use llm2::pipeline::context::Context;
 use llm2::pipeline::dispatch::{Dispatcher, Kernel, OpKey, Operator};
 use llm2::prof::operator::{OpDef, OpKind};
-use llm2::std::error::Result;
+use llm2::std::error::{FrameError, Result};
 use llm2::std::shape::MemoryLayout;
 use llm2::tensor::TensorView;
 use llm2::weight::WeightBag;
@@ -51,21 +52,44 @@ pub fn run() -> Result<Report> {
     let ctx = Context::from_profile(&profile);
     report.stage("context binds active adapter", ctx.adapter().is_some());
 
-    // ③ 调度器按画像灌入算子配置（内核仍按名另行绑定）。
-    let dispatcher = Dispatcher::from_profile(&profile);
+    // ③ 调度器按画像灌入算子配置，并登记主机参考档回退内核。
+    let dispatcher = assemble_dispatcher(&profile);
     report.stage(
         "dispatcher loads operator configs",
         dispatcher.config("matmul").is_some(),
     );
 
-    // ④ 权重包自有权重格式往返。
+    // ④ 参考档回退内核在装配回路中可直接被选核执行。
+    report.stage(
+        "reference fallback kernel runs",
+        run_reference_fallback(&ctx, &dispatcher).is_ok(),
+    );
+
+    // ⑤ 权重包自有权重格式往返。
     report.stage("weight bag l2mf roundtrip", weight_roundtrip().is_ok());
 
-    // ⑤ 图指令流经 VM 执行器派发桩内核。
+    // ⑥ 图指令流经 VM 执行器派发桩内核（寄存器帧 / 指令派发链路）。
     let outputs = run_passthrough_graph(&ctx)?;
     report.stage("vm executes compiled graph", outputs.len() == 1);
 
     Ok(report)
+}
+
+/// 参考档回退实跑：Silu 单元素族；校验输出数量与形状对账。
+fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> {
+    let input = crate::unit::fixture_view(&[2, 3])?;
+    let outs = dispatcher.run(
+        OpKind::Silu,
+        ctx,
+        std::slice::from_ref(&input),
+        MemoryLayout::RowMajor,
+    )?;
+    if outs.len() != 1 || !outs[0].shape().matches(input.shape()) {
+        return Err(FrameError::InvalidState(
+            "reference fallback output shape mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn weight_roundtrip() -> Result<()> {

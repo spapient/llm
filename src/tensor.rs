@@ -367,7 +367,12 @@ mod generic_stub {
     struct StubOpt;
 
     impl ParameterOptimizer<f32> for StubOpt {
-        fn step(&mut self, _params: &mut ParameterSet, _ctx: &Context) -> Result<()> {
+        fn step(
+            &mut self,
+            _params: &mut ParameterSet,
+            _ctx: &Context,
+            _registry: &dyn crate::pipeline::dispatch::KernelRegistry,
+        ) -> Result<()> {
             Ok(())
         }
 

@@ -11,14 +11,11 @@ use crate::std::error::Result;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
-/// 局部反向函数：给定上游梯度与前向保存的中间量，算出对各输入的梯度。
-pub trait GradFn: Send + Sync {
-    fn name(&self) -> &str;
-
-    /// `grad_out`：本节点各输出的上游梯度；`saved`：前向保存的输入/中间量。
-    /// 返回对各输入的梯度（顺序与节点入边一致）。
-    fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>>;
-}
+/// 局部反向函数：与前向算子同族的 adjoint 契约
+/// （见 [`crate::prof::operator::Adjoint`]）。
+///
+/// 保留 `GradFn` 命名作为反向图侧别名；前向内核经 `Operator::adjoint` 挂出同一实现。
+pub use crate::prof::operator::Adjoint as GradFn;
 
 /// 反向图边：指向某节点的第 `slot` 个输出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -32,3 +32,4 @@ pub mod iai;
 pub mod measure;
 pub mod prop;
 pub mod unit;
+pub mod verify;

@@ -64,6 +64,11 @@ impl Parameter {
         self.grad = grad;
     }
 
+    /// 覆盖写入参数张量（优化器步长更新回写用）。
+    pub fn set_tensor(&mut self, tensor: TensorView) {
+        self.tensor = tensor;
+    }
+
     pub fn zero_grad(&mut self) {
         self.grad = None;
     }

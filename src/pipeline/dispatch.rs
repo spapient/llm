@@ -9,7 +9,7 @@ use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::pipeline::context::Context;
-use crate::prof::operator::{OpDef, OpKind};
+use crate::prof::operator::{Adjoint, OpDef, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
@@ -34,6 +34,14 @@ pub trait Operator: Send + Sync {
 
     /// 在给定上下文中执行；输入输出均为视图句柄。
     fn forward(&self, ctx: &Context, inputs: &[TensorView]) -> Result<Vec<TensorView>>;
+
+    /// 可选反向钩子：返回本算子的局部 adjoint；纯推理 / 无反传需求的算子默认 `None`。
+    ///
+    /// 挂载后反向图可按算子族取回同一算子的梯度规则，前向与反向通过本契约关联，
+    /// 不再各自维护一套独立算子表。
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        None
+    }
 }
 
 /// 选核键：算子族 + 设备 + 精度 + 布局。形状维度进入代价估算，不进键。
@@ -58,6 +66,55 @@ pub trait Kernel: Operator + Send + Sync {
     fn autotune_cost(&self, _inputs: &[TensorView]) -> f64 {
         0.0
     }
+}
+
+/// 选核 / 执行抽象契约：上层（`nn` / `pipeline` / `graph`）只面向本 trait，
+/// 不依赖具体注册表结构、设备内核或厂商框架。
+///
+/// 注册装配（`register` / `bind_named` / `register_config`）留在具体 [`Dispatcher`]；
+/// 本 trait 只下沉查询与执行面。新增后端或量化变体时，上层模块签名与代码不变，
+/// 新内核实现 [`Kernel`](Self::Kernel) 后注册进任意注册表即可被本契约选中。
+pub trait KernelRegistry: Send + Sync {
+    /// 按算子族选核：精确键候选按策略链 / 代价排序，未命中退回族回退实现。
+    fn select(
+        &self,
+        kind: OpKind,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> Result<Arc<dyn Kernel>>;
+
+    /// 按算子名选核：应用配置偏好与资格谓词，沿回退链逐级降级。
+    fn select_name(
+        &self,
+        name: &str,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> Result<Arc<dyn Kernel>>;
+
+    /// 便捷执行：按算子族选核后立即 forward，候选依次顺延，首个成功即返回。
+    fn run(
+        &self,
+        kind: OpKind,
+        ctx: &Context,
+        inputs: &[TensorView],
+        layout: MemoryLayout,
+    ) -> Result<Vec<TensorView>>;
+
+    /// 便捷执行：按算子名选核后立即 forward；同算子无合格候选时走兜底选核。
+    fn run_named(
+        &self,
+        name: &str,
+        ctx: &Context,
+        inputs: &[TensorView],
+        layout: MemoryLayout,
+    ) -> Result<Vec<TensorView>>;
+
+    /// 读取算子配置（签名 / 偏好 / 容差 / 回退链）；未登记返回 `None`。
+    fn config(&self, name: &str) -> Option<&OperatorConfig>;
 }
 
 /// 内核注册表 + 选择器。
@@ -333,6 +390,54 @@ impl Dispatcher {
             device: ctx.device().to_string(),
             reason: "all candidates failed".into(),
         }))
+    }
+}
+
+impl KernelRegistry for Dispatcher {
+    fn select(
+        &self,
+        kind: OpKind,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> Result<Arc<dyn Kernel>> {
+        Self::select(self, kind, device, dtype, layout, inputs)
+    }
+
+    fn select_name(
+        &self,
+        name: &str,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> Result<Arc<dyn Kernel>> {
+        Self::select_name(self, name, device, dtype, layout, inputs)
+    }
+
+    fn run(
+        &self,
+        kind: OpKind,
+        ctx: &Context,
+        inputs: &[TensorView],
+        layout: MemoryLayout,
+    ) -> Result<Vec<TensorView>> {
+        Self::run(self, kind, ctx, inputs, layout)
+    }
+
+    fn run_named(
+        &self,
+        name: &str,
+        ctx: &Context,
+        inputs: &[TensorView],
+        layout: MemoryLayout,
+    ) -> Result<Vec<TensorView>> {
+        Self::run_named(self, name, ctx, inputs, layout)
+    }
+
+    fn config(&self, name: &str) -> Option<&OperatorConfig> {
+        Self::config(self, name)
     }
 }
 

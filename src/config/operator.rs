@@ -66,6 +66,51 @@ impl Default for ToleranceSpec {
     }
 }
 
+impl ToleranceSpec {
+    /// 按输出精度取分级默认容差：高精度收紧、低精度放宽，整数位精确。
+    ///
+    /// 口径对齐 `torch.testing.assert_close` 的 dtype 分级表（f32 rtol 1.3e-6、f16 1e-3、
+    /// bf16 1.6e-2、f64 1e-7）；FP8 / 量化先按保守宽限放行，实际误差上界留 P2 校准。
+    pub fn for_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::F64 => Self {
+                atol: 1e-7,
+                rtol: 1e-7,
+            },
+            DType::F32 => Self {
+                atol: 1e-5,
+                rtol: 1.3e-6,
+            },
+            DType::F16 => Self {
+                atol: 1e-5,
+                rtol: 1e-3,
+            },
+            DType::BF16 => Self {
+                atol: 1e-5,
+                rtol: 1.6e-2,
+            },
+            DType::F8E4M3 | DType::F8E5M2 => Self {
+                atol: 1e-2,
+                rtol: 5e-2,
+            },
+            DType::QInt8 | DType::Q4_0 | DType::Q4_K | DType::Q6_K => Self {
+                atol: 1e-2,
+                rtol: 1e-3,
+            },
+            // 整型 / 布尔：逐位精确。
+            _ => Self {
+                atol: 0.0,
+                rtol: 0.0,
+            },
+        }
+    }
+
+    /// 档案显式容差优先；未声明时回退到精度分级默认值。
+    pub fn resolve(dtype: DType, configured: Option<Self>) -> Self {
+        configured.unwrap_or_else(|| Self::for_dtype(dtype))
+    }
+}
+
 /// 基准档：形状、填充值与采样口径；供 criterion / 自研 harness 复用同一工作量定义。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BenchSpec {
