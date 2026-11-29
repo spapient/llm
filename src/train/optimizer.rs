@@ -258,48 +258,24 @@ impl OptimizerSnapshot {
 mod tests {
     use super::*;
     use crate::pipeline::context::Context;
-    use crate::pipeline::dispatch::{Dispatcher, Operator};
-    use crate::pipeline::reference::register_reference;
+    use crate::pipeline::dispatch::Operator;
     use crate::prof::operator::OpDef;
     use crate::prof::parameter::Parameter;
-    use crate::std::shape::Shape;
-    use crate::storage::Storage;
+    use crate::test::{fixture_f32, fixture_reference_registry, read_f32};
     use crate::train::autodiff::GradFn;
-
-    fn host_f32(dims: &[usize], elems: &[f32]) -> TensorView {
-        let mut bytes = Vec::with_capacity(elems.len() * 4);
-        for e in elems {
-            bytes.extend_from_slice(&e.to_le_bytes());
-        }
-        let storage = Storage::from_host(bytes, DType::F32, DeviceId::cpu());
-        TensorView::contiguous(storage, Shape::new(dims)).expect("view")
-    }
-
-    fn read_f32(view: &TensorView) -> Vec<f32> {
-        let bytes = view.storage().host_bytes().expect("host bytes");
-        (0..view.numel_checked().expect("numel"))
-            .map(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
-            .collect()
-    }
-
-    fn reference_registry() -> Dispatcher {
-        let mut registry = Dispatcher::new();
-        register_reference(&mut registry, DeviceId::cpu());
-        registry
-    }
 
     crate::rstest!(sgd_plain_step_dispatches_update, [] {
         let param = Parameter::trainable(
             "w",
-            host_f32(&[2], &[1.0, 2.0]),
+            fixture_f32(&[2], &[1.0, 2.0]),
         );
         let mut params = ParameterSet::new(vec![param]);
         params
             .get_mut("w")
             .expect("param")
-            .set_grad(Some(host_f32(&[2], &[0.5, 1.0])));
+            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
 
-        let registry = reference_registry();
+        let registry = fixture_reference_registry();
         let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
         let mut sgd = Sgd::new(SgdConfig {
             lr: 0.1,
@@ -314,14 +290,14 @@ mod tests {
     });
 
     crate::rstest!(adamw_unimplemented_boundary_explicit, [] {
-        let param = Parameter::trainable("w", host_f32(&[2], &[1.0, 2.0]));
+        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
         let mut params = ParameterSet::new(vec![param]);
         params
             .get_mut("w")
             .expect("param")
-            .set_grad(Some(host_f32(&[2], &[0.5, 1.0])));
+            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
 
-        let registry = reference_registry();
+        let registry = fixture_reference_registry();
         let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
         let mut adamw = AdamW::new(AdamWConfig::default());
         let result = adamw.step(&mut params, &ctx, &registry);

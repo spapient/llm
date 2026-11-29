@@ -37,12 +37,7 @@ mod tests {
     use crate::train::autodiff::{GradEdge, GradGraph};
 
     fn view_f32(dims: &[usize], elems: &[f32]) -> TensorView {
-        let mut bytes = Vec::with_capacity(elems.len() * 4);
-        for e in elems {
-            bytes.extend_from_slice(&e.to_le_bytes());
-        }
-        let storage = Storage::from_host(bytes, DType::F32, DeviceId::cpu());
-        TensorView::contiguous(storage, Shape::new(dims)).expect("contiguous view")
+        crate::test::fixture_f32(dims, elems)
     }
 
     fn view_i32(dims: &[usize], elems: &[i32]) -> TensorView {

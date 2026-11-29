@@ -125,6 +125,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：新增 `Sequential{name, layers: Vec<Box<dyn Layer>>}`（`new` / `push<L: Layer + 'static>` / `len` / `is_empty`，前向把上一输出喂下一输入，空链原样返回）；`Residual{name, inner: Box<dyn Layer>}`（前向 `y = x + f(x)`，残差相加走 `run_one(OpKind::Add, ...)`）；两容器 `Module` 实现子件经 trait upcast 为 `&dyn Module`，参数留空走 children。`GatedMlp` 收敛到同口径：`parameters` / `parameters_mut` 置空，保留三子件 children。容器入 prelude。
 - **验证**：门禁十阶段全绿，226 passed / 0 failed；新增 3 个 rstest 用例——顺序链参数递归收集（`seq.a.w` / `seq.b.w` 扁平路径）、双恒等层级联前向、残差包装经参考 `Add` 内核得 `x+x`；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
 
+#### F13 测试夹具收口：f32 视图 / 参考注册表 / f32 读取上收 test.rs 共享位
+
+- **现象**：按元素列表构造连续 F32 视图、读回 F32 列表、装配 CPU 参考注册表三个 `#[cfg(test)]` 夹具在 `nn` / `train::optimizer` / `pipeline::reference` 三处同构重复；字节编码、LE 解码、注册表登记样板各写一遍。
+- **判定**：lib 测试树自包含夹具归属 `src/test.rs` 共享位（与既有 `fixture_view` / `assert_dims` 同位）；单向依赖约束下测试夹具不上收 `testkit`（否则 llm2 → testkit 反向依赖）。reference 侧读取走 `host::read_view` 类型化路径（尊重步长 / 元素偏移），与连续视图手解口径不同，保留本地不并轨。
+- **处置**：`test.rs` 新增 `pub(crate) fn fixture_f32(dims, elems)`、`read_f32(view)`、`fixture_reference_registry()` 三个 `#[cfg(test)]` 夹具；nn / optimizer 删本地副本改委托，清理随之失效的 `Dispatcher` / `Storage` / `Shape` / `register_reference` 导入（`Operator` trait 因 `adjoint()` 调用需在作用域，保留导入）；reference `view_f32` 改一行委托，`view_i32` 与 `read_f32`（read_view 路径）保留。
+- **验证**：门禁十阶段全绿，226 passed / 0 failed（纯收口无新增用例）；exact 重复单元 201 → 194、exact 重复行 724 → 689；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。

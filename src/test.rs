@@ -32,6 +32,10 @@ use crate::device::DeviceId;
 #[cfg(test)]
 use crate::dtype::DType;
 #[cfg(test)]
+use crate::pipeline::dispatch::Dispatcher;
+#[cfg(test)]
+use crate::pipeline::reference::register_reference;
+#[cfg(test)]
 use crate::std::error::Result;
 #[cfg(test)]
 use crate::std::shape::Shape;
@@ -61,4 +65,32 @@ pub(crate) fn fixture_view(dims: &[usize]) -> Result<TensorView> {
 #[cfg(test)]
 pub(crate) fn assert_dims(view: &TensorView, expected: &[usize]) {
     assert_eq!(view.shape().dims(), expected);
+}
+
+/// 主机连续 F32 视图：按小端元素列表构造（测试夹具，不触设备侧句柄）。
+#[cfg(test)]
+pub(crate) fn fixture_f32(dims: &[usize], elems: &[f32]) -> TensorView {
+    let mut bytes = Vec::with_capacity(elems.len() * 4);
+    for e in elems {
+        bytes.extend_from_slice(&e.to_le_bytes());
+    }
+    let storage = Storage::from_host(bytes, DType::F32, DeviceId::cpu());
+    TensorView::contiguous(storage, Shape::new(dims)).expect("view")
+}
+
+/// 读回连续 F32 视图的小端元素列表（测试夹具）。
+#[cfg(test)]
+pub(crate) fn read_f32(view: &TensorView) -> Vec<f32> {
+    let bytes = view.storage().host_bytes().expect("host bytes");
+    (0..view.numel_checked().expect("numel"))
+        .map(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+        .collect()
+}
+
+/// 主机 CPU 参考注册表：登记全部参考内核，供测试经擦除 `&dyn KernelRegistry` 派发。
+#[cfg(test)]
+pub(crate) fn fixture_reference_registry() -> Dispatcher {
+    let mut registry = Dispatcher::new();
+    register_reference(&mut registry, DeviceId::cpu());
+    registry
 }

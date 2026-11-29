@@ -434,35 +434,10 @@ mod tests {
     use super::*;
     use crate::device::framework::Framework;
     use crate::device::DeviceId;
-    use crate::dtype::DType;
-    use crate::pipeline::dispatch::Dispatcher;
-    use crate::pipeline::reference::register_reference;
-    use crate::storage::Storage;
+    use crate::test::{fixture_f32, fixture_reference_registry, read_f32};
 
     /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`（组合容器落地时按此持有子层）。
     fn assert_layer_object_safe<T: Layer + ?Sized>() {}
-
-    fn host_f32(dims: &[usize], elems: &[f32]) -> TensorView {
-        let mut bytes = Vec::with_capacity(elems.len() * 4);
-        for e in elems {
-            bytes.extend_from_slice(&e.to_le_bytes());
-        }
-        let storage = Storage::from_host(bytes, DType::F32, DeviceId::cpu());
-        TensorView::contiguous(storage, Shape::new(dims)).expect("view")
-    }
-
-    fn read_f32(view: &TensorView) -> Vec<f32> {
-        let bytes = view.storage().host_bytes().expect("host bytes");
-        (0..view.numel_checked().expect("numel"))
-            .map(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
-            .collect()
-    }
-
-    fn reference_registry() -> Dispatcher {
-        let mut registry = Dispatcher::new();
-        register_reference(&mut registry, DeviceId::cpu());
-        registry
-    }
 
     /// 恒等桩层：回传输入视图，持有一个可被递归收集的参数。
     struct StubLayer {
@@ -474,7 +449,7 @@ mod tests {
         fn new(name: &str) -> Self {
             Self {
                 name: name.into(),
-                weight: Parameter::trainable("w", host_f32(&[2], &[1.0, 2.0])),
+                weight: Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0])),
             }
         }
     }
@@ -528,21 +503,21 @@ mod tests {
         seq.push(StubLayer::new("a"));
         seq.push(StubLayer::new("b"));
 
-        let registry = reference_registry();
+        let registry = fixture_reference_registry();
         let ctx = Context::new(DeviceId::cpu(), Framework::native());
         let out = seq
-            .forward(&ctx, &registry, &host_f32(&[2], &[1.0, 2.0]))
+            .forward(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
             .expect("chain forward");
         assert_eq!(read_f32(&out), vec![1.0, 2.0]);
     });
 
     crate::rstest!(residual_wraps_inner_and_adds, [] {
         let residual = Residual::new("res", StubLayer::new("inner"));
-        let registry = reference_registry();
+        let registry = fixture_reference_registry();
         let ctx = Context::new(DeviceId::cpu(), Framework::native());
 
         let out = residual
-            .forward(&ctx, &registry, &host_f32(&[2], &[1.0, 2.0]))
+            .forward(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
             .expect("residual forward");
         // y = x + f(x) = x + x。
         assert_eq!(read_f32(&out), vec![2.0, 4.0]);
