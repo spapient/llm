@@ -32,27 +32,34 @@ pub enum DType {
 }
 
 impl DType {
-    /// 单元素（或量化块内单权重）位宽；量化类型返回打包后的等效位宽。
-    pub const fn bits(&self) -> usize {
+    /// 单元素（或量化块内单权重）位宽；量化位宽由注册 codec 提供，原生精度走本表。
+    pub fn bits(&self) -> usize {
+        if let Some(codec) = crate::dtype::codec::codec(*self) {
+            return codec.weight_bits();
+        }
         match self {
             DType::F64 | DType::I64 | DType::U64 => 64,
             DType::F32 | DType::I32 | DType::U32 => 32,
             DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 16,
-            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::QInt8 => 8,
+            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 => 8,
             DType::Bool => 1,
-            DType::Q4_0 | DType::Q4_K => 4,
-            DType::Q6_K => 6,
+            // 量化精度已由上面的 codec 分支返回；此处兜底不可达。
+            _ => 0,
         }
     }
 
-    /// 非量化类型的单元素字节数；量化类型返回 `0`，尺寸由 `quant_block` 决定。
-    pub const fn scalar_bytes(&self) -> usize {
+    /// 非量化类型的单元素字节数；量化类型由注册 codec 给出，子字节打包尺寸只由块布局推算。
+    pub fn scalar_bytes(&self) -> usize {
+        if let Some(codec) = crate::dtype::codec::codec(*self) {
+            return codec.scalar_bytes();
+        }
         match self {
             DType::F64 | DType::I64 | DType::U64 => 8,
             DType::F32 | DType::I32 | DType::U32 => 4,
             DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
-            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::QInt8 => 1,
-            DType::Bool | DType::Q4_0 | DType::Q4_K | DType::Q6_K => 0,
+            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 => 1,
+            DType::Bool => 0,
+            _ => 0,
         }
     }
 

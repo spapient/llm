@@ -174,7 +174,7 @@ fn read_f64(view: &TensorView, bytes: &[u8], index: usize) -> Result<f64> {
     Ok(match dtype {
         DType::F32 => f32::from_le_bytes(le(chunk)) as f64,
         DType::F64 => f64::from_le_bytes(le(chunk)),
-        DType::F16 => f16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
+        DType::F16 => crate::std::half::half_to_f32(u16::from_le_bytes(le(chunk))) as f64,
         DType::BF16 => f32::from_bits((u16::from_le_bytes(le(chunk)) as u32) << 16) as f64,
         DType::I8 => chunk[0] as i8 as f64,
         DType::U8 => chunk[0] as f64,
@@ -191,32 +191,6 @@ fn read_f64(view: &TensorView, bytes: &[u8], index: usize) -> Result<f64> {
 
 fn le<const N: usize>(chunk: &[u8]) -> [u8; N] {
     chunk.try_into().unwrap_or([0u8; N])
-}
-
-/// IEEE-754 half → f32（含次正规 / 零 / 无穷分支）。
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 0x1) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let frac = (bits & 0x3ff) as u32;
-    let out = match exp {
-        0 => {
-            if frac == 0 {
-                sign << 31
-            } else {
-                let mut mant = frac;
-                let mut shift: u32 = 0;
-                while mant & 0x400 == 0 {
-                    mant <<= 1;
-                    shift += 1;
-                }
-                let exp32 = 127 - 15 + shift;
-                (sign << 31) | (exp32 << 23) | ((mant & 0x3ff) << 13)
-            }
-        }
-        31 => (sign << 31) | (0xff << 23) | (frac << 13),
-        _ => (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13),
-    };
-    f32::from_bits(out)
 }
 
 #[cfg(test)]

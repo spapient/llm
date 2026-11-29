@@ -15,7 +15,7 @@ use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::pipeline::context::Context;
 use crate::pipeline::dispatch::{Dispatcher, Kernel, OpKey, Operator};
-use crate::prof::operator::{OpDef, OpKind};
+use crate::prof::operator::{Adjoint, OpDef, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Float;
 use crate::std::shape::{MemoryLayout, Shape};
@@ -344,6 +344,11 @@ trait ReferenceKernel: Send + Sync {
         inputs: &[TensorView],
         ctx: &Context,
     ) -> Result<Vec<TensorView>>;
+
+    /// 本算子族的局部 adjoint；纯推理 / 无反传需求的算子默认 `None`。
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        None
+    }
 }
 
 /// 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表。
@@ -380,6 +385,10 @@ impl<H: ReferenceKernel> Operator for HostKernel<H> {
             DType::F64 => self.op.run_typed::<f64>(inputs, ctx),
             other => Err(FrameError::UnsupportedDtype(other.as_str())),
         }
+    }
+
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        self.op.adjoint()
     }
 }
 
@@ -438,6 +447,10 @@ impl ReferenceKernel for RefAdd {
         let out = binary(&a, &b, |l, r| l + r)?;
         Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
     }
+
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        Some(Box::new(AddAdjoint))
+    }
 }
 
 struct RefMul;
@@ -460,6 +473,64 @@ impl ReferenceKernel for RefMul {
         let out = binary(&a, &b, |l, r| l * r)?;
         Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
     }
+
+    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+        Some(Box::new(MulAdjoint))
+    }
+}
+
+// ── 参考算子 adjoint（与前向同族，反向图按拓扑逆序调用）──────────────
+
+/// Add 反向：同形逐元素相加，梯度对两输入直通；广播维归约留 P2。
+struct AddAdjoint;
+
+impl Adjoint for AddAdjoint {
+    fn name(&self) -> &str {
+        "add"
+    }
+
+    fn apply(&self, grad_out: &[TensorView], _saved: &[TensorView]) -> Result<Vec<TensorView>> {
+        let g = grad_out
+            .first()
+            .ok_or_else(|| arity("add adjoint", 1, 0))?
+            .clone();
+        Ok(vec![g.clone(), g])
+    }
+}
+
+/// Mul 反向：`z = x·y`，`∂L/∂x = ∂L/∂z·y`，`∂L/∂y = ∂L/∂z·x`。
+struct MulAdjoint;
+
+impl Adjoint for MulAdjoint {
+    fn name(&self) -> &str {
+        "mul"
+    }
+
+    fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+        let gout = grad_out.first().ok_or_else(|| arity("mul adjoint", 1, 0))?;
+        let [x, y] = saved else {
+            return Err(arity("mul adjoint saved", 2, saved.len()));
+        };
+        let grad_x = mul_grad(gout, y)?;
+        let grad_y = mul_grad(gout, x)?;
+        Ok(vec![grad_x, grad_y])
+    }
+}
+
+/// `gout · other` 元素级梯度；精度边界与前向参考内核一致。
+fn mul_grad(gout: &TensorView, other: &TensorView) -> Result<TensorView> {
+    match gout.dtype() {
+        DType::F32 => mul_grad_typed::<f32>(gout, other),
+        DType::F64 => mul_grad_typed::<f64>(gout, other),
+        _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
+    }
+}
+
+fn mul_grad_typed<E: HostScalar>(gout: &TensorView, other: &TensorView) -> Result<TensorView> {
+    let g = read_view::<E>(gout)?;
+    let o = read_view::<E>(other)?;
+    let out = binary(&g, &o, |l, r| l * r)?;
+    write_view(&out.dims, &out.elems, gout.device())
 }
 
 struct RefSilu;
@@ -555,6 +626,8 @@ mod tests {
     use super::*;
     use crate::device::framework::Framework;
     use crate::pipeline::context::Context;
+    use crate::prof::parameter::{Parameter, ParameterSet};
+    use crate::train::autodiff::{GradEdge, GradGraph};
 
     fn view_f32(dims: &[usize], elems: &[f32]) -> TensorView {
         let mut bytes = Vec::with_capacity(elems.len() * 4);
@@ -671,5 +744,54 @@ mod tests {
             .run(OpKind::Matmul, &ctx, &[a, b], MemoryLayout::RowMajor)
             .expect("reference fallback selected");
         assert_eq!(read_f32(&outs[0]), &[23.0]);
+    });
+
+    crate::rstest!(reference_kernel_exposes_adjoint, [] {
+        let kernel = HostKernel::new(RefMul, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor);
+        let adjoint = kernel.adjoint().expect("adjoint attached to reference kernel");
+        assert_eq!(adjoint.name(), "mul");
+    });
+
+    crate::rstest!(mul_adjoint_chain_rule, [] {
+        let x = view_f32(&[2], &[1.0, 2.0]);
+        let y = view_f32(&[2], &[3.0, 4.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = MulAdjoint
+            .apply(&[gout], &[x, y])
+            .expect("adjoint applies");
+        assert_eq!(read_f32(&grads[0]), &[3.0, 4.0]);
+        assert_eq!(read_f32(&grads[1]), &[1.0, 2.0]);
+    });
+
+    crate::rstest!(graph_backward_mul_accumulates_leaves, [] {
+        let x = view_f32(&[2], &[1.0, 2.0]);
+        let y = view_f32(&[2], &[3.0, 4.0]);
+        let mut params = ParameterSet::new(vec![
+            Parameter::trainable("x", x.clone()),
+            Parameter::trainable("y", y.clone()),
+        ]);
+        let mut graph = GradGraph::default();
+        let nx = graph.record_leaf("x".into());
+        let ny = graph.record_leaf("y".into());
+        let node = graph.record(
+            Box::new(MulAdjoint),
+            vec![
+                GradEdge { node: nx, slot: 0 },
+                GradEdge { node: ny, slot: 0 },
+            ],
+            vec![x, y],
+        );
+        graph.set_root(GradEdge { node, slot: 0 });
+
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let grad = view_f32(&[2], &[1.0, 1.0]);
+        graph
+            .backward(&[grad], &mut params, &ctx)
+            .expect("backward propagates");
+
+        let gx = read_f32(params.get("x").expect("x").grad().expect("grad"));
+        let gy = read_f32(params.get("y").expect("y").grad().expect("grad"));
+        assert_eq!(gx, &[3.0, 4.0]);
+        assert_eq!(gy, &[1.0, 2.0]);
     });
 }

@@ -53,6 +53,18 @@ pub struct OpKey {
     pub layout: MemoryLayout,
 }
 
+/// 族路径候选：`(有序精确键候选, 族回退)`。
+type KindCandidates = (Vec<Arc<dyn Kernel>>, Option<Arc<dyn Kernel>>);
+
+/// 按名选核查询态：设备 / 精度 / 布局 / 能力画像 / 回退链访问集。
+struct NameQuery<'a> {
+    device: DeviceId,
+    dtype: DType,
+    layout: MemoryLayout,
+    capability: Option<&'a Capability>,
+    visited: &'a mut HashSet<String>,
+}
+
 /// 内核：算子 + 策略档位 + 可选代价评估。
 pub trait Kernel: Operator + Send + Sync {
     fn key(&self) -> OpKey;
@@ -189,6 +201,27 @@ impl Dispatcher {
         layout: MemoryLayout,
         inputs: &[TensorView],
     ) -> Result<Arc<dyn Kernel>> {
+        let device_label = device.to_string();
+        let (exact, fallback) = self.kind_candidates(kind.clone(), device, dtype, layout, inputs);
+        if let Some(best) = exact.into_iter().next() {
+            return Ok(best);
+        }
+        fallback.ok_or_else(|| FrameError::Dispatch {
+            op: format!("{kind:?}"),
+            device: device_label,
+            reason: "no kernel registered".into(),
+        })
+    }
+
+    /// 解析族路径候选：`(有序精确键候选, 族回退)`；选核与执行共用同一候选解析。
+    fn kind_candidates(
+        &self,
+        kind: OpKind,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+        inputs: &[TensorView],
+    ) -> KindCandidates {
         let key = OpKey {
             kind: kind.clone(),
             device,
@@ -196,19 +229,13 @@ impl Dispatcher {
             layout,
         };
         let chain = [KernelStrategy::Reference];
-        if let Some(candidates) = self.exact.get(&key) {
-            if let Some(best) = ordered(candidates, inputs, &chain).into_iter().next() {
-                return Ok(best);
-            }
-        }
-        self.fallback
-            .get(&kind)
-            .cloned()
-            .ok_or_else(|| FrameError::Dispatch {
-                op: format!("{kind:?}"),
-                device: key.device.to_string(),
-                reason: "no kernel registered".into(),
-            })
+        let exact = self
+            .exact
+            .get(&key)
+            .map(|candidates| ordered(candidates, inputs, &chain))
+            .unwrap_or_default();
+        let fallback = self.fallback.get(&kind).cloned();
+        (exact, fallback)
     }
 
     /// 按算子名选核：先应用配置偏好（设备 / 精度 / 布局 / 策略链），再在候选里按
@@ -222,7 +249,14 @@ impl Dispatcher {
         inputs: &[TensorView],
     ) -> Result<Arc<dyn Kernel>> {
         let mut visited = HashSet::new();
-        self.select_name_inner(name, device, dtype, layout, inputs, &mut visited)
+        let mut query = NameQuery {
+            device,
+            dtype,
+            layout,
+            capability: None,
+            visited: &mut visited,
+        };
+        self.resolve_name(name, inputs, &mut query)
     }
 
     /// 配置偏好覆盖：声明了设备 / 精度 / 布局则采用配置值，否则回退运行时入参。
@@ -238,15 +272,14 @@ impl Dispatcher {
         (device, dtype, layout)
     }
 
-    fn select_name_inner(
+    /// 解析按名路径前置态：启用校验 + 配置偏好覆盖；返回解析后的设备 / 精度 / 布局与配置。
+    fn prepare_name(
         &self,
         name: &str,
         device: DeviceId,
         dtype: DType,
         layout: MemoryLayout,
-        inputs: &[TensorView],
-        visited: &mut HashSet<String>,
-    ) -> Result<Arc<dyn Kernel>> {
+    ) -> Result<(DeviceId, DType, MemoryLayout, Option<&OperatorConfig>)> {
         let cfg = self.op_configs.get(name);
         if cfg.is_some_and(|c| !c.enabled) {
             return Err(FrameError::Dispatch {
@@ -256,8 +289,22 @@ impl Dispatcher {
             });
         }
         let (device, dtype, layout) = Self::resolve_prefs(cfg, device, dtype, layout);
+        Ok((device, dtype, layout, cfg))
+    }
+
+    fn resolve_name(
+        &self,
+        name: &str,
+        inputs: &[TensorView],
+        q: &mut NameQuery,
+    ) -> Result<Arc<dyn Kernel>> {
+        let (device, dtype, layout, cfg) =
+            self.prepare_name(name, q.device.clone(), q.dtype, q.layout)?;
+        q.device = device;
+        q.dtype = dtype;
+        q.layout = layout;
         let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
-        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape, None);
+        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape, q.capability);
 
         if let Some(best) = ordered(&eligible, inputs, &chain).into_iter().next() {
             return Ok(best);
@@ -266,18 +313,18 @@ impl Dispatcher {
             return Ok(fallback.clone());
         }
         if let Some(next) = cfg.and_then(|c| c.fallback.first().cloned()) {
-            if visited.insert(name.to_string()) {
-                return self.select_name_inner(&next, device, dtype, layout, inputs, visited);
+            if q.visited.insert(name.to_string()) {
+                return self.resolve_name(&next, inputs, q);
             }
         }
         let reason = cfg
             .map(|c| c.eligibility())
-            .and_then(|e| e.explain(dtype, layout, shape, None))
+            .and_then(|e| e.explain(dtype, layout, shape, q.capability))
             .map(|dim| format!("no eligible kernel: unsupported {dim}"))
             .unwrap_or_else(|| "no kernel registered".into());
         Err(FrameError::Dispatch {
             op: name.to_string(),
-            device: device.to_string(),
+            device: q.device.to_string(),
             reason,
         })
     }
@@ -290,18 +337,25 @@ impl Dispatcher {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
-        let cfg = self.op_configs.get(name);
-        let (device, dtype, layout) =
-            Self::resolve_prefs(cfg, ctx.device(), input_dtype(inputs), layout);
-        let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
         let capability = ctx.capability();
+        let (device, dtype, layout, _) =
+            self.prepare_name(name, ctx.device(), input_dtype(inputs), layout)?;
+        let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
         let (eligible, chain) =
             self.eligible_named(name, dtype, layout, shape, capability.as_ref());
         if !eligible.is_empty() {
             return Self::run_any(&ordered(&eligible, inputs, &chain), ctx, inputs);
         }
         // 同算子无合格候选：走兜底选核（按名回退 + 算子名回退链）后执行。
-        let kernel = self.select_name(name, device, dtype, layout, inputs)?;
+        let mut visited = HashSet::new();
+        let mut query = NameQuery {
+            device,
+            dtype,
+            layout,
+            capability: capability.as_ref(),
+            visited: &mut visited,
+        };
+        let kernel = self.resolve_name(name, inputs, &mut query)?;
         kernel.forward(ctx, inputs)
     }
 
@@ -313,30 +367,17 @@ impl Dispatcher {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
-        let device = ctx.device();
         let dtype = input_dtype(inputs);
-        let key = OpKey {
-            kind,
-            device,
-            dtype,
-            layout,
-        };
-        let chain = [KernelStrategy::Reference];
-        if let Some(candidates) = self.exact.get(&key) {
-            let ordered = ordered(candidates, inputs, &chain);
-            if !ordered.is_empty() {
-                return Self::run_any(&ordered, ctx, inputs);
-            }
+        let (exact, fallback) =
+            self.kind_candidates(kind.clone(), ctx.device(), dtype, layout, inputs);
+        if !exact.is_empty() {
+            return Self::run_any(&exact, ctx, inputs);
         }
-        let kernel = self
-            .fallback
-            .get(&key.kind)
-            .cloned()
-            .ok_or_else(|| FrameError::Dispatch {
-                op: format!("{:?}", key.kind),
-                device: key.device.to_string(),
-                reason: "no kernel registered".into(),
-            })?;
+        let kernel = fallback.ok_or_else(|| FrameError::Dispatch {
+            op: format!("{kind:?}"),
+            device: ctx.device().to_string(),
+            reason: "no kernel registered".into(),
+        })?;
         kernel.forward(ctx, inputs)
     }
 

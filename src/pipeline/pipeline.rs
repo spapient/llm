@@ -43,18 +43,21 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
     dispatcher
 }
 
-/// 设备流水：阶段序列 + 共享调度器 + 并行配置。
+/// 设备流水：阶段序列 + 共享选核注册表抽象 + 并行配置。
+///
+/// 字段持 `dyn KernelRegistry` trait 对象；具体注册表只在装配桥 [`assemble_dispatcher`]
+/// 构造，流水层不依赖 `Dispatcher` 结构或厂商内核。
 pub struct DevicePipeline {
     stages: Vec<PipelineStage>,
-    dispatcher: Dispatcher,
+    registry: Box<dyn KernelRegistry>,
     parallel: ParallelConfig,
 }
 
 impl DevicePipeline {
-    pub fn new(dispatcher: Dispatcher, parallel: ParallelConfig) -> Self {
+    pub fn new<R: KernelRegistry + 'static>(registry: R, parallel: ParallelConfig) -> Self {
         Self {
             stages: Vec::new(),
-            dispatcher,
+            registry: Box::new(registry),
             parallel,
         }
     }
@@ -77,7 +80,7 @@ impl DevicePipeline {
     /// 选核注册表抽象：图编译（Graph → Executable）时按算子 / 设备 / 精度绑定内核；
     /// 上层经 [`KernelRegistry`] 契约取核，不接触具体注册表结构。
     pub fn registry(&self) -> &dyn KernelRegistry {
-        &self.dispatcher
+        &*self.registry
     }
 
     /// 顺序执行各阶段；阶段间按流水并行配置决定是否经通信组传递激活。

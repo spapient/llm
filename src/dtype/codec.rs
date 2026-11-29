@@ -18,6 +18,12 @@ pub trait QuantCodec: Send + Sync + 'static {
     /// 单块打包字节数。
     fn block_bytes(&self) -> usize;
 
+    /// 单权重等效位宽（子字节量化为平均位宽）。
+    fn weight_bits(&self) -> usize;
+
+    /// 存储侧单槽标量字节数；子字节打包类型返回 0，尺寸只由块布局推算。
+    fn scalar_bytes(&self) -> usize;
+
     /// 解码一个块到 `out`（长度须等于 [`block_len`](Self::block_len)）；
     /// 打包格式尚未实现解包时返回 [`FrameError::UnsupportedDtype`]。
     fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()>;
@@ -30,8 +36,7 @@ pub fn codec(dtype: DType) -> Option<&'static dyn QuantCodec> {
 
 /// 解码便捷入口：按块拆分打包字节，逐块去量化到 `out`。
 pub fn dequant(dtype: DType, packed: &[u8], out: &mut [f32]) -> Result<()> {
-    let codec = codec(dtype)
-        .ok_or_else(|| FrameError::UnsupportedDtype(dtype.as_str()))?;
+    let codec = codec(dtype).ok_or_else(|| FrameError::UnsupportedDtype(dtype.as_str()))?;
     let (block_len, block_bytes) = (codec.block_len(), codec.block_bytes());
     let expected = block_len * packed.len().div_ceil(block_bytes);
     if out.len() != expected {
@@ -48,6 +53,7 @@ pub fn dequant(dtype: DType, packed: &[u8], out: &mut [f32]) -> Result<()> {
 
 // ── 已登记 codec ─────────────────────────────────────────────────────
 
+/// GGUF `Q8_0` 对称块：`d`(f16) + 32 个 i8，`w = d · q`；2 + 32 = 34 字节 / 32 权重。
 struct QInt8Codec;
 
 impl QuantCodec for QInt8Codec {
@@ -60,14 +66,22 @@ impl QuantCodec for QInt8Codec {
     }
 
     fn block_bytes(&self) -> usize {
-        33
+        34
+    }
+
+    fn weight_bits(&self) -> usize {
+        8
+    }
+
+    fn scalar_bytes(&self) -> usize {
+        1
     }
 
     fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
         let scale = read_half(block, 0)?;
         let q = block
             .get(2..34)
-            .ok_or_else(|| FrameError::Format("qint8 block truncated".into()))?;
+            .ok_or_else(|| FrameError::Format("q8_0 block truncated".into()))?;
         for (slot, &byte) in q.iter().enumerate() {
             out[slot] = scale * (byte as i8) as f32;
         }
@@ -75,7 +89,8 @@ impl QuantCodec for QInt8Codec {
     }
 }
 
-/// Q4_0：`d`(f16) + 16 字节打包 32 个 4-bit 无符号值，`w = d · (q − 8)`。
+/// GGUF `Q4_0` 对称块：`d`(f16) + 16 字节打包 32 个 4-bit 值，`w = d · (q − 8)`。
+/// 每字节低 nibble 落前半（元素 `j`），高 nibble 落后半（元素 `j + 16`），不按字节交错。
 struct Q4_0Codec;
 
 impl QuantCodec for Q4_0Codec {
@@ -91,15 +106,23 @@ impl QuantCodec for Q4_0Codec {
         18
     }
 
+    fn weight_bits(&self) -> usize {
+        4
+    }
+
+    fn scalar_bytes(&self) -> usize {
+        0
+    }
+
     fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
         let scale = read_half(block, 0)?;
         let qs = block
             .get(2..18)
             .ok_or_else(|| FrameError::Format("q4_0 block truncated".into()))?;
-        for j in 0..32 {
-            let byte = qs[j / 2];
-            let nibble = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
-            out[j] = scale * (nibble as f32 - 8.0);
+        for j in 0..16 {
+            let byte = qs[j];
+            out[j] = scale * ((byte & 0x0f) as f32 - 8.0);
+            out[j + 16] = scale * ((byte >> 4) as f32 - 8.0);
         }
         Ok(())
     }
@@ -119,6 +142,14 @@ impl QuantCodec for Q4KCodec {
 
     fn block_bytes(&self) -> usize {
         144
+    }
+
+    fn weight_bits(&self) -> usize {
+        4
+    }
+
+    fn scalar_bytes(&self) -> usize {
+        0
     }
 
     fn dequant_block(&self, _block: &[u8], _out: &mut [f32]) -> Result<()> {
@@ -142,50 +173,29 @@ impl QuantCodec for Q6KCodec {
         210
     }
 
+    fn weight_bits(&self) -> usize {
+        6
+    }
+
+    fn scalar_bytes(&self) -> usize {
+        0
+    }
+
     fn dequant_block(&self, _block: &[u8], _out: &mut [f32]) -> Result<()> {
         Err(FrameError::UnsupportedDtype(DType::Q6_K.as_str()))
     }
 }
 
-static CODECS: [&dyn QuantCodec; 4] = [
-    &QInt8Codec,
-    &Q4_0Codec,
-    &Q4KCodec,
-    &Q6KCodec,
-];
+static CODECS: [&dyn QuantCodec; 4] = [&QInt8Codec, &Q4_0Codec, &Q4KCodec, &Q6KCodec];
 
 /// 读块首 2 字节小端 f16 尺度。
 fn read_half(block: &[u8], at: usize) -> Result<f32> {
     let raw = block
         .get(at..at + 2)
         .ok_or_else(|| FrameError::Format("quant block scale truncated".into()))?;
-    Ok(half_to_f32(u16::from_le_bytes([raw[0], raw[1]])))
-}
-
-/// IEEE-754 half → f32（含次正规 / 零 / 无穷分支）。
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 0x1) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let frac = (bits & 0x3ff) as u32;
-    let out = match exp {
-        0 => {
-            if frac == 0 {
-                sign << 31
-            } else {
-                let mut mant = frac;
-                let mut shift: u32 = 0;
-                while mant & 0x400 == 0 {
-                    mant <<= 1;
-                    shift += 1;
-                }
-                let exp32 = 127 - 15 + shift;
-                (sign << 31) | (exp32 << 23) | ((mant & 0x3ff) << 13)
-            }
-        }
-        31 => (sign << 31) | (0xff << 23) | (frac << 13),
-        _ => (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13),
-    };
-    f32::from_bits(out)
+    Ok(crate::std::half::half_to_f32(u16::from_le_bytes([
+        raw[0], raw[1],
+    ])))
 }
 
 #[cfg(test)]
@@ -204,6 +214,8 @@ mod tests {
             assert_eq!(codec.block_len(), len);
             assert_eq!(codec.block_bytes(), bytes);
         }
+        assert_eq!(DType::Q4_0.bits(), 4);
+        assert_eq!(DType::Q6_K.bits(), 6);
         assert!(codec(DType::F32).is_none());
     });
 
