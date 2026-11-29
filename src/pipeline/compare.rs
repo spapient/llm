@@ -8,7 +8,6 @@
 //! - 报告保留首个失配位置与全局最大绝对 / 相对偏差，供日志与质量门禁定位，不吞错误。
 
 use crate::config::operator::ToleranceSpec;
-use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 
@@ -106,8 +105,8 @@ pub fn allclose(
     let mut matched = true;
 
     for index in 0..numel {
-        let e = read_f64(expected, expected_bytes, index)?;
-        let a = read_f64(actual, actual_bytes, index)?;
+        let e = expected.dtype().decode_host_f64(expected_bytes, index)?;
+        let a = actual.dtype().decode_host_f64(actual_bytes, index)?;
         if e.is_nan() || a.is_nan() {
             matched = false;
             if first.is_none() {
@@ -155,50 +154,11 @@ fn host_bytes(view: &TensorView) -> Result<&[u8]> {
     })
 }
 
-/// 把主机字节块的第 `index` 个元素解码为 `f64` 参与比对；不支持的打包精度显式报错。
-fn read_f64(view: &TensorView, bytes: &[u8], index: usize) -> Result<f64> {
-    let dtype = view.dtype();
-    let width = dtype.scalar_bytes();
-    if width == 0 {
-        return Err(FrameError::UnsupportedDtype(dtype.as_str()));
-    }
-    let start = index
-        .checked_mul(width)
-        .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-    let end = start
-        .checked_add(width)
-        .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-    let chunk = bytes
-        .get(start..end)
-        .ok_or_else(|| FrameError::Format("compare bytes truncated".into()))?;
-    Ok(match dtype {
-        DType::F32 => f32::from_le_bytes(le(chunk)) as f64,
-        DType::F64 => f64::from_le_bytes(le(chunk)),
-        DType::F16 => crate::dtype::float::f16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
-        DType::BF16 => crate::dtype::float::bf16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
-        DType::F8E4M3 => crate::dtype::float::e4m3_to_f32(chunk[0]) as f64,
-        DType::F8E5M2 => crate::dtype::float::e5m2_to_f32(chunk[0]) as f64,
-        DType::I8 => chunk[0] as i8 as f64,
-        DType::U8 => chunk[0] as f64,
-        DType::I16 => i16::from_le_bytes(le(chunk)) as f64,
-        DType::U16 => u16::from_le_bytes(le(chunk)) as f64,
-        DType::I32 => i32::from_le_bytes(le(chunk)) as f64,
-        DType::U32 => u32::from_le_bytes(le(chunk)) as f64,
-        DType::I64 => i64::from_le_bytes(le(chunk)) as f64,
-        DType::U64 => u64::from_le_bytes(le(chunk)) as f64,
-        DType::Bool => u8::from(chunk[0] != 0) as f64,
-        other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-    })
-}
-
-fn le<const N: usize>(chunk: &[u8]) -> [u8; N] {
-    chunk.try_into().unwrap_or([0u8; N])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::DeviceId;
+    use crate::dtype::DType;
     use crate::std::shape::Shape;
     use crate::storage::Storage;
 

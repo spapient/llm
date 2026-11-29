@@ -11,7 +11,9 @@ use crate::prof::operator::OpKind;
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
 /// 族路径候选：`(有序精确键候选, 族回退)`。
@@ -26,6 +28,55 @@ struct NameQuery<'a> {
     visited: &'a mut HashSet<String>,
 }
 
+/// 候选表：列表键 `K` 下累积有序候选队列，回退键 `F` 下挂单内核回退。
+///
+/// 两条注册轨（族路径 / 按名路径）键类型不同，但“候选队列 + 回退”结构同构，
+/// 泛型化后字段与存取助手只写一份，避免双轨 HashMap 重复样板。
+#[derive(Clone)]
+struct CandidateTable<K: Eq + Hash + Clone, F: Eq + Hash + Clone> {
+    lists: HashMap<K, Vec<Arc<dyn Kernel>>>,
+    fallback: HashMap<F, Arc<dyn Kernel>>,
+}
+
+impl<K: Eq + Hash + Clone, F: Eq + Hash + Clone> Default for CandidateTable<K, F> {
+    fn default() -> Self {
+        Self {
+            lists: HashMap::new(),
+            fallback: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, F: Eq + Hash + Clone> CandidateTable<K, F> {
+    /// 向列表键追加一个候选内核。
+    fn push(&mut self, key: K, kernel: Arc<dyn Kernel>) {
+        self.lists.entry(key).or_default().push(kernel);
+    }
+
+    /// 登记回退键对应的兜底内核。
+    fn insert_fallback(&mut self, fkey: F, kernel: Arc<dyn Kernel>) {
+        self.fallback.insert(fkey, kernel);
+    }
+
+    /// 取列表键下的候选队列；查询键可借用（`&str` 查 `String` 键）。
+    fn list<Q>(&self, key: &Q) -> Option<&Vec<Arc<dyn Kernel>>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.lists.get(key)
+    }
+
+    /// 取回退键对应的兜底内核；查询键可借用。
+    fn fallback<Q>(&self, fkey: &Q) -> Option<&Arc<dyn Kernel>>
+    where
+        F: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.fallback.get(fkey)
+    }
+}
+
 /// 内核注册表 + 选择器。
 ///
 /// 双轨注册：
@@ -33,10 +84,8 @@ struct NameQuery<'a> {
 /// - 配置声明的算子走按名注册表（`named`），并可挂配置偏好与回退链。
 #[derive(Clone, Default)]
 pub struct Dispatcher {
-    exact: HashMap<OpKey, Vec<Arc<dyn Kernel>>>,
-    fallback: HashMap<OpKind, Arc<dyn Kernel>>,
-    named: HashMap<String, Vec<Arc<dyn Kernel>>>,
-    named_fallback: HashMap<String, Arc<dyn Kernel>>,
+    exact: CandidateTable<OpKey, OpKind>,
+    named: CandidateTable<String, String>,
     op_configs: HashMap<String, OperatorConfig>,
 }
 
@@ -55,12 +104,12 @@ impl Dispatcher {
     pub fn register(&mut self, kernel: Arc<dyn Kernel>) {
         let name = kernel.op_name();
         let key = kernel.key();
-        self.exact.entry(key).or_default().push(kernel.clone());
+        self.exact.push(key, kernel.clone());
         self.bind_named(name, kernel);
     }
 
     pub fn register_fallback(&mut self, kind: OpKind, kernel: Arc<dyn Kernel>) {
-        self.fallback.insert(kind, kernel);
+        self.exact.insert_fallback(kind, kernel);
     }
 
     /// 登记算子配置（签名/偏好/回退），不绑定内核。
@@ -77,12 +126,12 @@ impl Dispatcher {
 
     /// 把内核绑到算子名上（自定义算子的注册入口）。
     pub fn bind_named(&mut self, name: String, kernel: Arc<dyn Kernel>) {
-        self.named.entry(name).or_default().push(kernel);
+        self.named.push(name, kernel);
     }
 
     /// 按名登记回退内核。
     pub fn bind_named_fallback(&mut self, name: String, kernel: Arc<dyn Kernel>) {
-        self.named_fallback.insert(name, kernel);
+        self.named.insert_fallback(name, kernel);
     }
 
     pub fn config(&self, name: &str) -> Option<&OperatorConfig> {
@@ -125,14 +174,22 @@ impl Dispatcher {
             dtype,
             layout,
         };
-        let chain = [KernelStrategy::Reference];
+        let chain = self
+            .config_by_kind(&kind)
+            .map(|c| c.policy.strategy_chain().to_vec())
+            .unwrap_or_else(|| vec![KernelStrategy::Reference]);
         let exact = self
             .exact
-            .get(&key)
+            .list(&key)
             .map(|candidates| ordered(candidates, inputs, &chain))
             .unwrap_or_default();
-        let fallback = self.fallback.get(&kind).cloned();
+        let fallback = self.exact.fallback(&kind).cloned();
         (exact, fallback)
+    }
+
+    /// 按算子族反查配置；族路径的策略链由此派生，未登记时退回参考档基线。
+    fn config_by_kind(&self, kind: &OpKind) -> Option<&OperatorConfig> {
+        self.op_configs.values().find(|c| c.kind() == *kind)
     }
 
     /// 按算子名选核：先应用配置偏好（设备 / 精度 / 布局 / 策略链），再在候选里按
@@ -206,7 +263,7 @@ impl Dispatcher {
         if let Some(best) = ordered(&eligible, inputs, &chain).into_iter().next() {
             return Ok(best);
         }
-        if let Some(fallback) = self.named_fallback.get(name) {
+        if let Some(fallback) = self.named.fallback(name) {
             return Ok(fallback.clone());
         }
         if let Some(next) = cfg.and_then(|c| c.fallback.first().cloned()) {
@@ -294,7 +351,7 @@ impl Dispatcher {
         let eligibility = cfg.map(|c| c.eligibility());
         let eligible = self
             .named
-            .get(name)
+            .list(name)
             .map(|candidates| {
                 candidates
                     .iter()

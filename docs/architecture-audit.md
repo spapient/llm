@@ -69,6 +69,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：`dispatch/` 拆 `contract`（`Operator`/`Kernel`/`OpKey`/`KernelRegistry`）+ `registry`（`Dispatcher`/候选解析/资格过滤/redispatch），`mod.rs` 再导出保持 `crate::pipeline::dispatch::{…}` 公共路径不变；`reference/` 拆 `host`（`HostScalar`/`Slice`/数学 helper）+ `kernels`（`ReferenceKernel`/各族 oracle/adjoint）+ `bridge`（`HostKernel` 装配桥/`register_reference`）；rstest 真值表原样搬迁，不改行为。
 - **验证**：门禁全绿，222 passed / 0 failed；外部公共路径与导入点不变；orphans 无残留。
 
+#### F5 pipeline 解码职责上收 + 双轨候选表泛型化 + 族路径策略链配置化
+
+- **现象**：`compare.rs` 内 17 臂主机字节→f64 解码 match 属 dtype 职责却滞留比对器；`Dispatcher` 双轨各持“候选队列 + 回退”两张同构 HashMap，字段与 entry/insert/get 样板重复；族路径 `kind_candidates` 写死 `[Reference]` 策略链，未读算子配置的 `policy.strategy_chain()`，与按名路径配置化口径不一致。
+- **判定**：解码单事实源上收 dtype，比对 / 对拍 / 统计可复用；双轨“队列 + 回退”是同一结构轴，泛型表收敛键类型差异；族路径策略链应与按名路径同走配置派生，缺省回退参考档。
+- **处置**：新增 `DType::decode_host_f64` 主机标量解码入口（checked 偏移 / 截断报错），compare.rs 改委托、删本地 match 与 `le`；`CandidateTable<K, F>` 泛型表（`push` / `insert_fallback` / `list` / `fallback`，`Borrow` 兼容 `&str` 查 `String`）替换四条 HashMap；`config_by_kind` 按算子族反查配置派生策略链，未登记退回 `[Reference]`。不改公共路径，rstest 真值表保持。
+- **验证**：门禁 10 阶段全绿，222 passed / 0 failed；clippy 0 warning；orphans 无残留。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。

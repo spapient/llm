@@ -1,6 +1,8 @@
 //! 数据类型 / 精度。子字节量化类型通过 `bits` + 量化块元信息表达，
 //! 字节长度不再恒等于 `numel * 元素字节`（对齐 safetensors `bitsize` 思路）。
 
+use crate::std::error::{FrameError, Result};
+
 /// 张量元素类型。量化类型同时是磁盘格式与运行时去量化路径的枚举锚点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(non_camel_case_types)]
@@ -163,6 +165,46 @@ impl DType {
             None => numel * self.scalar_bytes(),
         }
     }
+
+    /// 把主机字节块第 `index` 个元素解码为 `f64`，供跨后端对拍 / 统计消费；
+    /// 不支持的打包精度显式报错，不在切片上 `unwrap`。
+    pub fn decode_host_f64(&self, bytes: &[u8], index: usize) -> Result<f64> {
+        let width = self.scalar_bytes();
+        if width == 0 {
+            return Err(FrameError::UnsupportedDtype(self.as_str()));
+        }
+        let start = index
+            .checked_mul(width)
+            .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
+        let end = start
+            .checked_add(width)
+            .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
+        let chunk = bytes
+            .get(start..end)
+            .ok_or_else(|| FrameError::Format("dtype bytes truncated".into()))?;
+        Ok(match self {
+            DType::F32 => f32::from_le_bytes(le(chunk)) as f64,
+            DType::F64 => f64::from_le_bytes(le(chunk)),
+            DType::F16 => crate::dtype::float::f16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
+            DType::BF16 => crate::dtype::float::bf16_to_f32(u16::from_le_bytes(le(chunk))) as f64,
+            DType::F8E4M3 => crate::dtype::float::e4m3_to_f32(chunk[0]) as f64,
+            DType::F8E5M2 => crate::dtype::float::e5m2_to_f32(chunk[0]) as f64,
+            DType::I8 => chunk[0] as i8 as f64,
+            DType::U8 => chunk[0] as f64,
+            DType::I16 => i16::from_le_bytes(le(chunk)) as f64,
+            DType::U16 => u16::from_le_bytes(le(chunk)) as f64,
+            DType::I32 => i32::from_le_bytes(le(chunk)) as f64,
+            DType::U32 => u32::from_le_bytes(le(chunk)) as f64,
+            DType::I64 => i64::from_le_bytes(le(chunk)) as f64,
+            DType::U64 => u64::from_le_bytes(le(chunk)) as f64,
+            DType::Bool => u8::from(chunk[0] != 0) as f64,
+            other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+        })
+    }
+}
+
+fn le<const N: usize>(chunk: &[u8]) -> [u8; N] {
+    chunk.try_into().unwrap_or([0u8; N])
 }
 
 impl std::fmt::Display for DType {
