@@ -247,9 +247,8 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
     let model = required_str(table, "model", "device")?;
 
     let frameworks = extract_array(table, "frameworks");
-    let optimal_framework = extract(table, "optimal_framework")
-        .map(str::to_string)
-        .or_else(|| sole_or(&frameworks, None));
+    let optimal_framework =
+        extract(table, "optimal_framework").or_else(|| sole_or(&frameworks, None));
     let dtypes = typed_list(table, "dtypes", "dtype", &model, DType::from_name)?;
     let optimal_dtype = sole_or(
         &dtypes,
@@ -267,7 +266,7 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
         model,
         frameworks,
         optimal_framework,
-        arch: extract(table, "arch").map(str::to_string),
+        arch: extract(table, "arch"),
         memory_mb: extract(table, "memory_mb"),
         compute_units: extract(table, "compute_units"),
         compute_tops: extract(table, "compute_tops"),
@@ -275,7 +274,7 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
         isas,
         optimal_dtype,
         optimal_isa,
-        accelerator: extract(table, "accelerator").map(str::to_string),
+        accelerator: extract(table, "accelerator"),
     })
 }
 
@@ -284,7 +283,12 @@ fn sole_or<T: Clone>(list: &[T], explicit: Option<T>) -> Option<T> {
     explicit.or_else(|| (list.len() == 1).then(|| list[0].clone()))
 }
 
-/// 字符串数组 → 枚举清单；未知名在装配期报错，不把拼写漂移带进运行时。
+/// 枚举名解析主体：未知名在装配期报错，不把拼写漂移带进运行时；`label` 进错误信息。
+fn parse_enum<T>(name: &str, label: &str, model: &str, parse: fn(&str) -> Option<T>) -> Result<T> {
+    parse(name).ok_or_else(|| FrameError::Format(format!("device {model}: unknown {label} {name}")))
+}
+
+/// 字符串数组 → 枚举清单；未知名报错。
 fn typed_list<T>(
     table: &Table,
     key: &str,
@@ -294,11 +298,7 @@ fn typed_list<T>(
 ) -> Result<Vec<T>> {
     extract_array::<String>(table, key)
         .iter()
-        .map(|name| {
-            parse(name).ok_or_else(|| {
-                FrameError::Format(format!("device {model}: unknown {marker} {name}"))
-            })
-        })
+        .map(|name| parse_enum(name, marker, model, parse))
         .collect()
 }
 
@@ -310,17 +310,13 @@ fn optimal_enum<T>(
     parse: fn(&str) -> Option<T>,
 ) -> Result<Option<T>> {
     match extract(table, key) {
-        Some(name) => parse(name)
-            .map(Some)
-            .ok_or_else(|| FrameError::Format(format!("device {model}: unknown {key} {name}"))),
+        Some(name) => Ok(Some(parse_enum(name, key, model, parse)?)),
         None => Ok(None),
     }
 }
 
 fn required_str(table: &Table, key: &str, marker: &str) -> Result<String> {
-    extract(table, key)
-        .map(str::to_string)
-        .ok_or_else(|| FrameError::Format(format!("{marker} entry missing '{key}'")))
+    extract(table, key).ok_or_else(|| FrameError::Format(format!("{marker} entry missing '{key}'")))
 }
 
 #[cfg(test)]

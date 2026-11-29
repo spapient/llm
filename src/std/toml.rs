@@ -93,8 +93,8 @@ impl<'a> FromSource<'a, Value> for String {
 
 /// 取单值：按键导航后按目标类型抽取；缺失、类型不符或越界返回 `None`。
 ///
-/// 类型由目标位置回推：结构体字段类型、`.map(str::to_string)` / `.and_then(parse)` 的
-/// 自由函数签名，或 match 绑定值传入具体签名形参，均可锚定；无锚点处才需显式标注。
+/// 类型由目标位置回推：结构体字段类型、`.and_then(parse)` 的自由函数签名，或 match
+/// 绑定值传入具体签名形参，均可锚定；无锚点处才需显式标注。
 pub(crate) fn extract<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str) -> Option<T> {
     value(table, key).and_then(from_source)
 }
@@ -106,12 +106,9 @@ pub(crate) fn extract_array<'a, T: FromSource<'a, Value>>(table: &'a Table, key:
 
 /// 取子表数组（TOML `[[key]]` 条目）；非表条目跳过，缺省为空。
 ///
-/// 子表是借用视图，经 `.iter()` 再泛型推断会坍塌一层引用，故保留具体入口；装配侧在此
-/// 闭包里逐条装配成目标结构。
+/// 子表是借用视图；批量转换复用 [`from_many`]，装配侧逐条装配成目标结构。
 pub(crate) fn table_array<'a>(table: &'a Table, key: &str) -> Vec<&'a Table> {
-    entries(table, key)
-        .map(|entries| entries.iter().filter_map(Value::as_table).collect())
-        .unwrap_or_default()
+    entries(table, key).map(from_many).unwrap_or_default()
 }
 
 // ── 国际化文案：按语言读 `.cargo/i18n/<lang>.toml` 的 `[messages]` ──
