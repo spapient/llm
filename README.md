@@ -93,8 +93,8 @@ archive   算子档案 TOML 表装配
 ### 4.2 配置化（v2，强于参考内核档案）
 
 - **三层合并**：内置默认 → 档案覆盖 → 运行时覆写，`ProfileConfig::merge` 按层解析；算子条目按名合并，不整表冲掉；`resolve()` 在装配上下文前统一校验。
-- **typed 算子清单**：`OperatorConfig` 携带允许精度集合、输入/输出 [`TensorSpec`] 签名、属性、[`KernelPolicy`] 策略链、设备/精度/布局偏好、回退链、启用开关、容差与基准档；不是松散键值表。
-- **内核策略可执行**：`KernelPolicy.strategy`（reference/vectorized/blas/vendor 偏好链）、`tile_m/n/k`、`threads`、`isa` 全部落成字段；dispatch 选核先按策略档位位次、再按 autotune 代价排序。参考档案里预留未读的 `[kernel]` 段，在这里是真实参与选核的结构。
+- **typed 算子清单**：`OperatorConfig` 携带允许精度集合、输入/输出 [`TensorSpec`] 签名、属性、[`KernelPolicy`] 策略链、设备/精度/布局偏好、回退链、启用开关、容差与基准档；不是松散键值表。资格判定收敛为 `KernelEligibility` 谓词（精度 / 布局 / 形状下界，空集合放行），从配置派生。
+- **内核策略可执行**：`KernelPolicy.strategy`（reference/vectorized/blas/vendor 偏好链）、`tile_m/n/k`、`threads`、`isa` 全部落成字段；dispatch 选核先过资格谓词过滤，再按策略档位位次、最后按 autotune 代价排序；资格不命中时错误归因到具体约束维度。
 - **启动期对账校验**：算子名唯一、回退引用可解析、回退链无环路、策略分块/线程合法、精度名可解析；子配置内部不变量（计算精度必须浮点、存储禁 bool、KV 走浮点/fp8、group-wise 量化必须给正 `group_size`、批量/序列/块/预算 >0、序列长度 ≥ 块大小、显存利用率 ∈ (0,1]、基准档采样数与时长为正）与跨配置一致性（量化方案 ↔ 权重存储精度族）在 `resolve()` 一次对账；档案与内核签名漂移在启动期暴露。
 - **档案 schema 锚点与键白名单**：`[meta] schema_version` 锚定档案格式版本，不兼容演进时拒绝未来 / 过期档案；设备 / 算子档案的顶层、条目、基准档、容差、meta 段全部走键白名单，未登记键的拼写漂移在解析期拒绝，不静默忽略（强于 GGUF / vLLM 对未知键的容忍权衡）。
 - **厂商 / 栈开放登记**：厂商与框架栈都是档案登记的开放字符串标签（`Vendor` / `Framework` 为归一化 newtype），代码不维护具名厂商或栈枚举；只有设备大类 `DeviceKind`（结构轴，含 `is_cpu` 判定）与六条 feature 编译门控留在代码里。厂商只是设备分类标签，不建独立厂商表；栈归属由设备条目 `frameworks` 清单派生，不重复存字段。设备条目登记所属厂商标签、支持框架清单 `frameworks` 与最优框架 `optimal_framework`；厂商 → 设备、框架 → 设备、厂商 → 框架的反查全部由清单派生。`validate()` 查目录身份键（大类 + 厂商 + 型号）唯一、框架名非空、最优框架 / 精度 / 指令集落在支持清单内；`merge()` 按身份键整条覆盖、新条目并入。新增厂商 / 设备 / 栈 = 档案加一条，不碰代码匹配分支。运行时身份哈希键只留 `大类+厂商+序号`，型号是目录画像、框架是偏好选择，均不进哈希键。设备身份本身不做泛型参数化——缓存键与 dyn 分派边界需要稳定类型，后端扩展点仍由 `FrameworkAdapter` trait 承担。
@@ -125,7 +125,7 @@ archive   算子档案 TOML 表装配
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
-| `config` | `src/config/` | 按子配置拆分子模块：`engine`/`precision`/`parallel`/`quant`/`policy`/`operator`/`archive`/`meta`；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
+| `config` | `src/config/` | 按子配置拆分子模块：`engine`/`precision`/`parallel`/`quant`/`policy`/`operator`/`archive`/`meta`；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`KernelEligibility`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
 | `config::archive` | `src/config/archive.rs` | 算子档案 TOML 表 → typed struct 装配 |
@@ -160,7 +160,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    110 passed + 10 ignored / 0 failed（lib 110 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
+$ cargo test --workspace --all-targets    114 passed + 10 ignored / 0 failed（lib 114 用例 + 6 bench 基准 + 4 iai 确定性基准 + xtask 7）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。

@@ -190,11 +190,17 @@ impl Dispatcher {
         let chain = cfg
             .map(|c| c.policy.strategy_chain().to_vec())
             .unwrap_or_else(|| vec![KernelStrategy::Reference]);
+        let eligibility = cfg.map(|c| c.eligibility());
+        let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
 
         if let Some(candidates) = self.named.get(name) {
             let eligible: Vec<Arc<dyn Kernel>> = candidates
                 .iter()
-                .filter(|_| cfg.is_none_or(|c| c.accepts_dtype(dtype)))
+                .filter(|_| {
+                    eligibility
+                        .as_ref()
+                        .is_none_or(|e| e.matches(dtype, layout, shape))
+                })
                 .cloned()
                 .collect();
             if let Some(best) = Self::pick_best(&eligible, inputs, &chain) {
@@ -209,10 +215,15 @@ impl Dispatcher {
                 return self.select_name_inner(&next, device, dtype, layout, inputs, visited);
             }
         }
+        let reason = eligibility
+            .as_ref()
+            .and_then(|e| e.explain(dtype, layout, shape))
+            .map(|dim| format!("no eligible kernel: unsupported {dim}"))
+            .unwrap_or_else(|| "no kernel registered".into());
         Err(FrameError::Dispatch {
             op: name.to_string(),
             device: device.to_string(),
-            reason: "no kernel registered".into(),
+            reason,
         })
     }
 
@@ -386,5 +397,39 @@ mod tests {
             &[],
         );
         assert!(result.is_err());
+    });
+
+    crate::rstest!(ineligible_dtype_reports_constraint, [] {
+        let mut dispatcher = Dispatcher::new();
+        let mut cfg = stub_config("row_add", Vec::new(), true);
+        cfg.dtypes = vec![DType::F32];
+        dispatcher.register_config(cfg);
+
+        let def = OpDef::new(OpKind::Custom("row_add".into()), "row_add");
+        let key = OpKey {
+            kind: OpKind::Custom("row_add".into()),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        dispatcher.bind_named("row_add".into(), Arc::new(StubKernel { def, key }));
+
+        let result = dispatcher.select_name(
+            "row_add",
+            DeviceId::cpu(),
+            DType::F16,
+            MemoryLayout::RowMajor,
+            &[],
+        );
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("expected dispatch error for f16 outside eligibility"),
+        };
+        match err {
+            FrameError::Dispatch { reason, .. } => {
+                assert!(reason.contains("dtype"), "reason: {reason}");
+            }
+            other => panic!("expected dispatch error, got {other:?}"),
+        }
     });
 }
