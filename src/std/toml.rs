@@ -1,14 +1,15 @@
-//! 内部 TOML 装载原语：文件读入 + 取值导航 + 类型转换；外加按语言取文案的 [`lang`]。
+//! 内部 TOML 装载原语：文件读入 + 取值导航 + 组合入口；外加按语言取文案的 [`lang`]。
 //!
 //! 装配层只写“表 → typed 结构”的装配闭包，不重复造文件读取与类型判断；档案缺失回退
 //! 空表，非法 TOML 统一归到 [`FrameError::Format`]。
 //!
-//! 两层解耦：[`value`] 只负责 `Table → &Value` 导航；[`from_value`] / [`from_values`]
-//! 只负责 `&Value → T` 转换，可在任意持有 Value 的位置复用，不依附表字段路径。
+//! 取值导航（[`value`]）与类型转换（[`crate::std::coerce`]）解耦；本模块只做导航到转换
+//! 的薄组合，转换规则不在此耦合。
 //!
 //! 路径边界：档案目录约定是编译期锚点（`CARGO_MANIFEST_DIR` 下的 `.cargo/…`），底层原语
 //! 不反向依赖上层配置；目录覆盖与运行时路径解析属配置层职责，留 P2。
 
+use crate::std::coerce::{from_value, from_values, Extract};
 use crate::std::error::{FrameError, Result};
 use toml::{Table, Value};
 
@@ -33,53 +34,6 @@ fn entries<'a>(table: &'a Table, key: &str) -> Option<&'a [Value]> {
     value(table, key)
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-}
-
-// ── 类型转换：Value → T，独立可复用 ────────────────────────────────────
-
-/// 从 TOML 值按目标类型抽取；密封实现，转换规则集中在原语层，不对外开放 impl。
-pub(crate) trait Extract<'a>: Sized {
-    fn coerce(value: &'a Value) -> Option<Self>;
-}
-
-impl<'a> Extract<'a> for &'a str {
-    fn coerce(value: &'a Value) -> Option<Self> {
-        Value::as_str(value)
-    }
-}
-
-impl<'a> Extract<'a> for &'a Table {
-    fn coerce(value: &'a Value) -> Option<Self> {
-        Value::as_table(value)
-    }
-}
-
-impl<'a> Extract<'a> for u32 {
-    fn coerce(value: &'a Value) -> Option<Self> {
-        Value::as_integer(value).and_then(|v| u32::try_from(v).ok())
-    }
-}
-
-impl<'a> Extract<'a> for u64 {
-    fn coerce(value: &'a Value) -> Option<Self> {
-        Value::as_integer(value).and_then(|v| u64::try_from(v).ok())
-    }
-}
-
-impl<'a> Extract<'a> for String {
-    fn coerce(value: &'a Value) -> Option<Self> {
-        Value::as_str(value).map(str::to_owned)
-    }
-}
-
-/// 公用转换：任意 `&Value` → 目标类型；类型不符或越界返回 `None`。单态化、静态分派。
-pub(crate) fn from_value<'a, T: Extract<'a>>(value: &'a Value) -> Option<T> {
-    T::coerce(value)
-}
-
-/// 公用批量转换：值切片 → 目标类型清单；不符条目跳过，缺省为空。
-pub(crate) fn from_values<'a, T: Extract<'a>>(entries: &'a [Value]) -> Vec<T> {
-    entries.iter().filter_map(from_value).collect()
 }
 
 // ── 组合入口：导航 + 转换，供装配层直接调用 ────────────────────────────
@@ -156,14 +110,6 @@ mod tests {
         assert_eq!(extract::<u32>(&table, "units"), Some(40));
         assert!(extract::<u32>(&table, "negative").is_none());
         assert!(extract::<u64>(&table, "missing").is_none());
-    });
-
-    crate::rstest!(from_value_converts_bare_value, [] {
-        let table: Table = toml::from_str(r#"name = "probe""#).expect("valid toml");
-        let raw = value(&table, "name").expect("present");
-        assert_eq!(from_value::<&str>(raw), Some("probe"));
-        let tags: Vec<String> = from_values(&[]);
-        assert!(tags.is_empty());
     });
 
     crate::rstest!(lang_zh_reads_chinese, [] {
