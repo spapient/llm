@@ -136,9 +136,12 @@ impl TensorView {
         let mut dims = self.shape.dims().to_vec();
         dims[axis] = end - start;
         let strides = self.strides.as_slice().to_vec();
+        let offset = start
+            .checked_mul(stride)
+            .ok_or_else(|| FrameError::InvalidState("slice offset overflow".into()))?;
         let elem_offset = self
             .elem_offset
-            .checked_add(start * stride)
+            .checked_add(offset)
             .ok_or_else(|| FrameError::InvalidState("slice offset overflow".into()))?;
         Ok(Self {
             storage: self.storage.clone(),
