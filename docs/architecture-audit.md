@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 223 passed（llm2 164 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 226 passed（llm2 167 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -118,6 +118,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：新增 `pub trait Layer: Module + Send + Sync`，`forward(&self, ctx, &dyn KernelRegistry, x) -> Result<TensorView>`；四层 impl `Layer`，原泛型 `<R: KernelRegistry>` 前向改擦除 dyn；删四个派生维度字段，访问器改读 `weight.tensor().shape().dim(..)`；`weight_dims2` 收敛为 `ensure_rank2` 秩校验，期望形状对齐仓内 `[R]` 秩占位惯例。
 - **验证**：门禁全绿，223 passed / 0 failed（新增 `layer_object_safe` 对象安全断言）；`cargo clean -p llm2` 后 check / clippy / fmt 干净；`Box<dyn Layer>` 类型级装箱编译通过。
 
+#### F12 组合容器落地：顺序级联 + 残差包装，参数收集口径收敛到 children 递归
+
+- **现象**：`Layer` 已可 dyn 装箱，但缺少可混搭的组合构件；`GatedMlp` 同时在 `parameters()` 平铺孙参数与 `children()` 递归，`collect` 双重遍历同一批参数引用。
+- **判定**：组合职责轴独立于叶子层——`Sequential` 对应 PyTorch `Sequential`（级联单入单出），`Residual` 封装 skip connection；二者只持有 `Box<dyn Layer>`，前向经注册表选核，容器内不写具体类型分支。参数树口径应统一为：叶子层返回直接参数，组合层 `parameters()` 留空、子件参数走 `children()` 递归，避免双份遍历。内核策略插拔复用既有 `KernelRegistry` + 资格谓词 + 候选顺延，nn 层不重造第二套注册表。
+- **处置**：新增 `Sequential{name, layers: Vec<Box<dyn Layer>>}`（`new` / `push<L: Layer + 'static>` / `len` / `is_empty`，前向把上一输出喂下一输入，空链原样返回）；`Residual{name, inner: Box<dyn Layer>}`（前向 `y = x + f(x)`，残差相加走 `run_one(OpKind::Add, ...)`）；两容器 `Module` 实现子件经 trait upcast 为 `&dyn Module`，参数留空走 children。`GatedMlp` 收敛到同口径：`parameters` / `parameters_mut` 置空，保留三子件 children。容器入 prelude。
+- **验证**：门禁十阶段全绿，226 passed / 0 failed；新增 3 个 rstest 用例——顺序链参数递归收集（`seq.a.w` / `seq.b.w` 扁平路径）、双恒等层级联前向、残差包装经参考 `Add` 内核得 `x+x`；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -140,8 +147,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 
 ### P2 — 本轮评估后搁置的 nn 候选（附取舍，不在骨架期预埋）
 
-- **未接线层访问器**：`Embedding` / `RmsNorm` / `GatedMlp` 无生产引用、未进 prelude，`in_dim` / `out_dim` / `vocab_size` / `dim` 访问器暂无调用方；属模型装配 P2 契约桩，保留不删（维度已改为按视图形状现取，不缓存）。
-- **组合容器层（Sequential / Residual）**：`Layer` 已可 dyn 装箱，但顺序 / 残差组合容器待模型编译装配路径落地再补；参考 `Add` 内核已就位。
+- **未接线层访问器**：`Embedding` / `RmsNorm` / `GatedMlp` 无生产引用，`in_dim` / `out_dim` / `vocab_size` / `dim` 访问器暂无调用方；属模型装配 P2 契约桩，保留不删（维度已改为按视图形状现取，不缓存）。`Sequential` / `Residual` 已入 prelude（F12）。
 - **LayerNorm / Softmax / Gelu 层封装**：对应 `OpKind` 枚举在位，参考内核尚未实现，待内核落地后补层。
 - **擦除前向与 `Forward<B,E>` 单态对接**：`Layer` 擦除轨服务骨架阶段；后端单态张量路径落地后，经装配桥在边界转换 `B::Tensor<E>` ↔ `TensorView`。
 - **权重初始化 / Embedding padding_idx**：随权重格式与词表通道 P2 落地。
