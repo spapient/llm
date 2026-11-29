@@ -11,15 +11,25 @@
 
 use crate::std::convert::{from_many, from_source, FromSource};
 use crate::std::error::{FrameError, Result};
-use toml::{Table, Value};
+use toml::Value;
+
+/// 档案表节点类型：由本边界模块对外再导出，上层只依赖 `std::toml`，不直连外部解析 crate。
+pub(crate) use toml::Table;
+
+/// 解析档案文本；非法 TOML 报 [`FrameError::Format`]。
+pub(crate) fn parse(text: &str) -> Result<Table> {
+    toml::from_str::<Table>(text).map_err(|cause| FrameError::Format(format!("toml: {cause}")))
+}
 
 /// 读入并解析 TOML 文件；文件缺失返回空表（档案可选），非法 TOML 报 [`FrameError::Format`]。
 pub(crate) fn load_table(path: &str) -> Result<Table> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Ok(Table::new());
     };
-    toml::from_str::<Table>(&contents)
-        .map_err(|cause| FrameError::Format(format!("toml {path}: {cause}")))
+    parse(&contents).map_err(|cause| match cause {
+        FrameError::Format(msg) => FrameError::Format(format!("toml {path}: {msg}")),
+        other => other,
+    })
 }
 
 // ── 取值导航：Table → Value，不做类型判断 ──────────────────────────────
@@ -128,7 +138,7 @@ mod tests {
     use super::*;
 
     crate::rstest!(integer_fields_parse_and_reject_bounds, [] {
-        let table: Table = toml::from_str(
+        let table: Table = parse(
             r#"
             mem = 128000
             units = 40
@@ -143,7 +153,7 @@ mod tests {
     });
 
     crate::rstest!(from_source_converts_bare_value, [] {
-        let table: Table = toml::from_str(r#"name = "probe""#).expect("valid toml");
+        let table: Table = parse(r#"name = "probe""#).expect("valid toml");
         let raw = value(&table, "name").expect("present");
         let out: Option<&str> = from_source(raw);
         assert_eq!(out, Some("probe"));
@@ -152,7 +162,7 @@ mod tests {
     });
 
     crate::rstest!(from_source_rejects_negative_integer, [] {
-        let table: Table = toml::from_str("negative = -1").expect("valid toml");
+        let table: Table = parse("negative = -1").expect("valid toml");
         let raw = table.get("negative").expect("present");
         let u: Option<u32> = from_source(raw);
         let v: Option<u64> = from_source(raw);

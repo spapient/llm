@@ -27,7 +27,7 @@ shape     形状 · 步长 · 行主/列主/分块布局
 dtype     精度与量化块尺寸
 scalar    标量能力分层 trait 栈（Numeric/Arithmetic/Comparable/Float）
 convert   中性转换契约：FromSource<'a,S> trait，不绑定具体值模型；具体值适配由上层模块实现
-toml      内部 TOML 装载原语：导航 value + 组合 extract/extract_array/table_array + lang(lang, key) 文案取值
+toml      TOML 取值一类职责：解析入口 + 导航 value + 组合 extract/extract_array/table_array + lang 文案取值；外部 crate 仅本模块直连
 archive   算子档案行式双向编解码
 ```
 
@@ -124,7 +124,7 @@ archive   算子档案行式双向编解码
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
 | `config` | `src/config.rs` | 设备/精度/并行/量化/引擎配置与校验；`KernelPolicy`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig`/`DeviceConfig`/`ProfileConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
-| `std::toml` | `src/std/toml.rs` | 内部 TOML 装载原语：文件读入（缺失回退空表）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(lang, key)` 取国际化文案，缺键回退 `en` |
+| `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(lang, key)` 取国际化文案，缺键回退 `en` |
 | `archive` | `src/std/parse.rs` | 算子档案行式 ↔ typed struct 解析/渲染，round-trip |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、擦除 `Operator`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
 | `dispatch` | `src/pipeline/dispatch.rs` | `OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + 配置偏好 + 回退链 + 代价择优 |

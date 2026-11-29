@@ -16,9 +16,8 @@ use crate::device::framework::Framework;
 use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{extract, extract_array, table_array};
+use crate::std::toml::{extract, extract_array, table_array, Table};
 use std::collections::HashSet;
-use toml::Table;
 
 /// 设备登记条目：身份 + 软件栈 + 型号目录画像。
 ///
@@ -328,6 +327,7 @@ fn required_str(table: &Table, key: &str, marker: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::device::Vendor;
+    use crate::std::toml::parse;
 
     const SAMPLE: &str = r#"
 [active]
@@ -350,7 +350,7 @@ optimal_isa = "vendor"
 "#;
 
     crate::rstest!(archive_from_table, [] {
-        let table: Table = toml::from_str(SAMPLE).expect("sample TOML parses");
+        let table: Table = parse(SAMPLE).expect("sample TOML parses");
         let archive = DeviceArchive::from_table(&table).expect("archive validates");
         assert_eq!(archive.active.device, DeviceId::cpu());
         assert_eq!(archive.active.framework, Framework::Native);
@@ -385,7 +385,7 @@ vendor = "nvidia"
 model = "RTX A3000M"
 frameworks = ["cuda"]
 "#;
-        let table: Table = toml::from_str(sample).expect("toml parses");
+        let table: Table = parse(sample).expect("toml parses");
         let archive = DeviceArchive::from_table(&table).expect("one profile registered");
         assert_eq!(archive.devices.len(), 1);
         // 同型号两张物理卡：运行时实例序号 0 / 1 共享同一份目录画像。
@@ -409,7 +409,7 @@ model = "RTX A3000M"
 frameworks = ["cuda"]
 accelerator = "tensor_core"
 "#;
-        let table: Table = toml::from_str(sample).expect("toml parses");
+        let table: Table = parse(sample).expect("toml parses");
         let archive = DeviceArchive::from_table(&table).expect("archive validates");
         let entry = &archive.devices[0];
         assert_eq!(entry.accelerator, Some("tensor_core".to_string()));
@@ -424,7 +424,7 @@ model = "M"
 frameworks = ["native"]
 accelerator = "  "
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
@@ -442,7 +442,7 @@ vendor = "v"
 model = "M"
 frameworks = ["native"]
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
@@ -454,7 +454,7 @@ vendor = "v"
 model = "M"
 frameworks = ["ghost"]
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
@@ -467,7 +467,7 @@ model = "M"
 frameworks = ["native"]
 optimal_framework = "cuda"
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
@@ -481,7 +481,7 @@ frameworks = ["native"]
 dtypes = ["f32", "i8"]
 optimal_dtype = "f16"
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
@@ -494,7 +494,7 @@ model = "M"
 frameworks = ["native"]
 dtypes = ["f99"]
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 
@@ -508,7 +508,7 @@ frameworks = ["cuda"]
 dtypes = ["f32"]
 isas = ["vendor"]
 "#;
-        let table: Table = toml::from_str(sample).expect("toml parses");
+        let table: Table = parse(sample).expect("toml parses");
         let archive = DeviceArchive::from_table(&table)
             .expect("sole entry fills optimal on omission");
         let entry = &archive.devices[0];
@@ -525,7 +525,7 @@ vendor = "v"
 model = "M"
 frameworks = ["native"]
 "#;
-        let table: Table = toml::from_str(bad).expect("toml parses");
+        let table: Table = parse(bad).expect("toml parses");
         assert!(DeviceArchive::from_table(&table).is_err());
     });
 }
