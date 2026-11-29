@@ -20,5 +20,16 @@ path = "src/lib.rs"
 opt-level = 3
 lto = "thin"
 
+# 原生栈适配门控：未启用的栈不编译进注册表；真实库探测 / FFI / 句柄注册留 P2。
+# 各栈将来按需挂 optional 依赖（cuda→cudarc，metal→metal 框架，opencl/sycl/vulkan/rocm→libloading）。
+[features]
+default = []
+backend-metal = []
+backend-cuda = []
+backend-opencl = []
+backend-sycl = []
+backend-vulkan = []
+backend-rocm = []
+
 [workspace]
 members = ["xtask"]
