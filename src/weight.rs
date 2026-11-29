@@ -91,7 +91,7 @@ impl WeightBag {
     }
 
     pub fn metadata(&self, key: &str) -> Option<&str> {
-        self.metadata.get(key).map(|s| s.as_str())
+        self.metadata.get(key).map(String::as_str)
     }
 
     /// 按维度切出本 rank 的分片视图（零拷贝切片，不复制权重字节）。

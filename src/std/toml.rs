@@ -71,19 +71,19 @@ fn integer<T: TryFrom<i64>>(source: &Value) -> Option<T> {
     Value::as_integer(source).and_then(|v| T::try_from(v).ok())
 }
 
-impl<'a> FromSource<'a, Value> for u32 {
+impl FromSource<'_, Value> for u32 {
     fn from_source(source: &Value) -> Option<Self> {
         integer(source)
     }
 }
 
-impl<'a> FromSource<'a, Value> for u64 {
+impl FromSource<'_, Value> for u64 {
     fn from_source(source: &Value) -> Option<Self> {
         integer(source)
     }
 }
 
-impl<'a> FromSource<'a, Value> for String {
+impl FromSource<'_, Value> for String {
     fn from_source(source: &Value) -> Option<Self> {
         text(source).map(str::to_owned)
     }
@@ -147,11 +147,11 @@ mod tests {
 
     crate::rstest!(integer_fields_parse_and_reject_bounds, [] {
         let table: Table = parse(
-            r#"
+            r"
             mem = 128000
             units = 40
             negative = -1
-            "#,
+            ",
         )
         .expect("valid toml");
         assert_eq!(extract::<u64>(&table, "mem"), Some(128_000));

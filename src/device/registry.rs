@@ -216,7 +216,7 @@ impl DeviceArchive {
     pub fn merge(base: &Self, overlay: &Self) -> Self {
         Self {
             active: overlay.active.clone(),
-            devices: merge_by_key(&base.devices, &overlay.devices, |d| d.key()),
+            devices: merge_by_key(&base.devices, &overlay.devices, DeviceEntry::key),
         }
     }
 }

@@ -352,7 +352,7 @@ fn format_err(line_no: usize, message: &str) -> FrameError {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = r#"# 算子档案样例
+    const SAMPLE: &str = r"# 算子档案样例
 [operator]
 name = matmul
 kind = matmul
@@ -385,7 +385,7 @@ name = moe_route_v2
 fallback = matmul
 dtype = f32
 layout = row_major
-"#;
+";
 
     crate::rstest!(archive_parse_operators, [] {
         let set = parse_operators(SAMPLE).expect("sample archive parses");

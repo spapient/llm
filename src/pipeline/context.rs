@@ -51,7 +51,7 @@ pub struct MemoryPool {
 impl MemoryPool {
     pub fn alloc(&mut self, bytes: usize, align: usize) -> Result<usize> {
         let class = size_class(bytes, align);
-        if let Some(slot) = self.free.get_mut(&class).and_then(|v| v.pop()) {
+        if let Some(slot) = self.free.get_mut(&class).and_then(Vec::pop) {
             return Ok(slot);
         }
         if self.allocated_bytes + bytes > Self::cap() {

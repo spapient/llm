@@ -100,8 +100,11 @@ impl Scheduler {
         match self.config.policy {
             SchedulePolicy::Fcfs => {}
             SchedulePolicy::Priority => {
-                self.waiting
-                    .sort_by(|a, b| b.priority.partial_cmp(&a.priority).unwrap());
+                self.waiting.sort_by(|a, b| {
+                    b.priority
+                        .partial_cmp(&a.priority)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
             }
             SchedulePolicy::CacheAwareLongestPrefix => {
                 self.waiting

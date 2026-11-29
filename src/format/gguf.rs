@@ -15,7 +15,7 @@ use crate::format::{FormatKind, WeightFormat};
 use crate::std::error::{FrameError, Result};
 use crate::weight::WeightBag;
 
-pub const GGUF_MAGIC: u32 = 0x46554747;
+pub const GGUF_MAGIC: u32 = 0x4655_4747;
 pub const DEFAULT_ALIGNMENT: usize = 32;
 
 /// GGUF 值类型 ID。

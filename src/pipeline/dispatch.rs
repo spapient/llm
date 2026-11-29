@@ -191,7 +191,7 @@ impl Dispatcher {
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
         let device = ctx.device();
-        let dtype = inputs.first().map(|t| t.dtype()).unwrap_or(DType::F32);
+        let dtype = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
         let kernel = self.select_name(name, device, dtype, layout, inputs)?;
         kernel.forward(ctx, inputs)
     }
@@ -205,7 +205,7 @@ impl Dispatcher {
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
         let device = ctx.device();
-        let dtype = inputs.first().map(|t| t.dtype()).unwrap_or(DType::F32);
+        let dtype = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
         let kernel = self.select(kind, device, dtype, layout, inputs)?;
         kernel.forward(ctx, inputs)
     }
