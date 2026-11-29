@@ -254,6 +254,23 @@ impl FrameworkRegistry {
         self.adapters.iter().find(|a| a.supports(device)).cloned()
     }
 
+    /// 按活动设备 + 配置声明框架解析适配：先命中该声明栈且管理设备的适配，
+    /// 未注册对应栈时退回 [`Self::select`] 的首个管理设备适配。
+    pub fn resolve(
+        &self,
+        device: &DeviceId,
+        framework: Framework,
+    ) -> Option<Arc<dyn FrameworkAdapter>> {
+        if let Some(adapter) = self
+            .adapters
+            .iter()
+            .find(|a| a.framework() == framework && a.supports(device))
+        {
+            return Some(adapter.clone());
+        }
+        self.select(device)
+    }
+
     /// 同厂商下可用框架栈（用于 autotune 候选枚举）。
     pub fn frameworks_for(&self, device: &DeviceId) -> Vec<Framework> {
         self.adapters
@@ -381,5 +398,21 @@ isas = ["neon", "vendor"]
         assert_eq!(available.contains(&Framework::Cuda), compiled(Framework::Cuda));
         // CPU 参考路径常驻，不受 feature 影响。
         assert!(registry.select(&DeviceId::cpu()).is_some());
+    });
+
+    crate::rstest!(resolve_honours_declared_framework_then_fallback, [] {
+        let archive = archive().expect("sample archive valid");
+        let registry = FrameworkRegistry::from_archive(&archive);
+        // 声明栈与管理适配一致：CPU 命中 Native 参考路径。
+        let cpu = registry
+            .resolve(&DeviceId::cpu(), Framework::Native)
+            .expect("cpu resolves native");
+        assert_eq!(cpu.framework(), Framework::Native);
+        // 是否命中与编译门控一致：启用 cuda 则解析到 cuda 适配，未启用则退回后仍未命中。
+        let nvidia = DeviceId::gpu(Vendor::Nvidia, 0);
+        assert_eq!(
+            registry.resolve(&nvidia, Framework::Cuda).is_some(),
+            compiled(Framework::Cuda)
+        );
     });
 }

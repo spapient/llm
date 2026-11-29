@@ -117,7 +117,7 @@ archive   算子档案行式双向编解码
 | `storage` | `src/storage.rs` | `StorageKind`（Owned/Slice/Forest）、`MemoryBlock`、对齐与边界校验 |
 | `device` | `src/device/device.rs` | `DeviceKind`（Cpu/Gpu/Npu/Apu/Accelerator）/`Vendor`（具名 + `Generic` 兜底）/`DeviceId` |
 | `device::registry` | `src/device/registry.rs` | `DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
-| `framework` | `src/device/framework.rs` | `Framework`（odnn/zdnn/qdnn/cuda/metal/rocm/hip/opencl/sycl/vulkan/cann/musa/coreml/neuware/openexplorer/mtia/ethos/native）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archive` 装配，六栈 feature 编译门控（metal/cuda/opencl/sycl/vulkan/rocm），CPU 参考路径常驻 |
+| `framework` | `src/device/framework.rs` | `Framework`（odnn/zdnn/qdnn/cuda/metal/rocm/hip/opencl/sycl/vulkan/cann/musa/coreml/neuware/openexplorer/mtia/ethos/native）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archive` 装配、`resolve(设备, 声明栈)` 优先命中声明框架再回退兜底，`ProfileConfig::active_adapter` 按 `[active]` 段解析活动适配；六栈 feature 编译门控（metal/cuda/opencl/sycl/vulkan/rocm），CPU 参考路径常驻 |
 | `context` | `src/pipeline/context.rs` | `Stream`、`StreamQueue`、`MemoryPool`、`Context`（结果存取） |
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
@@ -157,7 +157,7 @@ archive   算子档案行式双向编解码
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    50 passed / 0 failed（lib 45 + xtask 5）
+$ cargo test --workspace --all-targets    51 passed / 0 failed（lib 46 + xtask 5）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。

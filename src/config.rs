@@ -15,13 +15,14 @@
 //! 编解码：设备档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
 //! “表 → typed 结构”；算子档案的行式解析器见 [`crate::std::parse`]；JSON codec 仍为适配点。
 
-use crate::device::framework::Framework;
-use crate::device::{DeviceArchive, DeviceId};
+use crate::device::framework::{Framework, FrameworkRegistry};
+use crate::device::{DeviceArchive, DeviceId, FrameworkAdapter};
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 // ── 设备 / 精度 / 并行 / 量化 / 引擎 ──────────────────────────────────
 
@@ -615,6 +616,17 @@ impl ProfileConfig {
         };
         Self::merge(&Self::default(), &overlay).resolve()
     }
+
+    /// 由设备档案装配框架注册表：加速器栈仅注册本机已编译对应 feature 的栈。
+    pub fn registry(&self) -> FrameworkRegistry {
+        FrameworkRegistry::from_archive(&Arc::new(self.archive.clone()))
+    }
+
+    /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。
+    pub fn active_adapter(&self) -> Option<Arc<dyn FrameworkAdapter>> {
+        self.registry()
+            .resolve(&self.device.device, self.device.framework)
+    }
 }
 
 #[cfg(test)]
@@ -722,6 +734,9 @@ mod tests {
             .find(|d| d.model == "Apple Neural Engine")
             .unwrap();
         assert_eq!(ane.accelerator, Some("ane".to_string()));
+        // 档案装配到注册表：活动设备（cpu / native）解析到 CPU 参考路径适配。
+        let adapter = profile.active_adapter().expect("active device resolves an adapter");
+        assert_eq!(adapter.framework(), Framework::Native);
     });
 
     crate::rstest!(dtype_preference_filter, [] {
