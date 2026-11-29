@@ -4,7 +4,7 @@
 //! autotuning 思路：同一算子可登记多个候选内核，按代价模型择优；
 //! 未命中精确键时退回算子族回退实现。
 
-use crate::config::{KernelStrategy, OperatorConfig};
+use crate::config::{KernelStrategy, OperatorConfig, OperatorSetConfig};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::pipeline::context::Context;
@@ -72,6 +72,13 @@ impl Dispatcher {
     /// 登记算子配置（签名/偏好/回退），不绑定内核。
     pub fn register_config(&mut self, config: OperatorConfig) {
         self.op_configs.insert(config.name.clone(), config);
+    }
+
+    /// 批量灌入画像算子清单；内核仍按名另行绑定，配置只承载签名/偏好/回退。
+    pub fn register_configs(&mut self, configs: &OperatorSetConfig) {
+        for config in &configs.ops {
+            self.register_config(config.clone());
+        }
     }
 
     /// 把内核绑到算子名上（自定义算子的注册入口）。
@@ -315,6 +322,19 @@ mod tests {
             .unwrap();
         assert_eq!(selected.op_name(), "moe_route_v2");
         assert!(dispatcher.config("moe_route_v2").unwrap().enabled);
+    });
+
+    crate::rstest!(operator_set_bulk_registered, [] {
+        let mut dispatcher = Dispatcher::new();
+        let set = crate::config::OperatorSetConfig {
+            ops: vec![
+                stub_config("moe_route_v2", vec!["route_topk".into()], true),
+                stub_config("ghost", Vec::new(), false),
+            ],
+        };
+        dispatcher.register_configs(&set);
+        assert!(dispatcher.config("moe_route_v2").unwrap().enabled);
+        assert!(!dispatcher.config("ghost").unwrap().enabled);
     });
 
     crate::rstest!(disabled_op_rejected, [] {

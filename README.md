@@ -127,7 +127,7 @@ archive   算子档案行式双向编解码
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
 | `archive` | `src/std/parse.rs` | 算子档案行式 ↔ typed struct 解析/渲染，round-trip |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、擦除 `Operator`、泛型 `KernelOp<B,E>`、`OperatorDescriptor` |
-| `dispatch` | `src/pipeline/dispatch.rs` | `OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + 配置偏好 + 回退链 + 代价择优 |
+| `dispatch` | `src/pipeline/dispatch.rs` | `OpKey`、`Kernel`、`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` 批量灌入画像算子清单 + 配置偏好 + 回退链 + 代价择优 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
 | `nn` | `src/nn/nn.rs` | `Linear`/`Embedding`/`RmsNorm`/`GatedMlp` |
 | `graph` | `src/graph.rs` | `Graph`/`Node`/`Edge`、`Pass`/`PassPipeline`、`Executable`、`VMExecutor` |
@@ -157,7 +157,7 @@ archive   算子档案行式双向编解码
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    52 passed / 0 failed（lib 47 + xtask 5）
+$ cargo test --workspace --all-targets    53 passed / 0 failed（lib 48 + xtask 5）
 ```
 
 工作区含两个包：`llm2`（lib，`src/`）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 lib）。
