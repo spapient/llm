@@ -1,7 +1,7 @@
 //! 执行上下文：设备绑定、原生资源句柄、Stream / 队列、显存与内存缓存分配、
 //! 中间结果存取。一次 forward / 一步调度对应一个 `Context`。
 
-use crate::device::framework::Framework;
+use crate::device::framework::{Capability, Framework, FrameworkAdapter};
 use crate::device::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
@@ -85,25 +85,47 @@ fn size_class(bytes: usize, align: usize) -> usize {
     aligned.next_power_of_two().max(1)
 }
 
-/// 执行上下文集合：设备 / 框架 / Stream 队列 / 内存池 / 结果表。
+/// 执行上下文集合：设备 / 框架 / 已解析适配 / Stream 队列 / 内存池 / 结果表。
 #[derive(Clone)]
 pub struct Context {
     device: DeviceId,
     framework: Framework,
+    adapter: Option<Arc<dyn FrameworkAdapter>>,
     streams: Arc<RwLock<StreamQueue>>,
     pool: Arc<RwLock<MemoryPool>>,
     results: HashMap<String, TensorView>,
 }
 
 impl Context {
+    /// 无注册表上下文（测试桩 / 主机参考路径）：适配留空，能力查询返回 None。
     pub fn new(device: DeviceId, framework: Framework) -> Self {
+        Self::with_adapter(device, framework, None)
+    }
+
+    /// 由档案解析出的适配装配上下文；适配缺失时按裸设备 / 框架绑定。
+    pub fn with_adapter(
+        device: DeviceId,
+        framework: Framework,
+        adapter: Option<Arc<dyn FrameworkAdapter>>,
+    ) -> Self {
         Self {
             device,
             framework,
+            adapter,
             streams: Arc::new(RwLock::new(StreamQueue::new(Vec::new()))),
             pool: Arc::new(RwLock::new(MemoryPool::default())),
             results: HashMap::new(),
         }
+    }
+
+    /// 从运行画像装配活动上下文：按 `[active]` 段解析活动适配后绑定。
+    pub fn from_profile(profile: &crate::config::ProfileConfig) -> Self {
+        let adapter = profile.active_adapter();
+        Self::with_adapter(
+            profile.device.device.clone(),
+            profile.device.framework,
+            adapter,
+        )
     }
 
     pub fn device(&self) -> DeviceId {
@@ -112,6 +134,18 @@ impl Context {
 
     pub fn framework(&self) -> Framework {
         self.framework
+    }
+
+    /// 档案解析出的框架适配（能力画像 / 原生句柄查询入口）。
+    pub fn adapter(&self) -> Option<&Arc<dyn FrameworkAdapter>> {
+        self.adapter.as_ref()
+    }
+
+    /// 活动设备能力画像；未挂适配时返回 None。
+    pub fn capability(&self) -> Option<Capability> {
+        self.adapter
+            .as_ref()
+            .map(|adapter| adapter.capability(&self.device))
     }
 
     pub fn stream(&self) -> Option<Arc<dyn Stream>> {
@@ -134,4 +168,22 @@ impl Context {
     pub fn take_result(&mut self, name: &str) -> Option<TensorView> {
         self.results.remove(name)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProfileConfig;
+
+    crate::rstest!(context_binds_active_adapter_from_profile, [] {
+        let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
+        let profile = ProfileConfig::load_device_file(&path)
+            .expect("shipped device.toml loads and validates");
+        let ctx = Context::from_profile(&profile);
+        assert_eq!(ctx.framework(), Framework::Native);
+        let adapter = ctx.adapter().expect("active adapter bound to context");
+        assert_eq!(adapter.framework(), Framework::Native);
+        let capability = ctx.capability().expect("host capability profile");
+        assert!(!capability.tensor_core);
+    });
 }
