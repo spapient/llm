@@ -9,7 +9,7 @@
 //! 与 format 双向直连。
 
 use crate::dtype::DType;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
@@ -116,11 +116,21 @@ impl WeightBag {
 
     /// 按维度切出本 rank 的分片视图（零拷贝切片，不复制权重字节）。
     pub fn slice_shard(&self, dim: usize, rank: u32, world: u32) -> Result<WeightBag> {
+        if world == 0 {
+            return Err(FrameError::InvalidState("shard world must be > 0".into()));
+        }
+        if rank >= world {
+            return Err(FrameError::InvalidState(format!(
+                "shard rank {rank} out of range for world {world}"
+            )));
+        }
+        let world_n = world as usize;
+        let rank_n = rank as usize;
         let mut out = WeightBag::new(self.format);
         for (name, entry) in &self.tensors {
             let size = entry.tensor.shape().dim_checked(dim)?;
-            let chunk = size.div_ceil(world as usize);
-            let start = (rank as usize) * chunk;
+            let chunk = size.div_ceil(world_n);
+            let start = rank_n * chunk;
             let end = (start + chunk).min(size);
             let tensor = entry.tensor.slice(dim, start, end)?;
             let mut shard_entry = WeightEntry::new(tensor);
@@ -170,5 +180,24 @@ mod tests {
         assert_dims(&e1.tensor, &[2, 2]);
         assert_eq!(e0.shard.expect("shard").rank, 0);
         assert_eq!(e1.shard.expect("shard").world, 2);
+    });
+
+    crate::rstest!(slice_shard_rejects_zero_world, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w",
+            WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
+        );
+        assert!(bag.slice_shard(0, 0, 0).is_err());
+    });
+
+    crate::rstest!(slice_shard_rejects_rank_out_of_range, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w",
+            WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
+        );
+        assert!(bag.slice_shard(0, 2, 2).is_err());
+        assert!(bag.slice_shard(0, 3, 2).is_err());
     });
 }
