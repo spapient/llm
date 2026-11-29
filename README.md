@@ -154,7 +154,7 @@ archive   算子档案 TOML 表装配
 | `format::gguf` | `src/format/gguf.rs` | 魔数/版本/KV/张量表/对齐 |
 | `format::own` | `src/format/own.rs` | L2MF Manifest、条目描述、写出骨架 |
 | `weight` | `src/weight.rs` | `WeightBag`/`WeightEntry`/`QuantMeta`/`ShardMeta`、分片切片 |
-| `pipeline` | `src/pipeline/pipeline.rs` | `PipelineStage`/`DevicePipeline` 阶段编排 |
+| `pipeline` | `src/pipeline/pipeline.rs` | `PipelineStage`/`DevicePipeline` 阶段编排；`run_one` 单输出执行助手（nn / 优化器共用选核 → 前向 → 取首视图） |
 | `engine::request` | `src/engine/request.rs` | 请求状态机 |
 | `engine::paged_kv` | `src/engine/paged_kv.rs` | 块池/块表/引用计数/fork CoW/槽位映射 |
 | `engine::scheduler` | `src/engine/scheduler.rs` | 连续批处理、token 预算、三种调度策略 |

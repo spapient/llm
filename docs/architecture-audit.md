@@ -104,6 +104,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：新增内部 `ReqEntry { table, filled }`，`entries: HashMap<u64, ReqEntry>` 取代双表；公开口 `alloc / fork / free / slot_map / table / available` 保持不变，既有测试桩与断言无需改。
 - **验证**：门禁全绿，222 passed / 0 failed；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
 
+#### F10 单输出执行助手跨层收口到 pipeline 中立面
+
+- **现象**：nn 私有 `run_one`（`registry.run` + `first_view`）与 optimizer 内联的两段同构序列（`registry.run(..., RowMajor)?` + `first_view(...)`）重复；行主序布局与取首输出标签口径两处各写一遍。
+- **判定**：“选核 → 前向 → 取首视图”是 nn 与训练优化器共用的执行边界，归属 pipeline（`Context` / 注册表同层）；形参仍用 `&Context`，不回灌中立 `ExecutionContext`（沿用 F2 分层决策）。
+- **处置**：pipeline 新增 `pub fn run_one<R: KernelRegistry + ?Sized>(ctx, registry, op, inputs, label)`，`?Sized` 同时接受具体注册表与 `&dyn KernelRegistry`；nn 删本地副本改委托，optimizer 两段内联改调用；两侧清未用的 `MemoryLayout` 导入。
+- **验证**：门禁全绿，222 passed / 0 failed；clippy / fmt 干净。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -123,6 +130,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`max_new_tokens` 双份存储**：`Request` 顶层字段与 `SamplingConfig.max_new_tokens` 同值双存；待采样 / 终止边界落地后再收敛单一事实源。
 - **采样器 / 状态机契约桩**：`GreedySampler` / `TopPSampler` 返回 `NotImplemented`，`WaitingForMem` / `Aborted` / `total_tokens` / `status()` / `TopPSampler` 暂无生产调用方；属接线 P2，`Engine` 整体 `#[allow(dead_code)]`，保留契约桩不删。
 - **`step` 结束回收双路径**：`batch.all` 内 `is_finished` 回收与 `take_finished()` 回收并存，`free` 虽幂等，但状态机待前向 / 采样落地后理顺。
+
+### P2 — 本轮评估后搁置的 nn 候选（附取舍，不在骨架期预埋）
+
+- **三层未接线层与维度访问器**：`Embedding` / `RmsNorm` / `GatedMlp` 无生产引用、未进 prelude，`in_dim` / `out_dim` / `vocab_size` / `dim` 访问器暂无调用方；属模型装配 P2 契约桩，保留不删。
+- **RmsNorm eps 属性下沉**：`eps` 构造期接收但未传内核（`let _ = self.eps`），待归一化内核属性通道落地后随输入 / 配置下沉。
+- **`subset_state` 段边界前缀**：当前字符串 `strip_prefix` 会误匹配兄弟层名（如 `layer1` 命中 `layer10`）；待 state dict 加载落地后按点分路径段边界匹配。
+- **叶子参数样板**：单 weight 层的 `parameters` / `parameters_mut` 同构；Rust trait 无字段继承，抽私有叶子包装收益不足，待层数增长或出现第三种参数拓扑再评估。
 
 ## 4. 正向结论（保持不变）
 

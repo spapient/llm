@@ -14,7 +14,7 @@ use crate::pipeline::dispatch::KernelRegistry;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::ParameterSet;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::{MemoryLayout, Shape};
+use crate::std::shape::Shape;
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
@@ -110,15 +110,21 @@ impl Optimizer for Sgd {
             };
             // p ← p − η·g：先按 −η 缩放梯度，再与参数相加；两个逐元素内核经注册表派发。
             let factor = scalar_view(-cfg.lr, ctx.device())?;
-            let scaled = registry.run(OpKind::Mul, ctx, &[grad, factor], MemoryLayout::RowMajor)?;
-            let delta = crate::tensor::first_view(scaled, "grad scale")?;
-            let updated = registry.run(
-                OpKind::Add,
+            let delta = crate::pipeline::run_one(
                 ctx,
-                &[p.tensor().clone(), delta],
-                MemoryLayout::RowMajor,
+                registry,
+                OpKind::Mul,
+                &[grad, factor],
+                "grad scale",
             )?;
-            p.set_tensor(crate::tensor::first_view(updated, "sgd update")?);
+            let updated = crate::pipeline::run_one(
+                ctx,
+                registry,
+                OpKind::Add,
+                &[p.tensor().clone(), delta],
+                "sgd update",
+            )?;
+            p.set_tensor(updated);
         }
         Ok(())
     }

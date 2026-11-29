@@ -8,7 +8,7 @@ use crate::prof::module::Module;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::Parameter;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::{MemoryLayout, Shape};
+use crate::std::shape::Shape;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
@@ -51,7 +51,7 @@ impl Linear {
         registry: &R,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let y = run_one(
+        let y = crate::pipeline::run_one(
             ctx,
             registry,
             OpKind::Matmul,
@@ -59,7 +59,7 @@ impl Linear {
             "matmul",
         )?;
         if let Some(bias) = &self.bias {
-            return run_one(
+            return crate::pipeline::run_one(
                 ctx,
                 registry,
                 OpKind::Add,
@@ -126,7 +126,7 @@ impl Embedding {
         registry: &R,
         ids: &TensorView,
     ) -> Result<TensorView> {
-        run_one(
+        crate::pipeline::run_one(
             ctx,
             registry,
             OpKind::Embedding,
@@ -174,7 +174,7 @@ impl RmsNorm {
     ) -> Result<TensorView> {
         // eps 通过属性下沉到内核；骨架阶段由内核默认值兜底。
         let _ = self.eps;
-        run_one(
+        crate::pipeline::run_one(
             ctx,
             registry,
             OpKind::RmsNorm,
@@ -224,8 +224,8 @@ impl GatedMlp {
     ) -> Result<TensorView> {
         let g = self.gate.forward(ctx, registry, x)?;
         let u = self.up.forward(ctx, registry, x)?;
-        let gated = run_one(ctx, registry, OpKind::Silu, &[g], "silu")?;
-        let mixed = run_one(ctx, registry, OpKind::Mul, &[gated, u], "gate mix")?;
+        let gated = crate::pipeline::run_one(ctx, registry, OpKind::Silu, &[g], "silu")?;
+        let mixed = crate::pipeline::run_one(ctx, registry, OpKind::Mul, &[gated, u], "gate mix")?;
         self.down.forward(ctx, registry, &mixed)
     }
 }
@@ -270,18 +270,6 @@ fn weight_dims2(weight: &Parameter) -> Result<(usize, usize)> {
     let dim0 = shape.dim_checked(0)?;
     let dim1 = shape.dim_checked(1)?;
     Ok((dim0, dim1))
-}
-
-/// 经注册表抽象跑单输出算子（行主序）；标签进错误信息便于定位。
-fn run_one<R: KernelRegistry>(
-    ctx: &Context,
-    registry: &R,
-    op: OpKind,
-    inputs: &[TensorView],
-    label: &str,
-) -> Result<TensorView> {
-    let outs = registry.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
-    crate::tensor::first_view(outs, label)
 }
 
 /// 按 state dict 名前缀批量取权重（供权重加载 / 检查点复用）。

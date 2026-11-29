@@ -10,7 +10,9 @@ use crate::graph::{Executable, Graph, VMExecutor};
 use crate::pipeline::context::Context;
 use crate::pipeline::dispatch::{Dispatcher, KernelRegistry};
 use crate::pipeline::reference::register_reference;
+use crate::prof::operator::OpKind;
 use crate::std::error::Result;
+use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
 
 /// 单个流水阶段：一段图 + 绑定的设备上下文。
@@ -41,6 +43,21 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
     let mut dispatcher = Dispatcher::from_profile(profile);
     register_reference(&mut dispatcher, profile.device.device.clone());
     dispatcher
+}
+
+/// 经注册表跑单输出算子（行主序）并取首输出；标签进错误信息便于定位。
+///
+/// nn 层与优化器共用这一“选核 → 前向 → 取首视图”序列，避免两侧各写一遍
+/// `registry.run` + [`tensor::first_view`](crate::tensor::first_view)。
+pub fn run_one<R: KernelRegistry + ?Sized>(
+    ctx: &Context,
+    registry: &R,
+    op: OpKind,
+    inputs: &[TensorView],
+    label: &str,
+) -> Result<TensorView> {
+    let outs = registry.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
+    crate::tensor::first_view(outs, label)
 }
 
 /// 设备流水：阶段序列 + 共享选核注册表抽象 + 并行配置。
