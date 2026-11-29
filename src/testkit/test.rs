@@ -4,8 +4,8 @@
 //! 由 [`crate::testkit::prop`] 种子引擎承担，本宏只负责登记入口。四层分类见
 //! [`crate::testkit`] 模块文档。
 //!
-//! 用法：
-//! ```ignore
+//! 用法（示意，不参与编译）：
+//! ```text
 //! rstest!(shape_numel, [[2, 3, 4], 24] {
 //!     let shape = Shape::new(&[2, 3, 4]);
 //!     assert_eq!(shape.numel_checked().expect("numel"), 24);
