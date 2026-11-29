@@ -5,13 +5,12 @@
 //! 不在此重新实现各项检查逻辑。
 
 mod bench;
+mod i18n;
 mod runner;
 mod stage;
 
 #[cfg(test)]
 mod test;
-
-use diagnostic::i18n::{Language, render_message};
 
 use runner::Runner;
 use stage::{Unknown, parse};
@@ -36,11 +35,7 @@ fn run(args: Vec<String>) -> i32 {
                 .join(", ");
             eprintln!(
                 "{}",
-                render_message(
-                    Language::from_bundled(),
-                    "xtask_unknown",
-                    &[("id", &id), ("list", &list)]
-                )
+                i18n::render("xtask_unknown", &[("id", &id), ("list", &list)])
             );
             2
         }

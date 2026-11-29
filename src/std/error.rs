@@ -69,6 +69,53 @@ impl fmt::Display for FrameError {
     }
 }
 
+impl FrameError {
+    /// 稳定消息键：i18n 目录索引；键本身不翻译，译文由目录渲染。
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            FrameError::ShapeMismatch { .. } => "error.shape_mismatch",
+            FrameError::Dispatch { .. } => "error.dispatch",
+            FrameError::UnsupportedDtype(_) => "error.unsupported_dtype",
+            FrameError::UnsupportedDevice(_) => "error.unsupported_device",
+            FrameError::Format(_) => "error.format",
+            FrameError::OutOfMemory { .. } => "error.out_of_memory",
+            FrameError::NotFound(_) => "error.not_found",
+            FrameError::InvalidState(_) => "error.invalid_state",
+            FrameError::NotImplemented(_) => "error.not_implemented",
+            FrameError::Internal(_) => "error.internal",
+        }
+    }
+
+    /// 插值参数表：`(参数名, 展示值)`；数值与形状按展示口径转字符串。
+    pub fn message_args(&self) -> Vec<(&'static str, String)> {
+        match self {
+            FrameError::ShapeMismatch { expected, actual } => vec![
+                ("expected", format!("{expected:?}")),
+                ("actual", format!("{actual:?}")),
+            ],
+            FrameError::Dispatch { op, device, reason } => vec![
+                ("op", op.clone()),
+                ("device", device.clone()),
+                ("reason", reason.clone()),
+            ],
+            FrameError::UnsupportedDtype(d) => vec![("dtype", format!("{d:?}"))],
+            FrameError::UnsupportedDevice(d) => vec![("device", d.clone())],
+            FrameError::Format(m) => vec![("message", m.clone())],
+            FrameError::OutOfMemory {
+                requested,
+                available,
+            } => vec![
+                ("requested", requested.to_string()),
+                ("available", available.to_string()),
+            ],
+            FrameError::NotFound(k) => vec![("key", k.clone())],
+            FrameError::InvalidState(m) => vec![("message", m.clone())],
+            FrameError::NotImplemented(m) => vec![("feature", m.to_string())],
+            FrameError::Internal(m) => vec![("message", m.clone())],
+        }
+    }
+}
+
 impl std::error::Error for FrameError {}
 
 impl From<std::io::Error> for FrameError {

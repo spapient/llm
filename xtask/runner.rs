@@ -8,9 +8,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use diagnostic::config::{self, RegistryStatus};
-use diagnostic::i18n::{Language, render_message};
 
 use crate::bench;
+use crate::i18n;
 use crate::stage::{Selection, Stage};
 
 /// 工作区库成员：目录名即包名；`both_targets` 表示同包并存 lib 与 bin 入口。
@@ -97,7 +97,7 @@ impl Runner {
         {
             println!(
                 "{}",
-                render(
+                i18n::render(
                     "xtask_reserved",
                     &[("kind", stage.category), ("note", note)]
                 )
@@ -116,7 +116,7 @@ impl Runner {
 fn announce(stage: &Stage) {
     println!(
         "{}",
-        render(
+        i18n::render(
             "xtask_launch",
             &[("category", stage.category), ("id", stage.id)]
         )
@@ -128,7 +128,7 @@ fn dry_run(stage: &Stage) -> bool {
     let args = stage.args.join(" ");
     println!(
         "    {}",
-        render(
+        i18n::render(
             "xtask_dry_run",
             &[("program", stage.program), ("args", &args)]
         )
@@ -193,20 +193,20 @@ fn launch_one(stage: &Stage, extra: &[String]) -> bool {
     let elapsed = format_elapsed(started);
     match status {
         Ok(status) if status.success() => {
-            println!("    {}", render("xtask_ok", &[("elapsed", &elapsed)]));
+            println!("    {}", i18n::render("xtask_ok", &[("elapsed", &elapsed)]));
             true
         }
         Ok(status) => {
             let code = status
                 .code()
                 .map_or_else(|| "?".to_owned(), |c| c.to_string());
-            eprintln!("    {}", render("xtask_exit_failed", &[("code", &code)]));
+            eprintln!("    {}", i18n::render("xtask_exit_failed", &[("code", &code)]));
             false
         }
         Err(error) => {
             eprintln!(
                 "    {}",
-                render(
+                i18n::render(
                     "xtask_spawn_failed",
                     &[("program", stage.program), ("error", &error.to_string())]
                 )
@@ -244,7 +244,7 @@ fn report_regressions(text: &str) {
     for regression in bench::archive_with_criterion(text, criterion_dir, archive, limit) {
         eprintln!(
             "    {}",
-            render(
+            i18n::render(
                 "xtask_bench_regression",
                 &[
                     ("id", &regression.id),
@@ -265,14 +265,14 @@ pub(crate) fn summarize(outcomes: &[Outcome]) -> i32 {
         .collect();
     if failed.is_empty() {
         let total = outcomes.len().to_string();
-        println!("{}", render("xtask_summary_ok", &[("n", &total)]));
+        println!("{}", i18n::render("xtask_summary_ok", &[("n", &total)]));
         0
     } else {
         let total = failed.len().to_string();
         let ids = failed.join(", ");
         eprintln!(
             "{}",
-            render("xtask_summary_failed", &[("n", &total), ("ids", &ids)])
+            i18n::render("xtask_summary_failed", &[("n", &total), ("ids", &ids)])
         );
         1
     }
@@ -286,7 +286,7 @@ fn print_table(stages: &[&Stage]) {
         let args = stage.args.join(" ");
         println!(
             "{}",
-            render(
+            i18n::render(
                 "xtask_list_row",
                 &[
                     ("id", stage.id),
@@ -299,11 +299,6 @@ fn print_table(stages: &[&Stage]) {
             )
         );
     }
-}
-
-/// 按配置语言渲染一条消息；缺键回退链由 i18n 层兜底。
-fn render(key: &str, args: &[(&str, &str)]) -> String {
-    render_message(Language::from_bundled(), key, args)
 }
 
 /// 耗时格式化为秒，保留两位小数。

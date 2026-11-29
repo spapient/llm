@@ -6,7 +6,62 @@
 
 use core::fmt;
 
-use diagnostic::{ErrorKind, Result};
+// ── 受控失败契约：类别 + 非空说明，不绑定外部错误库 ──────────────────
+
+/// 拒绝类别：日志与退出码的对外契约。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectKind {
+    /// 输入语义非法（格式越界、字段取值不合法等）。
+    Invalid,
+    /// 解析阶段失败。
+    Parse,
+    /// 契约违例。
+    Contract,
+    /// 其余未归类失败。
+    Other,
+}
+
+impl fmt::Display for RejectKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Invalid => "invalid",
+            Self::Parse => "parse",
+            Self::Contract => "contract",
+            Self::Other => "other",
+        };
+        formatter.write_str(label)
+    }
+}
+
+/// 被测入口的受控失败：类别 + 非空说明。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    kind: RejectKind,
+    message: String,
+}
+
+impl Failure {
+    /// 一条失败：类别与说明。
+    pub fn new(kind: RejectKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// 失败类别。
+    pub fn kind(&self) -> RejectKind {
+        self.kind
+    }
+
+    /// 失败说明。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// 被测入口返回值：成功 `Ok(())`，失败附 [`Failure`]。
+pub type FuzzResult = std::result::Result<(), Failure>;
 
 // ── 确定性用例生成：合法范例 + 用例序号 → 跨平台可复现扰动字节串 ──
 
@@ -242,7 +297,7 @@ pub enum Behaviour {
     /// 输入被拒绝，附错误类别与消息。
     Rejected {
         /// 错误类别（日志与退出码的对外契约）。
-        kind: ErrorKind,
+        kind: RejectKind,
         /// 一句话说明；空消息属于违约。
         message: String,
     },
@@ -356,8 +411,8 @@ impl fmt::Display for Repro<'_> {
 
 // ── 三条契约的核对入口：确定性遍历与外部 harness 共用同一份判据 ──
 
-/// 核对结果：成功为 `Ok(())`，违约附一条 [`Finding`]。独立于 [`diagnostic::Result`]——
-/// 后者错误类型固定为 [`Error`]，而 fuzz 判据失败证据是 [`Finding`]。
+/// 核对结果：成功为 `Ok(())`，违约附一条 [`Finding`]。独立于 [`FuzzResult`]——
+/// 后者是被测入口的受控失败，而 fuzz 判据失败证据是 [`Finding`]。
 type FindingResult = std::result::Result<(), Finding>;
 
 /// 契约一：任何输入都必须被解析成结论，而不是打死宿主。
@@ -471,7 +526,7 @@ pub trait Target {
     fn name(&self) -> &str;
 
     /// 跑一次输入。
-    fn run(&self, input: &[u8]) -> Result<()>;
+    fn run(&self, input: &[u8]) -> FuzzResult;
 
     /// 单条输入跑完整三条契约核对。
     fn exercise(&self, input: &[u8]) -> FindingResult
@@ -486,7 +541,6 @@ pub trait Target {
 mod tests {
     use std::cell::Cell;
 
-    use diagnostic::{Error, ErrorKind, Result};
     use rstest::rstest;
 
     use super::*;
@@ -499,7 +553,7 @@ mod tests {
             "accept_all"
         }
 
-        fn run(&self, _input: &[u8]) -> Result<()> {
+        fn run(&self, _input: &[u8]) -> FuzzResult {
             Ok(())
         }
     }
@@ -512,9 +566,9 @@ mod tests {
             "reject_empty"
         }
 
-        fn run(&self, input: &[u8]) -> Result<()> {
+        fn run(&self, input: &[u8]) -> FuzzResult {
             if input.is_empty() {
-                return Err(Error::new(ErrorKind::Invalid, "输入不能为空"));
+                return Err(Failure::new(RejectKind::Invalid, "输入不能为空"));
             }
             Ok(())
         }
@@ -528,8 +582,8 @@ mod tests {
             "empty_message"
         }
 
-        fn run(&self, _input: &[u8]) -> Result<()> {
-            Err(Error::new(ErrorKind::Invalid, ""))
+        fn run(&self, _input: &[u8]) -> FuzzResult {
+            Err(Failure::new(RejectKind::Invalid, ""))
         }
     }
 
@@ -541,7 +595,7 @@ mod tests {
             "panic_on"
         }
 
-        fn run(&self, input: &[u8]) -> Result<()> {
+        fn run(&self, input: &[u8]) -> FuzzResult {
             if input == b"boom" {
                 panic!("约定崩溃标记");
             }
@@ -563,11 +617,11 @@ mod tests {
             "unstable"
         }
 
-        fn run(&self, _input: &[u8]) -> Result<()> {
+        fn run(&self, _input: &[u8]) -> FuzzResult {
             let call = self.0.get();
             self.0.set(call + 1);
             if call == 0 {
-                Err(Error::new(ErrorKind::Invalid, "第一次拒绝"))
+                Err(Failure::new(RejectKind::Invalid, "第一次拒绝"))
             } else {
                 Ok(())
             }
