@@ -137,9 +137,9 @@ impl Dispatcher {
             dtype,
             layout,
         };
+        let chain = [KernelStrategy::Reference];
         if let Some(candidates) = self.exact.get(&key) {
-            let chain = &[KernelStrategy::Reference];
-            if let Some(best) = Self::pick_best(candidates, inputs, chain) {
+            if let Some(best) = ordered(candidates, inputs, &chain).into_iter().next() {
                 return Ok(best);
             }
         }
@@ -187,25 +187,11 @@ impl Dispatcher {
         let device = cfg.and_then(|c| c.device.clone()).unwrap_or(device);
         let dtype = cfg.and_then(|c| c.dtype).unwrap_or(dtype);
         let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
-        let chain = cfg
-            .map(|c| c.policy.strategy_chain().to_vec())
-            .unwrap_or_else(|| vec![KernelStrategy::Reference]);
-        let eligibility = cfg.map(|c| c.eligibility());
         let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
+        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape);
 
-        if let Some(candidates) = self.named.get(name) {
-            let eligible: Vec<Arc<dyn Kernel>> = candidates
-                .iter()
-                .filter(|_| {
-                    eligibility
-                        .as_ref()
-                        .is_none_or(|e| e.matches(dtype, layout, shape))
-                })
-                .cloned()
-                .collect();
-            if let Some(best) = Self::pick_best(&eligible, inputs, &chain) {
-                return Ok(best);
-            }
+        if let Some(best) = ordered(&eligible, inputs, &chain).into_iter().next() {
+            return Ok(best);
         }
         if let Some(fallback) = self.named_fallback.get(name) {
             return Ok(fallback.clone());
@@ -215,8 +201,8 @@ impl Dispatcher {
                 return self.select_name_inner(&next, device, dtype, layout, inputs, visited);
             }
         }
-        let reason = eligibility
-            .as_ref()
+        let reason = cfg
+            .map(|c| c.eligibility())
             .and_then(|e| e.explain(dtype, layout, shape))
             .map(|dim| format!("no eligible kernel: unsupported {dim}"))
             .unwrap_or_else(|| "no kernel registered".into());
@@ -227,7 +213,7 @@ impl Dispatcher {
         })
     }
 
-    /// 便捷执行：按名选核后立即 forward。
+    /// 便捷执行：按名选核后立即 forward；同算子合格候选依次顺延，首个成功即返回。
     pub fn run_named(
         &self,
         name: &str,
@@ -235,11 +221,21 @@ impl Dispatcher {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
-        let kernel = self.select_name(name, ctx.device(), input_dtype(inputs), layout, inputs)?;
+        let cfg = self.op_configs.get(name);
+        let device = cfg.and_then(|c| c.device.clone()).unwrap_or(ctx.device());
+        let dtype = cfg.and_then(|c| c.dtype).unwrap_or(input_dtype(inputs));
+        let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
+        let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
+        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape);
+        if !eligible.is_empty() {
+            return Self::run_any(&ordered(&eligible, inputs, &chain), ctx, inputs);
+        }
+        // 同算子无合格候选：走兜底选核（按名回退 + 算子名回退链）后执行。
+        let kernel = self.select_name(name, device, dtype, layout, inputs)?;
         kernel.forward(ctx, inputs)
     }
 
-    /// 便捷执行：选核后立即 forward。
+    /// 便捷执行：选核后立即 forward；精确键候选依次顺延，首个成功即返回。
     pub fn run(
         &self,
         kind: OpKind,
@@ -247,28 +243,102 @@ impl Dispatcher {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
-        let kernel = self.select(kind, ctx.device(), input_dtype(inputs), layout, inputs)?;
+        let device = ctx.device();
+        let dtype = input_dtype(inputs);
+        let key = OpKey {
+            kind,
+            device,
+            dtype,
+            layout,
+        };
+        let chain = [KernelStrategy::Reference];
+        if let Some(candidates) = self.exact.get(&key) {
+            let ordered = ordered(candidates, inputs, &chain);
+            if !ordered.is_empty() {
+                return Self::run_any(&ordered, ctx, inputs);
+            }
+        }
+        let kernel = self
+            .fallback
+            .get(&key.kind)
+            .cloned()
+            .ok_or_else(|| FrameError::Dispatch {
+                op: format!("{:?}", key.kind),
+                device: key.device.to_string(),
+                reason: "no kernel registered".into(),
+            })?;
         kernel.forward(ctx, inputs)
     }
 
-    fn pick_best(
-        candidates: &[Arc<dyn Kernel>],
-        inputs: &[TensorView],
-        chain: &[KernelStrategy],
-    ) -> Option<Arc<dyn Kernel>> {
-        candidates
-            .iter()
-            .min_by(|a, b| {
-                let rank_a = strategy_rank(a.strategy(), chain);
-                let rank_b = strategy_rank(b.strategy(), chain);
-                rank_a.cmp(&rank_b).then_with(|| {
-                    a.autotune_cost(inputs)
-                        .partial_cmp(&b.autotune_cost(inputs))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+    /// 取某算子名的合格候选与策略链；未过资格谓词的候选被过滤。
+    fn eligible_named(
+        &self,
+        name: &str,
+        dtype: DType,
+        layout: MemoryLayout,
+        shape: &[usize],
+    ) -> (Vec<Arc<dyn Kernel>>, Vec<KernelStrategy>) {
+        let cfg = self.op_configs.get(name);
+        let chain = cfg
+            .map(|c| c.policy.strategy_chain().to_vec())
+            .unwrap_or_else(|| vec![KernelStrategy::Reference]);
+        let eligibility = cfg.map(|c| c.eligibility());
+        let eligible = self
+            .named
+            .get(name)
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .filter(|_| {
+                        eligibility
+                            .as_ref()
+                            .is_none_or(|e| e.matches(dtype, layout, shape))
+                    })
+                    .cloned()
+                    .collect()
             })
-            .cloned()
+            .unwrap_or_default();
+        (eligible, chain)
     }
+
+    /// 依次尝试候选内核：首个成功即返回；全部执行失败时返回末一个错误。
+    fn run_any(
+        kernels: &[Arc<dyn Kernel>],
+        ctx: &Context,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        let mut last: Option<FrameError> = None;
+        for kernel in kernels {
+            match kernel.forward(ctx, inputs) {
+                Ok(outs) => return Ok(outs),
+                Err(err) => last = Some(err),
+            }
+        }
+        Err(last.unwrap_or_else(|| FrameError::Dispatch {
+            op: "kernel".into(),
+            device: ctx.device().to_string(),
+            reason: "all candidates failed".into(),
+        }))
+    }
+}
+
+/// 候选按策略链位次、再按相对代价升序排列；位次未列入链的排到最后。
+fn ordered(
+    candidates: &[Arc<dyn Kernel>],
+    inputs: &[TensorView],
+    chain: &[KernelStrategy],
+) -> Vec<Arc<dyn Kernel>> {
+    let mut ordered = candidates.to_vec();
+    ordered.sort_by(|a, b| {
+        let rank_a = strategy_rank(a.strategy(), chain);
+        let rank_b = strategy_rank(b.strategy(), chain);
+        rank_a.cmp(&rank_b).then_with(|| {
+            a.autotune_cost(inputs)
+                .partial_cmp(&b.autotune_cost(inputs))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    ordered
 }
 
 /// 输入精度取值；空输入按 F32 兜底。
@@ -287,6 +357,7 @@ fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::framework::Framework;
     use crate::prof::operator::{AttrMap, OpDef};
 
     struct StubKernel {
@@ -304,6 +375,35 @@ mod tests {
     }
 
     impl Kernel for StubKernel {
+        fn key(&self) -> OpKey {
+            self.key.clone()
+        }
+    }
+
+    struct FlakyKernel {
+        def: OpDef,
+        key: OpKey,
+        fail: bool,
+    }
+
+    impl Operator for FlakyKernel {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+        fn forward(&self, _ctx: &Context, _inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+            if self.fail {
+                Err(FrameError::Dispatch {
+                    op: self.def.name.clone(),
+                    device: DeviceId::cpu().to_string(),
+                    reason: "stub failure".into(),
+                })
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    impl Kernel for FlakyKernel {
         fn key(&self) -> OpKey {
             self.key.clone()
         }
@@ -429,6 +529,64 @@ mod tests {
             FrameError::Dispatch { reason, .. } => {
                 assert!(reason.contains("dtype"), "reason: {reason}");
             }
+            other => panic!("expected dispatch error, got {other:?}"),
+        }
+    });
+
+    crate::rstest!(run_named_redispatches_on_first_failure, [] {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.register_config(stub_config("flaky_add", Vec::new(), true));
+
+        let def = OpDef::new(OpKind::Custom("flaky_add".into()), "flaky_add");
+        let key = OpKey {
+            kind: OpKind::Custom("flaky_add".into()),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        let first = Arc::new(FlakyKernel {
+            def: def.clone(),
+            key: key.clone(),
+            fail: true,
+        });
+        let second = Arc::new(FlakyKernel { def, key, fail: false });
+        dispatcher.bind_named("flaky_add".into(), first);
+        dispatcher.bind_named("flaky_add".into(), second);
+
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let outs = dispatcher
+            .run_named("flaky_add", &ctx, &[], MemoryLayout::RowMajor)
+            .expect("second candidate succeeds after first fails");
+        assert!(outs.is_empty());
+    });
+
+    crate::rstest!(run_named_all_failing_returns_error, [] {
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.register_config(stub_config("always_fail", Vec::new(), true));
+
+        let def = OpDef::new(OpKind::Custom("always_fail".into()), "always_fail");
+        let key = OpKey {
+            kind: OpKind::Custom("always_fail".into()),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        let a = Arc::new(FlakyKernel {
+            def: def.clone(),
+            key: key.clone(),
+            fail: true,
+        });
+        let b = Arc::new(FlakyKernel { def, key, fail: true });
+        dispatcher.bind_named("always_fail".into(), a);
+        dispatcher.bind_named("always_fail".into(), b);
+
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let result = dispatcher.run_named("always_fail", &ctx, &[], MemoryLayout::RowMajor);
+        match result {
+            Err(FrameError::Dispatch { reason, .. }) => {
+                assert!(reason.contains("stub failure"), "reason: {reason}");
+            }
+            Ok(_) => panic!("expected dispatch error when all candidates fail"),
             other => panic!("expected dispatch error, got {other:?}"),
         }
     });
