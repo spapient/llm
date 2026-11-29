@@ -5,5 +5,6 @@ pub mod dispatch;
 
 #[allow(clippy::module_inception)]
 pub mod pipeline;
+pub mod reference;
 
 pub use pipeline::*;

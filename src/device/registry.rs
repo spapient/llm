@@ -148,26 +148,20 @@ impl DeviceArchive {
 
     /// 某厂商可用的框架栈（由名下设备的支持清单并集派生，去重）。
     pub fn frameworks_for_vendor(&self, vendor: &str) -> Vec<&str> {
-        let mut names: Vec<&str> = Vec::new();
-        for device in self.devices_for_vendor(vendor) {
-            for framework in &device.frameworks {
-                if !names.contains(&framework.as_str()) {
-                    names.push(framework.as_str());
-                }
-            }
-        }
-        names
+        unique_refs(
+            self.devices_for_vendor(vendor)
+                .iter()
+                .flat_map(|d| d.frameworks.iter().map(String::as_str)),
+        )
     }
 
     /// 用到某框架栈的厂商标签（派生反查，去重）。
     pub fn vendors_for_framework(&self, framework: &str) -> Vec<&str> {
-        let mut names: Vec<&str> = Vec::new();
-        for device in self.devices_for_framework(framework) {
-            if !names.contains(&device.vendor.as_str()) {
-                names.push(device.vendor.as_str());
-            }
-        }
-        names
+        unique_refs(
+            self.devices_for_framework(framework)
+                .iter()
+                .map(|d| d.vendor.as_str()),
+        )
     }
 
     /// 身份键唯一；框架名非空（开放登记，不维护封闭枚举）；最优框架 / 精度 / 指令集必须落在各自支持清单内。
@@ -193,24 +187,14 @@ impl DeviceArchive {
                     )));
                 }
             }
-            if let Some(optimal) = &entry.optimal_framework {
-                if !entry.frameworks.contains(optimal) {
-                    return Err(FrameError::InvalidState(format!(
-                        "device {} {} optimal framework {optimal} not in supported frameworks",
-                        entry.vendor, entry.model
-                    )));
-                }
-            }
-            if let Some(optimal) = entry.optimal_dtype {
-                if !entry.dtypes.contains(&optimal) {
-                    return Err(FrameError::InvalidState(format!(
-                        "device {} {} optimal dtype {} not in supported dtypes",
-                        entry.vendor,
-                        entry.model,
-                        optimal.as_str()
-                    )));
-                }
-            }
+            let owner = format!("{} {}", entry.vendor, entry.model);
+            ensure_optimal_in_list(
+                &entry.frameworks,
+                entry.optimal_framework.as_ref(),
+                "framework",
+                &owner,
+            )?;
+            ensure_optimal_in_list(&entry.dtypes, entry.optimal_dtype.as_ref(), "dtype", &owner)?;
             if let Some(accel) = &entry.accelerator {
                 if accel.trim().is_empty() {
                     return Err(FrameError::InvalidState(format!(
@@ -219,16 +203,7 @@ impl DeviceArchive {
                     )));
                 }
             }
-            if let Some(optimal) = entry.optimal_isa {
-                if !entry.isas.contains(&optimal) {
-                    return Err(FrameError::InvalidState(format!(
-                        "device {} {} optimal isa {} not in supported isas",
-                        entry.vendor,
-                        entry.model,
-                        optimal.as_str()
-                    )));
-                }
-            }
+            ensure_optimal_in_list(&entry.isas, entry.optimal_isa.as_ref(), "isa", &owner)?;
         }
         Ok(())
     }
@@ -320,6 +295,34 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
 /// 最优值兜底：显式给定优先；省略时清单只有一项就取该项，空清单返回 `None`。
 fn sole_or<T: Clone>(list: &[T], explicit: Option<T>) -> Option<T> {
     explicit.or_else(|| (list.len() == 1).then(|| list[0].clone()))
+}
+
+/// 校验最优值落在其支持清单内；`what` 为清单名（framework/dtype/isa），`owner` 进错误信息。
+fn ensure_optimal_in_list<T: PartialEq + std::fmt::Display>(
+    list: &[T],
+    optimal: Option<&T>,
+    what: &str,
+    owner: &str,
+) -> Result<()> {
+    if let Some(optimal) = optimal {
+        if !list.contains(optimal) {
+            return Err(FrameError::InvalidState(format!(
+                "device {owner} optimal {what} {optimal} not in supported {what}s"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 引用序列去重保序；相等判定走 `PartialEq`，保持首次出现顺序。
+fn unique_refs<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

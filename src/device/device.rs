@@ -57,6 +57,12 @@ crate::name_enum!(IsaPreference {
     Vendor => "vendor",
 });
 
+impl std::fmt::Display for IsaPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 芯片 / 厂商归属标签。
 ///
 /// 开放字符串标识：厂商事实只存在于设备档案，代码不保留具名厂商枚举。新增厂商在
