@@ -129,6 +129,7 @@ mod tests {
     use crate::device::IsaPreference;
     use crate::dtype::DType;
     use crate::prof::operator::{AttrMap, OpKind};
+    use crate::std::shape::MemoryLayout;
 
     crate::rstest!(profile_defaults_valid, [] {
         let profile = ProfileConfig::default();
@@ -157,6 +158,7 @@ mod tests {
                     name: "moe_route_v2".into(),
                     kind: None,
                     dtypes: vec![DType::F32],
+                    requires: Vec::new(),
                     inputs: Vec::new(),
                     outputs: Vec::new(),
                     attrs: AttrMap::default(),
@@ -173,6 +175,7 @@ mod tests {
                     name: "route_topk".into(),
                     kind: Some(OpKind::RouteTopK),
                     dtypes: Vec::new(),
+                    requires: Vec::new(),
                     inputs: Vec::new(),
                     outputs: Vec::new(),
                     attrs: AttrMap::default(),
@@ -196,6 +199,7 @@ mod tests {
                 name: "ghost".into(),
                 kind: None,
                 dtypes: Vec::new(),
+                requires: Vec::new(),
                 inputs: Vec::new(),
                 outputs: Vec::new(),
                 attrs: AttrMap::default(),
@@ -296,6 +300,7 @@ mod tests {
             name: "qmatmul".into(),
             kind: None,
             dtypes: vec![DType::F32, DType::I32],
+            requires: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             attrs: AttrMap::default(),
@@ -308,7 +313,11 @@ mod tests {
             tolerance: None,
             bench: Vec::new(),
         };
-        assert!(op.accepts_dtype(DType::F32));
-        assert!(!op.accepts_dtype(DType::F16));
+        assert!(op
+            .eligibility()
+            .matches(DType::F32, MemoryLayout::RowMajor, &[], None));
+        assert!(!op
+            .eligibility()
+            .matches(DType::F16, MemoryLayout::RowMajor, &[], None));
     });
 }

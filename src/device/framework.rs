@@ -70,6 +70,52 @@ pub struct Capability {
     pub max_threads: u32,
 }
 
+impl Capability {
+    /// 是否具备该能力标志；无画像时调用方按不具备处理（见资格谓词）。
+    pub fn supports(&self, flag: CapabilityFlag) -> bool {
+        match flag {
+            CapabilityFlag::Fp16 => self.fp16,
+            CapabilityFlag::Bf16 => self.bf16,
+            CapabilityFlag::Fp8 => self.fp8,
+            CapabilityFlag::Int8 => self.int8,
+            CapabilityFlag::TensorCore => self.tensor_core,
+        }
+    }
+}
+
+/// 候选内核必须具备的硬件能力标志；资格谓词据此过滤不匹配设备。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityFlag {
+    Fp16,
+    Bf16,
+    Fp8,
+    Int8,
+    TensorCore,
+}
+
+impl CapabilityFlag {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CapabilityFlag::Fp16 => "fp16",
+            CapabilityFlag::Bf16 => "bf16",
+            CapabilityFlag::Fp8 => "fp8",
+            CapabilityFlag::Int8 => "int8",
+            CapabilityFlag::TensorCore => "tensor_core",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim() {
+            "fp16" => CapabilityFlag::Fp16,
+            "bf16" => CapabilityFlag::Bf16,
+            "fp8" => CapabilityFlag::Fp8,
+            "int8" => CapabilityFlag::Int8,
+            "tensor_core" => CapabilityFlag::TensorCore,
+            _ => return None,
+        })
+    }
+}
+
 /// 不透明原生句柄（指针 / 上下文 / 队列封装）。骨架用整数位保存。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NativeHandle {

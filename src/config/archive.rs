@@ -11,6 +11,7 @@
 
 use crate::config::operator::{BenchSpec, OperatorConfig, OperatorSetConfig, ToleranceSpec};
 use crate::config::policy::{KernelPolicy, KernelStrategy};
+use crate::device::framework::CapabilityFlag;
 use crate::device::{DeviceId, IsaPreference};
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
@@ -23,8 +24,8 @@ use std::collections::HashMap;
 const ROOT_KEYS: &[&str] = &["operator", "tolerance", "meta"];
 /// 算子条目允许的键。
 const OPERATOR_KEYS: &[&str] = &[
-    "name", "kind", "dtypes", "enabled", "fallback", "device", "dtype", "layout", "strategy",
-    "tile_m", "tile_n", "tile_k", "threads", "isa", "attrs", "bench",
+    "name", "kind", "dtypes", "requires", "enabled", "fallback", "device", "dtype", "layout",
+    "strategy", "tile_m", "tile_n", "tile_k", "threads", "isa", "attrs", "bench",
 ];
 /// 基准档允许的键。
 const BENCH_KEYS: &[&str] = &[
@@ -86,6 +87,13 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
     toml::reject_unknown(table, OPERATOR_KEYS, &format!("operator '{name}'"))?;
     let kind = extract::<String>(table, "kind").map(|raw| OpKind::from_name(&raw));
     let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
+    let requires = toml::enum_list(
+        table,
+        "requires",
+        &name,
+        "capability",
+        CapabilityFlag::from_name,
+    )?;
     let strategy = toml::enum_list(
         table,
         "strategy",
@@ -112,6 +120,7 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
         name,
         kind,
         dtypes,
+        requires,
         inputs: Vec::new(),
         outputs: Vec::new(),
         attrs: parse_attrs(extract::<&Table>(table, "attrs")),
@@ -211,6 +220,7 @@ rtol = 1e-5
 name = "matmul"
 kind = "matmul"
 dtypes = ["f32", "i32"]
+requires = ["tensor_core"]
 enabled = true
 strategy = ["reference", "blas"]
 tile_m = 32
@@ -251,6 +261,7 @@ layout = "row_major"
             vec![KernelStrategy::Reference, KernelStrategy::Blas]
         );
         assert_eq!(matmul.policy.tile_m, 32);
+        assert_eq!(matmul.requires, vec![CapabilityFlag::TensorCore]);
         assert_eq!(matmul.policy.isa, IsaPreference::Avx2);
         assert_eq!(matmul.attrs.f32("eps"), Some(1e-5));
         assert_eq!(matmul.attrs.i64("heads"), Some(8));
@@ -266,6 +277,14 @@ layout = "row_major"
         let bad = r#"[[operator]]
 name = "x"
 dtypes = ["f99"]
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_capability, [] {
+        let bad = r#"[[operator]]
+name = "x"
+requires = ["tensor_turbo"]
 "#;
         assert!(parse_operators(bad).is_err());
     });

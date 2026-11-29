@@ -5,6 +5,7 @@
 //! 未命中精确键时退回算子族回退实现。
 
 use crate::config::{KernelStrategy, OperatorConfig, OperatorSetConfig};
+use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::pipeline::context::Context;
@@ -188,7 +189,7 @@ impl Dispatcher {
         let dtype = cfg.and_then(|c| c.dtype).unwrap_or(dtype);
         let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
         let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
-        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape);
+        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape, None);
 
         if let Some(best) = ordered(&eligible, inputs, &chain).into_iter().next() {
             return Ok(best);
@@ -203,7 +204,7 @@ impl Dispatcher {
         }
         let reason = cfg
             .map(|c| c.eligibility())
-            .and_then(|e| e.explain(dtype, layout, shape))
+            .and_then(|e| e.explain(dtype, layout, shape, None))
             .map(|dim| format!("no eligible kernel: unsupported {dim}"))
             .unwrap_or_else(|| "no kernel registered".into());
         Err(FrameError::Dispatch {
@@ -226,7 +227,9 @@ impl Dispatcher {
         let dtype = cfg.and_then(|c| c.dtype).unwrap_or(input_dtype(inputs));
         let layout = cfg.and_then(|c| c.layout).unwrap_or(layout);
         let shape = inputs.first().map(|t| t.shape().dims()).unwrap_or(&[]);
-        let (eligible, chain) = self.eligible_named(name, dtype, layout, shape);
+        let capability = ctx.capability();
+        let (eligible, chain) =
+            self.eligible_named(name, dtype, layout, shape, capability.as_ref());
         if !eligible.is_empty() {
             return Self::run_any(&ordered(&eligible, inputs, &chain), ctx, inputs);
         }
@@ -277,6 +280,7 @@ impl Dispatcher {
         dtype: DType,
         layout: MemoryLayout,
         shape: &[usize],
+        capability: Option<&Capability>,
     ) -> (Vec<Arc<dyn Kernel>>, Vec<KernelStrategy>) {
         let cfg = self.op_configs.get(name);
         let chain = cfg
@@ -292,7 +296,7 @@ impl Dispatcher {
                     .filter(|_| {
                         eligibility
                             .as_ref()
-                            .is_none_or(|e| e.matches(dtype, layout, shape))
+                            .is_none_or(|e| e.matches(dtype, layout, shape, capability))
                     })
                     .cloned()
                     .collect()
@@ -357,7 +361,7 @@ fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::framework::Framework;
+    use crate::device::framework::{CapabilityFlag, Framework};
     use crate::prof::operator::{AttrMap, OpDef};
 
     struct StubKernel {
@@ -414,6 +418,7 @@ mod tests {
             name: name.into(),
             kind: None,
             dtypes: Vec::new(),
+            requires: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             attrs: AttrMap::default(),
@@ -587,6 +592,33 @@ mod tests {
                 assert!(reason.contains("stub failure"), "reason: {reason}");
             }
             Ok(_) => panic!("expected dispatch error when all candidates fail"),
+            other => panic!("expected dispatch error, got {other:?}"),
+        }
+    });
+
+    crate::rstest!(run_named_filters_missing_capability, [] {
+        let mut cfg = stub_config("tc_matmul", Vec::new(), true);
+        cfg.requires = vec![CapabilityFlag::TensorCore];
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.register_config(cfg);
+
+        let def = OpDef::new(OpKind::Custom("tc_matmul".into()), "tc_matmul");
+        let key = OpKey {
+            kind: OpKind::Custom("tc_matmul".into()),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        dispatcher.bind_named("tc_matmul".into(), Arc::new(StubKernel { def, key }));
+
+        // 主机参考上下文无能力画像；声明需要 tensor_core 的候选被资格谓词拒掉。
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let result = dispatcher.run_named("tc_matmul", &ctx, &[], MemoryLayout::RowMajor);
+        match result {
+            Err(FrameError::Dispatch { reason, .. }) => {
+                assert!(reason.contains("capability"), "reason: {reason}");
+            }
+            Ok(_) => panic!("expected dispatch error without tensor_core capability"),
             other => panic!("expected dispatch error, got {other:?}"),
         }
     });

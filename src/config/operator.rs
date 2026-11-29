@@ -1,6 +1,7 @@
 //! 算子声明式配置：签名约束、精度集合、内核策略、偏好设备 / 精度 / 布局与回退链。
 
 use crate::config::policy::KernelPolicy;
+use crate::device::framework::{Capability, CapabilityFlag};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, OpKind};
@@ -100,29 +101,38 @@ pub struct BenchSpec {
     pub bytes: u64,
 }
 
-/// 内核资格谓词：声明候选可处理的精度 / 布局 / 形状下界；空集合表示该维度不限制。
+/// 内核资格谓词：声明候选可处理的精度 / 布局 / 形状下界 / 必备能力；空集合表示该维度不限制。
 ///
 /// 纯数据 + 纯判定，不依赖后端 trait；选核前用它过滤候选，替代散落的单点条件。
-/// 布局与形状下界暂由档案 v2 段接入，骨架期空集合放行。
+/// 布局与形状下界暂由档案 v2 段接入，骨架期空集合放行；能力画像缺失（`None`）时
+/// 凡声明了必备能力即视为不满足，保守拒绝。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KernelEligibility {
     pub dtypes: Vec<DType>,
     pub layouts: Vec<MemoryLayout>,
     pub min_shape: Vec<usize>,
+    pub capability: Vec<CapabilityFlag>,
 }
 
 impl KernelEligibility {
-    /// 运行时输入是否满足资格：精度 / 布局逐值比对；形状下界逐轴比对，轴数不足不约束该轴。
-    pub fn matches(&self, dtype: DType, layout: MemoryLayout, shape: &[usize]) -> bool {
-        self.explain(dtype, layout, shape).is_none()
+    /// 运行时输入是否满足资格：精度 / 布局逐值比对；形状下界逐轴比对；能力标志逐项核对。
+    pub fn matches(
+        &self,
+        dtype: DType,
+        layout: MemoryLayout,
+        shape: &[usize],
+        capability: Option<&Capability>,
+    ) -> bool {
+        self.explain(dtype, layout, shape, capability).is_none()
     }
 
-    /// 返回首个不满足的约束维度（`"dtype" | "layout" | "shape"`）；全部满足返回 `None`。
+    /// 返回首个不满足的约束维度（`"dtype" | "layout" | "shape" | "capability"`）；全部满足返回 `None`。
     pub fn explain(
         &self,
         dtype: DType,
         layout: MemoryLayout,
         shape: &[usize],
+        capability: Option<&Capability>,
     ) -> Option<&'static str> {
         if !self.dtypes.is_empty() && !self.dtypes.contains(&dtype) {
             return Some("dtype");
@@ -137,6 +147,16 @@ impl KernelEligibility {
             .any(|(bound, dim)| dim < bound)
         {
             return Some("shape");
+        }
+        if !self.capability.is_empty() {
+            match capability {
+                None => return Some("capability"),
+                Some(cap) => {
+                    if self.capability.iter().any(|flag| !cap.supports(*flag)) {
+                        return Some("capability");
+                    }
+                }
+            }
         }
         None
     }
@@ -154,6 +174,8 @@ pub struct OperatorConfig {
     pub kind: Option<OpKind>,
     /// 允许的精度集合；空表表示随输入精度。
     pub dtypes: Vec<DType>,
+    /// 候选必须具备的硬件能力标志；空表不限制。
+    pub requires: Vec<CapabilityFlag>,
     /// 输入签名。
     pub inputs: Vec<TensorSpec>,
     /// 输出签名。
@@ -185,17 +207,13 @@ impl OperatorConfig {
             .unwrap_or_else(|| OpKind::from_name(&self.name))
     }
 
-    /// 该精度是否在允许集合内；空集合表示不限制。
-    pub fn accepts_dtype(&self, dtype: DType) -> bool {
-        self.dtypes.is_empty() || self.dtypes.contains(&dtype)
-    }
-
-    /// 派生资格谓词：精度集合来自配置；布局 / 形状下界骨架期不限制（档案 v2 接入）。
+    /// 派生资格谓词：精度 / 能力集合来自配置；布局 / 形状下界骨架期不限制（档案 v2 接入）。
     pub fn eligibility(&self) -> KernelEligibility {
         KernelEligibility {
             dtypes: self.dtypes.clone(),
             layouts: Vec::new(),
             min_shape: Vec::new(),
+            capability: self.requires.clone(),
         }
     }
 }
@@ -230,6 +248,9 @@ fn merge_operator(base: &mut OperatorConfig, overlay: &OperatorConfig) {
     }
     if !overlay.dtypes.is_empty() {
         base.dtypes = overlay.dtypes.clone();
+    }
+    if !overlay.requires.is_empty() {
+        base.requires = overlay.requires.clone();
     }
     if !overlay.inputs.is_empty() {
         base.inputs = overlay.inputs.clone();
@@ -337,10 +358,10 @@ mod tests {
             dtypes: vec![DType::F32],
             ..Default::default()
         };
-        assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[2, 3]));
-        assert!(!e.matches(DType::F16, MemoryLayout::RowMajor, &[2, 3]));
+        assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[2, 3], None));
+        assert!(!e.matches(DType::F16, MemoryLayout::RowMajor, &[2, 3], None));
         assert_eq!(
-            e.explain(DType::F16, MemoryLayout::RowMajor, &[2, 3]),
+            e.explain(DType::F16, MemoryLayout::RowMajor, &[2, 3], None),
             Some("dtype")
         );
     });
@@ -351,22 +372,47 @@ mod tests {
             min_shape: vec![4, 4],
             ..Default::default()
         };
-        assert!(e.matches(DType::F32, MemoryLayout::ColMajor, &[8, 8]));
-        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[8, 8]));
+        assert!(e.matches(DType::F32, MemoryLayout::ColMajor, &[8, 8], None));
+        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[8, 8], None));
         assert_eq!(
-            e.explain(DType::F32, MemoryLayout::RowMajor, &[8, 8]),
+            e.explain(DType::F32, MemoryLayout::RowMajor, &[8, 8], None),
             Some("layout")
         );
-        assert!(!e.matches(DType::F32, MemoryLayout::ColMajor, &[2, 8]));
+        assert!(!e.matches(DType::F32, MemoryLayout::ColMajor, &[2, 8], None));
         assert_eq!(
-            e.explain(DType::F32, MemoryLayout::ColMajor, &[2, 8]),
+            e.explain(DType::F32, MemoryLayout::ColMajor, &[2, 8], None),
             Some("shape")
+        );
+    });
+
+    crate::rstest!(eligibility_capability_gate, [] {
+        let e = KernelEligibility {
+            capability: vec![CapabilityFlag::TensorCore],
+            ..Default::default()
+        };
+        let with_tc = Capability {
+            tensor_core: true,
+            ..Default::default()
+        };
+        let bare = Capability::default();
+        assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&with_tc)));
+        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&bare)));
+        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], None));
+        assert_eq!(
+            e.explain(DType::F32, MemoryLayout::RowMajor, &[], Some(&bare)),
+            Some("capability")
+        );
+        assert_eq!(
+            e.explain(DType::F32, MemoryLayout::RowMajor, &[], None),
+            Some("capability")
         );
     });
 
     crate::rstest!(eligibility_empty_relaxes_all, [] {
         let e = KernelEligibility::default();
-        assert!(e.matches(DType::I8, MemoryLayout::ColMajor, &[]));
-        assert!(e.explain(DType::I8, MemoryLayout::ColMajor, &[]).is_none());
+        assert!(e.matches(DType::I8, MemoryLayout::ColMajor, &[], None));
+        assert!(e
+            .explain(DType::I8, MemoryLayout::ColMajor, &[], None)
+            .is_none());
     });
 }
