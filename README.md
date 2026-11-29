@@ -85,7 +85,7 @@ archive   算子档案 TOML 表装配
   | 层 | 泛型核心（单态化） | 擦除 facade（dyn 注册表） |
   |---|---|---|
   | 算子 / 内核 | `KernelOp<B: Backend, E: Scalar>` | `Operator` / `Kernel` |
-  | 模型层 | `Forward<B: Backend, E: Scalar>` | `Module` |
+  | 模型层 | `Forward<B: Backend, E: Scalar>` | `Layer`（擦除前向）/ `Module`（参数树） |
   | 优化器 | —（类型化优化器留 P2） | `Optimizer` |
 
   通信契约当前只落擦除 `Communicator`（吃 `TensorView`）；类型化通道待真实后端与类型化缓冲落地后再补泛型核心对应物。
@@ -140,7 +140,7 @@ archive   算子档案 TOML 表装配
 | `pipeline::compare` | `src/pipeline/compare.rs` | 跨后端数值对拍比对器：结构对账先行，按候选 dtype 分级容差（`atol + rtol·|e|`）；主机字节解码统一上收 `DType::decode_host_f64` 单一事实源（覆盖 f32/f64/f16/bf16/FP8/整型/布尔），比对器只做结构对账与容差判定，失配定位首元素 |
 | `pipeline::reference` | `src/pipeline/reference/` | 子模块：`host`（`HostScalar` 小端编解码、物化 `Slice` 视图/索引、后端无关纯数学 helper）、`kernels`（参考内核私有契约与 matmul / add / mul / silu / rms_norm / embedding oracle 实现 + Add/Mul 同族 adjoint）、`bridge`（单态 `HostKernel` 装配桥 + `register_reference` 登记回退）；反向图逆序回传到叶子参数；testkit `verify` 双跑 harness 复用本档与候选内核对拍 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
-| `nn` | `src/nn/nn.rs` | `Linear`/`Embedding`/`RmsNorm`/`GatedMlp` |
+| `nn` | `src/nn/nn.rs` | `Layer` 擦除前向契约；`Linear`/`Embedding`/`RmsNorm`/`GatedMlp` |
 | `graph` | `src/graph.rs` | `Graph`/`Node`/`Edge`、`Pass`/`PassPipeline`、`Executable`、`VMExecutor` |
 | `train::autodiff` | `src/train/autodiff.rs` | `GradFn`（= `prof::operator::Adjoint` 别名）/`GradNode`/`GradEdge`/`GradGraph`/`AccumulateGrad`；反向契约下沉到算子 trait 可选钩子，前向反向关联同一算子 |
 | `train::optimizer` | `src/train/optimizer.rs` | 擦除 `Optimizer`、`Sgd`、`AdamW`（解耦衰减）、状态快照；`step` 经 `&dyn KernelRegistry` 派发参数更新，SGD 纯量通路落注册表，未实现变体显式 `NotImplemented` |
@@ -168,7 +168,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    222 passed（llm2 163 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
+$ cargo test --workspace --all-targets    223 passed（llm2 164 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
 ```
 
 工作区含三个包：`llm2`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm2）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm2 与 testkit）。

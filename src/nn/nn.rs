@@ -12,13 +12,26 @@ use crate::std::shape::Shape;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
+/// 擦除态层前向契约：输入输出为视图句柄，经注册表选核；与 [`Module`] 参数树正交。
+///
+/// 注册表形参擦除为 `&dyn KernelRegistry`，trait 对象可分派；装配边界不为每种
+/// 后端 / 精度单态化。后端单态前向对应 [`crate::prof::module::Forward`]，待设备侧
+/// 落地后对接。
+pub trait Layer: Module + Send + Sync {
+    /// 单输入单输出前向；`x` 为输入视图，返回输出视图。
+    fn forward(
+        &self,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<TensorView>;
+}
+
 /// 线性层：`y = xW + b`。权重形状 `[in, out]`（行主序），偏置可选。
 pub struct Linear {
     name: String,
     weight: Parameter,
     bias: Option<Parameter>,
-    in_dim: usize,
-    out_dim: usize,
 }
 
 impl Linear {
@@ -27,28 +40,28 @@ impl Linear {
         weight: Parameter,
         bias: Option<Parameter>,
     ) -> Result<Self> {
-        let (in_dim, out_dim) = weight_dims2(&weight)?;
+        ensure_rank2(&weight)?;
         Ok(Self {
             name: name.into(),
             weight,
             bias,
-            in_dim,
-            out_dim,
         })
     }
 
     pub fn in_dim(&self) -> usize {
-        self.in_dim
+        self.weight.tensor().shape().dim(0)
     }
 
     pub fn out_dim(&self) -> usize {
-        self.out_dim
+        self.weight.tensor().shape().dim(1)
     }
+}
 
-    pub fn forward<R: KernelRegistry>(
+impl Layer for Linear {
+    fn forward(
         &self,
         ctx: &Context,
-        registry: &R,
+        registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
         let y = crate::pipeline::run_one(
@@ -97,33 +110,31 @@ impl Module for Linear {
 pub struct Embedding {
     name: String,
     weight: Parameter,
-    vocab: usize,
-    dim: usize,
 }
 
 impl Embedding {
     pub fn new(name: impl Into<String>, weight: Parameter) -> Result<Self> {
-        let (vocab, dim) = weight_dims2(&weight)?;
+        ensure_rank2(&weight)?;
         Ok(Self {
             name: name.into(),
             weight,
-            vocab,
-            dim,
         })
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.vocab
+        self.weight.tensor().shape().dim(0)
     }
 
     pub fn dim(&self) -> usize {
-        self.dim
+        self.weight.tensor().shape().dim(1)
     }
+}
 
-    pub fn forward<R: KernelRegistry>(
+impl Layer for Embedding {
+    fn forward(
         &self,
         ctx: &Context,
-        registry: &R,
+        registry: &dyn KernelRegistry,
         ids: &TensorView,
     ) -> Result<TensorView> {
         crate::pipeline::run_one(
@@ -165,11 +176,13 @@ impl RmsNorm {
             eps,
         }
     }
+}
 
-    pub fn forward<R: KernelRegistry>(
+impl Layer for RmsNorm {
+    fn forward(
         &self,
         ctx: &Context,
-        registry: &R,
+        registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
         // eps 通过属性下沉到内核；骨架阶段由内核默认值兜底。
@@ -215,11 +228,13 @@ impl GatedMlp {
             down,
         }
     }
+}
 
-    pub fn forward<R: KernelRegistry>(
+impl Layer for GatedMlp {
+    fn forward(
         &self,
         ctx: &Context,
-        registry: &R,
+        registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
         let g = self.gate.forward(ctx, registry, x)?;
@@ -258,18 +273,16 @@ impl Module for GatedMlp {
     }
 }
 
-/// 二维权重形状校验：返回 `(dim0, dim1)`；秩非 2 或轴越界返回形状错误。
-fn weight_dims2(weight: &Parameter) -> Result<(usize, usize)> {
+/// 校验权重为二维；秩非 2 返回形状错误。维度由访问器按视图形状现取，不在结构体缓存。
+fn ensure_rank2(weight: &Parameter) -> Result<()> {
     let shape = weight.tensor().shape();
     if shape.rank() != 2 {
         return Err(FrameError::ShapeMismatch {
-            expected: Shape::new(&[2, 2]),
+            expected: Shape::new(&[2]),
             actual: shape.clone(),
         });
     }
-    let dim0 = shape.dim_checked(0)?;
-    let dim1 = shape.dim_checked(1)?;
-    Ok((dim0, dim1))
+    Ok(())
 }
 
 /// 按 state dict 名前缀批量取权重（供权重加载 / 检查点复用）。
@@ -284,4 +297,18 @@ pub fn subset_state(
                 .map(|rest| (rest.trim_start_matches('.').to_string(), v.clone()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`（组合容器落地时按此持有子层）。
+    fn assert_layer_object_safe<T: Layer + ?Sized>() {}
+
+    crate::rstest!(layer_object_safe, [] {
+        assert_layer_object_safe::<Linear>();
+        // 类型级装箱：`Box<dyn Layer>` 合法即证明 trait 无泛型方法 / 非对象安全约束。
+        let _: Option<Box<dyn Layer>> = None;
+    });
 }

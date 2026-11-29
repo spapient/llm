@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 222 passed（llm2 163 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 223 passed（llm2 164 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -111,6 +111,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：pipeline 新增 `pub fn run_one<R: KernelRegistry + ?Sized>(ctx, registry, op, inputs, label)`，`?Sized` 同时接受具体注册表与 `&dyn KernelRegistry`；nn 删本地副本改委托，optimizer 两段内联改调用；两侧清未用的 `MemoryLayout` 导入。
 - **验证**：门禁全绿，222 passed / 0 failed；clippy / fmt 干净。
 
+#### F11 nn 擦除层前向收口到 `Layer` 契约，派生维度不再缓存
+
+- **现象**：四层 `forward` 靠约定保持签名一致（`ctx / registry / x → 视图`），无 trait 约束；`Linear` / `Embedding` 把权重形状派生的 `in_dim / out_dim / vocab / dim` 缓存进结构体，与视图形状存在漂移可能。
+- **判定**：前向是与参数树 [`Module`] 正交的独立职责轴，应显式契约化；注册表形参擦除为 `&dyn KernelRegistry`，trait 方法不带泛型形参，对象可分派。维度是权重形状的纯派生量，访问器现取即可，无需缓存。
+- **处置**：新增 `pub trait Layer: Module + Send + Sync`，`forward(&self, ctx, &dyn KernelRegistry, x) -> Result<TensorView>`；四层 impl `Layer`，原泛型 `<R: KernelRegistry>` 前向改擦除 dyn；删四个派生维度字段，访问器改读 `weight.tensor().shape().dim(..)`；`weight_dims2` 收敛为 `ensure_rank2` 秩校验，期望形状对齐仓内 `[R]` 秩占位惯例。
+- **验证**：门禁全绿，223 passed / 0 failed（新增 `layer_object_safe` 对象安全断言）；`cargo clean -p llm2` 后 check / clippy / fmt 干净；`Box<dyn Layer>` 类型级装箱编译通过。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -133,7 +140,11 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 
 ### P2 — 本轮评估后搁置的 nn 候选（附取舍，不在骨架期预埋）
 
-- **三层未接线层与维度访问器**：`Embedding` / `RmsNorm` / `GatedMlp` 无生产引用、未进 prelude，`in_dim` / `out_dim` / `vocab_size` / `dim` 访问器暂无调用方；属模型装配 P2 契约桩，保留不删。
+- **未接线层访问器**：`Embedding` / `RmsNorm` / `GatedMlp` 无生产引用、未进 prelude，`in_dim` / `out_dim` / `vocab_size` / `dim` 访问器暂无调用方；属模型装配 P2 契约桩，保留不删（维度已改为按视图形状现取，不缓存）。
+- **组合容器层（Sequential / Residual）**：`Layer` 已可 dyn 装箱，但顺序 / 残差组合容器待模型编译装配路径落地再补；参考 `Add` 内核已就位。
+- **LayerNorm / Softmax / Gelu 层封装**：对应 `OpKind` 枚举在位，参考内核尚未实现，待内核落地后补层。
+- **擦除前向与 `Forward<B,E>` 单态对接**：`Layer` 擦除轨服务骨架阶段；后端单态张量路径落地后，经装配桥在边界转换 `B::Tensor<E>` ↔ `TensorView`。
+- **权重初始化 / Embedding padding_idx**：随权重格式与词表通道 P2 落地。
 - **RmsNorm eps 属性下沉**：`eps` 构造期接收但未传内核（`let _ = self.eps`），待归一化内核属性通道落地后随输入 / 配置下沉。
 - **`subset_state` 段边界前缀**：当前字符串 `strip_prefix` 会误匹配兄弟层名（如 `layer1` 命中 `layer10`）；待 state dict 加载落地后按点分路径段边界匹配。
 - **叶子参数样板**：单 weight 层的 `parameters` / `parameters_mut` 同构；Rust trait 无字段继承，抽私有叶子包装收益不足，待层数增长或出现第三种参数拓扑再评估。
