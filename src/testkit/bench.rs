@@ -126,13 +126,12 @@ fn emit(report: &Report) {
 mod benches {
     use super::*;
     use crate::config::archive::parse_operators;
-    use crate::config::ProfileConfig;
     use crate::device::DeviceId;
     use crate::dtype::DType;
     use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
     use crate::format::detect;
     use crate::pipeline::dispatch::Dispatcher;
-    use crate::testkit::unit::fixture_view;
+    use crate::testkit::unit::{fixture_operators_text, fixture_profile, fixture_view};
     use crate::weight::{FormatKind, WeightBag, WeightEntry};
 
     const SHAPES: [&[usize]; 4] = [&[2, 3, 4], &[16, 32], &[1, 512, 7], &[8, 8, 8, 8]];
@@ -160,9 +159,9 @@ mod benches {
 
     impl ArchiveParse {
         fn load() -> Self {
-            let path = format!("{}/.cargo/device/operators.ops", env!("CARGO_MANIFEST_DIR"));
-            let text = std::fs::read_to_string(&path).expect("operators.ops readable");
-            Self { text }
+            Self {
+                text: fixture_operators_text(),
+            }
         }
     }
 
@@ -187,10 +186,8 @@ mod benches {
 
     impl DispatchSelect {
         fn load() -> Self {
-            let path = format!("{}/.cargo/device/device.toml", env!("CARGO_MANIFEST_DIR"));
-            let profile = ProfileConfig::load_device_file(&path).expect("profile loads");
             Self {
-                dispatcher: Dispatcher::from_profile(&profile),
+                dispatcher: Dispatcher::from_profile(&fixture_profile()),
             }
         }
     }

@@ -132,7 +132,8 @@ pub const STAGES: &[Stage] = &[
         category: "cov",
         tool: "llvm-cov",
         program: "cargo",
-        // 行覆盖下限 55%：基于本轮实测基线 55.98% 向下取整留缓冲，跌破即阻断；阈值事实源在本表。
+        // 行覆盖下限 55%：基于本轮实测基线 55.98% 向下取整留缓冲，跌破即阻断；阈值口径与
+        // testkit 覆盖率层 `LINE_FLOOR_PCT` 对齐，事实命令在本表。
         args: &[
             "llvm-cov",
             "nextest",
@@ -163,6 +164,17 @@ pub const STAGES: &[Stage] = &[
         // ignored 测试。`--nocapture` 必须保留：自研 lat/thr harness 的报告行经 `eprintln!`
         // 透出，默认测试捕获会在通过时丢弃该行，归档侧拿不到可解析记录。
         args: &["test", "--release", "--", "--ignored", "--nocapture"],
+        default: false,
+        per_package: false,
+    },
+    Stage {
+        id: "iai",
+        category: "bench",
+        tool: "iai",
+        program: "cargo",
+        // iai 口径用例由 `testkit::iai` 的 `iai!` 宏登记为 `iai_` 前缀 ignored 测试；末位过滤器
+        // 只匹配本层用例，与 bench 层 wall-clock 用例分开触发。
+        args: &["test", "--release", "--", "--ignored", "--nocapture", "iai"],
         default: false,
         per_package: false,
     },

@@ -33,3 +33,22 @@ rstest!(unknown_id_errors, [] {
         Err(Unknown(_))
     ));
 });
+
+rstest!(iai_shares_bench_category, [] {
+    let bench = stage::STAGES
+        .iter()
+        .find(|stage| stage.id == "bench")
+        .expect("bench stage");
+    let iai = stage::STAGES
+        .iter()
+        .find(|stage| stage.id == "iai")
+        .expect("iai stage");
+    assert_eq!(bench.category, iai.category);
+});
+
+rstest!(iai_stage_filters_deterministic_cases, [] {
+    let selection = stage::parse(vec!["iai".to_owned()]).expect("iai stage");
+    let stage = selection.stages[0];
+    assert_eq!(stage.id, "iai");
+    assert!(stage.args.contains(&"iai"));
+});
