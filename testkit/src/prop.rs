@@ -194,7 +194,8 @@ mod tests {
             let cols = 1 + rng.below(8);
             let view = fixture_view(&[rows, cols]).map_err(|e| e.to_string())?;
             let mut bag = WeightBag::new(llm2::weight::FormatKind::L2m);
-            bag.insert("w", WeightEntry::new(view));
+            bag.insert("w", WeightEntry::new(view))
+                .map_err(|e| e.to_string())?;
 
             let rank0 = bag.slice_shard(0, 0, 2).map_err(|e| e.to_string())?;
             let rank1 = bag.slice_shard(0, 1, 2).map_err(|e| e.to_string())?;

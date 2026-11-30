@@ -143,6 +143,18 @@ impl WeightFormat for L2mFormat {
                 "l2mf: data segment overruns body".into(),
             ));
         }
+
+        let intervals: Vec<(String, u64, u64)> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    entry.offsets[0] as u64,
+                    entry.offsets[1] as u64,
+                )
+            })
+            .collect();
+        crate::weight::validate_intervals(&intervals, 0)?;
         let data = &bytes[data_start..];
 
         let mut bag = WeightBag::new(FormatKind::L2m);
@@ -176,7 +188,7 @@ impl WeightFormat for L2mFormat {
                     group_size: entry.group_size,
                 });
             }
-            bag.insert(entry.name, restored);
+            bag.insert(entry.name, restored)?;
         }
         Ok(bag)
     }
@@ -431,11 +443,13 @@ mod tests {
 
     fn bag() -> WeightBag {
         let mut bag = WeightBag::new(FormatKind::L2m);
-        bag.insert("w.a", WeightEntry::new(fixture_f32(&[2], &[1.0, 2.0])));
+        bag.insert("w.a", WeightEntry::new(fixture_f32(&[2], &[1.0, 2.0])))
+            .expect("valid name");
         bag.insert(
             "w.b",
             WeightEntry::new(fixture_f32(&[2, 2], &[3.0, 4.0, 5.0, 6.0])),
-        );
+        )
+        .expect("valid name");
         bag.set_metadata("arch", "llm2-test");
         bag.set_metadata("quant_scheme", "fp32");
         bag.set_metadata("group_size", "64");

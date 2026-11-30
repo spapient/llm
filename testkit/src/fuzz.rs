@@ -83,11 +83,11 @@ fn mutate(rng: &mut Rng, data: &mut Vec<u8>, round: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::config::loader::parse_operators;
     use llm2::device::framework::Framework;
     use llm2::device::{DeviceKind, IsaPreference, Vendor};
     use llm2::dtype::DType;
     use llm2::format::{le_u32, le_u64};
+    use llm2::profile::parse_operators;
     use llm2::rstest;
 
     /// 格式识别：任意字节头不得在探测路径上 panic。

@@ -1,14 +1,16 @@
 //! 框架统一错误类型。所有跨层返回 `Result<T>`，禁止 `unwrap` 穿透边界。
+//!
+//! 错误基座只持中性值类型（字符串 / 整数 / 维度向量），不回引 `shape` / `dtype` 等域模块，
+//! 保持 std 叶子单向分层。
 
-use crate::std::shape::Shape;
 use std::fmt;
 
 #[derive(Debug)]
 pub enum FrameError {
-    /// 形状不匹配：期望 vs 实际。
+    /// 形状不匹配：期望 vs 实际维度。
     ShapeMismatch {
-        expected: Shape,
-        actual: Shape,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
     },
     /// 当前设备/精度/布局下无可用内核。
     Dispatch {
@@ -38,12 +40,31 @@ pub enum FrameError {
 
 pub type Result<T> = std::result::Result<T, FrameError>;
 
+impl FrameError {
+    /// 形状不匹配构造入口：维度切片归一为自有向量；变体字段不对外开放。
+    pub fn shape_mismatch(expected: &[usize], actual: &[usize]) -> Self {
+        FrameError::ShapeMismatch {
+            expected: expected.to_vec(),
+            actual: actual.to_vec(),
+        }
+    }
+}
+
+fn join_dims(dims: &[usize]) -> String {
+    dims.iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FrameError::ShapeMismatch { expected, actual } => write!(
                 f,
-                "shape mismatch: expected {expected:?}, actual {actual:?}"
+                "shape mismatch: expected [{}], actual [{}]",
+                join_dims(expected),
+                join_dims(actual)
             ),
             FrameError::Dispatch { op, device, reason } => {
                 write!(f, "dispatch failed for {op} on {device}: {reason}")

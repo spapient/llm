@@ -6,7 +6,6 @@
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::Shape;
 use crate::tensor::TensorView;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -134,10 +133,7 @@ impl Sampler for TopPSampler {
 /// 解码一维 logits 为主机 f32 序列；设备侧不透明存储与不支持精度在此显式拒绝。
 fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
     if view.rank() != 1 {
-        return Err(FrameError::ShapeMismatch {
-            expected: Shape::new(&[1]),
-            actual: view.shape().clone(),
-        });
+        return Err(FrameError::shape_mismatch(&[1], view.shape().dims()));
     }
     let bytes = view.storage().host_bytes().ok_or_else(|| {
         FrameError::InvalidState("sampler cannot read foreign (device) logits".into())

@@ -1,5 +1,7 @@
 //! 设备标识：种类 + 厂商 + 索引。设备只描述“在哪”，具体调用由 [`super::framework`] 适配。
 
+use crate::std::error::{FrameError, Result};
+
 /// 加速器大类。
 ///
 /// 大类是有代码行为的结构轴（如 [`DeviceKind::is_cpu`] 判定主机参考路径），保留封闭枚举；
@@ -28,12 +30,6 @@ crate::name_enum!(DeviceKind {
     Accelerator => "accelerator",
 });
 
-impl std::fmt::Display for DeviceKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// 指令集 / 硬件路径偏好；`Auto` 由后端能力画像决定。
 ///
 /// 属于硬件画像轴，随设备目录登记；内核策略配置只引用本枚举，不在配置层重复定义。
@@ -57,42 +53,24 @@ crate::name_enum!(IsaPreference {
     Vendor => "vendor",
 });
 
-impl std::fmt::Display for IsaPreference {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
+crate::open_label! {
+    /// 芯片 / 厂商归属标签。
+    ///
+    /// 开放字符串标识：厂商事实只存在于设备档案，代码不保留具名厂商枚举。新增厂商在
+    /// `device.toml` 登记即可，无需改代码。值做小写归一；`"cpu"` 是设备大类，不是厂商名。
+    Vendor
 }
-
-/// 芯片 / 厂商归属标签。
-///
-/// 开放字符串标识：厂商事实只存在于设备档案，代码不保留具名厂商枚举。新增厂商在
-/// `device.toml` 登记即可，无需改代码。值做小写归一；`"cpu"` 是设备大类，不是厂商名。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Vendor(Box<str>);
 
 impl Vendor {
     /// 从规范名解析：空串 / 纯空白 / 大类名 `"cpu"` 返回 `None`；其余小写归一为开放标签。
     pub fn from_name(name: &str) -> Option<Self> {
-        let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() || name == "cpu" {
-            return None;
-        }
-        Some(Self(Box::from(name)))
+        let label = crate::std::name::parse_open_label(name)?;
+        (label.as_ref() != "cpu").then_some(Self(label))
     }
 
     /// 直接构造（内部占位 / 档案装配用）；调用方保证为规范名。
     pub fn new(name: impl Into<Box<str>>) -> Self {
         Self(name.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for Vendor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -162,6 +140,15 @@ impl DeviceId {
 
     pub fn is_cpu(&self) -> bool {
         self.kind == DeviceKind::Cpu
+    }
+
+    /// 仅主机 CPU 走参考路径；其余设备回带不支持错误，不静默落到 CPU。
+    pub fn require_cpu(&self) -> Result<()> {
+        if self.is_cpu() {
+            Ok(())
+        } else {
+            Err(FrameError::UnsupportedDevice(self.to_string()))
+        }
     }
 }
 

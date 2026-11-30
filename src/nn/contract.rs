@@ -1,0 +1,108 @@
+//! 层契约与装配注册表：擦除 [`Layer`] 承担组合 / 状态树，泛型 [`LayerCore`] 预留后端
+//! 单态轨；[`LayerFactory`] + [`LayerRegistry`] 按蓝图族名派发，核心不写按具体层的
+//! `match` 分支。
+//!
+//! 对标 [`Operator`](crate::contract::Operator) 擦除契约与
+//! [`FrameworkAdapter`](crate::device::framework::FrameworkAdapter) 工厂注册表范式。
+
+use crate::context::Context;
+use crate::contract::KernelRegistry;
+use crate::nn::kind::LayerKind;
+use crate::nn::spec::LayerSpec;
+use crate::prof::module::Module;
+use crate::prof::operator::AttrMap;
+use crate::prof::parameter::ParameterSet;
+use crate::std::error::{FrameError, Result};
+use crate::std::scalar::Scalar;
+use crate::tensor::{Backend, TensorView};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// 擦除态层契约：输入输出为视图句柄，经注册表选核；与 [`Module`] 参数树正交。
+///
+/// 注册表形参擦除为 `&dyn KernelRegistry`，trait 对象可分派；装配边界不为每种后端 /
+/// 精度单态化。后端单态前向见 [`LayerCore`]，待设备侧落地后对接。
+pub trait Layer: Module + Send + Sync + 'static {
+    /// 层族标识（注册表 / 档案对账锚点）。
+    fn kind(&self) -> LayerKind;
+
+    /// 层属性表；无属性层返回 `None`。引用借用自层实例自身字段，不返回临时表。
+    fn attrs(&self) -> Option<&AttrMap> {
+        None
+    }
+
+    /// 多入多出前向；默认包装单入单出 [`Layer::forward_one`]，多 IO 层可覆写本方法。
+    fn forward(
+        &self,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        let Some(x) = inputs.first() else {
+            return Err(FrameError::InvalidState(
+                "layer forward: empty inputs".into(),
+            ));
+        };
+        let y = self.forward_one(ctx, registry, x)?;
+        Ok(vec![y])
+    }
+
+    /// 单入单出前向；叶子层实现此方法即可。
+    fn forward_one(
+        &self,
+        ctx: &Context,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<TensorView>;
+}
+
+/// 编译期单态层：绑定后端 `B` 与元素精度 `E`。
+///
+/// 泛型核心不进 `dyn Layer` vtable；注册到擦除契约前由装配桥把 `B::Tensor<E>` 转成
+/// [`TensorView`]（沿用 [`KernelOp`](crate::prof::operator::KernelOp) ↔ [`Operator`]
+/// 分工）。当前后端内核未落地，本 trait 为预留轨，无内置实现。
+pub trait LayerCore<B: Backend, E: Scalar>: Send + Sync + 'static {
+    /// 单态前向：输入输出都是后端关联张量。
+    fn forward_core(&self, backend: &B, inputs: &[B::Tensor<E>]) -> Result<Vec<B::Tensor<E>>>;
+}
+
+/// 层工厂契约：按蓝图 + 已解析参数 + 已装配子层构造实例。
+pub trait LayerFactory: Send + Sync + 'static {
+    /// 工厂负责的层族（注册表键）。
+    fn kind(&self) -> LayerKind;
+
+    /// 按蓝图构造；参数由装配层按 [`ParamSpec`](crate::nn::spec::ParamSpec) 从权重包
+    /// 解析后传入，工厂只做一致性对账，不重复做权重查找。
+    fn build(
+        &self,
+        spec: &LayerSpec,
+        params: &ParameterSet,
+        children: Vec<Box<dyn Layer>>,
+    ) -> Result<Box<dyn Layer>>;
+}
+
+/// 族 → 工厂注册表；新增层经 [`LayerRegistry::register`] 进入，解析路径无按层 `match`。
+#[derive(Default)]
+pub struct LayerRegistry {
+    factories: HashMap<LayerKind, Arc<dyn LayerFactory>>,
+}
+
+impl LayerRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一个工厂；同族重复登记后写覆盖（档案装配口径）。
+    pub fn register(&mut self, factory: Arc<dyn LayerFactory>) {
+        self.factories.insert(factory.kind(), factory);
+    }
+
+    /// 按族取工厂；未注册返回 `None`（装配层回带层名 / 蓝图路径，不静默构造空层）。
+    pub fn resolve(&self, kind: &LayerKind) -> Option<&Arc<dyn LayerFactory>> {
+        self.factories.get(kind)
+    }
+
+    pub fn contains(&self, kind: &LayerKind) -> bool {
+        self.factories.contains_key(kind)
+    }
+}

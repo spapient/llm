@@ -2,6 +2,7 @@
 
 pub mod module;
 pub mod operator;
+pub mod param_bag;
 pub mod parameter;
 
 /// 拼接点分路径前缀；空前缀不加点。state dict 路径与参数名前缀重组共用同一规则。

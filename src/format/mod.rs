@@ -13,8 +13,12 @@
 //! - **L2MF**：本仓自有权重格式，取二者之长、避二者之短，见 [`own`]。
 
 pub mod gguf;
+pub mod npy;
 pub mod own;
+pub(crate) mod pickle;
 pub mod safe_tensors;
+pub mod torch;
+pub(crate) mod zip;
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
@@ -36,11 +40,16 @@ pub(crate) fn view_host_bytes(view: &TensorView) -> Result<&[u8]> {
         .storage()
         .host_bytes()
         .ok_or_else(|| FrameError::InvalidState("format: foreign (device) storage".into()))?;
-    let width = view.dtype().scalar_bytes().max(1);
+    let dtype = view.dtype();
     let numel = view.numel_checked()?;
-    let len = numel
-        .checked_mul(width)
-        .ok_or_else(|| FrameError::InvalidState("format: byte length overflow".into()))?;
+    let width = dtype.scalar_bytes().max(1);
+    // 子字节打包类型没有单元素字节宽，驻留长度按块布局推算；原生精度走元素宽度。
+    let len = match dtype.quant_block() {
+        Some(_) => dtype.byte_len(numel),
+        None => numel
+            .checked_mul(width)
+            .ok_or_else(|| FrameError::InvalidState("format: byte length overflow".into()))?,
+    };
     let offset = view
         .elem_offset()
         .checked_mul(width)
@@ -103,27 +112,19 @@ pub trait WeightFormat: Send + Sync {
 
 /// 按字节头自动识别格式。识别失败返回显式错误。
 pub fn detect(bytes: &[u8]) -> Result<FormatKind> {
-    if bytes.len() < 8 {
-        return Err(FrameError::Format("file too short to identify".into()));
-    }
-    for kind in [FormatKind::Gguf, FormatKind::L2m] {
-        if let Some(magic) = kind.magic() {
-            if bytes[0..4] == *magic {
-                return Ok(kind);
-            }
-        }
-    }
-    // safetensors：前 8B 为小头 u64 头长，头字节应为 '{'。
-    let header_len = le_u64(bytes, 0, "safetensors header")? as usize;
-    if header_len > 0 && 8 + header_len <= bytes.len() && bytes[8] == b'{' {
-        return Ok(FormatKind::SafeTensors);
-    }
-    Err(FrameError::Format("unknown weight format".into()))
+    crate::weight::probe(bytes, None)
+        .ok_or_else(|| FrameError::Format("unknown weight format".into()))
 }
 
 /// 按文件头自动识别并读取。
 pub fn read(bytes: &[u8]) -> Result<WeightBag> {
     read_as(detect(bytes)?, bytes)
+}
+
+/// 从文件只读映射装载整份档案：档案字节不经过 `Vec` 拷贝，识别与解析直接借用映射段。
+pub fn read_file(path: &std::path::Path) -> Result<WeightBag> {
+    let block = crate::storage::Storage::mmap_block(path)?;
+    read(block.bytes())
 }
 
 /// 按指定格式族读取。
@@ -132,6 +133,8 @@ pub fn read_as(kind: FormatKind, bytes: &[u8]) -> Result<WeightBag> {
         FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.read(bytes),
         FormatKind::Gguf => gguf::GgufFormat.read(bytes),
         FormatKind::L2m => own::L2mFormat.read(bytes),
+        FormatKind::Torch => torch::TorchFormat.read(bytes),
+        FormatKind::Numpy => npy::NpyFormat.read(bytes),
     }
 }
 
@@ -141,6 +144,8 @@ pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>
         FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.write(bag, out),
         FormatKind::Gguf => gguf::GgufFormat.write(bag, out),
         FormatKind::L2m => own::L2mFormat.write(bag, out),
+        FormatKind::Torch => torch::TorchFormat.write(bag, out),
+        FormatKind::Numpy => npy::NpyFormat.write(bag, out),
     }
 }
 
@@ -181,13 +186,36 @@ mod tests {
         assert_eq!(back.format(), FormatKind::L2m);
     });
 
+    #[cfg(unix)]
+    crate::rstest!(read_file_maps_archive_zero_copy, [] {
+        use crate::test::{fixture_f32, read_f32};
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "head",
+            WeightEntry::new(fixture_f32(&[2], &[0.25, -0.25])),
+        )
+        .expect("valid name");
+        let mut archive = Vec::new();
+        write(FormatKind::L2m, &bag, &mut archive).expect("write");
+        let path = std::env::temp_dir().join("llm-format-read-file.bin");
+        std::fs::write(&path, &archive).expect("write fixture");
+        let back = read_file(&path).expect("mmap read");
+        assert_eq!(back.format(), FormatKind::L2m);
+        assert_eq!(
+            read_f32(&back.get("head").expect("entry").tensor),
+            vec![0.25, -0.25]
+        );
+        let _ = std::fs::remove_file(&path);
+    });
+
     crate::rstest!(auto_detect_roundtrips_weight_bag, [] {
         use crate::test::{fixture_f32, read_f32};
         let mut bag = WeightBag::new(FormatKind::L2m);
         bag.insert(
             "head",
             WeightEntry::new(fixture_f32(&[2], &[0.5, -0.5])),
-        );
+        )
+        .expect("valid name");
         bag.set_metadata("arch", "detect-roundtrip");
 
         let mut l2mf = Vec::new();

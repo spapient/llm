@@ -1,9 +1,15 @@
 //! 量化编解码轴：块布局（块内权重数 / 块字节数）与去量化能力按 [`DType`] 注册查表。
 //!
-//! 新增量化变体时只补一个 [`QuantCodec`] 实现并挂进 [`codec`] 注册表，上层尺寸推算、
-//! 去量化入口随注册表派生，不再在各层 match 表里重复加臂。未实现打包解包的格式先登记
-//! 块元信息，`dequant_block` 显式返回不支持错误，不静默出数。
+//! 策略分两层，统一由 [`Codec`] 壳按 [`Scheme`] 派发：
+//! - `Scheme::Legacy` 由 [`Layout`] 配置描述符驱动：标量偏移、槽位编码
+//!   （整字节 i8 / 4-bit nibble / 5-bit 高位平面）、量化模式（对称偏置 / 仿射零点）三轴组合，
+//!   解包 / 打包各一条泛型壳按枚举分支，新增旧代码位只补一行布局条目。
+//! - `Scheme::Custom` 承载 K-quant 等算法本质不同的内核，挂函数指针派发。
+//!
+//! 尺寸预检收口到两个策略壳；上层尺寸推算、去量化入口随注册表派生。未实现打包解包的格式
+//! 登记元信息，打包路径显式返回不支持错误，不静默出数。
 
+use crate::dtype::float::{f16_to_f32, f32_to_f16};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 
@@ -24,8 +30,7 @@ pub trait QuantCodec: Send + Sync + 'static {
     /// 存储侧单槽标量字节数；子字节打包类型返回 0，尺寸只由块布局推算。
     fn scalar_bytes(&self) -> usize;
 
-    /// 解码一个块到 `out`（长度须等于 [`block_len`](Self::block_len)）；
-    /// 打包格式尚未实现解包时返回 [`FrameError::UnsupportedDtype`]。
+    /// 解码一个块到 `out`（长度须等于 [`block_len`](Self::block_len)）。
     fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()>;
 
     /// 把一整块 f32 权重量化打包到 `out`（长度须等于 [`block_bytes`](Self::block_bytes)）；
@@ -33,40 +38,66 @@ pub trait QuantCodec: Send + Sync + 'static {
     fn quantize_block(&self, values: &[f32], out: &mut [u8]) -> Result<()>;
 }
 
-/// 量化 / 解包块尺寸预检；越界返回不变量错误，不在切片上 `unwrap`。
-fn check_block(values: &[f32], out: &[u8], len: usize, bytes: usize) -> Result<()> {
-    if values.len() != len || out.len() != bytes {
+/// 定制内核解包策略：假定尺寸已由壳预检。
+type DequantFn = fn(block: &[u8], out: &mut [f32]) -> Result<()>;
+
+/// 定制内核打包策略：`None` 表示该精度尚未实现量化路径。
+type QuantFn = Option<fn(values: &[f32], out: &mut [u8]) -> Result<()>>;
+
+/// 块元信息（纯数据，注册表单一事实源）。
+#[derive(Clone, Copy)]
+struct Meta {
+    dtype: DType,
+    block_len: usize,
+    block_bytes: usize,
+    weight_bits: usize,
+    scalar_bytes: usize,
+}
+
+const fn meta(
+    dtype: DType,
+    block_len: usize,
+    block_bytes: usize,
+    weight_bits: usize,
+    scalar_bytes: usize,
+) -> Meta {
+    Meta {
+        dtype,
+        block_len,
+        block_bytes,
+        weight_bits,
+        scalar_bytes,
+    }
+}
+
+/// 块尺寸预检；两轴长度不符返回不变量错误，不在切片上 `unwrap`。
+/// `what` 标注用途与两轴顺序（如 `quant block: values / bytes`）。
+fn check_sizes(what: &str, want: (usize, usize), got: (usize, usize)) -> Result<()> {
+    if got.0 != want.0 || got.1 != want.1 {
         return Err(FrameError::InvalidState(format!(
-            "quant block: expected {len} values / {bytes} bytes, got {} / {}",
-            values.len(),
-            out.len()
+            "{what}: expected {}/{}, got {}/{}",
+            want.0, want.1, got.0, got.1
         )));
     }
     Ok(())
 }
 
-/// 解包块尺寸预检：块字节数与输出权重数必须与 codec 登记一致。
-fn check_dequant(codec: &dyn QuantCodec, block: &[u8], out: &[f32]) -> Result<()> {
-    if block.len() != codec.block_bytes() || out.len() != codec.block_len() {
-        return Err(FrameError::InvalidState(format!(
-            "dequant block: expected {} bytes / {} values, got {} / {}",
-            codec.block_bytes(),
-            codec.block_len(),
-            block.len(),
-            out.len()
-        )));
-    }
-    Ok(())
+/// 块内绝对值最大者（对称尺度基数）。
+fn max_abs(values: &[f32]) -> f32 {
+    values.iter().copied().fold(0.0, |m, v| m.max(v.abs()))
 }
 
-/// 块内绝对值最大者（尺度基数）。
-fn amax(values: &[f32]) -> f32 {
-    values.iter().map(|v| v.abs()).fold(0.0, f32::max)
+/// 按绝对值挑选最大的有符号值（保留正负号，对称尺度基数）。
+fn max_abs_signed(values: &[f32]) -> f32 {
+    values
+        .iter()
+        .copied()
+        .fold(0.0, |m, v| if v.abs() > m.abs() { v } else { m })
 }
 
 /// 写出小端 f16 尺度到块内指定偏移。
 fn write_f16(out: &mut [u8], at: usize, value: f32) {
-    let bits = crate::dtype::float::f32_to_f16(value);
+    let bits = f32_to_f16(value);
     out[at..at + 2].copy_from_slice(&bits.to_le_bytes());
 }
 
@@ -88,10 +119,7 @@ pub fn dequant(dtype: DType, packed: &[u8], out: &mut [f32]) -> Result<()> {
     }
     let expected = block_len * (packed.len() / block_bytes);
     if out.len() != expected {
-        return Err(FrameError::ShapeMismatch {
-            expected: crate::std::shape::Shape::new(&[expected]),
-            actual: crate::std::shape::Shape::new(&[out.len()]),
-        });
+        return Err(FrameError::shape_mismatch(&[expected], &[out.len()]));
     }
     for (block, chunk) in packed.chunks(block_bytes).zip(out.chunks_mut(block_len)) {
         codec.dequant_block(block, chunk)?;
@@ -99,230 +127,7 @@ pub fn dequant(dtype: DType, packed: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-// ── 已登记 codec ─────────────────────────────────────────────────────
-
-/// GGUF `Q8_0` 对称块：`d`(f16) + 32 个 i8，`w = d · q`；2 + 32 = 34 字节 / 32 权重。
-struct Q8_0Codec;
-
-impl QuantCodec for Q8_0Codec {
-    fn dtype(&self) -> DType {
-        DType::Q8_0
-    }
-
-    fn block_len(&self) -> usize {
-        32
-    }
-
-    fn block_bytes(&self) -> usize {
-        34
-    }
-
-    fn weight_bits(&self) -> usize {
-        8
-    }
-
-    fn scalar_bytes(&self) -> usize {
-        1
-    }
-
-    fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
-        check_dequant(self, block, out)?;
-        let scale = read_f16(block, 0)?;
-        let q = block
-            .get(2..34)
-            .ok_or_else(|| FrameError::Format("q8_0 block truncated".into()))?;
-        for (slot, &byte) in q.iter().enumerate() {
-            out[slot] = scale * (byte as i8) as f32;
-        }
-        Ok(())
-    }
-
-    fn quantize_block(&self, values: &[f32], out: &mut [u8]) -> Result<()> {
-        check_block(values, out, 32, 34)?;
-        let scale = amax(values) / 127.0;
-        write_f16(out, 0, scale);
-        let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        for (slot, &value) in values.iter().enumerate() {
-            let q = (value * inverse).round().clamp(-127.0, 127.0) as i8;
-            out[2 + slot] = q as u8;
-        }
-        Ok(())
-    }
-}
-
-/// GGUF `Q4_0` 对称块：`d`(f16) + 16 字节打包 32 个 4-bit 值，`w = d · (q − 8)`。
-/// 每字节低 nibble 落前半（元素 `j`），高 nibble 落后半（元素 `j + 16`），不按字节交错。
-struct Q4_0Codec;
-
-impl QuantCodec for Q4_0Codec {
-    fn dtype(&self) -> DType {
-        DType::Q4_0
-    }
-
-    fn block_len(&self) -> usize {
-        32
-    }
-
-    fn block_bytes(&self) -> usize {
-        18
-    }
-
-    fn weight_bits(&self) -> usize {
-        4
-    }
-
-    fn scalar_bytes(&self) -> usize {
-        0
-    }
-
-    fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
-        check_dequant(self, block, out)?;
-        let scale = read_f16(block, 0)?;
-        let qs = block
-            .get(2..18)
-            .ok_or_else(|| FrameError::Format("q4_0 block truncated".into()))?;
-        for j in 0..16 {
-            let byte = qs[j];
-            out[j] = scale * ((byte & 0x0f) as f32 - 8.0);
-            out[j + 16] = scale * ((byte >> 4) as f32 - 8.0);
-        }
-        Ok(())
-    }
-
-    fn quantize_block(&self, values: &[f32], out: &mut [u8]) -> Result<()> {
-        check_block(values, out, 32, 18)?;
-        let scale = amax(values) / 8.0;
-        write_f16(out, 0, scale);
-        let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        for j in 0..16 {
-            let low = (values[j] * inverse).round().clamp(-8.0, 7.0) as i16 + 8;
-            let high = (values[j + 16] * inverse).round().clamp(-8.0, 7.0) as i16 + 8;
-            out[2 + j] = (low as u8) | ((high as u8) << 4);
-        }
-        Ok(())
-    }
-}
-
-/// GGUF `Q4_K` 超块：`d`(f16) + `dmin`(f16) + 12B 6-bit 尺度/零点 + 128B 4-bit 权重，
-/// `w = d · sc · q − dmin · m`；256 权重 / 144 字节。迭代最优量化打包留 P2。
-struct Q4KCodec;
-
-impl QuantCodec for Q4KCodec {
-    fn dtype(&self) -> DType {
-        DType::Q4_K
-    }
-
-    fn block_len(&self) -> usize {
-        256
-    }
-
-    fn block_bytes(&self) -> usize {
-        144
-    }
-
-    fn weight_bits(&self) -> usize {
-        4
-    }
-
-    fn scalar_bytes(&self) -> usize {
-        0
-    }
-
-    fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
-        check_dequant(self, block, out)?;
-        let d = read_f16(block, 0)?;
-        let dmin = read_f16(block, 2)?;
-        let scales = slice_at(block, 4, 12, "q4_K scales")?;
-        let qs = slice_at(block, 16, 128, "q4_K quants")?;
-        let mut cursor = 0;
-        let mut is = 0;
-        for chunk in 0..4 {
-            let (sc1, m1) = scale_min_k4(is, scales);
-            let (sc2, m2) = scale_min_k4(is + 1, scales);
-            let d1 = d * sc1 as f32;
-            let m1 = dmin * m1 as f32;
-            let d2 = d * sc2 as f32;
-            let m2 = dmin * m2 as f32;
-            let base = chunk * 32;
-            for l in 0..32 {
-                out[cursor] = d1 * (qs[base + l] & 0xF) as f32 - m1;
-                cursor += 1;
-            }
-            for l in 0..32 {
-                out[cursor] = d2 * (qs[base + l] >> 4) as f32 - m2;
-                cursor += 1;
-            }
-            is += 2;
-        }
-        Ok(())
-    }
-
-    fn quantize_block(&self, _values: &[f32], _out: &mut [u8]) -> Result<()> {
-        Err(FrameError::UnsupportedDtype(DType::Q4_K.as_str()))
-    }
-}
-
-/// GGUF `Q6_K` 超块：`ql`(128B 低 4 位) + `qh`(64B 高 2 位) + 16B i8 分组尺度 + `d`(f16)，
-/// 6-bit 无符号码减 32 映射到有符号 `[-32, 31]`，`w = d · scale · q`；256 权重 / 210 字节。
-/// 迭代最优量化打包留 P2。
-struct Q6KCodec;
-
-impl QuantCodec for Q6KCodec {
-    fn dtype(&self) -> DType {
-        DType::Q6_K
-    }
-
-    fn block_len(&self) -> usize {
-        256
-    }
-
-    fn block_bytes(&self) -> usize {
-        210
-    }
-
-    fn weight_bits(&self) -> usize {
-        6
-    }
-
-    fn scalar_bytes(&self) -> usize {
-        0
-    }
-
-    fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
-        check_dequant(self, block, out)?;
-        let ql = slice_at(block, 0, 128, "q6_K ql")?;
-        let qh = slice_at(block, 128, 64, "q6_K qh")?;
-        let scales = slice_at(block, 192, 16, "q6_K scales")?;
-        let d = read_f16(block, 208)?;
-        for half in 0..2 {
-            let ql_base = half * 64;
-            let qh_base = half * 32;
-            let sc_base = half * 8;
-            let out_base = half * 128;
-            for l in 0..32 {
-                let is = l / 16;
-                let q1 = ((ql[ql_base + l] & 0xF) | (((qh[qh_base + l]) & 3) << 4)) as i32 - 32;
-                let q2 = ((ql[ql_base + l + 32] & 0xF) | (((qh[qh_base + l] >> 2) & 3) << 4))
-                    as i32
-                    - 32;
-                let q3 = ((ql[ql_base + l] >> 4) | (((qh[qh_base + l] >> 4) & 3) << 4)) as i32 - 32;
-                let q4 =
-                    ((ql[ql_base + l + 32] >> 4) | (((qh[qh_base + l] >> 6) & 3) << 4)) as i32 - 32;
-                out[out_base + l] = d * scales[sc_base + is] as i8 as f32 * q1 as f32;
-                out[out_base + l + 32] = d * scales[sc_base + is + 2] as i8 as f32 * q2 as f32;
-                out[out_base + l + 64] = d * scales[sc_base + is + 4] as i8 as f32 * q3 as f32;
-                out[out_base + l + 96] = d * scales[sc_base + is + 6] as i8 as f32 * q4 as f32;
-            }
-        }
-        Ok(())
-    }
-
-    fn quantize_block(&self, _values: &[f32], _out: &mut [u8]) -> Result<()> {
-        Err(FrameError::UnsupportedDtype(DType::Q6_K.as_str()))
-    }
-}
-
-static CODECS: [&dyn QuantCodec; 4] = [&Q8_0Codec, &Q4_0Codec, &Q4KCodec, &Q6KCodec];
+// ── 位 / 标量基础助手 ──────────────────────────────────────────────────
 
 /// 块切片越界预检，返回指定区间。
 fn slice_at<'a>(block: &'a [u8], at: usize, len: usize, what: &str) -> Result<&'a [u8]> {
@@ -330,6 +135,371 @@ fn slice_at<'a>(block: &'a [u8], at: usize, len: usize, what: &str) -> Result<&'
         .get(at..at + len)
         .ok_or_else(|| FrameError::Format(format!("{what} truncated")))
 }
+
+/// 读取块内 `N` 字节小端序列；越界返回截断错误。
+fn read_bytes<const N: usize>(block: &[u8], at: usize) -> Result<[u8; N]> {
+    let raw = block
+        .get(at..at + N)
+        .ok_or_else(|| FrameError::Format("quant block scale truncated".into()))?;
+    Ok(raw.try_into().unwrap())
+}
+
+/// 读块内 2 字节小端 f16 标量。
+fn read_f16(block: &[u8], at: usize) -> Result<f32> {
+    Ok(f16_to_f32(u16::from_le_bytes(read_bytes(block, at)?)))
+}
+
+/// 读 4 字节小端 f32（Q8_K 超块尺度）。
+fn read_f32(block: &[u8], at: usize) -> Result<f32> {
+    Ok(f32::from_le_bytes(read_bytes(block, at)?))
+}
+
+/// 读 4 字节小端 u32（5-bit 高位平面）；越界按 0 处理（调用方切片已预检）。
+fn read_u32(block: &[u8], at: usize) -> u32 {
+    let raw = block.get(at..at + 4).unwrap_or(&[0; 4]);
+    u32::from_le_bytes(raw.try_into().unwrap())
+}
+
+/// 块内最小值 / 最大值；空块调用方已由 `check_sizes` 排除。
+fn min_max(values: &[f32]) -> (f32, f32) {
+    values
+        .iter()
+        .copied()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        })
+}
+
+/// 无符号码四舍五入并夹到 `[0, max]`（4-bit 取 15，5-bit 取 31）。
+fn clamp_code(value: f32, max: u8) -> u8 {
+    value.round().clamp(0.0, max as f32) as u8
+}
+
+/// 就近取整到 `i32`（对齐 ggml `nearest_int`；打包路径不做超宽断言）。
+fn nearest_int(value: f32) -> i32 {
+    value.round() as i32
+}
+
+/// 正尺度倒数；非正尺度返回 0，避免除零产生 NaN。
+fn safe_inv(scale: f32) -> f32 {
+    if scale > 0.0 {
+        1.0 / scale
+    } else {
+        0.0
+    }
+}
+
+// ── 旧代配置化策略：布局描述符 + 泛型解包 / 打包壳 ──────────────────────
+
+/// 权重槽存储编码。
+#[derive(Clone, Copy)]
+enum Slot {
+    /// 整字节 i8：`w = scale · q`；`qs` 偏移与槽位数。
+    I8 { qs: usize, len: usize },
+    /// 每字节两个 4-bit nibble：低 nibble 落前半，高 nibble 落后半。
+    Nibble4 { qs: usize },
+    /// 5-bit：`qh` 处 u32 高位平面 + `qs` 处 16 字节低 4 位。
+    FiveBit { qh: usize, qs: usize },
+}
+
+/// 量化映射模式。
+#[derive(Clone, Copy)]
+enum Mode {
+    /// 对称映射：码位偏置 `bias`，尺度基数 `range`；`w = d · (q − bias)`。
+    Symmetric { bias: f32, range: f32 },
+    /// 仿射映射：块内零点 + 尺度，码位无偏置；`w = d · q + min`。
+    Affine { range: f32 },
+}
+
+/// 旧代块布局配置：尺度偏移 / 零点 / 副产物 / 槽位 / 模式五轴描述。
+/// 旧代标量一律小端 f16；f32 尺度只出现在 Q8_K 定制内核。
+#[derive(Clone, Copy)]
+struct Layout {
+    scale: usize,
+    /// 仿射零点标量偏移（Q4_1 / Q5_1）。
+    zero: Option<usize>,
+    /// 量化和副产物偏移（Q8_1 配对点积用）。
+    sum_sidecar: Option<usize>,
+    slot: Slot,
+    mode: Mode,
+}
+
+impl Layout {
+    /// 基座：尺度偏移固定 0，副产物默认无；槽位、模式与零点由调用方给定。
+    const fn base(slot: Slot, mode: Mode, zero: Option<usize>) -> Self {
+        Self {
+            scale: 0,
+            zero,
+            sum_sidecar: None,
+            slot,
+            mode,
+        }
+    }
+
+    /// 对称整字节 i8：`w = scale · q`；`sidecar` 为可选量化和副产物偏移。
+    const fn sym_i8(qs: usize, len: usize, sidecar: Option<usize>, range: f32) -> Self {
+        let mut layout = Self::base(
+            Slot::I8 { qs, len },
+            Mode::Symmetric { bias: 0.0, range },
+            None,
+        );
+        layout.sum_sidecar = sidecar;
+        layout
+    }
+
+    /// 对称 4-bit nibble：偏置 `bias`，尺度基数 `range`。
+    const fn sym_nibble(qs: usize, bias: f32, range: f32) -> Self {
+        Self::base(Slot::Nibble4 { qs }, Mode::Symmetric { bias, range }, None)
+    }
+
+    /// 对称 5-bit 高位平面：偏置 `bias`，尺度基数 `range`。
+    const fn sym_five(qh: usize, qs: usize, bias: f32, range: f32) -> Self {
+        Self::base(
+            Slot::FiveBit { qh, qs },
+            Mode::Symmetric { bias, range },
+            None,
+        )
+    }
+
+    /// 仿射 4-bit nibble：零点标量在 `zero`，尺度基数 `range`。
+    const fn aff_nibble(qs: usize, zero: usize, range: f32) -> Self {
+        Self::base(Slot::Nibble4 { qs }, Mode::Affine { range }, Some(zero))
+    }
+
+    /// 仿射 5-bit 高位平面：零点标量在 `zero`，尺度基数 `range`。
+    const fn aff_five(qh: usize, qs: usize, zero: usize, range: f32) -> Self {
+        Self::base(Slot::FiveBit { qh, qs }, Mode::Affine { range }, Some(zero))
+    }
+}
+
+/// 整字节 i8 直解包：`w = d · q`。
+fn unpack_i8(d: f32, qs: &[u8], out: &mut [f32]) {
+    for (slot, &byte) in out.iter_mut().zip(qs) {
+        *slot = d * (byte as i8) as f32;
+    }
+}
+
+/// 配置化解包：按槽位编码把块还原为 f32 权重。
+fn de_legacy(layout: Layout, block: &[u8], out: &mut [f32]) -> Result<()> {
+    let d = read_f16(block, layout.scale)?;
+    let m = match layout.zero {
+        Some(z) => read_f16(block, z)?,
+        None => 0.0,
+    };
+    let bias = match layout.mode {
+        Mode::Symmetric { bias, .. } => bias,
+        Mode::Affine { .. } => 0.0,
+    };
+    match layout.slot {
+        Slot::I8 { qs, len } => {
+            let q = slice_at(block, qs, len, "i8 quants")?;
+            unpack_i8(d, q, out);
+        }
+        Slot::Nibble4 { qs } => {
+            let q = slice_at(block, qs, 16, "nibbles")?;
+            for j in 0..16 {
+                out[j] = d * ((q[j] & 0xF) as f32 - bias) + m;
+                out[j + 16] = d * ((q[j] >> 4) as f32 - bias) + m;
+            }
+        }
+        Slot::FiveBit { qh, qs } => {
+            let plane = read_u32(block, qh);
+            let q = slice_at(block, qs, 16, "low nibbles")?;
+            for j in 0..16 {
+                let high0 = ((plane >> j) << 4) & 0x10;
+                let high1 = (plane >> (j + 12)) & 0x10;
+                let x0 = ((q[j] & 0xF) as u32 | high0) as f32 - bias;
+                let x1 = ((q[j] >> 4) as u32 | high1) as f32 - bias;
+                out[j] = d * x0 + m;
+                out[j + 16] = d * x1 + m;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 打包一对 5-bit 码：低 nibble 入字节，第 5 位入高位平面。
+fn pack_five(out: &mut [u8], qs: usize, j: usize, lo: u32, hi: u32, plane: &mut u32) {
+    out[qs + j] = (lo & 0xF) as u8 | ((hi & 0xF) as u8) << 4;
+    *plane |= ((lo & 0x10) >> 4) << j;
+    *plane |= ((hi & 0x10) >> 4) << (j + 16);
+}
+
+/// 高位平面 u32 小端落盘到 `qh`。
+fn write_plane(out: &mut [u8], qh: usize, plane: u32) {
+    out[qh..qh + 4].copy_from_slice(&plane.to_le_bytes());
+}
+
+/// 按两个码位取值闭包打包一整行 5-bit 对，并落盘高位平面。
+fn pack_five_row(
+    out: &mut [u8],
+    qh: usize,
+    qs: usize,
+    code0: impl Fn(usize) -> u32,
+    code1: impl Fn(usize) -> u32,
+) {
+    let mut plane = 0u32;
+    for j in 0..16 {
+        pack_five(out, qs, j, code0(j), code1(j), &mut plane);
+    }
+    write_plane(out, qh, plane);
+}
+
+/// 配置化打包：按模式与槽位编码把 f32 权重量化到块。
+fn qu_legacy(layout: Layout, values: &[f32], out: &mut [u8]) -> Result<()> {
+    match layout.mode {
+        Mode::Symmetric { bias, range } => {
+            let scale = max_abs(values) / range;
+            write_f16(out, layout.scale, scale);
+            let inv = safe_inv(scale);
+            match layout.slot {
+                Slot::I8 { qs, .. } => {
+                    let mut sum = 0i32;
+                    for (slot, &value) in values.iter().enumerate() {
+                        let q = nearest_int(value * inv).clamp(-127, 127);
+                        sum += q;
+                        out[qs + slot] = q as u8;
+                    }
+                    if let Some(side) = layout.sum_sidecar {
+                        write_f16(out, side, scale * sum as f32);
+                    }
+                }
+                Slot::Nibble4 { qs } => {
+                    let b = bias as i32;
+                    for j in 0..16 {
+                        let lo = nearest_int(values[j] * inv).clamp(-b, b - 1) + b;
+                        let hi = nearest_int(values[j + 16] * inv).clamp(-b, b - 1) + b;
+                        out[qs + j] = lo as u8 | (hi as u8) << 4;
+                    }
+                }
+                Slot::FiveBit { qh, qs } => pack_five_row(
+                    out,
+                    qh,
+                    qs,
+                    |j| clamp_code(values[j] * inv + bias, 31) as u32,
+                    |j| clamp_code(values[j + 16] * inv + bias, 31) as u32,
+                ),
+            }
+        }
+        Mode::Affine { range } => {
+            let (min, max) = min_max(values);
+            let d = (max - min) / range;
+            write_f16(out, layout.scale, d);
+            if let Some(z) = layout.zero {
+                write_f16(out, z, min);
+            }
+            let inv = safe_inv(d);
+            match layout.slot {
+                Slot::Nibble4 { qs } => {
+                    for j in 0..16 {
+                        let lo = clamp_code((values[j] - min) * inv, 15);
+                        let hi = clamp_code((values[j + 16] - min) * inv, 15);
+                        out[qs + j] = lo | (hi << 4);
+                    }
+                }
+                Slot::FiveBit { qh, qs } => pack_five_row(
+                    out,
+                    qh,
+                    qs,
+                    |j| clamp_code((values[j] - min) * inv, 31) as u32,
+                    |j| clamp_code((values[j + 16] - min) * inv, 31) as u32,
+                ),
+                Slot::I8 { .. } => unreachable!("affine i8 旧代码位未定义"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 策略分发型谱：配置化旧代壳 或 算法独立的定制内核。
+enum Scheme {
+    /// 旧代块：布局描述符驱动泛型解包 / 打包壳。
+    Legacy(Layout),
+    /// K-quant 等定制内核：解包 / 打包函数指针；`None` 打包路径显式不支持。
+    Custom { de: DequantFn, qu: QuantFn },
+}
+
+/// 统一策略壳：元信息 + 策略谱。访问器与尺寸预检只在此实现一次，解包 / 打包按谱派发。
+struct Codec {
+    meta: Meta,
+    scheme: Scheme,
+}
+
+impl QuantCodec for Codec {
+    fn dtype(&self) -> DType {
+        self.meta.dtype
+    }
+    fn block_len(&self) -> usize {
+        self.meta.block_len
+    }
+    fn block_bytes(&self) -> usize {
+        self.meta.block_bytes
+    }
+    fn weight_bits(&self) -> usize {
+        self.meta.weight_bits
+    }
+    fn scalar_bytes(&self) -> usize {
+        self.meta.scalar_bytes
+    }
+
+    fn dequant_block(&self, block: &[u8], out: &mut [f32]) -> Result<()> {
+        check_sizes(
+            "dequant block: bytes / values",
+            (self.meta.block_bytes, self.meta.block_len),
+            (block.len(), out.len()),
+        )?;
+        match self.scheme {
+            Scheme::Legacy(layout) => de_legacy(layout, block, out),
+            Scheme::Custom { de, .. } => de(block, out),
+        }
+    }
+
+    fn quantize_block(&self, values: &[f32], out: &mut [u8]) -> Result<()> {
+        check_sizes(
+            "quant block: values / bytes",
+            (self.meta.block_len, self.meta.block_bytes),
+            (values.len(), out.len()),
+        )?;
+        match self.scheme {
+            Scheme::Legacy(layout) => qu_legacy(layout, values, out),
+            Scheme::Custom { qu, .. } => match qu {
+                Some(quant) => quant(values, out),
+                None => Err(FrameError::UnsupportedDtype(self.meta.dtype.as_str())),
+            },
+        }
+    }
+}
+
+const fn legacy(
+    dtype: DType,
+    block_len: usize,
+    block_bytes: usize,
+    weight_bits: usize,
+    scalar_bytes: usize,
+    layout: Layout,
+) -> Codec {
+    Codec {
+        meta: meta(dtype, block_len, block_bytes, weight_bits, scalar_bytes),
+        scheme: Scheme::Legacy(layout),
+    }
+}
+
+const fn custom(
+    dtype: DType,
+    block_len: usize,
+    block_bytes: usize,
+    weight_bits: usize,
+    scalar_bytes: usize,
+    de: DequantFn,
+    qu: QuantFn,
+) -> Codec {
+    Codec {
+        meta: meta(dtype, block_len, block_bytes, weight_bits, scalar_bytes),
+        scheme: Scheme::Custom { de, qu },
+    }
+}
+
+// ── K-quant 分组尺度 / 搜索内核 ─────────────────────────────────────────
 
 /// Q4_K 12 字节内 6-bit 尺度 / 零点解包（对齐 ggml `get_scale_min_k4`）。
 fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
@@ -342,19 +512,632 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-/// 读块首 2 字节小端 f16 尺度。
-fn read_f16(block: &[u8], at: usize) -> Result<f32> {
-    let raw = block
-        .get(at..at + 2)
-        .ok_or_else(|| FrameError::Format("quant block scale truncated".into()))?;
-    Ok(crate::dtype::float::f16_to_f32(u16::from_le_bytes([
-        raw[0], raw[1],
-    ])))
+/// 按代价口径（MAD / RMSE）加权单样本误差。
+fn weighted_error(w: f32, diff: f32, use_mad: bool) -> f32 {
+    w * if use_mad { diff.abs() } else { diff * diff }
 }
+
+/// 分组尺度 / 零点联合搜索（对齐 ggml `make_qkx2_quants`）。
+/// 返回 `(尺度, 零点绝对值)`；`l` 写输出码位，`laux` 为搜索暂存。
+#[allow(clippy::too_many_arguments)]
+fn make_qkx2_quants(
+    x: &[f32],
+    weights: &[f32],
+    l: &mut [u8],
+    laux: &mut [u8],
+    nmax: i32,
+    rmin: f32,
+    rdelta: f32,
+    nstep: i32,
+    use_mad: bool,
+) -> (f32, f32) {
+    let n = x.len();
+    let mut min = x[0];
+    let mut max = x[0];
+    let mut sum_w = weights[0];
+    let mut sum_x = sum_w * x[0];
+    for i in 1..n {
+        min = min.min(x[i]);
+        max = max.max(x[i]);
+        sum_w += weights[i];
+        sum_x += weights[i] * x[i];
+    }
+    if min > 0.0 {
+        min = 0.0;
+    }
+    if max == min {
+        l.fill(0);
+        return (0.0, -min);
+    }
+    let iscale = nmax as f32 / (max - min);
+    let mut scale = 1.0 / iscale;
+    let mut best_error = 0.0f32;
+    for i in 0..n {
+        let q = nearest_int(iscale * (x[i] - min)).clamp(0, nmax);
+        l[i] = q as u8;
+        let diff = scale * q as f32 + min - x[i];
+        best_error += weighted_error(weights[i], diff, use_mad);
+    }
+    if nstep < 1 {
+        return (scale, -min);
+    }
+    for step in 0..=nstep {
+        let iscale = (rmin + rdelta * step as f32 + nmax as f32) / (max - min);
+        let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..n {
+            let q = nearest_int(iscale * (x[i] - min)).clamp(0, nmax);
+            laux[i] = q as u8;
+            let w = weights[i];
+            sum_l += w * q as f32;
+            sum_l2 += w * q as f32 * q as f32;
+            sum_xl += w * q as f32 * x[i];
+        }
+        let denom = sum_w * sum_l2 - sum_l * sum_l;
+        if denom > 0.0 {
+            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / denom;
+            let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / denom;
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = sum_xl / sum_l2;
+            }
+            let mut cur_error = 0.0;
+            for i in 0..n {
+                let diff = this_scale * laux[i] as f32 + this_min - x[i];
+                cur_error += weighted_error(weights[i], diff, use_mad);
+            }
+            if cur_error < best_error {
+                l.copy_from_slice(&laux[..n]);
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    (scale, -min)
+}
+
+/// 对称 3-bit 分组尺度搜索（对齐 ggml `make_q3_quants`，RMSE 迭代择优）。
+fn make_q3_quants(x: &[f32], l: &mut [i8], do_rmse: bool) -> f32 {
+    let nmax = 4;
+    let max = max_abs_signed(x);
+    let max_abs = max.abs();
+    if max_abs < 1e-15 {
+        l.fill(0);
+        return 0.0;
+    }
+    let iscale = -nmax as f32 / max;
+    if !do_rmse {
+        for (i, &v) in x.iter().enumerate() {
+            let q = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+            l[i] = (q + nmax) as i8;
+        }
+        return 1.0 / iscale;
+    }
+    let mut w2 = [0.0f32; 16];
+    for (i, &v) in x.iter().enumerate() {
+        w2[i] = v * v;
+    }
+    let mut sumlx = 0.0f32;
+    let mut suml2 = 0.0f32;
+    for (i, &v) in x.iter().enumerate() {
+        let q = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+        l[i] = q as i8;
+        let w = w2[i];
+        sumlx += w * v * q as f32;
+        suml2 += w * q as f32 * q as f32;
+    }
+    for _ in 0..5 {
+        let mut changed = 0;
+        for (i, &v) in x.iter().enumerate() {
+            let w = w2[i];
+            let slx = sumlx - w * v * l[i] as f32;
+            if slx > 0.0 {
+                let sl2 = suml2 - w * l[i] as f32 * l[i] as f32;
+                let mut new_l = nearest_int(v * sl2 / slx);
+                new_l = new_l.clamp(-nmax, nmax - 1);
+                if new_l != l[i] as i32 {
+                    let nslx = slx + w * v * new_l as f32;
+                    let nsl2 = sl2 + w * new_l as f32 * new_l as f32;
+                    if nsl2 > 0.0 && nslx * nslx * suml2 > sumlx * sumlx * nsl2 {
+                        l[i] = new_l as i8;
+                        sumlx = nslx;
+                        suml2 = nsl2;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+    for slot in l.iter_mut() {
+        *slot = slot.wrapping_add(nmax as i8);
+    }
+    if suml2 > 0.0 {
+        sumlx / suml2
+    } else {
+        0.0
+    }
+}
+
+/// Q3_K 12 字节 6-bit 尺度解包为 16 个有符号 8-bit 尺度（对齐 ggml `aux` 重排）。
+fn unpack_q3_scales(raw: &[u8]) -> [i8; 16] {
+    let mut aux = [0u32; 4];
+    for k in 0..3 {
+        aux[k] = u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
+    }
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & 0x0f0f_0f0f) | (((tmp >> 4) & 0x0303_0303) << 4);
+    aux[3] = ((aux[1] >> 4) & 0x0f0f_0f0f) | (((tmp >> 6) & 0x0303_0303) << 4);
+    aux[0] = (aux[0] & 0x0f0f_0f0f) | ((tmp & 0x0303_0303) << 4);
+    aux[1] = (aux[1] & 0x0f0f_0f0f) | (((tmp >> 2) & 0x0303_0303) << 4);
+    let mut scales = [0i8; 16];
+    for (i, slot) in scales.iter_mut().enumerate() {
+        *slot = (aux[i / 4] >> (8 * (i % 4))) as i8;
+    }
+    scales
+}
+
+/// 四路 2-bit 码打包进 32 字节：每字节合入 `l` 相隔 64 的四个槽位，低位在前。
+fn pack_2bit_quad(out: &mut [u8], off: usize, l: &[u8]) {
+    for window in (0..256).step_by(128) {
+        for slot in 0..32 {
+            let s = window + slot;
+            out[off + window / 4 + slot] =
+                l[s] | (l[s + 32] << 2) | (l[s + 64] << 4) | (l[s + 96] << 6);
+        }
+    }
+}
+
+// ── K-quant 定制内核（256 权重 / 超块）──────────────────────────────────
+
+/// 解包相邻一对 6-bit 尺度 / 零点，并乘上超块尺度 `d` 与零点 `dmin`，返回两组 `(尺度, 偏移)`。
+fn pair_scale(d: f32, dmin: f32, scales: &[u8], is: usize) -> ((f32, f32), (f32, f32)) {
+    let (sc1, m1) = scale_min_k4(is, scales);
+    let (sc2, m2) = scale_min_k4(is + 1, scales);
+    (
+        (d * sc1 as f32, dmin * m1 as f32),
+        (d * sc2 as f32, dmin * m2 as f32),
+    )
+}
+
+/// `Q4_K`：`d`/`dmin`(各 f16) + 12B 6-bit 尺度/零点 + 128B 4-bit 权重；144B/块。
+/// 迭代最优量化打包留 P2。
+fn de_q4_k(block: &[u8], out: &mut [f32]) -> Result<()> {
+    let d = read_f16(block, 0)?;
+    let dmin = read_f16(block, 2)?;
+    let scales = slice_at(block, 4, 12, "q4_K scales")?;
+    let qs = slice_at(block, 16, 128, "q4_K quants")?;
+    let mut is = 0;
+    for chunk in 0..4 {
+        let ((d1, m1), (d2, m2)) = pair_scale(d, dmin, scales, is);
+        let base = chunk * 32;
+        let out_base = chunk * 64;
+        for l in 0..32 {
+            out[out_base + l] = d1 * (qs[base + l] & 0xF) as f32 - m1;
+            out[out_base + 32 + l] = d2 * (qs[base + l] >> 4) as f32 - m2;
+        }
+        is += 2;
+    }
+    Ok(())
+}
+
+/// `Q6_K`：`ql`(128B 低 4 位) + `qh`(64B 高 2 位) + 16B i8 分组尺度 + `d`(f16)；210B/块。
+/// 6-bit 无符号码减 32 映射到有符号 `[-32, 31]`；迭代最优量化打包留 P2。
+fn de_q6_k(block: &[u8], out: &mut [f32]) -> Result<()> {
+    let ql = slice_at(block, 0, 128, "q6_K ql")?;
+    let qh = slice_at(block, 128, 64, "q6_K qh")?;
+    let scales = slice_at(block, 192, 16, "q6_K scales")?;
+    let d = read_f16(block, 208)?;
+    let code = |low: u8, high: u8| ((low as u32 | high as u32) as i32) - 32;
+    for half in 0..2 {
+        let ql_base = half * 64;
+        let qh_base = half * 32;
+        let sc_base = half * 8;
+        let out_base = half * 128;
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = code(ql[ql_base + l], (qh[qh_base + l] & 3) << 4);
+            let q2 = code(ql[ql_base + l + 32], ((qh[qh_base + l] >> 2) & 3) << 4);
+            let q3 = code(ql[ql_base + l] >> 4, ((qh[qh_base + l] >> 4) & 3) << 4);
+            let q4 = code(ql[ql_base + l + 32] >> 4, ((qh[qh_base + l] >> 6) & 3) << 4);
+            out[out_base + l] = d * scales[sc_base + is] as i8 as f32 * q1 as f32;
+            out[out_base + l + 32] = d * scales[sc_base + is + 2] as i8 as f32 * q2 as f32;
+            out[out_base + l + 64] = d * scales[sc_base + is + 4] as i8 as f32 * q3 as f32;
+            out[out_base + l + 96] = d * scales[sc_base + is + 6] as i8 as f32 * q4 as f32;
+        }
+    }
+    Ok(())
+}
+
+/// `Q2_K`：`scales`(16B 4-bit 尺度/零点) + `qs`(64B 2-bit) + `d`/`dmin`(各 f16)；84B/块。
+/// 打包对齐 ggml `quantize_row_q2_K_ref`，解包对齐 `dequantize_row_q2_K`。
+fn de_q2_k(block: &[u8], out: &mut [f32]) -> Result<()> {
+    let d = read_f16(block, 80)?;
+    let min = read_f16(block, 82)?;
+    let scales = slice_at(block, 0, 16, "q2_K scales")?;
+    let q = slice_at(block, 16, 64, "q2_K quants")?;
+    let mut is = 0;
+    for window in 0..2 {
+        let mut shift = 0u32;
+        let q_base = window * 32;
+        for j in 0..4 {
+            let out_base = window * 128 + j * 32;
+            let sc0 = scales[is];
+            let sc1 = scales[is + 1];
+            is += 2;
+            let dl0 = d * (sc0 & 0xF) as f32;
+            let ml0 = min * (sc0 >> 4) as f32;
+            let dl1 = d * (sc1 & 0xF) as f32;
+            let ml1 = min * (sc1 >> 4) as f32;
+            for l in 0..16 {
+                out[out_base + l] = dl0 * ((q[q_base + l] >> shift) & 3) as f32 - ml0;
+                out[out_base + 16 + l] = dl1 * ((q[q_base + l + 16] >> shift) & 3) as f32 - ml1;
+            }
+            shift += 2;
+        }
+    }
+    Ok(())
+}
+
+fn qu_q2_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let mut l = [0u8; 256];
+    let mut laux = [0u8; 16];
+    let mut mins = [0.0f32; 16];
+    let mut scales = [0.0f32; 16];
+    let mut weights = [0.0f32; 16];
+    for j in 0..16 {
+        let x = &values[16 * j..16 * j + 16];
+        for (w, &v) in weights.iter_mut().zip(x) {
+            *w = v.abs();
+        }
+        let (scale, min) = make_qkx2_quants(
+            x,
+            &weights,
+            &mut l[16 * j..16 * j + 16],
+            &mut laux,
+            3,
+            -0.5,
+            0.1,
+            15,
+            true,
+        );
+        scales[j] = scale;
+        mins[j] = min;
+    }
+    let max_scale = scales.iter().copied().fold(0.0, f32::max);
+    let max_min = mins.iter().copied().fold(0.0, f32::max);
+    if max_scale > 0.0 {
+        let iscale = 15.0 / max_scale;
+        for j in 0..16 {
+            out[j] = clamp_code(iscale * scales[j], 15);
+        }
+        write_f16(out, 80, max_scale / 15.0);
+    } else {
+        out[0..16].fill(0);
+        write_f16(out, 80, 0.0);
+    }
+    if max_min > 0.0 {
+        let iscale = 15.0 / max_min;
+        for j in 0..16 {
+            let slot = clamp_code(iscale * mins[j], 15);
+            out[j] |= slot << 4;
+        }
+        write_f16(out, 82, max_min / 15.0);
+    } else {
+        write_f16(out, 82, 0.0);
+    }
+    let d = read_f16(out, 80)?;
+    let min = read_f16(out, 82)?;
+    for j in 0..16 {
+        let dl = d * (out[j] & 0xF) as f32;
+        if dl != 0.0 {
+            let ml = min * (out[j] >> 4) as f32;
+            for ii in 0..16 {
+                l[16 * j + ii] = clamp_code((values[16 * j + ii] + ml) / dl, 3);
+            }
+        }
+    }
+    pack_2bit_quad(out, 16, &l);
+    Ok(())
+}
+
+/// `Q3_K`：`hmask`(32B 高位平面) + `qs`(64B 低 2 位) + `scales`(12B 6-bit 尺度) + `d`(f16)；
+/// 110B/块。3-bit 码 `-4..3`，高位位置 0 时补偏置。
+fn de_q3_k(block: &[u8], out: &mut [f32]) -> Result<()> {
+    let d_all = read_f16(block, 108)?;
+    let hm = slice_at(block, 0, 32, "q3_K hmask")?;
+    let q = slice_at(block, 32, 64, "q3_K quants")?;
+    let raw = slice_at(block, 96, 12, "q3_K scales")?;
+    let aux = unpack_q3_scales(raw);
+    let mut is = 0;
+    let mut mask = 1u8;
+    for window in 0..2 {
+        let mut shift = 0u32;
+        let q_base = window * 32;
+        for j in 0..4 {
+            let out_base = window * 128 + j * 32;
+            let dl0 = d_all * (aux[is] - 32) as f32;
+            let dl1 = d_all * (aux[is + 1] - 32) as f32;
+            is += 2;
+            for l in 0..16 {
+                let low0 = ((q[q_base + l] >> shift) & 3) as i32;
+                let c0 = if hm[l] & mask != 0 { low0 } else { low0 - 4 };
+                let low1 = ((q[q_base + l + 16] >> shift) & 3) as i32;
+                let c1 = if hm[l + 16] & mask != 0 {
+                    low1
+                } else {
+                    low1 - 4
+                };
+                out[out_base + l] = dl0 * c0 as f32;
+                out[out_base + 16 + l] = dl1 * c1 as f32;
+            }
+            shift += 2;
+            mask <<= 1;
+        }
+    }
+    Ok(())
+}
+
+fn qu_q3_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let mut l = [0i8; 256];
+    let mut scales = [0.0f32; 16];
+    for j in 0..16 {
+        scales[j] = make_q3_quants(
+            &values[16 * j..16 * j + 16],
+            &mut l[16 * j..16 * j + 16],
+            true,
+        );
+    }
+    let max_scale = max_abs_signed(&scales);
+    out[96..108].fill(0);
+    if max_scale != 0.0 {
+        let iscale = -32.0 / max_scale;
+        for j in 0..16 {
+            let mut q = nearest_int(iscale * scales[j]).clamp(-32, 31) + 32;
+            if j < 8 {
+                out[96 + j] = (q & 0xF) as u8;
+            } else {
+                out[96 + j - 8] |= ((q & 0xF) << 4) as u8;
+            }
+            q >>= 4;
+            out[96 + (j % 4) + 8] |= (q << (2 * (j / 4))) as u8;
+        }
+        write_f16(out, 108, 1.0 / iscale);
+    } else {
+        write_f16(out, 108, 0.0);
+    }
+    let d_all = read_f16(out, 108)?;
+    for j in 0..16 {
+        let lo = if j < 8 {
+            out[96 + j] & 0xF
+        } else {
+            out[96 + j - 8] >> 4
+        };
+        let hi = ((out[96 + 8 + j % 4] >> (2 * (j / 4))) & 3) << 4;
+        let sc = (lo | hi) as i32 - 32;
+        let d = d_all * sc as f32;
+        if d != 0.0 {
+            for ii in 0..16 {
+                let q = nearest_int(values[16 * j + ii] / d).clamp(-4, 3);
+                l[16 * j + ii] = (q + 4) as i8;
+            }
+        }
+    }
+    out[0..32].fill(0);
+    let mut mask = 0usize;
+    let mut hm = 1u8;
+    for slot in l.iter_mut() {
+        if *slot > 3 {
+            out[mask] |= hm;
+            *slot -= 4;
+        }
+        mask += 1;
+        if mask == 32 {
+            mask = 0;
+            hm <<= 1;
+        }
+    }
+    let lu = l.map(|v| v as u8);
+    pack_2bit_quad(out, 32, &lu);
+    Ok(())
+}
+
+/// `Q5_K`：`d`/`dmin`(各 f16) + `scales`(12B 6-bit) + `qh`(32B 第 5 位平面) + `qs`(128B 低 4 位)；
+/// 176B/块。尺度/零点解包复用 Q4_K 的 `scale_min_k4`。
+fn de_q5_k(block: &[u8], out: &mut [f32]) -> Result<()> {
+    let d = read_f16(block, 0)?;
+    let min = read_f16(block, 2)?;
+    let scales = slice_at(block, 4, 12, "q5_K scales")?;
+    let qh = slice_at(block, 16, 32, "q5_K qh")?;
+    let ql = slice_at(block, 48, 128, "q5_K quants")?;
+    let mut is = 0;
+    let (mut u1, mut u2) = (1u8, 2u8);
+    for chunk in 0..4 {
+        let ((d1, m1), (d2, m2)) = pair_scale(d, min, scales, is);
+        let base = chunk * 32;
+        let out_base = chunk * 64;
+        for l in 0..32 {
+            let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+            let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+            out[out_base + l] = d1 * ((ql[base + l] & 0xF) + h1) as f32 - m1;
+            out[out_base + 32 + l] = d2 * ((ql[base + l] >> 4) + h2) as f32 - m2;
+        }
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+    Ok(())
+}
+
+fn qu_q5_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let mut l = [0u8; 256];
+    let mut laux = [0u8; 32];
+    let mut mins = [0.0f32; 8];
+    let mut scales = [0.0f32; 8];
+    let mut weights = [0.0f32; 32];
+    for j in 0..8 {
+        let x = &values[32 * j..32 * j + 32];
+        let av_x = (x.iter().map(|v| v * v).sum::<f32>() / 32.0).sqrt();
+        for (w, &v) in weights.iter_mut().zip(x) {
+            *w = av_x + v.abs();
+        }
+        let (scale, min) = make_qkx2_quants(
+            x,
+            &weights,
+            &mut l[32 * j..32 * j + 32],
+            &mut laux,
+            31,
+            -0.5,
+            0.1,
+            15,
+            false,
+        );
+        scales[j] = scale;
+        mins[j] = min;
+    }
+    let max_scale = scales.iter().copied().fold(0.0, f32::max);
+    let max_min = mins.iter().copied().fold(0.0, f32::max);
+    let inv_scale = if max_scale > 0.0 {
+        63.0 / max_scale
+    } else {
+        0.0
+    };
+    let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+    for j in 0..8 {
+        let ls = clamp_code(inv_scale * scales[j], 63);
+        let lm = clamp_code(inv_min * mins[j], 63);
+        if j < 4 {
+            out[4 + j] = ls;
+            out[4 + j + 4] = lm;
+        } else {
+            out[4 + j + 4] = (ls & 0xF) | ((lm & 0xF) << 4);
+            out[4 + j - 4] |= (ls >> 4) << 6;
+            out[4 + j] |= (lm >> 4) << 6;
+        }
+    }
+    write_f16(out, 0, max_scale / 63.0);
+    write_f16(out, 2, max_min / 63.0);
+    let d = read_f16(out, 0)?;
+    let min = read_f16(out, 2)?;
+    for j in 0..8 {
+        let (sc, m) = scale_min_k4(j, &out[4..16]);
+        let dl = d * sc as f32;
+        if dl != 0.0 {
+            let ml = min * m as f32;
+            for ii in 0..32 {
+                l[32 * j + ii] = clamp_code((values[32 * j + ii] + ml) / dl, 31);
+            }
+        }
+    }
+    out[16..48].fill(0);
+    let (mut u1, mut u2) = (1u8, 2u8);
+    for chunk in (0..256).step_by(64) {
+        for slot in 0..32 {
+            let mut l1 = l[chunk + slot];
+            if l1 > 15 {
+                l1 -= 16;
+                out[16 + slot] |= u1;
+            }
+            let mut l2 = l[chunk + slot + 32];
+            if l2 > 15 {
+                l2 -= 16;
+                out[16 + slot] |= u2;
+            }
+            out[48 + chunk / 2 + slot] = l1 | (l2 << 4);
+        }
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+    Ok(())
+}
+
+/// `Q8_K`：`d`(f32) + `qs`(256 i8) + `bsums`(16 i16，配对求和)；292B/块。
+/// 解包只用尺度与量化权重，`bsums` 留做点积配对内核。
+fn de_q8_k(block: &[u8], out: &mut [f32]) -> Result<()> {
+    let d = read_f32(block, 0)?;
+    let qs = slice_at(block, 4, 256, "q8_K quants")?;
+    unpack_i8(d, qs, out);
+    Ok(())
+}
+
+fn qu_q8_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let max = max_abs_signed(values);
+    if max == 0.0 {
+        out[0..292].fill(0);
+        return Ok(());
+    }
+    let iscale = -127.0 / max;
+    let mut sums = [0i32; 16];
+    for (j, &v) in values.iter().enumerate() {
+        let q = nearest_int(iscale * v).clamp(-127, 127) as i8;
+        out[4 + j] = q as u8;
+        sums[j / 16] += q as i32;
+    }
+    let d = 1.0 / iscale;
+    out[0..4].copy_from_slice(&d.to_le_bytes());
+    for (group, &sum) in sums.iter().enumerate() {
+        out[260 + group * 2..262 + group * 2].copy_from_slice(&(sum as i16).to_le_bytes());
+    }
+    Ok(())
+}
+
+// ── 注册表 ──────────────────────────────────────────────────────────────
+
+static CODECS: [&'static dyn QuantCodec; 12] = [
+    &legacy(
+        DType::Q8_0,
+        32,
+        34,
+        8,
+        1,
+        Layout::sym_i8(2, 32, None, 127.0),
+    ),
+    &legacy(DType::Q4_0, 32, 18, 4, 0, Layout::sym_nibble(2, 8.0, 8.0)),
+    &custom(DType::Q4_K, 256, 144, 4, 0, de_q4_k, None),
+    &custom(DType::Q6_K, 256, 210, 6, 0, de_q6_k, None),
+    &legacy(DType::Q4_1, 32, 20, 4, 0, Layout::aff_nibble(4, 2, 15.0)),
+    &legacy(
+        DType::Q5_0,
+        32,
+        22,
+        5,
+        0,
+        Layout::sym_five(2, 6, 16.0, 16.0),
+    ),
+    &legacy(DType::Q5_1, 32, 24, 5, 0, Layout::aff_five(4, 8, 2, 31.0)),
+    &legacy(
+        DType::Q8_1,
+        32,
+        36,
+        8,
+        1,
+        Layout::sym_i8(4, 32, Some(2), 127.0),
+    ),
+    &custom(DType::Q2_K, 256, 84, 2, 0, de_q2_k, Some(qu_q2_k)),
+    &custom(DType::Q3_K, 256, 110, 3, 0, de_q3_k, Some(qu_q3_k)),
+    &custom(DType::Q5_K, 256, 176, 5, 0, de_q5_k, Some(qu_q5_k)),
+    &custom(DType::Q8_K, 256, 292, 8, 1, de_q8_k, Some(qu_q8_k)),
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(dtype: DType, block: &[u8], out: &mut [f32]) {
+        codec(dtype)
+            .expect("registered codec")
+            .dequant_block(block, out)
+            .expect("dequant");
+    }
+
+    fn encode(dtype: DType, values: &[f32], block: &mut [u8]) {
+        codec(dtype)
+            .expect("registered codec")
+            .quantize_block(values, block)
+            .expect("quantize");
+    }
 
     crate::rstest!(codec_block_metadata_registered, [] {
         let cases = [
@@ -362,6 +1145,14 @@ mod tests {
             (DType::Q4_0, 32, 18),
             (DType::Q4_K, 256, 144),
             (DType::Q6_K, 256, 210),
+            (DType::Q4_1, 32, 20),
+            (DType::Q5_0, 32, 22),
+            (DType::Q5_1, 32, 24),
+            (DType::Q8_1, 32, 36),
+            (DType::Q2_K, 256, 84),
+            (DType::Q3_K, 256, 110),
+            (DType::Q5_K, 256, 176),
+            (DType::Q8_K, 256, 292),
         ];
         for (dtype, len, bytes) in cases {
             let codec = codec(dtype).expect("quant codec registered");
@@ -376,15 +1167,11 @@ mod tests {
     crate::rstest!(q4_0_dequant_low_high_halves, [] {
         // d = 1.0（f16 0x3C00）；低 nibble 落前半，高 nibble 落后半。
         let mut block = [0u8; 18];
-        block[0] = 0x00;
-        block[1] = 0x3c;
+        write_f16(&mut block, 0, 1.0);
         block[2] = 0x8c; // 低 12 → elem0 = 4；高 8 → elem16 = 0
         block[3] = 0x25; // 低 5  → elem1 = −3；高 2 → elem17 = −6
         let mut out = [0.0f32; 32];
-        codec(DType::Q4_0)
-            .expect("q4_0")
-            .dequant_block(&block, &mut out)
-            .expect("dequant");
+        decode(DType::Q4_0, &block, &mut out);
         assert!((out[0] - 4.0).abs() < 1e-6);
         assert!((out[1] + 3.0).abs() < 1e-6);
         assert!(out[16].abs() < 1e-6);
@@ -394,15 +1181,11 @@ mod tests {
     crate::rstest!(q8_0_dequant_signed_scale, [] {
         // d = 1.0；qs[0] = 2，qs[31] = −3（i8 0xFD）。
         let mut block = [0u8; 34];
-        block[0] = 0x00;
-        block[1] = 0x3c;
+        write_f16(&mut block, 0, 1.0);
         block[2] = 2;
         block[33] = 0xfd;
         let mut out = [0.0f32; 32];
-        codec(DType::Q8_0)
-            .expect("q8_0")
-            .dequant_block(&block, &mut out)
-            .expect("dequant");
+        decode(DType::Q8_0, &block, &mut out);
         assert!((out[0] - 2.0).abs() < 1e-6);
         assert!((out[31] + 3.0).abs() < 1e-6);
     });
@@ -413,13 +1196,10 @@ mod tests {
         values[1] = -96.0;
         values[2] = 48.0;
         values[3] = -24.0;
-        let codec = codec(DType::Q8_0).expect("q8_0");
         let mut packed = vec![0u8; 34];
-        codec
-            .quantize_block(&values, &mut packed)
-            .expect("quantize");
+        encode(DType::Q8_0, &values, &mut packed);
         let mut out = [0.0f32; 32];
-        codec.dequant_block(&packed, &mut out).expect("dequant");
+        decode(DType::Q8_0, &packed, &mut out);
         let scale = 96.0 / 127.0;
         for i in 0..4 {
             assert!(
@@ -436,13 +1216,10 @@ mod tests {
         values[16] = -4.0;
         values[1] = 2.0;
         values[17] = -2.0;
-        let codec = codec(DType::Q4_0).expect("q4_0");
         let mut packed = vec![0u8; 18];
-        codec
-            .quantize_block(&values, &mut packed)
-            .expect("quantize");
+        encode(DType::Q4_0, &values, &mut packed);
         let mut out = [0.0f32; 32];
-        codec.dequant_block(&packed, &mut out).expect("dequant");
+        decode(DType::Q4_0, &packed, &mut out);
         let scale = 4.0 / 8.0;
         for &i in &[0, 16, 1, 17] {
             assert!(
@@ -454,13 +1231,10 @@ mod tests {
     });
 
     crate::rstest!(quantize_all_zero_stays_zero, [] {
-        let codec = codec(DType::Q8_0).expect("q8_0");
         let mut packed = vec![0u8; 34];
-        codec
-            .quantize_block(&[0.0; 32], &mut packed)
-            .expect("quantize");
+        encode(DType::Q8_0, &[0.0; 32], &mut packed);
         let mut out = [0.0f32; 32];
-        codec.dequant_block(&packed, &mut out).expect("dequant");
+        decode(DType::Q8_0, &packed, &mut out);
         assert!(out.iter().all(|value| value.abs() < 1e-7));
     });
 
@@ -476,8 +1250,7 @@ mod tests {
         let mut packed = vec![0u8; 68];
         for block in 0..2 {
             let at = block * 34;
-            packed[at] = 0x00;
-            packed[at + 1] = 0x3c;
+            write_f16(&mut packed, at, 1.0);
             packed[at + 2] = 2;
             packed[at + 33] = 0xfd;
         }
@@ -505,15 +1278,11 @@ mod tests {
     crate::rstest!(q4_k_dequant_group_scale, [] {
         // d = 1.0，dmin = 0；0 号分组尺度 1、零点 0；qs[0] 低 nibble 4 → 权重 4。
         let mut block = vec![0u8; 144];
-        block[0] = 0x00;
-        block[1] = 0x3c;
+        write_f16(&mut block, 0, 1.0);
         block[4] = 1;
         block[16] = 0x04;
         let mut out = [0.0f32; 256];
-        codec(DType::Q4_K)
-            .expect("q4_k")
-            .dequant_block(&block, &mut out)
-            .expect("dequant");
+        decode(DType::Q4_K, &block, &mut out);
         assert!((out[0] - 4.0).abs() < 1e-6);
         // 高 nibble 属 1 号分组，尺度为 0 → 权重 0。
         assert!(out[32].abs() < 1e-6);
@@ -522,15 +1291,11 @@ mod tests {
     crate::rstest!(q6_k_dequant_signed_mapping, [] {
         // d = 1.0，0 号分组尺度 1；ql/qh 全 0 → 6-bit 码 0 映射到 −32。
         let mut block = vec![0u8; 210];
-        block[208] = 0x00;
-        block[209] = 0x3c;
+        write_f16(&mut block, 208, 1.0);
         block[192] = 1;
         block[194] = 1;
         let mut out = [0.0f32; 256];
-        codec(DType::Q6_K)
-            .expect("q6_k")
-            .dequant_block(&block, &mut out)
-            .expect("dequant");
+        decode(DType::Q6_K, &block, &mut out);
         assert!((out[0] + 32.0).abs() < 1e-6);
         assert!((out[32] + 32.0).abs() < 1e-6);
     });
@@ -544,5 +1309,106 @@ mod tests {
             result,
             Err(FrameError::UnsupportedDtype("q4_k"))
         ));
+    });
+
+    crate::rstest!(q4_1_dequant_low_high_nibbles, [] {
+        // d = 1.0，m = 0；qs[0] 低 nibble 4 → elem0，高 nibble 2 → elem16。
+        let mut block = vec![0u8; 20];
+        write_f16(&mut block, 0, 1.0);
+        block[4] = 0x24;
+        let mut out = [0.0f32; 32];
+        decode(DType::Q4_1, &block, &mut out);
+        assert!((out[0] - 4.0).abs() < 1e-6);
+        assert!((out[16] - 2.0).abs() < 1e-6);
+    });
+
+    crate::rstest!(q8_1_dequant_signed, [] {
+        let mut block = vec![0u8; 36];
+        write_f16(&mut block, 0, 1.0);
+        block[4] = 2;
+        block[35] = 0xfd;
+        let mut out = [0.0f32; 32];
+        decode(DType::Q8_1, &block, &mut out);
+        assert!((out[0] - 2.0).abs() < 1e-6);
+        assert!((out[31] + 3.0).abs() < 1e-6);
+    });
+
+    crate::rstest!(q5_0_dequant_fifth_bit, [] {
+        // d = 1.0；qs[0] 低 4 位 3，qh 第 0 位置 1 → x0 = 19 − 16 = 3。
+        let mut block = vec![0u8; 22];
+        write_f16(&mut block, 0, 1.0);
+        block[2] = 1; // qh bit0
+        block[6] = 0x03;
+        let mut out = [0.0f32; 32];
+        decode(DType::Q5_0, &block, &mut out);
+        assert!((out[0] - 3.0).abs() < 1e-6);
+    });
+
+    crate::rstest!(legacy_quant_roundtrip_one_step, [] {
+        let values = [4.0f32, -4.0, 2.0, -2.0, 1.0, -1.0, 3.0, -3.0];
+        for dtype in [DType::Q4_1, DType::Q5_0, DType::Q5_1, DType::Q8_1] {
+            let codec = codec(dtype).expect("registered codec");
+            let mut block = vec![0u8; codec.block_bytes()];
+            let mut full = [0.0f32; 32];
+            full[..8].copy_from_slice(&values);
+            encode(dtype, &full, &mut block);
+            let mut out = [0.0f32; 32];
+            decode(dtype, &block, &mut out);
+            let step = match dtype {
+                DType::Q4_1 => 4.0 / 15.0,
+                DType::Q5_0 | DType::Q5_1 => 4.0 / 16.0,
+                _ => 4.0 / 127.0,
+            };
+            for (i, &value) in values.iter().enumerate() {
+                assert!(
+                    (out[i] - value).abs() <= step + 1e-3,
+                    "{dtype:?} out[{i}]={}",
+                    out[i]
+                );
+            }
+        }
+    });
+
+    crate::rstest!(kquant_roundtrip_zero_block, [] {
+        for dtype in [DType::Q2_K, DType::Q3_K, DType::Q5_K, DType::Q8_K] {
+            let codec = codec(dtype).expect("registered codec");
+            let mut block = vec![0u8; codec.block_bytes()];
+            encode(dtype, &[0.0; 256], &mut block);
+            let mut out = [0.0f32; 256];
+            decode(dtype, &block, &mut out);
+            assert!(out.iter().all(|value| value.abs() < 1e-6), "{dtype:?}");
+        }
+    });
+
+    crate::rstest!(kquant_roundtrip_reconstructs_pattern, [] {
+        let mut values = [0.0f32; 256];
+        for (i, slot) in values.iter_mut().enumerate() {
+            *slot = ((i % 17) as f32 - 8.0) * 0.25;
+        }
+        let amp = values.iter().map(|v| v.abs()).fold(0.0, f32::max);
+        for dtype in [DType::Q2_K, DType::Q3_K, DType::Q5_K, DType::Q8_K] {
+            let codec = codec(dtype).expect("registered codec");
+            let mut block = vec![0u8; codec.block_bytes()];
+            encode(dtype, &values, &mut block);
+            let mut out = [0.0f32; 256];
+            decode(dtype, &block, &mut out);
+            let max_err = values
+                .iter()
+                .zip(out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                max_err <= 0.6 * amp + 1e-3,
+                "{dtype:?} max_err={max_err} amp={amp}"
+            );
+        }
+    });
+
+    crate::rstest!(extended_codec_metadata_byte_len, [] {
+        assert_eq!(DType::Q8_K.byte_len(256), 292);
+        assert_eq!(DType::Q2_K.byte_len(512), 168);
+        assert_eq!(DType::Q5_1.byte_len(32), 24);
+        assert_eq!(DType::Q8_1.scalar_bytes(), 1);
+        assert_eq!(DType::Q5_0.scalar_bytes(), 0);
     });
 }

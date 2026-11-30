@@ -1,0 +1,175 @@
+//! 档案 schema 版本锚点：装配期核对档案版本，拒绝未来 / 过期档案；meta 段同样走键白名单。
+//!
+//! 对标 GGUF 头部 schema version：档案格式不兼容演进时递增 [`SCHEMA_VERSION`]，旧档不被
+//! 静默加载；与“拒绝未知键”一致，meta 段未登记的拼写漂移也在解析期暴露。
+
+use crate::std::error::{FrameError, Result};
+use crate::std::toml::{extract, load_table, Table};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// 当前档案 schema 版本；格式不兼容演进时递增。
+pub const SCHEMA_VERSION: u32 = 1;
+
+const META_KEYS: &[&str] = &["schema_version"];
+
+/// 校验可选 `[meta]` 段：键白名单 + 版本必须命中当前支持版本。段缺失视为按当前版本。
+/// `owner` 为档案标识，仅用于错误消息前缀。
+pub fn validate_meta(meta: Option<&Table>, owner: &str) -> Result<()> {
+    let Some(meta) = meta else {
+        return Ok(());
+    };
+    for key in meta.keys() {
+        if !META_KEYS.contains(&key.as_str()) {
+            return Err(FrameError::Format(format!(
+                "{owner}: meta unknown key '{key}'"
+            )));
+        }
+    }
+    match extract::<u32>(meta, "schema_version") {
+        Some(version) if version != SCHEMA_VERSION => Err(FrameError::Format(format!(
+            "{owner}: schema_version {version} unsupported (current {SCHEMA_VERSION})"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// 内置约定相对路径（清单缺键兜底）；与随仓档案布局一致。
+const DEFAULT_DEVICE: &str = ".cargo/device/device.toml";
+const DEFAULT_OPERATORS: &str = ".cargo/device/operators.toml";
+/// 随仓运行画像基线（精度 / 并行 / 量化 / 引擎预算）。
+const DEFAULT_PROFILE: &str = ".cargo/profile.toml";
+/// 顶层用户覆写档案；段存在即覆盖画像基线，缺失段保留基线。
+const DEFAULT_LLM: &str = ".cargo/llm.toml";
+
+/// 仓根目录：主 crate 清单目录即仓根；外部成员经本层入口取绝对路径，不各自回溯 manifest。
+fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// 档案布局锚点：设备 / 算子 / 画像基线 / 顶层覆写档案绝对路径。
+/// 相对路径由清单 `[package.metadata.paths]` 声明。
+#[derive(Clone, Debug)]
+pub struct ArchivePaths {
+    /// 设备档案绝对路径。
+    pub device: PathBuf,
+    /// 算子档案绝对路径。
+    pub operators: PathBuf,
+    /// 随仓运行画像基线绝对路径。
+    pub profile: PathBuf,
+    /// 顶层用户覆写档案绝对路径。
+    pub llm: PathBuf,
+}
+
+impl ArchivePaths {
+    /// 从清单表装配；`package.metadata.paths` 段缺失或键非字符串时回退约定相对路径。
+    fn from_table(table: &Table) -> Self {
+        let paths = extract::<&Table>(table, "package")
+            .and_then(|pkg| extract::<&Table>(pkg, "metadata"))
+            .and_then(|meta| extract::<&Table>(meta, "paths"));
+        let device = paths
+            .and_then(|paths| extract::<&str>(paths, "device_archive"))
+            .unwrap_or(DEFAULT_DEVICE);
+        let operators = paths
+            .and_then(|paths| extract::<&str>(paths, "operators_archive"))
+            .unwrap_or(DEFAULT_OPERATORS);
+        let profile = paths
+            .and_then(|paths| extract::<&str>(paths, "profile_archive"))
+            .unwrap_or(DEFAULT_PROFILE);
+        let llm = paths
+            .and_then(|paths| extract::<&str>(paths, "llm_archive"))
+            .unwrap_or(DEFAULT_LLM);
+        let root = workspace_root();
+        Self {
+            device: root.join(device),
+            operators: root.join(operators),
+            profile: root.join(profile),
+            llm: root.join(llm),
+        }
+    }
+
+    /// 读清单装配；清单缺失时按空表处理，回退约定路径。
+    fn load() -> Self {
+        let manifest = workspace_root().join("Cargo.toml");
+        let table = load_table(manifest.to_str().unwrap_or_default()).unwrap_or_default();
+        Self::from_table(&table)
+    }
+}
+
+static PATHS: OnceLock<ArchivePaths> = OnceLock::new();
+
+/// 取只读缓存的档案布局锚点；首次调用时装配。
+pub fn archive_paths() -> &'static ArchivePaths {
+    PATHS.get_or_init(ArchivePaths::load)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::std::toml::parse;
+
+    crate::rstest!(meta_absent_valid, [] {
+        validate_meta(None, "x").expect("absent meta valid");
+    });
+
+    crate::rstest!(meta_matching_version_valid, [] {
+        let table: Table = parse("[meta]\nschema_version = 1\n").expect("toml parses");
+        let meta = extract::<&Table>(&table, "meta");
+        validate_meta(meta, "x").expect("matching version valid");
+    });
+
+    crate::rstest!(meta_rejects_unsupported_version, [] {
+        let table: Table = parse("[meta]\nschema_version = 99\n").expect("toml parses");
+        let meta = extract::<&Table>(&table, "meta");
+        assert!(validate_meta(meta, "x").is_err());
+    });
+
+    crate::rstest!(meta_rejects_unknown_key, [] {
+        let table: Table = parse("[meta]\nschema_version = 1\nbogus = 0\n").expect("toml parses");
+        let meta = extract::<&Table>(&table, "meta");
+        assert!(validate_meta(meta, "x").is_err());
+    });
+
+    crate::rstest!(shipped_config_resolves_under_workspace_root, [] {
+        let paths = archive_paths();
+        assert!(paths.device.starts_with(workspace_root()));
+        assert!(paths.operators.starts_with(workspace_root()));
+        assert!(paths.profile.starts_with(workspace_root()));
+        assert!(paths.llm.starts_with(workspace_root()));
+        assert!(paths.device.ends_with("device.toml"));
+        assert!(paths.operators.ends_with("operators.toml"));
+        assert!(paths.profile.ends_with("profile.toml"));
+        assert!(paths.llm.ends_with("llm.toml"));
+    });
+
+    crate::rstest!(empty_table_falls_back_to_default_paths, [] {
+        let paths = ArchivePaths::from_table(&Table::new());
+        assert_eq!(paths.device, workspace_root().join(DEFAULT_DEVICE));
+        assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
+        assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
+        assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
+    });
+
+    crate::rstest!(metadata_paths_section_overrides_defaults, [] {
+        let table: Table = parse(
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\noperators_archive = \"data/custom-ops.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
+        )
+        .expect("toml parses");
+        let paths = ArchivePaths::from_table(&table);
+        assert_eq!(paths.device, workspace_root().join("data/custom-device.toml"));
+        assert_eq!(paths.operators, workspace_root().join("data/custom-ops.toml"));
+        assert_eq!(paths.profile, workspace_root().join("data/custom-profile.toml"));
+        assert_eq!(paths.llm, workspace_root().join("data/custom-llm.toml"));
+    });
+
+    crate::rstest!(absolute_path_is_preserved, [] {
+        let table: Table =
+            parse("[package.metadata.paths]\ndevice_archive = \"/var/lib/device.toml\"\n")
+                .expect("toml parses");
+        let paths = ArchivePaths::from_table(&table);
+        assert_eq!(paths.device, PathBuf::from("/var/lib/device.toml"));
+        assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
+        assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
+        assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
+    });
+}

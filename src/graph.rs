@@ -7,7 +7,7 @@
 //! - [`Executable`]：编译产物（内核索引 + 指令流 + 常量）。
 //! - [`VMExecutor`]：寄存器帧上执行指令流。
 
-use crate::exec::{ExecutableKernel, ExecutionContext};
+use crate::contract::{ExecutableKernel, ExecutionContext};
 use crate::prof::operator::OpDef;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
@@ -395,9 +395,9 @@ fn ensure_slot(frame: &mut Vec<Option<TensorView>>, slot: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Context;
     use crate::device::framework::Framework;
     use crate::device::DeviceId;
-    use crate::pipeline::context::Context;
     use crate::prof::operator::{OpDef, OpKind};
 
     crate::rstest!(graph_nodes_keep_construction_order, [] {

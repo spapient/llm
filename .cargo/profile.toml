@@ -1,0 +1,36 @@
+# 运行画像基线（随仓只读默认档）：精度 / 并行 / 量化 / 引擎预算。
+#
+# 装载顺序（逐层叠加，段存在才覆盖）：
+#   1. 代码内置 `Default` 兜底；
+#   2. 本档案基线（precision / parallel / quant / engine 段）；
+#   3. `llm.toml` 顶层用户覆写。
+# 段缺失保留上一层值；键名拼写漂移在解析期由白名单拒绝。
+
+[precision]
+# 计算精度（浮点域）/ 权重存储精度 / KV 缓存精度。
+compute = "f32"
+storage = "f32"
+kv_cache = "f16"
+
+[parallel]
+# 三维并行坐标与规模；world = 0 表示该维度不启用。
+data_rank = 0
+data_world = 0
+tensor_rank = 0
+tensor_world = 0
+pipeline_stage = 0
+pipeline_world = 0
+
+[quant]
+# 方案：none / int8_per_tensor / int8_per_channel / groupwise_q4 / groupwise_q6 /
+# fp8_e4m3 / fp8_e5m2；groupwise 方案才需要 group_size。
+scheme = "none"
+group_size = 0
+
+[engine]
+# 引擎运行预算：批大小、序列长度、KV 块大小、显存利用率 (0,1]、单步 token 预算。
+max_batch_size = 32
+max_seq_len = 4096
+block_size = 16
+gpu_memory_utilization = 0.9
+token_budget = 8192

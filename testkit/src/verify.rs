@@ -1,19 +1,20 @@
 //! 跨内核对拍 harness：同一输入分别跑 oracle 参考内核与候选内核，逐张量按容差核对。
 //!
 //! 分层口径：
-//! - oracle 侧是 [`llm2::pipeline::reference`] 登记的主机参考内核；候选侧是任意实现
-//!   [`Kernel`](llm2::pipeline::dispatch::Kernel) 的后端 / 厂商 / 优化内核。
+//! - oracle 侧是 [`llm2::reference`] 登记的主机参考内核；候选侧是任意实现
+//!   [`Kernel`](llm2::contract::Kernel) 的后端 / 厂商 / 优化内核。
 //! - 双跑只共享输入视图与上下文，不共享中间状态；产出经
-//!   [`compare`](llm2::pipeline::compare::compare) 逐张量对账，容差按精度取档。
+//!   [`compare`](llm2::reference::compare) 逐张量对账，容差按精度取档。
 //! - 本 harness 不绑定具体后端：新增硬件内核后，把候选 `Arc<dyn Kernel>` 传入即可对拍，
 //!   上层装配与测试组织方式不变。
 
-use llm2::config::operator::ToleranceSpec;
+use llm2::context::Context;
+use llm2::contract::Kernel;
 use llm2::device::DeviceId;
-use llm2::pipeline::compare::{compare, CompareReport};
-use llm2::pipeline::context::Context;
-use llm2::pipeline::dispatch::{Dispatcher, Kernel};
-use llm2::pipeline::reference::register_reference;
+use llm2::profile::ToleranceSpec;
+use llm2::reference::register_reference;
+use llm2::reference::{compare, CompareReport};
+use llm2::registry::Dispatcher;
 use llm2::std::error::{FrameError, Result};
 use llm2::tensor::TensorView;
 
@@ -65,9 +66,9 @@ pub fn all_matched(reports: &[CompareReport]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm2::contract::ExecutionContext;
+    use llm2::contract::{OpKey, Operator};
     use llm2::dtype::DType;
-    use llm2::exec::ExecutionContext;
-    use llm2::pipeline::dispatch::{OpKey, Operator};
     use llm2::prof::operator::{OpDef, OpKind};
     use llm2::rstest;
     use llm2::std::shape::{MemoryLayout, Shape};

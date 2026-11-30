@@ -36,7 +36,24 @@ members = ["xtask", "testkit"]
 resolver = "2"
 
 # 档案布局锚点：相对仓根定位；源码只从 `[package.metadata.paths]` 取相对路径，不在代码拼目录段。
-# 缺段 / 缺键回退内置约定路径（见 `config::paths`）。cargo 本身忽略 metadata 下的自定义键。
+# 缺段 / 缺键回退内置约定路径（见 `meta::ArchivePaths`）。cargo 本身忽略 metadata 下的自定义键。
 [package.metadata.paths]
 device_archive = ".cargo/device/device.toml"
 operators_archive = ".cargo/device/operators.toml"
+profile_archive = ".cargo/profile.toml"
+llm_archive = ".cargo/llm.toml"
+
+# 门禁 / 基准口径：bench/iai 轮次、归档目录、回归容差、覆盖下限；testkit `gate` 从本清单
+# `[package.metadata.gate]` 段装配，缺段回退内置默认并在启动期校验不变量。基准轮次仍允许
+# 环境变量临时覆写（`LLM2_BENCH_WARMUP` / `LLM2_BENCH_ITERS` / `LLM2_IAI_ITERS`），env 优先。
+[package.metadata.gate.bench]
+archive_dir = "target/bench"
+regression_limit = 0.20
+warmup = 100
+iterations = 1000
+
+[package.metadata.gate.iai]
+iterations = 100
+
+[package.metadata.gate.cov]
+line_floor_pct = 55.0

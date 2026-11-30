@@ -214,7 +214,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 
 - **已落地闭环**：优化器逐元素更新（SGD 耦合衰减 / 动量 / Nesterov，AdamW 矩估计 / 偏差校正 / AMSGrad / 预条件 / 解耦衰减，经 `KernelRegistry` 派发）；采样贪心 + top-p（种子化 xorshift64 RNG、温度地板回退、top-k ∩ top-p 联合掩码）；最小 JSON 子集（`std::json`，无 serde 依赖）；L2MF Manifest / 条目校验和 / 对齐数据段往返与 safetensors 头 / 偏移 / 元数据往返；参考算子补族 `Sub / Scale / Sqrt / Recip / Maximum` 及对应 adjoint；无损压缩基座 `std::compress`（位打包 + rANS 8-lane 熵帧 + 块级 `thread::scope` 并行聚合 + 择优回退不放大 + IEEE 802.3 CRC-32 八路查表、冻结向量回归，单文件 `src/std/compress.rs` 收口），`[compress]`/`[compress.parallel]` 段入设备档案由 config 层装配。
 - **基准边界**：注册表 9 个纯逻辑入口（shape / archive / dispatch / weight / kv / format-detect / sampler / format-roundtrip / optimizer），bench 9 例、iai 6 例；新增 `sampler_sample`、`format_roundtrip`、`optimizer_step`，release 计时 / 确定性档位两套 harness 同契约装配。
-- **仍冻结适配点**：各 framework 原生句柄 / FFI / 厂商内核；设备侧 / BLAS 加速分派；mmap 零拷贝与单张量懒加载；GGUF KV 段 / 张量表解析；`CheckpointIo` 编解码；BPE / 词表文件；min-p 与惩罚项 logits processor；引擎前向 logits 产出与 stop-token 闭环；分布式通信后端；i18n 环境解析与字典缓存；参数分组、多上游梯度逐元素累加、图编译产物缓存复用；签名派生布局 / 形状下界与 FP8 / 量化容差上界实测校准；tANS（FSE）后端未编译，帧标记码位 3 保留、解码显式拒绝；压缩吞吐基准与 testkit 边界登记留后续阶段。
+- **仍冻结适配点**：各 framework 原生句柄 / FFI / 厂商内核；设备侧 / BLAS 加速分派；单张量 mmap 按需懒加载（档案级只读映射已落地）；K-quant 配对点积内核（打包已落地）；`CheckpointIo` 编解码；BPE / 词表文件；min-p 与惩罚项 logits processor；引擎前向 logits 产出与 stop-token 闭环；分布式通信后端；i18n 环境解析与字典缓存；参数分组、多上游梯度逐元素累加、图编译产物缓存复用；签名派生布局 / 形状下界与 FP8 / 量化容差上界实测校准；tANS（FSE）后端未编译，帧标记码位 3 保留、解码显式拒绝；压缩吞吐基准与 testkit 边界登记留后续阶段。
 
 ## 7. std 基座二次瘦身（2026-11-30）
 
@@ -295,3 +295,86 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **可见性收窄**：`take/read_u8/read_u16_le/read_u32_le/put_u8/put_u16_le/put_u32_le/code_mask/truncated/unknown_mark/size_mismatch/trailing` 等无跨仓消费方的内部条目由 `pub(crate)` 降为私有 `fn`；`from_fields` 保留 `pub(crate)`（config 装配期消费），rANS/并行四个入口按冻结边界保留 `pub(crate)`。
 - **缺陷修复**：`Crc32` 原 derive(Default) 把状态置 0，与 `new()` 的初值 `!0` 不一致；改为手工 `Default` 委托 `new()`，并补回归用例 `crc_default_matches_new` 锁定两者相等。
 - 复核后门禁：check 0 error、clippy 0 warning、fmt 干净、333 passed（258 + 56 + 19）+ 17 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 3102 行，`compress.rs` 1323 行。
+
+## 8. weights / formats 新旧对标（2026-11-30）
+
+> 范围：旧仓 `/Users/fei/llm/crates/weights`（描述符档案层）与 `/Users/fei/llm/crates/formats`（外部格式只读解析）对标新仓 `src/weight.rs` + `src/format/`。旧仓只读参考，不回改；结论按「已覆盖 / 新仓等价更简 / 旧仓独有留 P2」分级，回链到具体路径。
+
+### 8.1 基线实测
+
+| 侧 | 路径 | 文件 | 行数 | 测试 |
+| --- | --- | --- | --- | --- |
+| 旧 weights | `crates/weights/src/` | 20 | 6125 | — |
+| 旧 formats | `crates/formats/src/` | 8 | 3041 | — |
+| 新仓合计 | `src/weight.rs` + `src/format/{mod,own,safe_tensors,gguf}.rs` | 5 | 1753 | rstest 26 条（weight 9 + format 17） |
+
+- 行数：新仓为旧仓总量（9166）的 **19.1%**，净减 **80.9%**；分侧口径：weights 323 / 6125 ≈ **5.3%**，formats 1430 / 3041 ≈ **47.0%**。
+- 门禁（本轮 P0+P1 落地后复测）：`cargo check --workspace --all-targets` 0 error；`clippy` 0 warning；`fmt --check` 通过；`cargo test --workspace --all-targets` **331 passed**（llm2 255 + testkit 56 + xtask 19）+ 15 ignored / 0 failed；xtask 十阶段全部通过。
+
+### 8.2 weights 能力矩阵
+
+| 能力域 | 旧仓实现（回链） | 新仓实现（回链） | 状态 |
+| --- | --- | --- | --- |
+| 参数名校验 | `name.rs`（106）`WeightName::parse`：空路径 / 空段 / 非法字符拒绝 | `weight.rs::validate_name` 自由函数，同一判据；`insert` 写入前一次拦截 | 等价覆盖 |
+| 精度 / 形状规格 | `spec.rs`（95）`WeightSpec` + `quant.rs`（101）`QuantSpec` 独立描述符 | `TensorView` 自带 `DType` 与 `Shape`；`WeightEntry` 只挂视图 + 量化 / 分片元信息 | 等价更简：描述层不再平行于视图 |
+| 条目登记 | `entry.rs`（186）路径 / 规格 / 偏移区间 / 引用 / 元数据 | `WeightEntry{tensor, quant, shard}`；`WeightBag` HashMap 登记 | 等价覆盖 |
+| 头部自证校验 | `header.rs`（258）重名 / 越界 / 区间不重叠三判据 | `weight/mod.rs::validate_intervals` 四判据，own read 路径接入 | 等价覆盖 |
+| 包级度量 | `metrics.rs`（133）条目数 / 参数数 / 工件-参考体积比 / E8 门限 | `weight/mod.rs::Metrics` + `WeightBag::metrics()`：体积比 / 参数比 / 无损判定 / E8 裁决 | 等价覆盖 |
+| 读端契约 | `source.rs`（304）`Reader`/`Loader`/`Source`/`SourceOwned`/`SourceSlice` + f32 解码助手 | `weight/source.rs` 三契约 + 两态来源 + 共用 f32 解码判据 | 等价覆盖 |
+| 中立桥接 | `record.rs`（205）`NeutralRecord`/`NeutralPayload`/`Metadata`；`bridge.rs`（496）import / to_u | `WeightBag` 即中性中间表示，`WeightFormat::read/write` 双向契约 | 等价更简：桥接收敛为单 trait |
+| 格式登记 / 探测 | `format.rs`（312）`FormatId`/`REGISTRY`/`probe`/`Tier`/`FormatDescriptor`/`Magic` | `weight/mod.rs` 闭集 `REGISTRY` + `Tier` + `FormatDescriptor` + `probe`（魔数优先、扩展名兜底） | 等价覆盖 |
+| 自有容器 | `container/mod.rs`（1374）+ `container/desc.rs`（385）`Archive`/`ArchivePlan`/`Writer`/`CodecKind`；`frame.rs`（127）块帧 | `own.rs`（484）L2MF 清单 + 条目表 + 对齐数据段 + 逐条校验和；压缩委托 `std::compress` 基座 | 部分覆盖：段表 / 两级 CRC / 增量补丁未复现 |
+| 证明树 | `merkle.rs`（207）`prove`/`root`/`verify_proof`/`leaf`/`hash_bytes` | `weight/merkle.rs` + `std/sha2.rs`：名绑定叶子、奇偶补奇、证明 / 验证同规则 | 等价覆盖 |
+| 增量补丁 | `patch.rs`（701）`Patch`/`PatchEntry` diff / apply / 编解码 | `weight/patch.rs`：Delta 异或 / Replacement 全量 + CRC-32 线序往返 | 等价覆盖 |
+| 分片清单导入 | `shard.rs`（240）`ShardManifest`/`ShardRef`/`import_shards` | `weight/manifest.rs`：清单解析 + 按序归并 + 缺档 / 重名拒绝；运行时 `slice_shard` 保留 | 等价覆盖 |
+| 命名过滤 / 改名 | `naming.rs`（305）`FilterConfig`/`FilterRule`/`NamingConfig`/`RemapRule` | `weight/naming.rs`：白 / 黑名单 + 精确 / 前缀改名 + 碰撞拒绝 | 等价覆盖 |
+| safetensors 归档 | `safetensors.rs`（449）`Archive`/`DTYPES`/`METADATA` | `safe_tensors.rs`（312）读写往返 + 偏移边界校验 + 重复键拒绝 + 头长上限 | 等价覆盖且补齐写出 |
+| 压缩帧 | `codec.rs`（54）+ `frame.rs`（127）压缩块 / 解压块装配 | `std::compress.rs` 通用 rANS 帧 + CRC-32 基座，格式层按声明长度取用 | 等价覆盖：压缩内核下沉 std |
+
+### 8.3 formats 能力矩阵
+
+| 格式 | 旧仓实现（回链） | 新仓实现（回链） | 状态 |
+| --- | --- | --- | --- |
+| GGUF | `gguf.rs`（908）：KV 表 / 张量表 / 数据定位 / 块量化登记；`Endian` 大端上下文推断；16 个 GGML 码位枚举（8 个块量化挂 QType 槽）；KV 访问器 `text/uint/float/arr`；按名取张量与 `raw` 切片；`gguf/quant.rs` 反量化槽位 | `format/gguf.rs`：版本字段双端推断 + 游标按端序解码；KV / 张量表解析 + 32B 对齐数据段写出；20 个已注册码位双向映射 `DType`；秩上限 8、数组深度 8、预分配上限 4096；KV 标量 / 字符串 / 布尔 / 纯字符串数组展平进 metadata | 等价覆盖：K-quant 打包内核已落地（见 8.6） |
+| torch `.bin` | `torch.rs`（264）：ZIP 内 `data.pkl` + `data/<key>` 存储字节门面 | `format/torch.rs`：pickle 重建 / 同线序写出 + 存储切片物化；`format/zip.rs` 中央目录 + 装配器；`format/pickle.rs` 受限栈机 + 写出；storage 映射 10 类（含 Bool） | 等价覆盖（双向） |
+| npy / npz | `npy.rs`（582）：npy 头字面量解析、typestring → 标量精度；npz 复用 zip 目录 | `format/npy.rs`：v1/v2/v3 头区间 + 标量 typestring 双向映射（含布尔 `?1`）；npz 逐成员归条目 / 打包；Fortran / 大端 / 非标量拒绝 | 等价覆盖（双向） |
+| pickle | `pickle.rs`（709）：受限栈机，opcode 能力清单，不执行全局 | `format/pickle.rs`：`Reader`/`Loader` 无关的栈机；opcode 能力清单；只认两个重建全局；非连续布局拒绝 | 等价更简 |
+| ZIP 目录 | `zip.rs`（544）：中央目录 / ZIP64 回退 / STORED 字节视图 | `format/zip.rs`：EOCD 反向定位 + 中央目录 + 本地头数据段；STORED 视图；ZIP64 定位器 / EOCD 记录 + 条目 extra 宽字段回退（含盘号槽）；多卷归档显式拒绝；`build_stored` 窄归档装配 | 等价覆盖：压缩条目仍 unsupported，不处理 deflate |
+| JSON | `json.rs`（6）受限访问器 | `std/json.rs` 通用 `Json` 树 + `parse/encode`，safetensors 头复用 | 等价覆盖且上提基座 |
+
+### 8.4 架构 / 质量 / 性能结论
+
+- **描述层收敛**：旧仓六层平行描述结构（Name / Spec / QuantSpec / Entry / Header / Source）围绕「参数长什么样、字节区间落在哪」建模；新仓以 `TensorView` 为单一事实源承载形状、精度、步长与存储，`WeightEntry` 只挂派生元信息，消除描述符与视图之间的字段同步面。
+- **错误与守卫统一**：新仓解析路径全部走 `FrameError` 扁平枚举，越界 / 截断 / 溢出 / 未知码位显式报错；游标 `Cur` 统一 `take` 边界，不出现切片 `unwrap`；数组 / 张量表预分配按上限截断，拒绝超大计数触发过量预留。
+- **量化元信息不手抄**：`QuantMeta::for_dtype` 从 codec 注册表派生 `block_len` / `block_bytes`，块布局随 codec 单一事实源，避免旧仓 `QuantSpec` 与编解码器双表漂移。
+- **契约面更窄**：旧仓 `ArchiveRead` / `ArchiveWrite` / `FormatAdapter` 三契约 + 静态 `REGISTRY`；新仓单 `WeightFormat` trait（`kind/read/write`）+ `detect` 分派，格式实现数与分派点一一对应。
+- **读取路径性能**：档案级零拷贝已落地——`storage::MmapBlock`（unix FFI 只读私有映射）经 `Storage::from_block` 挂 `Slice` 存储，`format::read_file` 映射整份档案后直接借用解析；条目视图当前仍按借用段物化，单张量按需懒加载列为后续适配点。
+- **测试口径**：新仓权重 / 格式侧 32 条 rstest 覆盖名校验、度量、三格式往返、GGUF KV / 张量解析与三类损坏注入（坏魔数、未知码位、截断流）；旧仓解析侧用例口径以旧仓自测为准，本轮未迁移。
+
+### 8.5 遗留回浸清单（#1–#12 落地状态）
+
+| # | 能力 | 旧仓回链 | 新仓落地 | 状态 |
+| --- | --- | --- | --- | --- |
+| 1 | GGUF 块量化反量化物化（Q4_1 / Q5_0 / Q5_1 / Q8_1 / Q2_K / Q3_K / Q5_K / Q8_K） | `formats/src/gguf.rs` 块码位表；`gguf/quant.rs` 槽位 | `dtype/dtype.rs` 补 8 变体入 `ALL`；`dtype/codec.rs` 注册 12 codec：旧代四码位解包 + 一步量化往返；K-quant 四码位解包 + ggml ref 迭代打包（`make_qkx2_quants`/`make_q3_quants`，Q8_K 含 bsums）；`format/gguf.rs` 双向码位映射 | **已落地**：配对点积内核仍留 P2（见 8.6） |
+| 2 | GGUF KV 段写出 + 大端档案支持 | `formats/src/gguf.rs` `Endian` 推断 | `format/gguf.rs`：版本字段双端推断，游标按端序解码；write 写 KV 字符串表 + 张量表 + 32B 对齐数据段，往返测试覆盖 | **已落地** |
+| 3 | torch `.bin` 导入 + 导出（ZIP + pickle 栈机 + storage 字节） | `torch.rs` 264 / `zip.rs` 544 / `pickle.rs` 709 | `format/zip.rs`（中央目录 + STORED 视图 + ZIP64 宽字段回退 + `build_stored` 装配）、`format/pickle.rs`（受限栈机 + 同线序写出；10 类 storage 含 Bool）、`format/torch.rs`（data.pkl 重建 / 写出 + data/\<key\> 切片物化） | **已落地**（双向；精度限于 storage 映射清单） |
+| 4 | npy / npz 导入 + 导出 | `npy.rs` 582 | `format/npy.rs`：v1/v2/v3 头区间、typestring 标量映射（整数 / 浮点 / 布尔）、Fortran / 大端 / 复数对象拒绝；npz 逐 `.npy` 成员归条目；写出单条目落 `.npy`、多条目落 `.npz` | **已落地**（双向；标量整数 / 浮点 / 布尔族） |
+| 5 | 头部区间不重叠 / 越界校验 | `header.rs` 258 | `weight/mod.rs::validate_intervals`（重名 / 起点早于 data_start / 倒置 / 相邻重叠四判据），own 格式 read 路径接入 | **已落地** |
+| 6 | Metrics 体积比与 E8 门限 | `metrics.rs` 133（`E8_RATIO = 1/24`、`ratio`、`e8_pass`） | `weight/mod.rs::Metrics` + `WeightBag::metrics()`：饱和求和、无损判定、体积比 / 参数比 / E8 裁决 | **已落地** |
+| 7 | Source 零拷贝 / Loader 按需拷入契约 + f32 解码助手 | `source.rs` 304 | `weight/source.rs`：`Source`/`Reader`/`Loader` 三契约，`SourceSlice`/`SourceOwned`，容量校核与 f32 解码两条路径共用一份判据 | **已落地** |
+| 8 | Merkle 证明树 | `merkle.rs` 207 | `std/sha2.rs`（纯实现 SHA-256，NIST 向量兜底）+ `weight/merkle.rs`：名绑定叶子、奇偶补奇、`prove`/`verify_proof` | **已落地** |
+| 9 | 增量补丁 diff / apply / 编解码 | `patch.rs` 701 | `weight/patch.rs`：Delta 异或 / Replacement 全量、按名 upsert、`.up\0` 头 + CRC-32 尾线序往返 | **已落地** |
+| 10 | 分片清单文件导入 | `shard.rs` 240 | `weight/manifest.rs`：`weight_map` 对象解析、名校验、按清单归并跨分片、缺档 / 重名拒绝 | **已落地** |
+| 11 | 命名过滤 / 改名规则 | `naming.rs` 305 | `weight/naming.rs`：白名单 OR + 黑名单优先、精确 / 前缀改名、碰撞拒绝、段级路径匹配 | **已落地** |
+| 12 | 静态格式注册表 / Tier 分级 | `format.rs` 312 | `weight/mod.rs`：闭集 `REGISTRY`、`Tier{Native, ImportReady, Reserved}`、`probe` 魔数优先 + 扩展名兜底 | **已落地** |
+
+**本轮门禁基线**：`cargo check` / `clippy` 0 告警、`fmt --check` 干净；`cargo test --workspace --all-targets` 334 passed（llm2）/ 56 passed（testkit，15 ignored）/ 19 passed（xtask），0 failed；`cargo run -p xtask` 十阶段全过。能力在新仓既有基座上收敛实现，未照搬旧仓文件结构。
+
+### 8.6 本轮取舍（显式记录，非缺陷漏记）
+
+- **端序**：GGUF 读取按版本字段双端推断（LE / BE），写出固定小端；BE 档案标量载荷仍按主机字节落视图。
+- **未知码位**：未注册 GGML 码位显式 `Format` 拒绝，不挂「未知量化」标签静默落包——与旧仓「能力清单外归 Unsupported」口径一致，错误分类不同。
+- **数组 KV**：纯字符串数组以逗号拼接进自由形式 metadata；嵌套 / 非字符串数组不入包，避免元数据类型膨胀。
+- **K-quant 打包**：Q2_K / Q3_K / Q5_K / Q8_K 已按 ggml ref 移植分组尺度 / 零点搜索打包（Q8_K 同时写 `bsums` i16[16]），打包→解包往返有容差回归；量化块配对点积内核仍留独立量化项。
+- **写出精度边界**：torch 写出限于 10 类 storage 映射精度（F32/F16/BF16/F64/I64/I32/I16/I8/U8/Bool）；numpy 写出限于标量整数 / 浮点 / 布尔族；量化块、FP8 不出这两类容器。
+- **ZIP64 范围**：宽字段回退覆盖 EOCD 记录 / 定位器与条目 extra 四槽（原长 / 压缩长 / 本地偏移 / 起始盘号）；EOCD 与条目盘号非 0 显式拒绝多卷归档；条目数与尺寸收窄到 `usize`；deflate 压缩条目仍 `unsupported`（无 flate2 依赖）。

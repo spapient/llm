@@ -1,9 +1,9 @@
 //! 门禁与基准配置：测试轮次、基线归档、回归容差与覆盖下限的单一事实源。
 //!
-//! 档案 `.cargo/test.toml` 装配为 [`GateConfig`] typed 结构：缺失字段回退内置默认，
+//! 根清单 `[package.metadata.gate]` 段装配为 [`GateConfig`] typed 结构：缺失字段回退内置默认，
 //! 启动期 [`validate`](GateConfig::validate) 校验不变量（容差 `0..1`、覆盖下限
 //! `0..=100`、轮次 ≥ 1）。配置装载一次后只读并缓存；基准轮次仍允许环境变量临时覆写，
-//! env 优先于档案（轮次覆写原语见 [`crate::measure`]）。
+//! env 优先于清单段（轮次覆写原语见 [`crate::measure`]）。
 //!
 //! 职责边界：本层只承载配置口径，不 spawn 工具、不读覆盖率产物；命令骨架归 xtask 阶段表，
 //! 基线裁决归 [`crate::baseline`]，采样与统计原语归 [`crate::measure`]。
@@ -20,9 +20,17 @@ fn workspace_root() -> &'static Path {
         .expect("workspace root")
 }
 
-/// 档案目录约定锚点；编译期烘焙，避免每次取值重复拼目录段。
-fn config_path() -> std::path::PathBuf {
-    workspace_root().join(".cargo/test.toml")
+/// 根清单路径；门禁口径登记在其 `package.metadata.gate` 段。
+fn manifest_path() -> std::path::PathBuf {
+    workspace_root().join("Cargo.toml")
+}
+
+/// 从根清单抽取 `package.metadata.gate` 表；缺段返回 `None`（按空表全默认装配）。
+fn gate_table(root: &Table) -> Option<&Table> {
+    root.get("package")
+        .and_then(|v| v.as_table())
+        .and_then(|pkg| pkg.get("metadata").and_then(|v| v.as_table()))
+        .and_then(|meta| meta.get("gate").and_then(|v| v.as_table()))
 }
 
 /// wall-clock 基准（`bench` 阶段）口径。
@@ -86,11 +94,13 @@ impl Default for CovGate {
 }
 
 impl GateConfig {
-    /// 从约定档案装载并校验；文件缺失回退空表（即全默认），非法 TOML / 非法值报错。
+    /// 从根清单 `package.metadata.gate` 段装载并校验；段缺失回退空表（即全默认），
+    /// 非法 TOML / 非法值报错。
     pub fn load() -> Result<Self, String> {
-        let text = std::fs::read_to_string(config_path())
-            .map_err(|cause| format!("test.toml: {cause}"))?;
-        let table: Table = toml::from_str(&text).map_err(|cause| format!("test.toml: {cause}"))?;
+        let text = std::fs::read_to_string(manifest_path())
+            .map_err(|cause| format!("Cargo.toml: {cause}"))?;
+        let root: Table = toml::from_str(&text).map_err(|cause| format!("Cargo.toml: {cause}"))?;
+        let table = gate_table(&root).cloned().unwrap_or_default();
         let config = Self::from_table(&table)?;
         config.validate()?;
         Ok(config)
@@ -272,7 +282,7 @@ mod tests {
     });
 
     rstest!(shipped_config_loads_and_validates, [] {
-        let config = GateConfig::load().expect("shipped .cargo/test.toml loads");
+        let config = GateConfig::load().expect("manifest package.metadata.gate loads");
         config.validate().expect("shipped config valid");
     });
 }

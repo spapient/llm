@@ -10,13 +10,13 @@ pub mod sampler;
 pub mod scheduler;
 pub mod tokenizer;
 
-use crate::config::EngineConfig;
 use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use crate::engine::request::Request;
 use crate::engine::sampler::{GreedySampler, Sampler, SamplingConfig};
 use crate::engine::scheduler::{Batch, Scheduler, SchedulerConfig};
 use crate::engine::tokenizer::Tokenizer;
 use crate::pipeline::DevicePipeline;
+use crate::profile::EngineConfig;
 use crate::std::error::{FrameError, Result};
 use crate::weight::WeightBag;
 
@@ -67,7 +67,10 @@ impl Engine {
     }
 
     /// 便捷构造：按引擎预算推导 KV 块数（真实实现先 profiling forward 再定块数）。
+    /// 预算由上层画像档案装配后传入，不在骨架内回退硬编码默认值。
+    #[allow(clippy::too_many_arguments)]
     pub fn with_default_kv(
+        config: EngineConfig,
         pipeline: DevicePipeline,
         tokenizer: Box<dyn Tokenizer>,
         weights: WeightBag,
@@ -76,7 +79,6 @@ impl Engine {
         head_dim: usize,
         num_layers: usize,
     ) -> Result<Self> {
-        let config = EngineConfig::default();
         let blocks = Self::estimate_blocks(&config, num_kv_heads, head_dim, num_layers, kv_dtype)?;
         let kv_config = PagedKvConfig {
             block_size: config.block_size,

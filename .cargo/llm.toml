@@ -1,0 +1,22 @@
+# 顶层用户覆写档案：运行期对画像基线的少量覆盖，优先级最高。
+#
+# 装载顺序：代码默认 → `profile.toml` 基线 → 本档案覆写。只写需要改动的段即可，
+# 未列出的段与字段继承基线；段内未列出的字段继承该段基线。
+# 可用段与键同 `profile.toml`：engine / precision / parallel / quant。
+#
+# 示例（按需取消注释并改值；校验不过会在装配期报错，不静默降级）：
+#
+# [engine]
+# max_batch_size = 16
+# token_budget = 4096
+#
+# [precision]
+# compute = "bf16"
+# storage = "bf16"
+# kv_cache = "fp8_e4m3"
+#
+# [quant]
+# scheme = "none"
+#
+# [parallel]
+# tensor_world = 1

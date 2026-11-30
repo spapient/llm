@@ -1,14 +1,15 @@
-//! 厂商框架适配层。
-//!
-//! [`FrameworkAdapter`] 封装一类原生栈的设备句柄创建、能力查询与底层调用入口；
-//! [`FrameworkRegistry`] 按设备解析适配。归属（哪台设备走哪条栈）与能力画像以设备档案
+//! 平台装配层：一条硬件栈 = 一个 [`Platform`] 捆绑（归属适配 + 探测 / 驱动 / 上报），
+//! [`FrameworkRegistry`] 按设备解析适配与端口。归属（哪台设备走哪条栈）与能力画像以设备档案
 //! [`DeviceArchive`] 为唯一事实源，本层不重复登记厂商映射；代码只固定 feature 编译门控与
-//! 选择路径。真实 FFI / 句柄注册属 P2。
+//! 装配路径。真实 FFI / 句柄注册属 P2。
 //!
 //! 栈名为开放字符串：随仓档案已登记 CPU 自研 / 量化栈、CUDA / Metal / ROCm / HIP / OpenCL /
 //! SYCL / Vulkan / CANN / MUSA / CoreML / Neuware / OpenExplorer / MTIA / Ethos 等；新增栈在
 //! 档案 `frameworks` 段登记即可，代码不保留具名栈枚举。编译期仅对六条栈挂 feature 门控。
 
+use crate::device::driver::{CpuDriver, NativeDriver};
+use crate::device::firmware::{CpuFirmware, FirmwareReport};
+use crate::device::hardware::{CpuProbe, DeviceProbe};
 use crate::device::registry::{DeviceArchive, DeviceEntry};
 use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
@@ -16,13 +17,14 @@ use crate::std::error::Result;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// 原生框架栈标识。
-///
-/// 开放字符串：栈归属（哪台设备走哪条栈）与能力画像由设备档案登记，代码不维护具名栈枚举；
-/// 新增栈在 `device.toml` 登记即可。代码只保留编译期 feature 门控（见 [`compiled`]）这一
-/// 与构建相关的结构轴。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Framework(Box<str>);
+crate::open_label! {
+    /// 原生框架栈标识。
+    ///
+    /// 开放字符串：栈归属（哪台设备走哪条栈）与能力画像由设备档案登记，代码不维护具名栈枚举；
+    /// 新增栈在 `device.toml` 登记即可。代码只保留编译期 feature 门控（见 [`compiled`]）这一
+    /// 与构建相关的结构轴。
+    Framework
+}
 
 impl Framework {
     /// 纯 Rust 参考回退路径（无第三方库时的参考实现）。
@@ -35,31 +37,12 @@ impl Framework {
 
     /// 从规范名解析：空串 / 纯空白返回 `None`；其余小写归一为开放栈名。
     pub fn from_name(name: &str) -> Option<Self> {
-        let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() {
-            return None;
-        }
-        Some(Self(Box::from(name)))
-    }
-
-    /// 直接构造（内部占位 / 档案装配用）；调用方保证为规范名。
-    pub fn new(name: impl Into<Box<str>>) -> Self {
-        Self(name.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for Framework {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        crate::std::name::parse_open_label(name).map(Self)
     }
 }
 
 /// 设备能力画像：dispatch 选核与量化路径选择依赖此表。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capability {
     pub fp16: bool,
     pub bf16: bool,
@@ -120,10 +103,44 @@ pub trait FrameworkAdapter: Send + Sync {
     fn capability(&self, device: &DeviceId) -> Capability;
 }
 
+/// 一条硬件栈的装配单元：归属适配 + 探测 / 驱动 / 固件上报收进同一注册点。
+///
+/// 新增栈只实现本 trait 并向 [`FrameworkRegistry`] 登记一次；归属与画像仍以设备档案为事实源。
+/// 后三个端口在对应栈未落地时回 [`None`]，不阻塞适配装配。
+pub trait Platform: Send + Sync {
+    /// 该平台对应的栈标识。
+    fn framework(&self) -> Framework;
+
+    /// 归属适配（必填）：回答哪台设备走哪条栈。
+    fn adapter(&self) -> Arc<dyn FrameworkAdapter>;
+
+    /// 设备探测端口；未落地返回 `None`。
+    fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
+        None
+    }
+
+    /// 原生驱动端口；未落地返回 `None`。
+    fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
+        None
+    }
+
+    /// 固件上报端口；未落地返回 `None`。
+    fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
+        None
+    }
+}
+
 /// 内置适配：`archive` 为 `None` 即 CPU 参考路径；`Some` 为档案驱动的原生栈。
 struct Adapter {
     framework: Framework,
     archive: Option<Arc<DeviceArchive>>,
+}
+
+impl Adapter {
+    /// 设备归属的档案条目；CPU 参考路径（`archive` 为 `None`）或未命中返回 `None`。
+    fn entry(&self, device: &DeviceId) -> Option<&DeviceEntry> {
+        self.archive.as_ref()?.find(device)
+    }
 }
 
 impl FrameworkAdapter for Adapter {
@@ -134,8 +151,8 @@ impl FrameworkAdapter for Adapter {
     fn supports(&self, device: &DeviceId) -> bool {
         match &self.archive {
             None => device.is_cpu(),
-            Some(archive) => archive
-                .find(device)
+            Some(_) => self
+                .entry(device)
                 .map(|entry| {
                     entry
                         .frameworks
@@ -152,13 +169,37 @@ impl FrameworkAdapter for Adapter {
     }
 
     fn capability(&self, device: &DeviceId) -> Capability {
-        match &self.archive {
-            None => Capability::default(),
-            Some(archive) => archive
-                .find(device)
-                .map(entry_capability)
-                .unwrap_or_default(),
-        }
+        self.entry(device).map(entry_capability).unwrap_or_default()
+    }
+}
+
+/// 平台捆绑实现：归属适配必填；探测 / 驱动 / 上报端口按栈落地情况挂接（未落地留 `None`）。
+struct BundlePlatform {
+    adapter: Arc<dyn FrameworkAdapter>,
+    probe: Option<Arc<dyn DeviceProbe>>,
+    driver: Option<Arc<dyn NativeDriver>>,
+    report: Option<Arc<dyn FirmwareReport>>,
+}
+
+impl Platform for BundlePlatform {
+    fn framework(&self) -> Framework {
+        self.adapter.framework()
+    }
+
+    fn adapter(&self) -> Arc<dyn FrameworkAdapter> {
+        self.adapter.clone()
+    }
+
+    fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
+        self.probe.clone()
+    }
+
+    fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
+        self.driver.clone()
+    }
+
+    fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
+        self.report.clone()
     }
 }
 
@@ -191,9 +232,9 @@ fn compiled(framework: &Framework) -> bool {
         || (name == "rocm" && cfg!(feature = "rocm"))
 }
 
-/// 注册表：启动时把各厂商适配装入，运行时按设备解析。强引用持有全部适配，选核即取匹配项的 `Arc` 克隆。
+/// 注册表：启动时把各平台装入，运行时按设备解析适配 / 端口。强引用持有全部平台，取用时克隆 `Arc`。
 pub struct FrameworkRegistry {
-    adapters: Vec<Arc<dyn FrameworkAdapter>>,
+    platforms: Vec<Arc<dyn Platform>>,
 }
 
 impl Default for FrameworkRegistry {
@@ -205,16 +246,21 @@ impl Default for FrameworkRegistry {
 impl FrameworkRegistry {
     pub fn new() -> Self {
         Self {
-            adapters: Vec::new(),
+            platforms: Vec::new(),
         }
     }
 
-    /// 从设备档案装配：常驻 CPU 参考路径；遍历档案中出现的加速器栈，仅注册本机已编译对应 feature 的栈。
+    /// 从设备档案装配：常驻 CPU 参考平台；遍历档案中出现的加速器栈，仅注册本机已编译对应 feature 的栈。
     pub fn from_archive(archive: &Arc<DeviceArchive>) -> Self {
         let mut registry = Self::new();
-        registry.register(Arc::new(Adapter {
-            framework: Framework::native(),
-            archive: None,
+        registry.register(Arc::new(BundlePlatform {
+            adapter: Arc::new(Adapter {
+                framework: Framework::native(),
+                archive: None,
+            }),
+            probe: Some(Arc::new(CpuProbe)),
+            driver: Some(Arc::new(CpuDriver)),
+            report: Some(Arc::new(CpuFirmware)),
         }));
 
         let mut seen = HashSet::new();
@@ -222,29 +268,39 @@ impl FrameworkRegistry {
             if entry.kind == DeviceKind::Cpu {
                 continue;
             }
-            for name in &entry.frameworks {
+            for name in entry.framework_order() {
                 let Some(framework) = Framework::from_name(name) else {
                     continue;
                 };
                 if !compiled(&framework) || !seen.insert(framework.clone()) {
                     continue;
                 }
-                registry.register(Arc::new(Adapter {
-                    framework,
-                    archive: Some(archive.clone()),
+                registry.register(Arc::new(BundlePlatform {
+                    adapter: Arc::new(Adapter {
+                        framework,
+                        archive: Some(archive.clone()),
+                    }),
+                    probe: None,
+                    driver: None,
+                    report: None,
                 }));
             }
         }
         registry
     }
 
-    pub fn register(&mut self, adapter: Arc<dyn FrameworkAdapter>) {
-        self.adapters.push(adapter);
+    /// 登记一个平台捆绑；新栈接入只调本入口一次。
+    pub fn register(&mut self, platform: Arc<dyn Platform>) {
+        self.platforms.push(platform);
+    }
+
+    fn platform_for(&self, device: &DeviceId) -> Option<&Arc<dyn Platform>> {
+        self.platforms.iter().find(|p| p.adapter().supports(device))
     }
 
     /// 为设备选择首个声明管理该设备的适配；CPU 参考路径兜底由装配顺序保证在列。
     pub fn select(&self, device: &DeviceId) -> Option<Arc<dyn FrameworkAdapter>> {
-        self.adapters.iter().find(|a| a.supports(device)).cloned()
+        self.platform_for(device).map(|p| p.adapter())
     }
 
     /// 按活动设备 + 配置声明框架解析适配：先命中该声明栈且管理设备的适配，
@@ -254,32 +310,56 @@ impl FrameworkRegistry {
         device: &DeviceId,
         framework: Framework,
     ) -> Option<Arc<dyn FrameworkAdapter>> {
-        if let Some(adapter) = self
-            .adapters
+        if let Some(platform) = self
+            .platforms
             .iter()
-            .find(|a| a.framework() == framework && a.supports(device))
+            .find(|p| p.framework() == framework && p.adapter().supports(device))
         {
-            return Some(adapter.clone());
+            return Some(platform.adapter());
         }
         self.select(device)
     }
 
     /// 同厂商下可用框架栈（用于 autotune 候选枚举）。
     pub fn frameworks_for(&self, device: &DeviceId) -> Vec<Framework> {
-        self.adapters
+        self.platforms
             .iter()
-            .filter(|a| a.supports(device))
-            .map(|a| a.framework())
+            .filter(|p| p.adapter().supports(device))
+            .map(|p| p.framework())
             .collect()
+    }
+
+    /// 提取归属平台的某一端口；平台未实现或不管理该设备时返回 `None`。
+    fn port<T: ?Sized>(
+        &self,
+        device: &DeviceId,
+        pick: impl FnOnce(&Arc<dyn Platform>) -> Option<Arc<T>>,
+    ) -> Option<Arc<T>> {
+        self.platform_for(device).and_then(pick)
+    }
+
+    /// 设备归属平台的探测端口；平台未实现或不管理该设备时返回 `None`。
+    pub fn probe(&self, device: &DeviceId) -> Option<Arc<dyn DeviceProbe>> {
+        self.port(device, |p| p.probe())
+    }
+
+    /// 设备归属平台的驱动端口；未落地返回 `None`。
+    pub fn driver(&self, device: &DeviceId) -> Option<Arc<dyn NativeDriver>> {
+        self.port(device, |p| p.driver())
+    }
+
+    /// 设备归属平台的固件上报端口；未落地返回 `None`。
+    pub fn report(&self, device: &DeviceId) -> Option<Arc<dyn FirmwareReport>> {
+        self.port(device, |p| p.report())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::archive_paths;
     use crate::device::Vendor;
     use crate::dtype::DType;
+    use crate::meta::archive_paths;
     use crate::std::toml::load_table;
 
     /// 直接装载随仓生产设备档案，不在测试内联第二份 TOML；档案条目即配置事实源，
@@ -318,7 +398,7 @@ mod tests {
         DeviceId::new(entry.kind, vendor(&entry.vendor), 0)
     }
 
-    crate::rstest!(host_adapter_matches_cpu_only, [] {
+    crate::rstest!(cpu_adapter_matches_native, [] {
         let archive = archive().expect("shipped archive valid");
         let registry = FrameworkRegistry::from_archive(&archive);
         let selected = registry.select(&DeviceId::cpu()).expect("cpu adapter");
@@ -429,5 +509,25 @@ mod tests {
             registry.resolve(&nvidia, cuda).is_some(),
             compiled(&framework("cuda"))
         );
+    });
+
+    crate::rstest!(native_platform_bundles_reference_ports, [] {
+        let archive = archive().expect("shipped archive valid");
+        let registry = FrameworkRegistry::from_archive(&archive);
+        let cpu = DeviceId::cpu();
+        // CPU 参考平台捆绑探测 / 驱动 / 上报全套参考实现。
+        assert!(registry.probe(&cpu).is_some());
+        assert!(registry.driver(&cpu).is_some());
+        assert!(registry.report(&cpu).is_some());
+    });
+
+    crate::rstest!(archive_platform_ports_pending_for_accelerator, [] {
+        let archive = archive().expect("shipped archive valid");
+        let registry = FrameworkRegistry::from_archive(&archive);
+        let nvidia = archive_id(&archive, "nvidia");
+        // 档案驱动平台只挂归属适配；探测 / 驱动 / 上报待对应栈落地，未实现即返回 None。
+        assert!(registry.probe(&nvidia).is_none());
+        assert!(registry.driver(&nvidia).is_none());
+        assert!(registry.report(&nvidia).is_none());
     });
 }

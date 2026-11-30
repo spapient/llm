@@ -5,7 +5,7 @@
 //! 累加进参数 `.grad`；引擎按拓扑逆序从根（loss）向叶子传播链式法则。
 //! 图每次迭代重建，支持任意控制流（骨架阶段节点由 `record` 逐条登记）。
 
-use crate::pipeline::context::Context;
+use crate::context::Context;
 use crate::prof::parameter::ParameterSet;
 use crate::std::error::Result;
 use crate::tensor::TensorView;

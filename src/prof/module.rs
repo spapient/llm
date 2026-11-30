@@ -3,6 +3,7 @@
 //! 对应 Burn `Module` / PyTorch `nn.Module`：参数与子模块统一注册，
 //! 序列化按 `parent.child.param` 点分路径存取，加载时按名匹配。
 
+use crate::prof::param_bag::ParamBag;
 use crate::prof::parameter::Parameter;
 use crate::std::error::Result;
 use crate::std::scalar::Scalar;
@@ -83,24 +84,22 @@ pub trait Forward<B: Backend, E: Scalar>: Send + Sync {
     fn forward(&self, backend: &B, x: &B::Tensor<E>) -> Result<B::Tensor<E>>;
 }
 
-/// 通用组合节点：参数 + 子模块树，便于搭任意模型拓扑。
+/// 通用组合节点：参数袋 + 子模块树，便于搭任意模型拓扑。参数侧委托 [`ParamBag`]。
 pub struct ModuleTree {
-    name: String,
-    params: Vec<Parameter>,
+    bag: ParamBag,
     children: Vec<Box<dyn Module>>,
 }
 
 impl ModuleTree {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
-            params: Vec::new(),
+            bag: ParamBag::new(name),
             children: Vec::new(),
         }
     }
 
     pub fn add_param(&mut self, param: Parameter) {
-        self.params.push(param);
+        self.bag.add_param(param);
     }
 
     pub fn add_child(&mut self, child: Box<dyn Module>) {
@@ -110,15 +109,15 @@ impl ModuleTree {
 
 impl Module for ModuleTree {
     fn name(&self) -> &str {
-        &self.name
+        self.bag.name()
     }
 
     fn parameters(&self) -> Vec<&Parameter> {
-        self.params.iter().collect()
+        self.bag.parameters()
     }
 
     fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.params.iter_mut().collect()
+        self.bag.parameters_mut()
     }
 
     fn children(&self) -> Vec<&dyn Module> {

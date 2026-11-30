@@ -6,6 +6,27 @@ use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 use std::sync::Arc;
 
+#[cfg(unix)]
+mod mmap_ffi {
+    use std::ffi::c_void;
+
+    extern "C" {
+        pub(crate) fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub(crate) fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+
+    pub(crate) const PROT_READ: i32 = 1;
+    pub(crate) const MAP_PRIVATE: i32 = 2;
+    pub(crate) const MAP_FAILED: *mut c_void = -1isize as *mut c_void;
+}
+
 /// 可被切片共享的内存块抽象（mmap / 外部缓冲区 /  arena 均可实现）。
 pub trait MemoryBlock: Send + Sync {
     fn len(&self) -> usize;
@@ -13,6 +34,86 @@ pub trait MemoryBlock: Send + Sync {
         self.len() == 0
     }
     fn bytes(&self) -> &[u8];
+}
+
+/// 文件只读映射块：档案字节由内核驻留，切片视图零拷贝借用，不经过 `Vec` 物化。
+#[cfg(unix)]
+pub struct MmapBlock {
+    ptr: *const u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for MmapBlock {}
+
+#[cfg(unix)]
+unsafe impl Sync for MmapBlock {}
+
+#[cfg(unix)]
+impl MmapBlock {
+    /// 打开文件并映射为只读私有段；空文件返回空映射块。
+    pub fn open(path: &std::path::Path) -> Result<Arc<Self>> {
+        let file = std::fs::File::open(path)
+            .map_err(|err| FrameError::Format(format!("mmap: open {path:?}: {err}")))?;
+        let len = file
+            .metadata()
+            .map_err(|err| FrameError::Format(format!("mmap: stat {path:?}: {err}")))?
+            .len() as usize;
+        if len == 0 {
+            return Ok(Arc::new(Self {
+                ptr: std::ptr::null(),
+                len: 0,
+            }));
+        }
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+        let ptr = unsafe {
+            mmap_ffi::mmap(
+                std::ptr::null_mut(),
+                len,
+                mmap_ffi::PROT_READ,
+                mmap_ffi::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if ptr.is_null() || ptr == mmap_ffi::MAP_FAILED {
+            return Err(FrameError::OutOfMemory {
+                requested: len,
+                available: 0,
+            });
+        }
+        Ok(Arc::new(Self {
+            ptr: ptr as *const u8,
+            len,
+        }))
+    }
+}
+
+#[cfg(unix)]
+impl MemoryBlock for MmapBlock {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn bytes(&self) -> &[u8] {
+        if self.ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmapBlock {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // 映射段在块回收时解除；长度登记于构造期，无越界风险。
+            unsafe {
+                mmap_ffi::munmap(self.ptr as *mut std::ffi::c_void, self.len);
+            }
+        }
+    }
 }
 
 /// 存储归属。
@@ -124,6 +225,20 @@ impl Storage {
         }))
     }
 
+    /// 打开文件映射为只读内存块（零拷贝来源）；非 unix 平台显式报不支持。
+    pub fn mmap_block(path: &std::path::Path) -> Result<Arc<dyn MemoryBlock>> {
+        #[cfg(unix)]
+        {
+            Ok(MmapBlock::open(path)?)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(FrameError::InvalidState(
+                "storage: mmap only available on unix".into(),
+            ))
+        }
+    }
+
     pub fn byte_len(&self) -> usize {
         self.byte_len
     }
@@ -199,5 +314,23 @@ mod tests {
         assert!(
             Storage::from_block(base, 8, 16, DType::F32, DeviceId::cpu()).is_err()
         );
+    });
+
+    #[cfg(unix)]
+    crate::rstest!(mmap_block_borrows_file_bytes, [] {
+        let path = std::env::temp_dir().join("llm-storage-mmap-test.bin");
+        std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).expect("write fixture");
+        let block = Storage::mmap_block(&path).expect("mmap");
+        assert_eq!(block.len(), 8);
+        assert_eq!(block.bytes(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let slice = Storage::from_block(block, 2, 4, DType::U8, DeviceId::cpu()).expect("slice");
+        assert_eq!(slice.host_bytes(), Some(&[3u8, 4, 5, 6][..]));
+        let _ = std::fs::remove_file(&path);
+    });
+
+    #[cfg(unix)]
+    crate::rstest!(mmap_missing_file_rejected, [] {
+        let path = std::env::temp_dir().join("llm-storage-mmap-absent.bin");
+        assert!(Storage::mmap_block(&path).is_err());
     });
 }

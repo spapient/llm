@@ -1,13 +1,13 @@
 //! 阶段执行：dry-run、耗时计量、入口缺失归类与失败聚合。
 //!
 //! 所选阶段全部跑完再汇总，不因首条失败短路；退出码 `0` 全过、`1` 有失败、
-//! `2` 为参数或阶段表自洽缺陷。提示文案统一经 `llm2::std::toml::render` 取字典。
+//! `2` 为参数或阶段表自洽缺陷。提示文案统一经 `llm2::std::i18n::render` 取字典。
 
 use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
-use llm2::std::toml::render;
+use llm2::std::i18n::render;
 use testkit::baseline::report_from_text;
 use testkit::gate::GateConfig;
 
@@ -128,7 +128,7 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// 由选择结果构造执行器；门禁配置从 `.cargo/test.toml` 装载一次，失败回退内置默认。
+    /// 由选择结果构造执行器；门禁配置从根清单 `package.metadata.gate` 段装载一次，失败回退内置默认。
     pub fn new(dry_run: bool) -> Self {
         Self {
             dry_run,

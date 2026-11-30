@@ -1,0 +1,1706 @@
+//! 运行画像与算子档案：设备、精度、并行、量化、引擎预算与算子清单。
+//!
+//! 设计立场：
+//!
+//! - **全部 typed 结构化**：算子签名、内核策略、容差、基准档都是具体 struct，不是松散
+//!   的键值表；编译期字段齐备，启动期 [`Config::validate`] 校验不变量。
+//! - **三层合并**：内置默认值 → 档案覆盖 → 运行时覆写，[`ProfileConfig::merge`] 按层
+//!   解析；算子条目按名合并，不整表冲掉。
+//! - **策略可执行**：[`KernelPolicy`] 把参考档案里预留的 `strategy / tile / threads / isa`
+//!   落成真实字段，dispatch 选核时按偏好链择优；回退是有向链，启动期做存在性与环路校验。
+//! - **签名画像与纯判定**：[`TensorSpec`] 登记输入输出的秩 / 维度 / 精度 / 布局；画像层只存
+//!   画像与不依赖运行时视图的纯判定，视图 ↔ 签名的对账编排归内核装配 / 选核边界。
+//!
+//! 编解码：档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
+//! “表 → typed 结构”。装载三层：内置 `Default` → `profile.toml` 画像基线 → `llm.toml`
+//! 顶层覆写；设备表 / 算子清单档案同链路叠加，最后统一 [`ProfileConfig::resolve`] 校验。
+//! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
+
+use crate::device::framework::FrameworkRegistry;
+use crate::device::{DeviceArchive, DeviceConfig, DeviceId, FrameworkAdapter};
+use crate::meta::{archive_paths, ArchivePaths};
+use crate::std::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
+use crate::std::error::{FrameError, Result};
+use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
+use crate::strategy::{KernelEligibility, KernelPolicy, KernelStrategy};
+
+use crate::device::framework::CapabilityFlag;
+use crate::device::IsaPreference;
+use crate::dtype::DType;
+use crate::prof::operator::{AttrMap, AttrValue, OpKind};
+use crate::std::convert::FromSource;
+use crate::std::shape::MemoryLayout;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// 配置校验契约：所有配置在构建上下文前过一遍。
+pub trait Config: Sized {
+    fn validate(&self) -> Result<()>;
+}
+
+// ── 引擎 / 精度 / 并行 / 量化子配置 ────────────────────────────────────────
+
+/// 引擎运行预算：批大小、序列长度、KV 块大小、显存利用率、每步 token 预算。
+#[derive(Clone, Copy, Debug)]
+pub struct EngineConfig {
+    pub max_batch_size: usize,
+    pub max_seq_len: usize,
+    pub block_size: usize,
+    /// 0..1，参照 vLLM `gpu_memory_utilization`。
+    pub gpu_memory_utilization: f32,
+    /// 单步调度允许进入批的新 token 上限（连续批处理预算）。
+    pub token_budget: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_size: 32,
+            max_seq_len: 4096,
+            block_size: 16,
+            gpu_memory_utilization: 0.9,
+            token_budget: 8192,
+        }
+    }
+}
+
+impl Config for EngineConfig {
+    fn validate(&self) -> Result<()> {
+        if self.block_size == 0 {
+            return Err(FrameError::InvalidState("block_size must be > 0".into()));
+        }
+        if self.max_batch_size == 0 || self.max_seq_len == 0 {
+            return Err(FrameError::InvalidState(
+                "max_batch_size / max_seq_len must be > 0".into(),
+            ));
+        }
+        if self.max_seq_len < self.block_size {
+            return Err(FrameError::InvalidState(
+                "max_seq_len must be >= block_size".into(),
+            ));
+        }
+        if self.gpu_memory_utilization <= 0.0 || self.gpu_memory_utilization > 1.0 {
+            return Err(FrameError::InvalidState(
+                "gpu_memory_utilization must be in (0,1]".into(),
+            ));
+        }
+        if self.token_budget == 0 {
+            return Err(FrameError::InvalidState("token_budget must be > 0".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 计算精度 / 权重存储精度 / KV 缓存精度可分别指定（推理常用 bf16 计算、
+/// fp8 或 int8 存 KV）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrecisionConfig {
+    pub compute: DType,
+    pub storage: DType,
+    pub kv_cache: DType,
+}
+
+impl Default for PrecisionConfig {
+    fn default() -> Self {
+        Self {
+            compute: DType::F32,
+            storage: DType::F32,
+            kv_cache: DType::F16,
+        }
+    }
+}
+
+impl Config for PrecisionConfig {
+    fn validate(&self) -> Result<()> {
+        // 激活量在浮点域执行；计算精度挂整数 / 布尔没有超越函数与除法语义。
+        if !self.compute.is_float() {
+            return Err(FrameError::InvalidState(format!(
+                "compute dtype {} must be floating point",
+                self.compute.as_str()
+            )));
+        }
+        if matches!(self.storage, DType::Bool) {
+            return Err(FrameError::InvalidState(
+                "storage dtype must not be bool".into(),
+            ));
+        }
+        // KV 缓存走浮点 / fp8 路径；整型与块量化类型不进缓存张量。
+        if !self.kv_cache.is_float() {
+            return Err(FrameError::InvalidState(format!(
+                "kv_cache dtype {} must be floating point or fp8",
+                self.kv_cache.as_str()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 并行维度标记，用于切分注解与通信组归类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParallelDim {
+    Data,
+    Tensor,
+    Pipeline,
+}
+
+/// 三维并行配置：数据 / 张量 / 流水。rank/world 为各维度内坐标与规模。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParallelConfig {
+    pub data_rank: u32,
+    pub data_world: u32,
+    pub tensor_rank: u32,
+    pub tensor_world: u32,
+    pub pipeline_stage: u32,
+    pub pipeline_world: u32,
+}
+
+impl ParallelConfig {
+    pub fn is_data_parallel(&self) -> bool {
+        self.data_world > 1
+    }
+
+    pub fn is_tensor_parallel(&self) -> bool {
+        self.tensor_world > 1
+    }
+
+    pub fn is_pipeline_parallel(&self) -> bool {
+        self.pipeline_world > 1
+    }
+}
+
+impl Config for ParallelConfig {
+    fn validate(&self) -> Result<()> {
+        if self.data_rank >= self.data_world.max(1)
+            || self.tensor_rank >= self.tensor_world.max(1)
+            || self.pipeline_stage >= self.pipeline_world.max(1)
+        {
+            return Err(FrameError::InvalidState(
+                "parallel rank out of range".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 量化方案。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum QuantScheme {
+    #[default]
+    None,
+    Int8PerTensor,
+    Int8PerChannel,
+    GroupWiseQ4,
+    GroupWiseQ6,
+    Fp8E4M3,
+    Fp8E5M2,
+}
+
+crate::name_enum!(QuantScheme {
+    None => "none",
+    Int8PerTensor => "int8_per_tensor",
+    Int8PerChannel => "int8_per_channel",
+    GroupWiseQ4 => "groupwise_q4",
+    GroupWiseQ6 => "groupwise_q6",
+    Fp8E4M3 => "fp8_e4m3",
+    Fp8E5M2 => "fp8_e5m2",
+});
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuantConfig {
+    pub scheme: QuantScheme,
+    pub group_size: usize,
+}
+
+impl QuantScheme {
+    /// 方案允许的权重存储精度族；`None` 表示方案不限定存储精度。
+    fn storage_family(self) -> Option<&'static [DType]> {
+        match self {
+            QuantScheme::None => None,
+            QuantScheme::Int8PerTensor | QuantScheme::Int8PerChannel => {
+                Some(&[DType::I8, DType::Q8_0])
+            }
+            QuantScheme::GroupWiseQ4 => Some(&[DType::Q4_0, DType::Q4_K]),
+            QuantScheme::GroupWiseQ6 => Some(&[DType::Q6_K]),
+            QuantScheme::Fp8E4M3 => Some(&[DType::F8E4M3]),
+            QuantScheme::Fp8E5M2 => Some(&[DType::F8E5M2]),
+        }
+    }
+
+    /// 该方案是否依赖分组块大小（group-wise K-quant 路径）。
+    const fn is_group_wise(self) -> bool {
+        matches!(self, QuantScheme::GroupWiseQ4 | QuantScheme::GroupWiseQ6)
+    }
+}
+
+impl QuantConfig {
+    /// 权重存储精度与量化方案是否同族；方案不限定精度时恒为通过。
+    pub fn storage_matches(&self, storage: DType) -> bool {
+        match self.scheme.storage_family() {
+            Some(family) => family.contains(&storage),
+            None => true,
+        }
+    }
+}
+
+impl Config for QuantConfig {
+    fn validate(&self) -> Result<()> {
+        if self.scheme.is_group_wise() && self.group_size == 0 {
+            return Err(FrameError::InvalidState(
+                "group-wise quantization requires group_size > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ── 算子签名画像 / 容差 / 基准档 ────────────────────────────────────────────
+
+/// 张量签名画像：秩、维度、精度、布局约束。维度为空表示该轴长度任意。
+/// 仅存声明与纯判定，不持有运行时视图；视图 ↔ 签名的对账由装配 / 选核边界拆解后调用 [`Self::matches`]。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TensorSpec {
+    pub rank: usize,
+    pub dims: Vec<usize>,
+    pub dtype: Option<DType>,
+    pub layout: Option<MemoryLayout>,
+}
+
+impl TensorSpec {
+    pub fn scalar() -> Self {
+        Self {
+            rank: 0,
+            dims: Vec::new(),
+            dtype: None,
+            layout: None,
+        }
+    }
+
+    /// 宽松对账（纯判定，入参由调用边界从运行时视图拆解）：秩必须一致；
+    /// 维度非空时逐轴比对；精度 / 布局在登记时比对。
+    pub fn matches(&self, rank: usize, dims: &[usize], dtype: DType, layout: MemoryLayout) -> bool {
+        if self.rank != rank {
+            return false;
+        }
+        if !self.dims.is_empty() && self.dims.as_slice() != dims {
+            return false;
+        }
+        if let Some(d) = self.dtype {
+            if d != dtype {
+                return false;
+            }
+        }
+        if let Some(l) = self.layout {
+            if l != layout {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 数值容差契约：整数位精确（atol=rtol=0），浮点按 `|a−e| ≤ atol + rtol·|e|`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToleranceSpec {
+    pub atol: f32,
+    pub rtol: f32,
+}
+
+impl Default for ToleranceSpec {
+    fn default() -> Self {
+        Self {
+            atol: 1e-5,
+            rtol: 1e-5,
+        }
+    }
+}
+
+impl ToleranceSpec {
+    /// 按输出精度取分级默认容差：高精度收紧、低精度放宽，整数位精确。
+    ///
+    /// 口径对齐 `torch.testing.assert_close` 的 dtype 分级表（f32 rtol 1.3e-6、f16 1e-3、
+    /// bf16 1.6e-2、f64 1e-7）；FP8 / 量化先按保守宽限放行，实际误差上界留 P2 校准。
+    pub fn for_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::F64 => Self {
+                atol: 1e-7,
+                rtol: 1e-7,
+            },
+            DType::F32 => Self {
+                atol: 1e-5,
+                rtol: 1.3e-6,
+            },
+            DType::F16 => Self {
+                atol: 1e-5,
+                rtol: 1e-3,
+            },
+            DType::BF16 => Self {
+                atol: 1e-5,
+                rtol: 1.6e-2,
+            },
+            DType::F8E4M3 | DType::F8E5M2 => Self {
+                atol: 1e-2,
+                rtol: 5e-2,
+            },
+            dtype if crate::dtype::codec::codec(dtype).is_some() => Self {
+                atol: 1e-2,
+                rtol: 1e-3,
+            },
+            // 整型 / 布尔：逐位精确。
+            _ => Self {
+                atol: 0.0,
+                rtol: 0.0,
+            },
+        }
+    }
+
+    /// 档案显式容差优先；未声明时回退到精度分级默认值。
+    pub fn resolve(dtype: DType, configured: Option<Self>) -> Self {
+        configured.unwrap_or_else(|| Self::for_dtype(dtype))
+    }
+}
+
+/// 基准档：形状、填充值与采样口径；供 criterion / 自研 harness 复用同一工作量定义。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchSpec {
+    pub name: String,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub fill: f32,
+    pub sample_size: usize,
+    pub measure_secs: f32,
+    /// 估算算子工作量（乘加 / 元素）。
+    pub ops: u64,
+    /// 估算输入加输出缓冲字节。
+    pub bytes: u64,
+}
+
+impl BenchSpec {
+    /// 采样轮次与计时时长必须为正；形状维度与工作量计数由无符号类型兜底非负。
+    fn validate(&self) -> Result<()> {
+        if self.sample_size == 0 {
+            return Err(FrameError::InvalidState(format!(
+                "bench {}: sample_size must be > 0",
+                self.name
+            )));
+        }
+        if self.measure_secs <= 0.0 {
+            return Err(FrameError::InvalidState(format!(
+                "bench {}: measure_secs must be > 0",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 单个算子的配置描述：签名约束、精度集合、内核策略、偏好设备 / 精度 / 布局与回退链。
+///
+/// 新增算子时先在此声明（名字、内置族或自定义、签名、策略、回退），再把具体内核按名
+/// 绑到 dispatch 注册表；无需改动算子枚举的既有匹配逻辑。
+#[derive(Clone, Debug, Default)]
+pub struct OperatorConfig {
+    /// 唯一算子名（自定义算子即注册表键）。
+    pub name: String,
+    /// 内置算子族；缺省按名字解析为 `Custom`。
+    pub kind: Option<OpKind>,
+    /// 允许的精度集合；空表表示随输入精度。
+    pub dtypes: Vec<DType>,
+    /// 候选必须具备的硬件能力标志；空表不限制。
+    pub requires: Vec<CapabilityFlag>,
+    /// 输入签名。
+    pub inputs: Vec<TensorSpec>,
+    /// 输出签名。
+    pub outputs: Vec<TensorSpec>,
+    /// 算子属性（激活类型、组大小、top-k 等）。
+    pub attrs: AttrMap,
+    /// 内核策略：偏好链 / 分块 / 线程 / 指令集。
+    pub policy: KernelPolicy,
+    /// 偏好设备（未指定时按运行上下文设备）。
+    pub device: Option<DeviceId>,
+    /// 偏好精度（未指定时取输入精度）。
+    pub dtype: Option<DType>,
+    /// 偏好内存布局。
+    pub layout: Option<MemoryLayout>,
+    /// 回退算子名链（当前算子无可用内核时逐级降级）。
+    pub fallback: Vec<String>,
+    /// 是否启用；禁用算子在选核时直接跳过。
+    pub enabled: bool,
+    /// 按精度登记的跨后端对拍容差；未登记精度回 [`ToleranceSpec::for_dtype`] 分级基线。
+    pub tolerances: HashMap<DType, ToleranceSpec>,
+    /// 基准档清单。
+    pub bench: Vec<BenchSpec>,
+}
+
+impl OperatorConfig {
+    pub fn kind(&self) -> OpKind {
+        self.kind
+            .clone()
+            .unwrap_or_else(|| OpKind::from_name(&self.name))
+    }
+
+    /// 派生资格谓词：精度 / 能力集合来自配置；签名段（`inputs`/`outputs`）已入档，
+    /// 布局集合与形状下界待装配期从签名派生，骨架期留空放行。
+    pub fn eligibility(&self) -> KernelEligibility {
+        KernelEligibility {
+            dtypes: self.dtypes.clone(),
+            layouts: Vec::new(),
+            min_shape: Vec::new(),
+            capability: self.requires.clone(),
+        }
+    }
+}
+
+/// 一组算子配置；启动时整体校验唯一性、回退可解析性与策略不变量。
+#[derive(Clone, Debug, Default)]
+pub struct OperatorSetConfig {
+    pub ops: Vec<OperatorConfig>,
+}
+
+impl OperatorSetConfig {
+    pub fn get(&self, name: &str) -> Option<&OperatorConfig> {
+        self.ops.iter().find(|o| o.name == name)
+    }
+
+    /// 按名合并 overlay：同名条目用 overlay 的非默认字段覆盖，新条目直接并入。
+    pub fn merge(base: &Self, overlay: &Self) -> Self {
+        let mut ops = base.ops.clone();
+        for next in &overlay.ops {
+            match ops.iter_mut().find(|o| o.name == next.name) {
+                Some(existing) => merge_operator(existing, next),
+                None => ops.push(next.clone()),
+            }
+        }
+        Self { ops }
+    }
+}
+
+/// 配置 overlay 叠加：基线被覆写层按类型规则合并；叠加规则挂在实现类型上，
+/// 新增子结构时为其实现 [`OverlayMerge`]，不在装配侧逐字段写条件。
+trait OverlayMerge {
+    /// 用 `overlay` 覆盖基线。
+    fn overlay(&mut self, overlay: &Self);
+}
+
+/// 可选字段：覆写层为 `Some` 才覆盖，`None` 保留基线。
+impl<T: Clone> OverlayMerge for Option<T> {
+    fn overlay(&mut self, overlay: &Self) {
+        if overlay.is_some() {
+            *self = overlay.clone();
+        }
+    }
+}
+
+/// 集合字段：覆写层非空才覆盖，空表保留基线。
+impl<T: Clone> OverlayMerge for Vec<T> {
+    fn overlay(&mut self, overlay: &Self) {
+        if !overlay.is_empty() {
+            *self = overlay.clone();
+        }
+    }
+}
+
+/// 登记精度是否落在算子精度集合内；集合为空（随输入精度）时不限。
+fn dtype_in_scope(op: &OperatorConfig, dtype: DType) -> bool {
+    op.dtypes.is_empty() || op.dtypes.contains(&dtype)
+}
+
+fn merge_operator(base: &mut OperatorConfig, overlay: &OperatorConfig) {
+    base.kind.overlay(&overlay.kind);
+    base.dtypes.overlay(&overlay.dtypes);
+    base.requires.overlay(&overlay.requires);
+    base.inputs.overlay(&overlay.inputs);
+    base.outputs.overlay(&overlay.outputs);
+    if !overlay.attrs.is_empty() {
+        base.attrs = overlay.attrs.clone();
+    }
+    base.policy = overlay.policy.clone();
+    base.device.overlay(&overlay.device);
+    base.dtype.overlay(&overlay.dtype);
+    base.layout.overlay(&overlay.layout);
+    base.fallback.overlay(&overlay.fallback);
+    base.enabled = overlay.enabled;
+    if !overlay.tolerances.is_empty() {
+        base.tolerances = overlay.tolerances.clone();
+    }
+    base.bench.overlay(&overlay.bench);
+}
+
+impl Config for KernelPolicy {
+    fn validate(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+impl Config for OperatorSetConfig {
+    fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for op in &self.ops {
+            if !seen.insert(op.name.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "duplicate operator config: {}",
+                    op.name
+                )));
+            }
+            op.policy.validate()?;
+            for bench in &op.bench {
+                bench.validate()?;
+            }
+            for spec in op.inputs.iter().chain(op.outputs.iter()) {
+                if let Some(d) = spec.dtype {
+                    if !dtype_in_scope(op, d) {
+                        return Err(FrameError::InvalidState(format!(
+                            "operator {} signature dtype {d} not in dtypes",
+                            op.name
+                        )));
+                    }
+                }
+            }
+            for d in op.tolerances.keys() {
+                if !dtype_in_scope(op, *d) {
+                    return Err(FrameError::InvalidState(format!(
+                        "operator {} tolerance dtype {d} not in dtypes",
+                        op.name
+                    )));
+                }
+            }
+            for next in &op.fallback {
+                if self.get(next).is_none() {
+                    return Err(FrameError::InvalidState(format!(
+                        "operator {} fallback '{next}' not found",
+                        op.name
+                    )));
+                }
+            }
+        }
+        // 回退链环路检测：沿链行走，命中已访问节点即环。
+        for op in &self.ops {
+            let mut cursor = op.name.clone();
+            let mut visited = HashSet::new();
+            while let Some(next) = self.get(&cursor).and_then(|o| o.fallback.first().cloned()) {
+                if !visited.insert(cursor.clone()) {
+                    return Err(FrameError::InvalidState(format!(
+                        "fallback cycle at operator {cursor}"
+                    )));
+                }
+                cursor = next;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── 顶层运行画像 ────────────────────────────────────────────────────────────
+
+/// 解析档案 `[compress]` 段：帧尾校验和开关与块级并行边界；缺段回退默认配置。
+///
+/// 段与字段可选；边界越界（块大小 / 阈值为 0、worker 超硬顶）由
+/// [`CompressParallelConfig::from_fields`] 在装配期拒绝。
+fn parse_compress(table: &Table) -> Result<CodecConfig> {
+    let Some(entry) = extract::<&Table>(table, "compress") else {
+        return Ok(CodecConfig::default());
+    };
+    crate::std::toml::reject_unknown(entry, &["checksum", "parallel"], "compress")?;
+    let checksum = extract::<bool>(entry, "checksum").unwrap_or(true);
+
+    let parallel = match extract::<&Table>(entry, "parallel") {
+        Some(parallel_table) => {
+            crate::std::toml::reject_unknown(
+                parallel_table,
+                &["enabled", "block_size", "min_parallel", "max_workers"],
+                "compress.parallel",
+            )?;
+            let default = CompressParallelConfig::default();
+            let enabled = extract::<bool>(parallel_table, "enabled").unwrap_or(true);
+            let block_size =
+                extract::<usize>(parallel_table, "block_size").unwrap_or(default.block_size());
+            let min_parallel =
+                extract::<usize>(parallel_table, "min_parallel").unwrap_or(default.min_parallel());
+            let max_workers =
+                extract::<usize>(parallel_table, "max_workers").unwrap_or(default.max_workers());
+            CompressParallelConfig::from_fields(enabled, block_size, min_parallel, max_workers)?
+        }
+        None => CompressParallelConfig::default(),
+    };
+
+    Ok(CodecConfig::new(FrameConfig::new(checksum), parallel))
+}
+
+// ── 画像段（引擎 / 精度 / 并行 / 量化）TOML 装配 ─────────────────────────────
+
+/// 画像档案顶层允许的段；其余段拒绝，避免拼写漂移被静默吞掉。
+const PROFILE_ROOT_KEYS: &[&str] = &["engine", "precision", "parallel", "quant"];
+/// 引擎预算段允许的键。
+const ENGINE_KEYS: &[&str] = &[
+    "max_batch_size",
+    "max_seq_len",
+    "block_size",
+    "gpu_memory_utilization",
+    "token_budget",
+];
+/// 精度段允许的键。
+const PRECISION_KEYS: &[&str] = &["compute", "storage", "kv_cache"];
+/// 并行段允许的键。
+const PARALLEL_KEYS: &[&str] = &[
+    "data_rank",
+    "data_world",
+    "tensor_rank",
+    "tensor_world",
+    "pipeline_stage",
+    "pipeline_world",
+];
+/// 量化段允许的键。
+const QUANT_KEYS: &[&str] = &["scheme", "group_size"];
+
+fn parse_engine(table: &Table) -> Result<EngineConfig> {
+    crate::std::toml::reject_unknown(table, ENGINE_KEYS, "engine")?;
+    let default = EngineConfig::default();
+    Ok(EngineConfig {
+        max_batch_size: extract_or(table, "max_batch_size", default.max_batch_size),
+        max_seq_len: extract_or(table, "max_seq_len", default.max_seq_len),
+        block_size: extract_or(table, "block_size", default.block_size),
+        gpu_memory_utilization: extract_or(
+            table,
+            "gpu_memory_utilization",
+            default.gpu_memory_utilization,
+        ),
+        token_budget: extract_or(table, "token_budget", default.token_budget),
+    })
+}
+
+fn parse_precision(table: &Table) -> Result<PrecisionConfig> {
+    crate::std::toml::reject_unknown(table, PRECISION_KEYS, "precision")?;
+    let default = PrecisionConfig::default();
+    let compute =
+        toml::enum_opt(table, "compute", "precision", DType::from_name)?.unwrap_or(default.compute);
+    let storage =
+        toml::enum_opt(table, "storage", "precision", DType::from_name)?.unwrap_or(default.storage);
+    let kv_cache = toml::enum_opt(table, "kv_cache", "precision", DType::from_name)?
+        .unwrap_or(default.kv_cache);
+    Ok(PrecisionConfig {
+        compute,
+        storage,
+        kv_cache,
+    })
+}
+
+fn parse_parallel(table: &Table) -> Result<ParallelConfig> {
+    crate::std::toml::reject_unknown(table, PARALLEL_KEYS, "parallel")?;
+    Ok(ParallelConfig {
+        data_rank: extract_or(table, "data_rank", 0),
+        data_world: extract_or(table, "data_world", 0),
+        tensor_rank: extract_or(table, "tensor_rank", 0),
+        tensor_world: extract_or(table, "tensor_world", 0),
+        pipeline_stage: extract_or(table, "pipeline_stage", 0),
+        pipeline_world: extract_or(table, "pipeline_world", 0),
+    })
+}
+
+fn parse_quant(table: &Table) -> Result<QuantConfig> {
+    crate::std::toml::reject_unknown(table, QUANT_KEYS, "quant")?;
+    let default = QuantConfig::default();
+    let scheme =
+        toml::enum_opt(table, "scheme", "quant", QuantScheme::from_name)?.unwrap_or(default.scheme);
+    let group_size = extract_or(table, "group_size", default.group_size);
+    Ok(QuantConfig { scheme, group_size })
+}
+
+/// 把一层画像档案叠到基线：段存在才覆盖对应子配置，段缺失保留上一层值；
+/// 顶层段名过白名单。`layer` 仅用于错误信息前缀。
+fn apply_profile_layer(base: &mut ProfileConfig, table: &Table, layer: &str) -> Result<()> {
+    crate::std::toml::reject_unknown(table, PROFILE_ROOT_KEYS, layer)?;
+    if let Some(entry) = extract::<&Table>(table, "engine") {
+        base.engine = parse_engine(entry)?;
+    }
+    if let Some(entry) = extract::<&Table>(table, "precision") {
+        base.precision = parse_precision(entry)?;
+    }
+    if let Some(entry) = extract::<&Table>(table, "parallel") {
+        base.parallel = parse_parallel(entry)?;
+    }
+    if let Some(entry) = extract::<&Table>(table, "quant") {
+        base.quant = parse_quant(entry)?;
+    }
+    Ok(())
+}
+
+/// 顶层运行画像：各子配置 + 算子清单。`resolve` 在装配上下文前统一过校验。
+///
+/// 设备默认值由装配层按探测结果覆写；此处给主机 CPU 占位（见 [`DeviceConfig::default`]）。
+#[derive(Clone, Debug, Default)]
+pub struct ProfileConfig {
+    pub device: DeviceConfig,
+    pub precision: PrecisionConfig,
+    pub parallel: ParallelConfig,
+    pub quant: QuantConfig,
+    pub engine: EngineConfig,
+    pub operators: OperatorSetConfig,
+    pub archive: DeviceArchive,
+    pub compress: CodecConfig,
+}
+
+impl ProfileConfig {
+    /// 三层合并：`base`（默认 / 档案）被 `overlay`（运行时覆写）覆盖；算子按名合并。
+    pub fn merge(base: &Self, overlay: &Self) -> Self {
+        Self {
+            device: overlay.device.clone(),
+            precision: overlay.precision,
+            parallel: overlay.parallel,
+            quant: overlay.quant,
+            engine: overlay.engine,
+            operators: OperatorSetConfig::merge(&base.operators, &overlay.operators),
+            archive: DeviceArchive::merge(&base.archive, &overlay.archive),
+            compress: overlay.compress,
+        }
+    }
+
+    /// 校验全部子配置与算子清单；子配置内部不变量 + 跨配置一致性（量化方案 ↔ 存储精度）。
+    pub fn resolve(self) -> Result<Self> {
+        self.precision.validate()?;
+        self.parallel.validate()?;
+        self.quant.validate()?;
+        self.engine.validate()?;
+        if !self.quant.storage_matches(self.precision.storage) {
+            return Err(FrameError::InvalidState(format!(
+                "quant scheme {:?} incompatible with storage dtype {}",
+                self.quant.scheme,
+                self.precision.storage.as_str()
+            )));
+        }
+        self.operators.validate()?;
+        self.archive.validate()?;
+        Ok(self)
+    }
+
+    /// 从档案布局锚点装配：设备表 + 算子画像档案 → 画像基线档案 → 顶层用户覆写，逐层叠加后统一校验。
+    /// 档案路径由 [`ArchivePaths`] 显式声明（`Cargo.toml` 的 `[package.metadata.paths]`），不按同目录推导；
+    /// 算子档案、画像档案与覆写档案缺失时退空表（档案可选），解析错误带路径上报。
+    pub fn load_device_file(paths: &ArchivePaths) -> Result<Self> {
+        let device_path = paths
+            .device
+            .to_str()
+            .ok_or_else(|| FrameError::Format("device archive path is not utf-8".into()))?;
+        let device_table = crate::std::toml::load_table(device_path)?;
+        let archive = DeviceArchive::from_table(&device_table)?;
+
+        let operators_path = paths
+            .operators
+            .to_str()
+            .ok_or_else(|| FrameError::Format("operators archive path is not utf-8".into()))?;
+        let operators = load_operators_file(operators_path)?;
+
+        let profile_path = paths
+            .profile
+            .to_str()
+            .ok_or_else(|| FrameError::Format("profile archive path is not utf-8".into()))?;
+        let profile_table = crate::std::toml::load_table(profile_path)?;
+
+        let llm_path = paths
+            .llm
+            .to_str()
+            .ok_or_else(|| FrameError::Format("llm archive path is not utf-8".into()))?;
+        let llm_table = crate::std::toml::load_table(llm_path)?;
+
+        let mut profile = Self {
+            device: archive.active.clone(),
+            precision: PrecisionConfig::default(),
+            parallel: ParallelConfig::default(),
+            quant: QuantConfig::default(),
+            engine: EngineConfig::default(),
+            operators,
+            archive,
+            compress: parse_compress(&device_table)?,
+        };
+        apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
+        apply_profile_layer(&mut profile, &llm_table, "llm archive")?;
+        profile.resolve()
+    }
+
+    /// 取项目配置锚定的随仓档案装配；测试、夹具与装配入口共用同一路径事实源。
+    pub fn load_shipped() -> Result<Self> {
+        Self::load_device_file(archive_paths())
+    }
+
+    /// 由设备档案装配框架注册表：加速器栈仅注册本机已编译对应 feature 的栈。
+    pub fn registry(&self) -> FrameworkRegistry {
+        FrameworkRegistry::from_archive(&Arc::new(self.archive.clone()))
+    }
+
+    /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。
+    pub fn active_adapter(&self) -> Option<Arc<dyn FrameworkAdapter>> {
+        self.registry()
+            .resolve(&self.device.device, self.device.framework.clone())
+    }
+}
+
+// ── 算子档案 TOML 装配 ────────────────────────────────────────────────────────
+
+/// 根表允许的顶层键；其余键拒绝，避免拼写漂移被静默吞掉。
+const ROOT_KEYS: &[&str] = &["operator", "tolerance", "meta"];
+/// 算子条目允许的键。
+const OPERATOR_KEYS: &[&str] = &[
+    "name", "kind", "dtypes", "requires", "enabled", "fallback", "device", "dtype", "layout",
+    "strategy", "tile_m", "tile_n", "tile_k", "threads", "isa", "attrs", "bench", "inputs",
+    "outputs",
+];
+/// 张量签名槽位允许的键。
+const SPEC_KEYS: &[&str] = &["dims", "dtype", "layout"];
+/// 基准档允许的键。
+const BENCH_KEYS: &[&str] = &[
+    "name",
+    "m",
+    "k",
+    "n",
+    "fill",
+    "sample_size",
+    "measure_secs",
+    "ops",
+    "bytes",
+];
+/// 容差子表允许的键。
+const TOLERANCE_KEYS: &[&str] = &["atol", "rtol"];
+
+/// 解析算子清单档案文本（标准 TOML）。
+///
+/// # Errors
+///
+/// TOML 语法非法、必填 `name` 缺失、精度 / 策略 / 布局 / 设备名无法解析，或数值字段类型
+/// 不符时返回 [`FrameError::Format`]。
+pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
+    let root = toml::parse(text)?;
+    toml::reject_unknown(&root, ROOT_KEYS, "operator archive")?;
+    crate::meta::validate_meta(extract::<&Table>(&root, "meta"), "operator archive")?;
+    let tolerances = parse_tolerances(extract::<&Table>(&root, "tolerance"))?;
+
+    let mut ops: Vec<OperatorConfig> = table_array(&root, "operator")
+        .iter()
+        .map(|table| parse_operator(table))
+        .collect::<Result<Vec<_>>>()?;
+
+    // 容差按精度关联到算子：精度集合非空时仅收交集，空集合视为全精度接受；
+    // 按键筛选，不依赖 HashMap 迭代序覆盖单值。
+    for op in &mut ops {
+        op.tolerances = if op.dtypes.is_empty() {
+            tolerances.clone()
+        } else {
+            tolerances
+                .iter()
+                .filter(|(dtype, _)| op.dtypes.contains(dtype))
+                .map(|(dtype, tol)| (*dtype, *tol))
+                .collect()
+        };
+    }
+
+    Ok(OperatorSetConfig { ops })
+}
+
+/// 读入算子档案文件；文件缺失返回空清单（档案可选），解析错误带路径上报。
+pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Ok(OperatorSetConfig::default());
+    };
+    parse_operators(&contents)
+        .map_err(|cause| FrameError::Format(format!("operators {path}: {cause}")))
+}
+
+/// 按键取标量；缺失或类型不符回退默认值。类型由目标字段回推。
+fn extract_or<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str, default: T) -> T {
+    extract(table, key).unwrap_or(default)
+}
+
+fn parse_operator(table: &Table) -> Result<OperatorConfig> {
+    let name = toml::required_str(table, "name", "operator")?;
+    toml::reject_unknown(table, OPERATOR_KEYS, &format!("operator '{name}'"))?;
+    let kind = extract::<String>(table, "kind").map(|raw| OpKind::from_name(&raw));
+    let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
+    let requires = toml::enum_list(
+        table,
+        "requires",
+        &name,
+        "capability",
+        CapabilityFlag::from_name,
+    )?;
+    let strategy = toml::enum_list(
+        table,
+        "strategy",
+        &name,
+        "strategy",
+        KernelStrategy::from_name,
+    )?;
+    let layout = toml::enum_opt(table, "layout", &name, MemoryLayout::from_name)?;
+    let dtype = toml::enum_opt(table, "dtype", &name, DType::from_name)?;
+    let isa = toml::enum_opt(table, "isa", &name, IsaPreference::from_name)?.unwrap_or_default();
+    let device =
+        match extract::<String>(table, "device") {
+            Some(raw) => Some(DeviceId::parse(&raw).ok_or_else(|| {
+                FrameError::Format(format!("operator {name}: unknown device {raw}"))
+            })?),
+            None => None,
+        };
+    let bench = table_array(table, "bench")
+        .into_iter()
+        .map(parse_bench)
+        .collect::<Result<Vec<_>>>()?;
+    let inputs = parse_specs(table, "inputs", &name)?;
+    let outputs = parse_specs(table, "outputs", &name)?;
+
+    Ok(OperatorConfig {
+        name,
+        kind,
+        dtypes,
+        requires,
+        inputs,
+        outputs,
+        attrs: parse_attrs(extract::<&Table>(table, "attrs")),
+        policy: KernelPolicy {
+            strategy,
+            tile_m: extract_or(table, "tile_m", 0),
+            tile_n: extract_or(table, "tile_n", 0),
+            tile_k: extract_or(table, "tile_k", 0),
+            threads: extract_or(table, "threads", 0),
+            isa,
+        },
+        device,
+        dtype,
+        layout,
+        fallback: extract_array::<String>(table, "fallback"),
+        enabled: extract::<bool>(table, "enabled").unwrap_or(true),
+        tolerances: HashMap::new(),
+        bench,
+    })
+}
+
+/// 解析张量签名槽位清单（`inputs` / `outputs` 行内表数组或嵌套表数组）；秩由 `dims` 长度派生，
+/// `dims` 留空表示各轴长度不限，仅对账秩/精度/布局。
+fn parse_specs(table: &Table, key: &str, owner: &str) -> Result<Vec<TensorSpec>> {
+    table_array(table, key)
+        .iter()
+        .map(|spec| {
+            toml::reject_unknown(spec, SPEC_KEYS, &format!("{owner} {key}"))?;
+            let dims = extract_array::<usize>(spec, "dims");
+            let dtype = toml::enum_opt(spec, "dtype", owner, DType::from_name)?;
+            let layout = toml::enum_opt(spec, "layout", owner, MemoryLayout::from_name)?;
+            Ok(TensorSpec {
+                rank: dims.len(),
+                dims,
+                dtype,
+                layout,
+            })
+        })
+        .collect()
+}
+
+fn parse_bench(table: &Table) -> Result<BenchSpec> {
+    toml::reject_unknown(table, BENCH_KEYS, "bench spec")?;
+    Ok(BenchSpec {
+        name: extract_or(table, "name", String::new()),
+        m: extract_or(table, "m", 0),
+        k: extract_or(table, "k", 0),
+        n: extract_or(table, "n", 0),
+        fill: extract_or(table, "fill", 0.0),
+        sample_size: extract_or(table, "sample_size", 100),
+        measure_secs: extract_or(table, "measure_secs", 5.0),
+        ops: extract_or(table, "ops", 0),
+        bytes: extract_or(table, "bytes", 0),
+    })
+}
+
+fn parse_attrs(table: Option<&Table>) -> AttrMap {
+    let mut attrs = AttrMap::default();
+    let Some(table) = table else {
+        return attrs;
+    };
+    for (key, value) in table {
+        if let Some(attr) = attr_value(value) {
+            attrs.set(key.clone(), attr);
+        }
+    }
+    attrs
+}
+
+fn attr_value(value: &Value) -> Option<AttrValue> {
+    match value {
+        Value::Integer(v) => Some(AttrValue::I64(*v)),
+        Value::Float(v) => Some(AttrValue::F32(*v as f32)),
+        Value::Boolean(v) => Some(AttrValue::Bool(*v)),
+        Value::String(v) => Some(AttrValue::Str(v.clone())),
+        Value::Array(arr) => {
+            let dims = arr
+                .iter()
+                .filter_map(Value::as_integer)
+                .filter_map(|v| usize::try_from(v).ok())
+                .collect();
+            Some(AttrValue::Shape(dims))
+        }
+        Value::Table(_) | Value::Datetime(_) => None,
+    }
+}
+
+fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpec>> {
+    let mut map = HashMap::new();
+    let Some(table) = table else {
+        return Ok(map);
+    };
+    for (name, value) in table {
+        let Some(tol_table) = value.as_table() else {
+            continue;
+        };
+        let dtype = DType::from_name(name)
+            .ok_or_else(|| FrameError::Format(format!("tolerance: unknown dtype {name}")))?;
+        toml::reject_unknown(tol_table, TOLERANCE_KEYS, &format!("tolerance '{name}'"))?;
+        let atol = extract_or(tol_table, "atol", ToleranceSpec::default().atol);
+        let rtol = extract_or(tol_table, "rtol", ToleranceSpec::default().rtol);
+        map.insert(dtype, ToleranceSpec { atol, rtol });
+    }
+    Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::framework::Framework;
+    use crate::device::IsaPreference;
+    use crate::std::shape::MemoryLayout;
+    use crate::std::toml::parse;
+
+    fn sample_bench(sample_size: usize, measure_secs: f32) -> BenchSpec {
+        BenchSpec {
+            name: "bench".into(),
+            m: 1,
+            k: 1,
+            n: 1,
+            fill: 0.0,
+            sample_size,
+            measure_secs,
+            ops: 1,
+            bytes: 1,
+        }
+    }
+
+    crate::rstest!(profile_defaults_valid, [] {
+        let profile = ProfileConfig::default();
+        profile.resolve().expect("default profile must validate");
+    });
+
+    crate::rstest!(quant_storage_mismatch_rejected, [] {
+        let profile = ProfileConfig {
+            quant: QuantConfig {
+                scheme: QuantScheme::Int8PerTensor,
+                ..Default::default()
+            },
+            precision: PrecisionConfig {
+                storage: DType::F32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(profile.resolve().is_err());
+    });
+
+    crate::rstest!(operator_fallback_chain, [] {
+        let set = OperatorSetConfig {
+            ops: vec![
+                OperatorConfig {
+                    name: "moe_route_v2".into(),
+                    dtypes: vec![DType::F32],
+                    fallback: vec!["route_topk".into()],
+                    enabled: true,
+                    ..Default::default()
+                },
+                OperatorConfig {
+                    name: "route_topk".into(),
+                    kind: Some(OpKind::RouteTopK),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        set.validate().expect("fallback chain resolves");
+    });
+
+    crate::rstest!(operator_fallback_unknown_rejected, [] {
+        let set = OperatorSetConfig {
+            ops: vec![OperatorConfig {
+                name: "ghost".into(),
+                fallback: vec!["no_such_op".into()],
+                enabled: true,
+                ..Default::default()
+            }],
+        };
+        assert!(set.validate().is_err());
+    });
+
+    crate::rstest!(shipped_device_archive_loads, [] {
+        let profile = ProfileConfig::load_shipped()
+            .expect("shipped device.toml loads and validates");
+        let models: Vec<&str> = profile.archive.devices.iter().map(|d| d.model.as_str()).collect();
+        assert!(models.contains(&"Intel Core / Xeon"));
+        assert!(models.contains(&"AMD Ryzen / EPYC"));
+        assert!(models.contains(&"Arm Cortex / Neoverse"));
+        assert!(models.contains(&"Apple M5 Pro CPU"));
+        assert!(models.contains(&"Apple Neural Engine"));
+        assert!(models.contains(&"RTX A3000M"));
+        assert!(models.contains(&"Ascend 910B"));
+        assert!(models.contains(&"Dimensity 9300 APU"));
+        assert!(models.contains(&"Hygon DCU3"));
+        assert_eq!(profile.archive.devices.len(), 22);
+        let t600 = profile.archive.devices.iter().find(|d| d.model == "T600").unwrap();
+        assert_eq!(t600.optimal_framework, Some("cuda".to_string()));
+        assert_eq!(t600.optimal_isa, Some(IsaPreference::Vendor));
+        let a3000m = profile
+            .archive
+            .devices
+            .iter()
+            .find(|d| d.model == "RTX A3000M")
+            .unwrap();
+        assert_eq!(a3000m.accelerator, Some("tensor_core".to_string()));
+        let ane = profile
+            .archive
+            .devices
+            .iter()
+            .find(|d| d.model == "Apple Neural Engine")
+            .unwrap();
+        assert_eq!(ane.accelerator, Some("ane".to_string()));
+        let adapter = profile.active_adapter().expect("active device resolves an adapter");
+        assert_eq!(adapter.framework(), Framework::native());
+    });
+
+    crate::rstest!(shipped_operator_loader_loads, [] {
+        let profile = ProfileConfig::load_shipped()
+            .expect("shipped device + operator archives load and validate");
+        assert_eq!(profile.operators.ops.len(), 25);
+
+        let matmul = profile.operators.get("matmul").expect("matmul present");
+        assert!(matmul.enabled);
+        assert_eq!(
+            matmul.policy.strategy,
+            vec![KernelStrategy::Reference, KernelStrategy::Blas, KernelStrategy::Vendor]
+        );
+        assert_eq!(matmul.bench.len(), 1);
+
+        let gemv = profile.operators.get("gemv").expect("gemv present");
+        assert_eq!(gemv.fallback, vec!["matmul"]);
+        let attention = profile.operators.get("attention").expect("attention present");
+        assert_eq!(attention.fallback, vec!["matmul"]);
+
+        let rms = profile.operators.get("rms_norm").expect("rms_norm present");
+        assert_eq!(rms.attrs.f32("eps"), Some(1e-5));
+        assert_eq!(gemv.bench.len(), 1);
+        assert_eq!(attention.bench.len(), 1);
+
+        let ops_path = archive_paths().operators.clone();
+        let text = std::fs::read_to_string(ops_path).expect("ops file reads");
+        let set = parse_operators(&text).expect("shipped archive parses");
+        assert_eq!(set.ops.len(), profile.operators.ops.len());
+        for original in &profile.operators.ops {
+            let restored = set.get(&original.name).expect("name present in archive");
+            assert_eq!(restored.bench.len(), original.bench.len());
+        }
+    });
+
+    crate::rstest!(dtype_preference_filter, [] {
+        let op = OperatorConfig {
+            name: "qmatmul".into(),
+            dtypes: vec![DType::F32, DType::I32],
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(op
+            .eligibility()
+            .matches(DType::F32, MemoryLayout::RowMajor, &[], None));
+        assert!(!op
+            .eligibility()
+            .matches(DType::F16, MemoryLayout::RowMajor, &[], None));
+    });
+
+    crate::rstest!(compress_empty_table_falls_back_to_default, [] {
+        let table: Table = parse("").expect("empty table valid");
+        let cfg = parse_compress(&table).expect("default compress config parses");
+        assert_eq!(cfg, CodecConfig::default());
+    });
+
+    crate::rstest!(compress_section_fields_override_defaults, [] {
+        let table: Table = parse(
+            "[compress]\nchecksum = false\n[compress.parallel]\nenabled = false\nblock_size = 2048\nmin_parallel = 8192\nmax_workers = 3\n",
+        )
+        .expect("toml valid");
+        let cfg = parse_compress(&table).expect("override parses");
+        assert!(!cfg.frame().checksum());
+        let parallel = cfg.parallel();
+        assert!(!parallel.enabled());
+        assert_eq!(parallel.block_size(), 2048);
+        assert_eq!(parallel.min_parallel(), 8192);
+        assert_eq!(parallel.max_workers(), 3);
+    });
+
+    crate::rstest!(compress_rejects_unknown_section_key, [] {
+        let table: Table = parse("[compress]\nbogus = 1").expect("toml valid");
+        assert!(parse_compress(&table).is_err());
+    });
+
+    crate::rstest!(compress_rejects_invalid_parallel_boundary, [] {
+        let table: Table = parse("[compress.parallel]\nblock_size = 0").expect("toml valid");
+        assert!(parse_compress(&table).is_err());
+    });
+
+    crate::rstest!(shipped_compress_archive_loads_defaults, [] {
+        let profile = ProfileConfig::load_shipped().expect("shipped profile loads");
+        assert!(profile.compress.frame().checksum());
+        let parallel = profile.compress.parallel();
+        assert!(parallel.enabled());
+        assert_eq!(parallel.block_size(), 64 * 1024);
+        assert_eq!(parallel.min_parallel(), 256 * 1024);
+        assert_eq!(parallel.max_workers(), 0);
+    });
+
+    crate::rstest!(engine_default_valid, [] {
+        EngineConfig::default().validate().expect("default engine valid");
+    });
+
+    crate::rstest!(engine_rejects_zero_utilization, [] {
+        let cfg = EngineConfig {
+            gpu_memory_utilization: 0.0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(engine_rejects_seq_smaller_than_block, [] {
+        let cfg = EngineConfig {
+            max_seq_len: 8,
+            block_size: 16,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(precision_default_valid, [] {
+        PrecisionConfig::default()
+            .validate()
+            .expect("default precision valid");
+    });
+
+    crate::rstest!(precision_rejects_non_float_compute, [] {
+        let cfg = PrecisionConfig {
+            compute: DType::I32,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(precision_rejects_bool_storage, [] {
+        let cfg = PrecisionConfig {
+            storage: DType::Bool,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(precision_rejects_int_kv, [] {
+        let cfg = PrecisionConfig {
+            kv_cache: DType::I8,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(quant_groupwise_requires_group_size, [] {
+        let cfg = QuantConfig {
+            scheme: QuantScheme::GroupWiseQ4,
+            group_size: 0,
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(quant_groupwise_with_size_valid, [] {
+        let cfg = QuantConfig {
+            scheme: QuantScheme::GroupWiseQ6,
+            group_size: 64,
+        };
+        cfg.validate().expect("groupwise with size valid");
+    });
+
+    crate::rstest!(quant_storage_family_match, [] {
+        let int8 = QuantConfig {
+            scheme: QuantScheme::Int8PerChannel,
+            group_size: 0,
+        };
+        assert!(int8.storage_matches(DType::I8));
+        assert!(!int8.storage_matches(DType::F32));
+
+        let q4 = QuantConfig {
+            scheme: QuantScheme::GroupWiseQ4,
+            group_size: 64,
+        };
+        assert!(q4.storage_matches(DType::Q4_K));
+
+        let none = QuantConfig::default();
+        assert!(none.storage_matches(DType::F32));
+    });
+
+    crate::rstest!(strategy_name_roundtrip, [] {
+        for v in [
+            KernelStrategy::Reference,
+            KernelStrategy::Vectorized,
+            KernelStrategy::Blas,
+            KernelStrategy::Vendor,
+        ] {
+            assert_eq!(KernelStrategy::from_name(v.as_str()), Some(v));
+        }
+    });
+
+    crate::rstest!(bench_rejects_zero_sample_size, [] {
+        assert!(sample_bench(0, 5.0).validate().is_err());
+    });
+
+    crate::rstest!(bench_rejects_nonpositive_duration, [] {
+        assert!(sample_bench(100, 0.0).validate().is_err());
+    });
+
+    crate::rstest!(bench_valid_sample, [] {
+        sample_bench(100, 5.0).validate().expect("bench valid");
+    });
+
+    crate::rstest!(eligibility_dtype_filter, [] {
+        let e = KernelEligibility {
+            dtypes: vec![DType::F32],
+            ..Default::default()
+        };
+        assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[2, 3], None));
+        assert!(!e.matches(DType::F16, MemoryLayout::RowMajor, &[2, 3], None));
+        assert_eq!(
+            e.explain(DType::F16, MemoryLayout::RowMajor, &[2, 3], None),
+            Some("dtype")
+        );
+    });
+
+    crate::rstest!(eligibility_layout_and_shape, [] {
+        let e = KernelEligibility {
+            layouts: vec![MemoryLayout::ColMajor],
+            min_shape: vec![4, 4],
+            ..Default::default()
+        };
+        assert!(e.matches(DType::F32, MemoryLayout::ColMajor, &[8, 8], None));
+        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[8, 8], None));
+        assert_eq!(
+            e.explain(DType::F32, MemoryLayout::RowMajor, &[8, 8], None),
+            Some("layout")
+        );
+        assert!(!e.matches(DType::F32, MemoryLayout::ColMajor, &[2, 8], None));
+        assert_eq!(
+            e.explain(DType::F32, MemoryLayout::ColMajor, &[2, 8], None),
+            Some("shape")
+        );
+    });
+
+    crate::rstest!(eligibility_capability_gate, [] {
+        let e = KernelEligibility {
+            capability: vec![CapabilityFlag::TensorCore],
+            ..Default::default()
+        };
+        let with_tc = crate::device::framework::Capability {
+            tensor_core: true,
+            ..Default::default()
+        };
+        let bare = crate::device::framework::Capability::default();
+        assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&with_tc)));
+        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&bare)));
+        assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], None));
+        assert_eq!(
+            e.explain(DType::F32, MemoryLayout::RowMajor, &[], Some(&bare)),
+            Some("capability")
+        );
+        assert_eq!(
+            e.explain(DType::F32, MemoryLayout::RowMajor, &[], None),
+            Some("capability")
+        );
+    });
+
+    crate::rstest!(eligibility_empty_relaxes_all, [] {
+        let e = KernelEligibility::default();
+        assert!(e.matches(DType::I8, MemoryLayout::ColMajor, &[], None));
+        assert!(e
+            .explain(DType::I8, MemoryLayout::ColMajor, &[], None)
+            .is_none());
+    });
+
+    crate::rstest!(rejects_signature_dtype_out_of_scope, [] {
+        let set = OperatorSetConfig {
+            ops: vec![OperatorConfig {
+                name: "x".into(),
+                dtypes: vec![DType::F32],
+                inputs: vec![TensorSpec {
+                    rank: 2,
+                    dims: vec![2, 2],
+                    dtype: Some(DType::F16),
+                    layout: None,
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(set.validate().is_err());
+    });
+
+    crate::rstest!(rejects_tolerance_dtype_out_of_scope, [] {
+        let mut tolerances = HashMap::new();
+        tolerances.insert(DType::I8, ToleranceSpec::default());
+        let set = OperatorSetConfig {
+            ops: vec![OperatorConfig {
+                name: "x".into(),
+                dtypes: vec![DType::F32],
+                tolerances,
+                ..Default::default()
+            }],
+        };
+        assert!(set.validate().is_err());
+    });
+
+    crate::rstest!(overlay_merge_field_rules, [] {
+        let base = OperatorConfig {
+            name: "a".into(),
+            dtypes: vec![DType::F32],
+            dtype: None,
+            fallback: vec!["old".into()],
+            bench: vec![sample_bench(100, 5.0)],
+            ..Default::default()
+        };
+        let overlay = OperatorConfig {
+            name: "a".into(),
+            dtypes: vec![DType::F16],
+            dtype: Some(DType::F32),
+            fallback: Vec::new(),
+            bench: Vec::new(),
+            ..Default::default()
+        };
+        let set = OperatorSetConfig::merge(
+            &OperatorSetConfig { ops: vec![base] },
+            &OperatorSetConfig { ops: vec![overlay] },
+        );
+        let a = set.get("a").expect("merged present");
+        assert_eq!(a.dtypes, vec![DType::F16]);
+        assert_eq!(a.fallback, vec!["old"]);
+        assert_eq!(a.bench.len(), 1);
+        assert_eq!(a.dtype, Some(DType::F32));
+
+        let fresh = OperatorConfig {
+            name: "b".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let merged = OperatorSetConfig::merge(
+            &set,
+            &OperatorSetConfig { ops: vec![fresh] },
+        );
+        assert_eq!(merged.ops.len(), 2);
+    });
+
+    const SAMPLE: &str = r#"
+[tolerance.f32]
+atol = 1e-5
+rtol = 1e-5
+
+[[operator]]
+name = "matmul"
+kind = "matmul"
+dtypes = ["f32", "i32"]
+requires = ["tensor_core"]
+enabled = true
+strategy = ["reference", "blas"]
+tile_m = 32
+tile_n = 32
+tile_k = 32
+threads = 4
+isa = "avx2"
+inputs = [
+    { dims = [2, 2], dtype = "f32" },
+    { dims = [2, 2], dtype = "f32" },
+]
+outputs = [{ dims = [2, 2], dtype = "f32" }]
+
+[operator.attrs]
+eps = 1e-5
+heads = 8
+
+[[operator.bench]]
+name = "square_256"
+m = 256
+k = 256
+n = 256
+fill = 0.0
+sample_size = 100
+measure_secs = 5.0
+ops = 16777216
+bytes = 786432
+
+[[operator]]
+name = "moe_route_v2"
+fallback = ["matmul"]
+dtype = "f32"
+layout = "row_major"
+"#;
+
+    crate::rstest!(archive_parse_operators, [] {
+        let set = parse_operators(SAMPLE).expect("sample archive parses");
+        assert_eq!(set.ops.len(), 2);
+        let matmul = set.get("matmul").expect("matmul present");
+        assert_eq!(matmul.dtypes, vec![DType::F32, DType::I32]);
+        assert_eq!(
+            matmul.policy.strategy,
+            vec![KernelStrategy::Reference, KernelStrategy::Blas]
+        );
+        assert_eq!(matmul.policy.tile_m, 32);
+        assert_eq!(matmul.requires, vec![CapabilityFlag::TensorCore]);
+        assert_eq!(matmul.policy.isa, IsaPreference::Avx2);
+        assert_eq!(matmul.attrs.f32("eps"), Some(1e-5));
+        assert_eq!(matmul.attrs.i64("heads"), Some(8));
+        assert_eq!(matmul.inputs.len(), 2);
+        assert_eq!(matmul.inputs[0].rank, 2);
+        assert_eq!(matmul.inputs[0].dims, vec![2, 2]);
+        assert_eq!(matmul.inputs[0].dtype, Some(DType::F32));
+        assert_eq!(matmul.outputs.len(), 1);
+        assert_eq!(matmul.outputs[0].dims, vec![2, 2]);
+        assert!(matmul.tolerances.contains_key(&DType::F32));
+        assert_eq!(matmul.bench.len(), 1);
+
+        let route = set.get("moe_route_v2").expect("route present");
+        assert_eq!(route.fallback, vec!["matmul"]);
+        assert_eq!(route.layout, Some(MemoryLayout::RowMajor));
+    });
+
+    crate::rstest!(archive_rejects_unknown_dtype, [] {
+        let bad = r#"[[operator]]
+name = "x"
+dtypes = ["f99"]
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_capability, [] {
+        let bad = r#"[[operator]]
+name = "x"
+requires = ["tensor_turbo"]
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_operator_key, [] {
+        let bad = r#"[[operator]]
+name = "x"
+typo_field = 1
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_bench_key, [] {
+        let bad = r#"[[operator]]
+name = "x"
+[[operator.bench]]
+name = "b"
+duration = 5.0
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_spec_key, [] {
+        let bad = r#"[[operator]]
+name = "x"
+inputs = [{ dims = [2, 2], shape = "row" }]
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_tolerance_key, [] {
+        let bad = r#"
+[tolerance.f32]
+abstol = 1e-5
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(archive_rejects_unknown_root_key, [] {
+        let bad = r#"
+unknown_section = 1
+[[operator]]
+name = "x"
+"#;
+        assert!(parse_operators(bad).is_err());
+    });
+
+    crate::rstest!(profile_layer_parses_section_fields, [] {
+        let table: Table = parse(
+            "[engine]\nmax_batch_size = 16\n[precision]\ncompute = \"bf16\"\nstorage = \"bf16\"\n[quant]\nscheme = \"groupwise_q4\"\ngroup_size = 64\n[parallel]\ntensor_world = 2\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        assert_eq!(base.engine.max_batch_size, 16);
+        assert_eq!(base.precision.compute, DType::BF16);
+        assert_eq!(base.precision.storage, DType::BF16);
+        assert_eq!(base.quant.scheme, QuantScheme::GroupWiseQ4);
+        assert_eq!(base.quant.group_size, 64);
+        assert_eq!(base.parallel.tensor_world, 2);
+    });
+
+    crate::rstest!(profile_layer_missing_section_keeps_base, [] {
+        let table: Table = parse("[engine]\nblock_size = 32\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        assert_eq!(base.engine.block_size, 32);
+        assert_eq!(base.precision, PrecisionConfig::default());
+        assert_eq!(base.quant, QuantConfig::default());
+    });
+
+    crate::rstest!(profile_layer_rejects_unknown_section, [] {
+        let table: Table = parse("[bogus]\nx = 1\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(profile_layer_rejects_unknown_key, [] {
+        let table: Table = parse("[engine]\nslots = 8\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(profile_layer_rejects_unknown_quant_scheme, [] {
+        let table: Table = parse("[quant]\nscheme = \"no_such_scheme\"\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(profile_llm_layer_wins_over_profile_layer, [] {
+        let profile_layer =
+            parse("[engine]\nmax_batch_size = 8\n[precision]\ncompute = \"f16\"\n").expect("toml valid");
+        let llm_layer = parse("[engine]\nmax_batch_size = 4\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &profile_layer, "profile").expect("profile applies");
+        apply_profile_layer(&mut base, &llm_layer, "llm").expect("llm applies");
+        assert_eq!(base.engine.max_batch_size, 4);
+        assert_eq!(base.precision.compute, DType::F16);
+    });
+
+    crate::rstest!(quant_scheme_name_roundtrip, [] {
+        for scheme in [
+            QuantScheme::None,
+            QuantScheme::Int8PerTensor,
+            QuantScheme::Int8PerChannel,
+            QuantScheme::GroupWiseQ4,
+            QuantScheme::GroupWiseQ6,
+            QuantScheme::Fp8E4M3,
+            QuantScheme::Fp8E5M2,
+        ] {
+            assert_eq!(QuantScheme::from_name(scheme.as_str()), Some(scheme));
+        }
+        assert!(QuantScheme::from_name("fp16").is_none());
+    });
+
+    crate::rstest!(shipped_profile_archive_loads_baseline, [] {
+        let profile = ProfileConfig::load_shipped().expect("profile archives load");
+        assert_eq!(profile.engine.max_batch_size, 32);
+        assert_eq!(profile.engine.block_size, 16);
+        assert_eq!(profile.precision.compute, DType::F32);
+        assert_eq!(profile.precision.storage, DType::F32);
+        assert_eq!(profile.quant.scheme, QuantScheme::None);
+        profile.resolve().expect("baseline profile validates");
+    });
+}

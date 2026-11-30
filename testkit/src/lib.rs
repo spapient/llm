@@ -3,7 +3,7 @@
 //! 依赖方向与 xtask 一致：本 crate 只消费 `llm2` 公共 API，主 crate 不反向依赖本 crate，
 //! 因此不存在 dev-dep 循环、也不会出现主 crate 副本重复。分层：
 //!
-//! - [`gate`]：门禁口径配置——bench/iai 轮次、归档目录、回归容差、覆盖下限，从 `.cargo/test.toml` 装配；
+//! - [`gate`]：门禁口径配置——bench/iai 轮次、归档目录、回归容差、覆盖下限，从根清单 `[package.metadata.gate]` 段装配；
 //! - [`baseline`]：基线归档——报告行解析、TSV 建档与按容差比例的回归裁决纯函数；
 //! - [`unit`]：主机 CPU 夹具——存储 / 连续视图构造与随仓档案装载入口；
 //! - [`cases`]：基准边界夹具——两个 harness 共用的纯逻辑待测入口与一次性装载；

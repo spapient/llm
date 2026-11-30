@@ -31,11 +31,19 @@ pub enum DType {
     Q4_0,
     Q4_K,
     Q6_K,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_1,
+    Q2_K,
+    Q3_K,
+    Q5_K,
+    Q8_K,
 }
 
 impl DType {
     /// 全部变体全集；名称往返、属性抽查等遍历入口的单一事实源。
-    pub const ALL: [DType; 19] = [
+    pub const ALL: [DType; 27] = [
         DType::F32,
         DType::F64,
         DType::F16,
@@ -55,6 +63,14 @@ impl DType {
         DType::Q4_0,
         DType::Q4_K,
         DType::Q6_K,
+        DType::Q4_1,
+        DType::Q5_0,
+        DType::Q5_1,
+        DType::Q8_1,
+        DType::Q2_K,
+        DType::Q3_K,
+        DType::Q5_K,
+        DType::Q8_K,
     ];
 
     /// 单元素（或量化块内单权重）位宽；量化位宽由注册 codec 提供，原生精度走本表。
@@ -109,6 +125,14 @@ impl DType {
             DType::Q4_0 => "q4_0",
             DType::Q4_K => "q4_k",
             DType::Q6_K => "q6_k",
+            DType::Q4_1 => "q4_1",
+            DType::Q5_0 => "q5_0",
+            DType::Q5_1 => "q5_1",
+            DType::Q8_1 => "q8_1",
+            DType::Q2_K => "q2_k",
+            DType::Q3_K => "q3_k",
+            DType::Q5_K => "q5_k",
+            DType::Q8_K => "q8_k",
         }
     }
 
@@ -134,6 +158,14 @@ impl DType {
             "q4_0" => DType::Q4_0,
             "q4_k" => DType::Q4_K,
             "q6_k" => DType::Q6_K,
+            "q4_1" => DType::Q4_1,
+            "q5_0" => DType::Q5_0,
+            "q5_1" => DType::Q5_1,
+            "q8_1" => DType::Q8_1,
+            "q2_k" => DType::Q2_K,
+            "q3_k" => DType::Q3_K,
+            "q5_k" => DType::Q5_K,
+            "q8_k" => DType::Q8_K,
             _ => return None,
         })
     }

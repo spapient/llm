@@ -5,17 +5,17 @@
 //! 主机 CPU 参考路径，不触设备侧句柄。
 
 use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
-use llm2::config::loader::parse_operators;
+use llm2::context::Context;
 use llm2::device::framework::Framework;
 use llm2::device::DeviceId;
 use llm2::dtype::DType;
 use llm2::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use llm2::engine::sampler::{GreedySampler, Sampler, SamplingConfig, TopPSampler};
 use llm2::format::{detect, read, write, FormatKind};
-use llm2::pipeline::context::Context;
-use llm2::pipeline::dispatch::Dispatcher;
-use llm2::pipeline::reference::register_reference;
 use llm2::prof::parameter::{Parameter, ParameterSet};
+use llm2::profile::parse_operators;
+use llm2::reference::register_reference;
+use llm2::registry::Dispatcher;
 use llm2::std::shape::{MemoryLayout, Shape, Strides};
 use llm2::storage::Storage;
 use llm2::tensor::TensorView;
@@ -180,7 +180,7 @@ impl WeightShard {
     pub fn load() -> Self {
         let view = fixture_view(&[8, 4]).expect("fixture view");
         let mut bag = WeightBag::new(FormatKind::L2m);
-        bag.insert("w", WeightEntry::new(view));
+        bag.insert("w", WeightEntry::new(view)).expect("valid name");
         Self { bag }
     }
 }
@@ -320,11 +320,13 @@ impl FormatRoundtrip {
         bag.insert(
             "w.a",
             WeightEntry::new(fixture_view(&[8, 4]).expect("view")),
-        );
+        )
+        .expect("valid name");
         bag.insert(
             "w.b",
             WeightEntry::new(fixture_view(&[4, 8]).expect("view")),
-        );
+        )
+        .expect("valid name");
         Self { bag }
     }
 }

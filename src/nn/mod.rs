@@ -1,6 +1,22 @@
-//! 模型层组件：线性层、嵌入、归一化、门控 MLP。
+//! 模型层组件：层契约 / 族标识 / 蓝图规格 / 内置层与工厂注册表。
+//!
+//! 分层：
+//! - [`kind`]：层族标识（封闭族 + 开放自定义名）；
+//! - [`spec`]：蓝图条目纯事实结构 + 装配期不变量校验；
+//! - [`contract`]：擦除 [`Layer`] 契约、泛型 [`LayerCore`] 预留轨、工厂与注册表；
+//! - [`layers`]：九族内置层实现与内置工厂。
+//!
+//! 参数归属袋复用 `prof::ParamBag`，nn 不自造参数容器。
 
-#[allow(clippy::module_inception)]
-pub mod nn;
+pub mod contract;
+pub mod kind;
+pub mod layers;
+pub mod spec;
 
-pub use nn::*;
+pub use contract::{Layer, LayerCore, LayerFactory, LayerRegistry};
+pub use kind::LayerKind;
+pub use layers::{
+    builtin_registry, subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual,
+    RmsNorm, Sequential, Softmax,
+};
+pub use spec::{LayerSpec, OpStep, ParamSpec};

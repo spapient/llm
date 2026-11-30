@@ -1,11 +1,12 @@
 //! 主机 CPU 共享夹具：存储 / 连续视图构造与随仓档案装载入口。
 //!
 //! 夹具一律落在主机 CPU 参考路径，不触设备侧句柄；档案路径回查主 crate 项目配置锚点
-//! （`llm2::config::archive_paths`），本 crate 不各自拼目录段。
+//! （`llm2::meta::archive_paths`），本 crate 不各自拼目录段。
 
-use llm2::config::{archive_paths, ProfileConfig};
 use llm2::device::DeviceId;
 use llm2::dtype::DType;
+use llm2::meta::archive_paths;
+use llm2::profile::ProfileConfig;
 use llm2::std::error::Result;
 use llm2::std::shape::Shape;
 use llm2::storage::Storage;

@@ -3,7 +3,7 @@
 //!
 //! 分层边界（自底向上）：
 //!
-//! - [`Scalar`]：存储与复制基座（`Copy + Default + 'static`），只登记运行时 [`DType`]；
+//! - [`Scalar`]：存储与复制基座（`Copy + Default + 'static`），只登记运行时精度规范名；
 //! - [`Zero`] / [`One`]：加法 / 乘法单位元，显式声明，不靠 `Default` 隐式推零元；
 //! - [`Numeric`]：加 + 乘，GEMV / GEMM 归约族的最小边界；
 //! - [`Arithmetic`]：四则、取余、取负（继承 [`Numeric`]），逐元素算术族边界；
@@ -16,14 +16,14 @@
 //! 泛型约定：所有能力 trait 均为 blanket impl——只要原语满足对应 `std::ops` 组合，
 //! 自动获得能力；新增精度只在 [`scalar_impl`] 登记一行，不写重复 impl。
 
-use crate::dtype::DType;
 use core::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
-/// 元素标量基座：可逐元素持有为 `Copy` 值，运行时只取 [`Self::DTYPE`] 这一常量。
+/// 元素标量基座：可逐元素持有为 `Copy` 值，运行时只取 [`Self::DTYPE`] 这一规范名常量。
+/// 只持名字符串而不引用上层 `dtype` 枚举，保持 std 叶子单向分层；名字一致性由测试守卫。
 /// `Send + Sync` 保证后端关联张量可跨线程注册进 dyn 注册表。
 pub trait Scalar: Copy + Default + Send + Sync + 'static {
-    /// 对应的运行时元素类型。
-    const DTYPE: DType;
+    /// 对应的运行时元素类型规范名（与 `DType::as_str()` 同口径）。
+    const DTYPE: &'static str;
 }
 
 /// 加法单位元 `0`：归约初值边界。显式声明，不隐式依赖 `Default = 0`。
@@ -125,10 +125,10 @@ fn erf_core<F: Float>(x: F) -> F {
 
 /// 批量登记原生标量到 [`Scalar`] / [`Zero`] / [`One`]；新增标量只加一行。
 macro_rules! scalar_impl {
-    ($($ty:ty => $dtype:expr, zero: $zero:expr, one: $one:expr),+ $(,)?) => {
+    ($($ty:ty => $name:expr, zero: $zero:expr, one: $one:expr),+ $(,)?) => {
         $(
             impl Scalar for $ty {
-                const DTYPE: DType = $dtype;
+                const DTYPE: &'static str = $name;
             }
             impl Zero for $ty {
                 fn zero() -> Self { $zero }
@@ -141,17 +141,17 @@ macro_rules! scalar_impl {
 }
 
 scalar_impl! {
-    bool    => DType::Bool,  zero: false,       one: true,
-    u8      => DType::U8,    zero: 0,           one: 1,
-    u16     => DType::U16,   zero: 0,           one: 1,
-    u32     => DType::U32,   zero: 0,           one: 1,
-    u64     => DType::U64,   zero: 0,           one: 1,
-    i8      => DType::I8,    zero: 0,           one: 1,
-    i16     => DType::I16,    zero: 0,           one: 1,
-    i32     => DType::I32,    zero: 0,           one: 1,
-    i64     => DType::I64,    zero: 0,           one: 1,
-    f32     => DType::F32,   zero: 0.0,         one: 1.0,
-    f64     => DType::F64,   zero: 0.0,         one: 1.0,
+    bool    => "bool",  zero: false,       one: true,
+    u8      => "u8",    zero: 0,           one: 1,
+    u16     => "u16",   zero: 0,           one: 1,
+    u32     => "u32",   zero: 0,           one: 1,
+    u64     => "u64",   zero: 0,           one: 1,
+    i8      => "i8",    zero: 0,           one: 1,
+    i16     => "i16",    zero: 0,           one: 1,
+    i32     => "i32",    zero: 0,           one: 1,
+    i64     => "i64",    zero: 0,           one: 1,
+    f32     => "f32",   zero: 0.0,         one: 1.0,
+    f64     => "f64",   zero: 0.0,         one: 1.0,
 }
 
 /// 浮点适配：把标准库标量方法接到 [`Float`] 边界；`erf` 走共享近似。
@@ -183,11 +183,13 @@ float_impl!(f32, f64);
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 测试期回引 dtype 枚举做名字一致性守卫；生产代码路径不认识 DType。
+    use crate::dtype::DType;
 
     crate::rstest!(scalar_dtype_map, [] {
-        assert_eq!(<f32 as Scalar>::DTYPE, DType::F32);
-        assert_eq!(<i32 as Scalar>::DTYPE, DType::I32);
-        assert_eq!(<u8 as Scalar>::DTYPE, DType::U8);
+        assert_eq!(<f32 as Scalar>::DTYPE, DType::F32.as_str());
+        assert_eq!(<i32 as Scalar>::DTYPE, DType::I32.as_str());
+        assert_eq!(<u8 as Scalar>::DTYPE, DType::U8.as_str());
     });
 
     crate::rstest!(unit_elements, [] {

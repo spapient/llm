@@ -39,10 +39,7 @@ impl TensorView {
         let view_numel = shape.numel_checked()?;
         let storage_numel = storage.byte_len() / dtype.scalar_bytes().max(1);
         if view_numel > storage_numel {
-            return Err(FrameError::ShapeMismatch {
-                expected: Shape::new(&[storage_numel]),
-                actual: shape.clone(),
-            });
+            return Err(FrameError::shape_mismatch(&[storage_numel], shape.dims()));
         }
         Ok(Self {
             storage,
@@ -105,10 +102,7 @@ impl TensorView {
     /// 不改元素总数的 reshape；返回新视图。
     pub fn view(&self, shape: Shape) -> Result<Self> {
         if shape.numel_checked()? != self.numel_checked()? {
-            return Err(FrameError::ShapeMismatch {
-                expected: self.shape.clone(),
-                actual: shape,
-            });
+            return Err(FrameError::shape_mismatch(self.shape.dims(), shape.dims()));
         }
         let strides = match self.layout {
             MemoryLayout::RowMajor => Strides::row_major_checked(&shape)?,
@@ -197,12 +191,9 @@ impl<const R: usize, E: Scalar> TypedTensor<R, E> {
     /// 从擦除视图构造；秩与 dtype 不一致返回形状 / 精度错误。
     pub fn new(view: TensorView) -> Result<Self> {
         if view.rank() != R {
-            return Err(FrameError::ShapeMismatch {
-                expected: Shape::new(&[R]),
-                actual: view.shape().clone(),
-            });
+            return Err(FrameError::shape_mismatch(&[R], view.shape().dims()));
         }
-        if view.dtype() != E::DTYPE {
+        if view.dtype().as_str() != E::DTYPE {
             return Err(FrameError::UnsupportedDtype(view.dtype().as_str()));
         }
         Ok(Self {

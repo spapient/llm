@@ -133,7 +133,7 @@ pub const STAGES: &[Stage] = &[
         tool: "llvm-cov",
         program: "cargo",
         // 行覆盖下限阈值不在此表写死：由 runner 按 `gate.cov.line_floor_pct` 注入
-        // `--fail-under-lines`，单一事实源为 `.cargo/test.toml`。
+        // `--fail-under-lines`，单一事实源为根清单 `package.metadata.gate.cov`。
         args: &["llvm-cov", "nextest", "--workspace", "--summary-only"],
         default: false,
         per_package: false,

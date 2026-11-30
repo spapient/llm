@@ -42,11 +42,11 @@ impl Default for DeviceConfig {
 pub struct DeviceEntry {
     /// 硬件大类。
     pub kind: DeviceKind,
-    /// 厂商分类标签（枚举归一，未知名走 `Generic` 兜底）；不做表间引用对账。
+    /// 厂商分类标签（开放字符串，小写归一；空串 / 大类名在解析层拒绝）。
     pub vendor: String,
     /// 型号 / SKU（英文目录名）。
     pub model: String,
-    /// 支持的框架栈名清单（必须命中 [`Framework`] 枚举）。
+    /// 支持的框架栈名清单（开放栈名；可执行性由 `compiled()` 门控把关）。
     pub frameworks: Vec<String>,
     /// 最优框架；必须落在 [`Self::frameworks`] 内。省略且清单仅一项时由该项兜底。
     pub optimal_framework: Option<String>,
@@ -76,6 +76,16 @@ impl DeviceEntry {
     pub fn key(&self) -> (DeviceKind, String, String) {
         (self.kind, self.vendor.clone(), self.model.clone())
     }
+
+    /// 栈登记优先级：最优栈居首，其余保持清单原序；供注册表回退选择排序，无需厂商代码分支。
+    pub fn framework_order(&self) -> Vec<&str> {
+        let Some(optimal) = self.optimal_framework.as_deref() else {
+            return self.frameworks.iter().map(String::as_str).collect();
+        };
+        let mut ordered: Vec<&str> = self.frameworks.iter().map(String::as_str).collect();
+        ordered.sort_by_key(|framework| *framework != optimal);
+        ordered
+    }
 }
 
 /// 设备档案：激活设备绑定 + 设备登记表。
@@ -89,11 +99,11 @@ impl DeviceArchive {
     /// 从 TOML 表装配：`[active]` 绑定当前设备，`[[devices]]` 为设备登记表；
     /// 装配后过 [`Self::validate`] 不变量对账。
     pub fn from_table(table: &Table) -> Result<Self> {
-        toml::reject_unknown(table, &["active", "devices", "meta", "compress"], "archive")?;
-        crate::config::meta::validate_meta(extract::<&Table>(table, "meta"), "device archive")?;
+        toml::reject_unknown(table, ARCHIVE_KEYS, "archive")?;
+        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "device archive")?;
         let active = match extract(table, "active") {
             Some(active) => {
-                toml::reject_unknown(active, &["device", "framework"], "active")?;
+                toml::reject_unknown(active, ACTIVE_KEYS, "active")?;
                 let device = extract(active, "device")
                     .and_then(DeviceId::parse)
                     .ok_or_else(|| FrameError::Format("active.device: unknown device".into()))?;
@@ -235,21 +245,30 @@ fn merge_by_key<T: Clone, K: PartialEq>(
     merged
 }
 
-/// 设备条目允许的键集合；档案出现拼写漂移键名时装配期直接报错，不静默忽略。
+/// 档案根表允许的段；拼写漂移键名在装配期直接报错，不静默忽略。
+const ARCHIVE_KEYS: &[&str] = &["active", "devices", "meta", "compress"];
+
+/// `[active]` 段允许的键。
+const ACTIVE_KEYS: &[&str] = &["device", "framework"];
+
+/// 设备条目允许的键；顺序与 [`DeviceEntry`] 字段序一致，按身份 / 软件 / 画像三轴分组。
 const DEVICE_KEYS: &[&str] = &[
+    // 身份轴
     "kind",
     "vendor",
     "model",
+    // 软件轴
     "frameworks",
     "optimal_framework",
+    // 画像轴
     "arch",
+    "memory_mb",
+    "compute_units",
+    "compute_tops",
     "dtypes",
     "isas",
     "optimal_dtype",
     "optimal_isa",
-    "memory_mb",
-    "compute_units",
-    "compute_tops",
     "accelerator",
 ];
 
@@ -291,8 +310,7 @@ fn parse_device(table: &Table) -> Result<DeviceEntry> {
     })
 }
 
-/// 最优值兜底：显式给定优先；省略时清单只有一项就取该项，空清单返回 `None`。
-/// 显式值优先；清单仅一项时取该项兜底，否则 `None`。
+/// 最优值兜底：显式给定优先；省略时清单仅一项取该项，空清单返回 `None`。
 fn explicit_or_single<T: Clone>(explicit: Option<T>, list: &[T]) -> Option<T> {
     explicit.or_else(|| (list.len() == 1).then(|| list[0].clone()))
 }
@@ -328,8 +346,8 @@ fn unique_refs<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::archive_paths;
     use crate::device::Vendor;
+    use crate::meta::archive_paths;
     use crate::std::toml::{load_table, parse};
 
     /// 装载随仓生产设备档案；测试不内联第二份设备画像，档案条目即配置事实源，
@@ -470,6 +488,16 @@ mod tests {
         let entry = entry(&archive, "nvidia", "T600");
         assert_eq!(entry.optimal_framework, Some("cuda".to_string()));
         assert_eq!(entry.optimal_isa, Some(IsaPreference::Vendor));
+    });
+
+    crate::rstest!(framework_order_puts_optimal_first, [] {
+        let archive = shipped_archive();
+        // qualcomm 清单 [vulkan, qnn]，最优为 qnn（非首项）；优先级序把最优栈提前，其余保序。
+        let qcom = entry(&archive, "qualcomm", "Hexagon NPU v69");
+        assert_eq!(qcom.framework_order(), vec!["qnn", "vulkan"]);
+        // 无显式最优时保持清单原序。
+        let t600 = entry(&archive, "nvidia", "T600");
+        assert_eq!(t600.framework_order(), vec!["cuda"]);
     });
 
     crate::rstest!(archive_unknown_kind_rejected, [] {

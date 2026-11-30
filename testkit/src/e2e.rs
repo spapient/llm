@@ -4,13 +4,14 @@
 //! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、参考档回退、指令派发）在
 //! 整条链路上成立。图寄存器帧路径仍走桩前向；真实设备内核执行、权重二进制加载属 P2。
 
-use llm2::exec::ExecutionContext;
+use llm2::context::Context;
+use llm2::contract::ExecutionContext;
+use llm2::contract::{Kernel, OpKey, Operator};
 use llm2::format::{read_as, write, FormatKind};
 use llm2::graph::{Executable, VMExecutor, VMInstruction};
 use llm2::pipeline::assemble_dispatcher;
-use llm2::pipeline::context::Context;
-use llm2::pipeline::dispatch::{Dispatcher, Kernel, OpKey, Operator};
 use llm2::prof::operator::{OpDef, OpKind};
+use llm2::registry::Dispatcher;
 use llm2::std::error::{FrameError, Result};
 use llm2::std::shape::MemoryLayout;
 use llm2::tensor::TensorView;
@@ -110,7 +111,7 @@ fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> 
 
 fn weight_roundtrip() -> Result<()> {
     let mut bag = WeightBag::new(FormatKind::L2m);
-    bag.insert("w", WeightEntry::new(crate::unit::fixture_view(&[2, 3])?));
+    bag.insert("w", WeightEntry::new(crate::unit::fixture_view(&[2, 3])?))?;
     let mut out = Vec::new();
     write(FormatKind::L2m, &bag, &mut out)?;
     let back = read_as(FormatKind::L2m, &out)?;

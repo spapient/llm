@@ -12,11 +12,14 @@
 //! │ graph         计算图 IR · Pass 流水线 · VM 执行器           │
 //! │ tile          分块 DSL · 数据流/调度解耦 · 路由/量化/门控    │
 //! ├──────────────────────────────────────────────────────────┤
-//! │ operator / dispatch   算子定义 · 按 Device/DType/Shape 选核 │
+//! │ contract / registry   算子·内核端口 · 注册表按 Device/DType/Shape 选核 │
+//! │ strategy / profile    内核策略画像 · 设备/精度/并行/量化档案  │
+//! │ reference             主机 oracle 参考内核与跨内核对拍        │
 //! ├──────────────────────────────────────────────────────────┤
 //! │ weight / format   权重包 · 主流格式适配 · 自有权重格式       │
 //! ├──────────────────────────────────────────────────────────┤
 //! │ context  执行上下文：设备/句柄/Stream 队列/显存缓存分配      │
+//! │ meta     档案 schema 版本 · 档案路径锚点（不反向依赖上层）    │
 //! │ device / framework  设备标识 · 厂商框架适配与能力查询        │
 //! ├──────────────────────────────────────────────────────────┤
 //! │ tensor  Storage + Shape + Stride + DType + Device（视图）  │
@@ -26,7 +29,7 @@
 //!
 //! 设计立场（对照业界调研结论，详见 README.md）：
 //! - **后端装饰器可组合**（Burn）：`Autodiff`/`Fusion`/`Router` 这类能力以装饰器叠在基础后端上；
-//!   骨架中表现为 `framework` 适配 + `dispatch` 选核 + `train::autodiff` 反向记录三层分离。
+//!   骨架中表现为 `framework` 适配 + `registry` 选核 + `train::autodiff` 反向记录三层分离。
 //! - **张量即视图**（candle/Burn）：`TensorView` 只持有 `Arc<Storage>` + 形状/步长/精度/设备，
 //!   不复制内存；存储分配与视图解耦。
 //! - **数据流与调度解耦**（TileLang）：`tile::dsl` 只描述块间搬移与计算，线程绑定/流水级数/
@@ -39,19 +42,23 @@
 
 #![allow(clippy::new_without_default)]
 
-pub mod comm;
-pub mod config;
+pub mod context;
+pub mod contract;
 pub mod device;
 pub mod dtype;
 pub mod engine;
-pub mod exec;
 pub mod format;
 pub mod graph;
+pub mod meta;
 pub mod nn;
 pub mod pipeline;
 pub mod prof;
+pub mod profile;
+pub mod reference;
+pub mod registry;
 pub mod std;
 pub mod storage;
+pub mod strategy;
 pub mod tensor;
 pub mod tile;
 pub mod train;
@@ -63,18 +70,25 @@ pub use std::error::{FrameError, Result};
 
 // ── 核心类型统一再导出，上层 `use llm2::prelude::*;` 即可 ──────────────
 pub mod prelude {
-    pub use crate::comm::{Communicator, ReduceOp};
-    pub use crate::config::loader::parse_operators;
-    pub use crate::config::*;
+    pub use crate::context::Context;
+    pub use crate::contract::{
+        Communicator, ExecutableKernel, ExecutionContext, Kernel, KernelRegistry, OpKey, Operator,
+        ReduceOp,
+    };
     pub use crate::device::framework::{Framework, FrameworkRegistry};
     pub use crate::device::{DeviceArchive, DeviceEntry, DeviceId, DeviceKind, Vendor};
     pub use crate::dtype::DType;
     pub use crate::graph::{Graph, VMExecutor};
-    pub use crate::nn::{Gelu, Layer, LayerNorm, Linear, Residual, Sequential, Softmax};
-    pub use crate::pipeline::context::Context;
+    pub use crate::nn::{
+        Embedding, GatedMlp, Gelu, Layer, LayerKind, LayerNorm, LayerRegistry, Linear, Residual,
+        RmsNorm, Sequential, Softmax,
+    };
     pub use crate::prof::module::{Forward, Module};
     pub use crate::prof::operator::{KernelOp, OpKind};
+    pub use crate::prof::param_bag::ParamBag;
     pub use crate::prof::parameter::Parameter;
+    pub use crate::profile::parse_operators;
+    pub use crate::profile::*;
     pub use crate::std::scalar::{Arithmetic, Comparable, Float, Numeric, One, Scalar, Zero};
     pub use crate::std::shape::{MemoryLayout, Shape, Strides};
     pub use crate::storage::Storage;

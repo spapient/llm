@@ -89,7 +89,8 @@ fn safe_name(dtype: DType) -> Option<&'static str> {
         DType::U16 => "U16",
         DType::U8 => "U8",
         DType::Bool => "BOOL",
-        DType::Q8_0 | DType::Q4_0 | DType::Q4_K | DType::Q6_K => return None,
+        // 其余均为量化块类型：不在 safetensors 规范内，统一排除。
+        _ => return None,
     })
 }
 
@@ -186,7 +187,7 @@ impl WeightFormat for SafeTensorsFormat {
             Self::check_bounds(&entry, data.len())?;
             let slice = data[offsets[0]..offsets[1]].to_vec();
             let view = view_from_bytes(dtype, &shape, slice)?;
-            bag.insert(name.clone(), WeightEntry::new(view));
+            bag.insert(name.clone(), WeightEntry::new(view))?;
         }
         Ok(bag)
     }
@@ -257,8 +258,10 @@ mod tests {
 
     fn bag_pair() -> WeightBag {
         let mut bag = WeightBag::new(FormatKind::SafeTensors);
-        bag.insert("w.a", WeightEntry::new(fixture_f32(&[2], &[1.0, 2.0])));
-        bag.insert("w.b", WeightEntry::new(fixture_f32(&[3], &[3.0, 4.0, 5.0])));
+        bag.insert("w.a", WeightEntry::new(fixture_f32(&[2], &[1.0, 2.0])))
+            .expect("valid name");
+        bag.insert("w.b", WeightEntry::new(fixture_f32(&[3], &[3.0, 4.0, 5.0])))
+            .expect("valid name");
         bag.set_metadata("arch", "llm2-test");
         bag
     }
@@ -274,6 +277,32 @@ mod tests {
         assert_eq!(a, vec![1.0, 2.0]);
         assert_eq!(b, vec![3.0, 4.0, 5.0]);
         assert_eq!(back.metadata("arch"), Some("llm2-test"));
+    });
+
+    crate::rstest!(safetensors_bool_roundtrip, [] {
+        let storage = crate::storage::Storage::from_host(
+            vec![1u8, 0, 1],
+            DType::Bool,
+            crate::device::DeviceId::cpu(),
+        );
+        let view = crate::tensor::TensorView::contiguous(
+            storage,
+            crate::std::shape::Shape::new(&[3]),
+        )
+        .expect("view");
+        let mut bag = WeightBag::new(FormatKind::SafeTensors);
+        bag.insert("flag", WeightEntry::new(view)).expect("insert");
+        let mut bytes = Vec::new();
+        SafeTensorsFormat.write(&bag, &mut bytes).expect("write");
+        let back = SafeTensorsFormat.read(&bytes).expect("read");
+        let out = back
+            .get("flag")
+            .expect("entry")
+            .tensor
+            .storage()
+            .host_bytes()
+            .expect("host bytes");
+        assert_eq!(out, &[1u8, 0, 1]);
     });
 
     crate::rstest!(safetensors_rejects_out_of_bounds_offset, [] {
@@ -301,7 +330,8 @@ mod tests {
         bag.insert(
             "q",
             WeightEntry::new(crate::test::fixture_view(&[2]).expect("view")),
-        );
+        )
+        .expect("valid name");
         // 视图默认 F32；直接构造未知 dtype 视图走 codec 路径不开放，这里校验映射表本身。
         assert!(safe_name(DType::Q8_0).is_none());
         assert!(from_safe_name("BOGUS").is_none());

@@ -39,10 +39,7 @@ impl Shape {
         self.dims
             .get(axis)
             .copied()
-            .ok_or_else(|| FrameError::ShapeMismatch {
-                expected: Shape::new(&[axis + 1]),
-                actual: self.clone(),
-            })
+            .ok_or_else(|| FrameError::shape_mismatch(&[axis + 1], self.dims()))
     }
 
     /// 元素总数（各维乘积）；标量为 1。乘积溢出时返回错误，不回绕。
@@ -194,10 +191,7 @@ impl Strides {
         self.strides
             .get(axis)
             .copied()
-            .ok_or_else(|| FrameError::ShapeMismatch {
-                expected: Shape::new(&[axis + 1]),
-                actual: Shape::new(&[]),
-            })
+            .ok_or_else(|| FrameError::shape_mismatch(&[axis + 1], &[]))
     }
 
     pub fn as_slice(&self) -> &[usize] {
@@ -231,10 +225,10 @@ impl Strides {
     /// 校验步长维数与形状一致。
     pub fn validate(&self, shape: &Shape) -> Result<()> {
         if self.strides.len() != shape.rank() {
-            return Err(FrameError::ShapeMismatch {
-                expected: Shape::new(&[self.strides.len()]),
-                actual: shape.clone(),
-            });
+            return Err(FrameError::shape_mismatch(
+                &[self.strides.len()],
+                shape.dims(),
+            ));
         }
         Ok(())
     }

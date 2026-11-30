@@ -1,0 +1,668 @@
+//! 权重包：命名张量集合 + 量化元信息 + 分片元信息 + 自由形式元数据。
+//!
+//! 职责：
+//! - 作为模型 / 检查点与磁盘格式之间的中间表示；
+//! - 支持按并行维度切片加载（张量 / 流水并行分片）；
+//! - 惰性加载锚点：条目持有视图，字节段由格式层 mmap 托管。
+//!
+//! 本结构只承载中性数据；具体格式编解码契约与分派在 [`crate::format`]，避免 weight
+//! 与 format 双向直连。
+
+pub mod manifest;
+pub mod merkle;
+pub mod naming;
+pub mod patch;
+pub mod source;
+
+use crate::dtype::DType;
+use crate::std::error::{FrameError, Result};
+use crate::tensor::TensorView;
+use std::collections::{HashMap, HashSet};
+
+/// 支持的格式族；标签记录权重包的来源 / 目标格式，编解码实现见 [`crate::format`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FormatKind {
+    #[default]
+    L2m,
+    SafeTensors,
+    Gguf,
+    Torch,
+    Numpy,
+}
+
+/// 格式接入档位：自有原生写出 / 已落地导入 / 预留槽位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// 自有权重格式：唯一原生写出与最终部署格式。
+    Native,
+    /// 已落地读写 / 只读适配。
+    ImportReady,
+    /// 预留槽位；实现落地前探测命中后分派返回 `NotImplemented`。
+    Reserved,
+}
+
+impl FormatKind {
+    pub fn magic(self) -> Option<&'static [u8]> {
+        match self {
+            FormatKind::Gguf => Some(b"GGUF"),
+            FormatKind::L2m => Some(b"L2MF"),
+            FormatKind::Numpy => Some(b"\x93NUMPY"),
+            FormatKind::Torch => Some(b"PK\x03\x04"),
+            FormatKind::SafeTensors => None,
+        }
+    }
+
+    /// 稳定短名（清单 / 日志 / 配置统一锚点）。
+    #[must_use]
+    pub fn short_name(self) -> &'static str {
+        match self {
+            FormatKind::L2m => "l2mf",
+            FormatKind::SafeTensors => "safetensors",
+            FormatKind::Gguf => "gguf",
+            FormatKind::Torch => "torch",
+            FormatKind::Numpy => "numpy",
+        }
+    }
+
+    /// 扩展名兜底清单（不含点，小写）。
+    #[must_use]
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            FormatKind::L2m => &["l2mf", "u"],
+            FormatKind::SafeTensors => &["safetensors", "st"],
+            FormatKind::Gguf => &["gguf"],
+            FormatKind::Torch => &["bin", "pth", "pt"],
+            FormatKind::Numpy => &["npy", "npz"],
+        }
+    }
+
+    /// 接入档位。
+    #[must_use]
+    pub fn tier(self) -> Tier {
+        match self {
+            FormatKind::L2m => Tier::Native,
+            FormatKind::SafeTensors | FormatKind::Gguf => Tier::ImportReady,
+            FormatKind::Torch | FormatKind::Numpy => Tier::ImportReady,
+        }
+    }
+}
+
+/// 格式静态描述符：探测、扩展名兜底与档位共用一张闭集表。
+#[derive(Clone, Copy, Debug)]
+pub struct FormatDescriptor {
+    pub kind: FormatKind,
+    pub short: &'static str,
+    pub extensions: &'static [&'static str],
+    pub tier: Tier,
+}
+
+/// 已登记格式闭集；新增格式只在此表加一行槽位。
+pub const REGISTRY: &[FormatDescriptor] = &[
+    FormatDescriptor {
+        kind: FormatKind::L2m,
+        short: "l2mf",
+        extensions: &["l2mf", "u"],
+        tier: Tier::Native,
+    },
+    FormatDescriptor {
+        kind: FormatKind::SafeTensors,
+        short: "safetensors",
+        extensions: &["safetensors", "st"],
+        tier: Tier::ImportReady,
+    },
+    FormatDescriptor {
+        kind: FormatKind::Gguf,
+        short: "gguf",
+        extensions: &["gguf"],
+        tier: Tier::ImportReady,
+    },
+    FormatDescriptor {
+        kind: FormatKind::Torch,
+        short: "torch",
+        extensions: &["bin", "pth", "pt"],
+        tier: Tier::ImportReady,
+    },
+    FormatDescriptor {
+        kind: FormatKind::Numpy,
+        short: "numpy",
+        extensions: &["npy", "npz"],
+        tier: Tier::ImportReady,
+    },
+];
+
+/// 固定前缀是否命中；前缀长于来源字节时不命中。safetensors 无固定魔数，
+/// 按 8B LE 头长 + 头首字节 `{` 判定。
+fn magic_matches(kind: FormatKind, bytes: &[u8]) -> bool {
+    match kind.magic() {
+        Some(prefix) => bytes.starts_with(prefix),
+        None => match bytes.get(0..8) {
+            Some(head) => {
+                let header_len = u64::from_le_bytes(head.try_into().unwrap_or_default()) as usize;
+                bytes
+                    .get(8)
+                    .is_some_and(|&first| header_len > 0 && first == b'{')
+            }
+            None => false,
+        },
+    }
+}
+
+/// 探测来源格式：魔数优先，扩展名仅在无魔数命中时兜底；双不命中返回 `None`，
+/// 不静默回退到任何默认格式。
+#[must_use]
+pub fn probe(bytes: &[u8], ext: Option<&str>) -> Option<FormatKind> {
+    let ext_hit = ext.and_then(|ext| {
+        let ext = ext.to_ascii_lowercase();
+        REGISTRY
+            .iter()
+            .find(|descriptor| descriptor.extensions.contains(&ext.as_str()))
+            .map(|descriptor| descriptor.kind)
+    });
+    // ZIP 容器魔数在 torch 归档与 npz 之间共享：扩展名仲裁，无扩展名时归 torch。
+    if bytes.starts_with(b"PK\x03\x04") {
+        return match ext_hit {
+            Some(FormatKind::Numpy) => Some(FormatKind::Numpy),
+            _ => Some(FormatKind::Torch),
+        };
+    }
+    let magic_hit = REGISTRY
+        .iter()
+        .find(|descriptor| magic_matches(descriptor.kind, bytes))
+        .map(|descriptor| descriptor.kind);
+    match (magic_hit, ext_hit) {
+        (Some(magic), _) => Some(magic),
+        (None, Some(ext)) => Some(ext),
+        (None, None) => None,
+    }
+}
+
+/// 校验参数名：非空、点分段非空，段内仅 ASCII 字母 / 数字 / 下划线。
+///
+/// 与旧版 `WeightName::parse` 同一判据；构造期一次拦截空路径、空段与非法字符，
+/// 后续查找不再重复切分校验。
+pub fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(FrameError::Format("weight: empty parameter name".into()));
+    }
+    for segment in name.split('.') {
+        if segment.is_empty() {
+            return Err(FrameError::Format(format!(
+                "weight: empty segment in '{name}'"
+            )));
+        }
+        if !segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(FrameError::Format(format!(
+                "weight: illegal character in '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 量化块元信息。块布局字段从注册 [`QuantCodec`](crate::dtype::codec::QuantCodec)
+/// 派生，不在权重层手抄，避免与 codec 登记表漂移。
+#[derive(Clone, Debug)]
+pub struct QuantMeta {
+    pub dtype: DType,
+    /// 块内权重数。
+    pub block_len: usize,
+    /// 块字节数。
+    pub block_bytes: usize,
+    /// 分组量化的组大小（逐通道 / 组wise）。
+    pub group_size: usize,
+}
+
+impl QuantMeta {
+    /// 按精度从 codec 注册表派生块元信息；非量化精度返回 `None`。
+    pub fn for_dtype(dtype: DType, group_size: usize) -> Option<Self> {
+        crate::dtype::codec::codec(dtype).map(|codec| Self {
+            dtype,
+            block_len: codec.block_len(),
+            block_bytes: codec.block_bytes(),
+            group_size,
+        })
+    }
+}
+
+/// 张量分片定位：沿 `dim` 切到 `rank/world` 份。
+#[derive(Clone, Copy, Debug)]
+pub struct ShardMeta {
+    pub dim: usize,
+    pub rank: u32,
+    pub world: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct WeightEntry {
+    pub tensor: TensorView,
+    pub quant: Option<QuantMeta>,
+    pub shard: Option<ShardMeta>,
+}
+
+impl WeightEntry {
+    pub fn new(tensor: TensorView) -> Self {
+        Self {
+            tensor,
+            quant: None,
+            shard: None,
+        }
+    }
+}
+
+/// E8 体积门：参数级体积比不超过 1/24（24× 无损压缩参考线）。
+pub const E8_RATIO: f64 = 1.0 / 24.0;
+
+/// 容器度量：条目数、参数总数、工件体积、FP16 参考体积与无损标志；由权重包现算，不缓存派生结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metrics {
+    entries: usize,
+    params: u64,
+    artifact_bytes: u64,
+    fp16_reference_bytes: u64,
+    lossless: bool,
+}
+
+impl Metrics {
+    /// 条目总数。
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// 参数总数：各元素个数之和，溢出饱和。
+    #[must_use]
+    pub fn params(&self) -> u64 {
+        self.params
+    }
+
+    /// 工件字节数：条目驻留字节跨度之和，不含固定头 / 表 / 对齐填充。
+    #[must_use]
+    pub fn artifact_bytes(&self) -> u64 {
+        self.artifact_bytes
+    }
+
+    /// 全量 FP16 参考体积：Σ `numel × 2`，溢出饱和。
+    #[must_use]
+    pub fn fp16_reference_bytes(&self) -> u64 {
+        self.fp16_reference_bytes
+    }
+
+    /// 无损标志：所有条目都是非量化原生元素编码。
+    #[must_use]
+    pub fn lossless(&self) -> bool {
+        self.lossless
+    }
+
+    /// 总体积比：工件字节 / FP16 参考体积；参考体积为 0 时记 0。
+    #[must_use]
+    pub fn ratio(&self) -> f64 {
+        if self.fp16_reference_bytes == 0 {
+            0.0
+        } else {
+            self.artifact_bytes as f64 / self.fp16_reference_bytes as f64
+        }
+    }
+
+    /// 参数级体积比：工件字节 / (`params × 2`)。
+    #[must_use]
+    pub fn ratio_param(&self) -> f64 {
+        let denom = self.params.saturating_mul(2);
+        if denom == 0 {
+            0.0
+        } else {
+            self.artifact_bytes as f64 / denom as f64
+        }
+    }
+
+    /// E8 裁决：有参数、逐位无损且参数级体积比不超门限，同时成立才通过。
+    #[must_use]
+    pub fn e8_pass(&self) -> bool {
+        self.params > 0 && self.lossless && self.ratio_param() <= E8_RATIO
+    }
+}
+
+/// 单条目驻留字节：主机存储实长优先，设备侧按精度块布局推算。
+fn entry_bytes(entry: &WeightEntry) -> usize {
+    let view = &entry.tensor;
+    view.storage()
+        .host_bytes()
+        .map(<[u8]>::len)
+        .unwrap_or_else(|| view.dtype().byte_len(view.numel_checked().unwrap_or(0)))
+}
+
+/// 条目区间表自证：路径不重复、起点不早于 `data_start`、相邻区间不重叠。
+///
+/// `items` 为 `(名称, 起点, 终点)`，区间相对数据段起点；格式层登记偏移表后复用同一判据。
+///
+/// # Errors
+/// 重名、起点越界或区间重叠时返回 [`FrameError::Format`]。
+pub fn validate_intervals(items: &[(String, u64, u64)], data_start: u64) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut ordered: Vec<(&str, u64, u64)> = items
+        .iter()
+        .map(|(name, begin, end)| (name.as_str(), *begin, *end))
+        .collect();
+    ordered.sort_by_key(|&(_, begin, _)| begin);
+
+    let mut previous: Option<(u64, u64)> = None;
+    for (name, begin, end) in ordered {
+        if !seen.insert(name) {
+            return Err(FrameError::Format(format!(
+                "weight: duplicate entry '{name}'"
+            )));
+        }
+        if begin < data_start {
+            return Err(FrameError::Format(format!(
+                "weight: offset {begin} before data start {data_start} ('{name}')"
+            )));
+        }
+        if begin > end {
+            return Err(FrameError::Format(format!(
+                "weight: inverted interval {begin}..{end} ('{name}')"
+            )));
+        }
+        if let Some((_, prev_end)) = previous {
+            if prev_end > begin {
+                return Err(FrameError::Format(format!(
+                    "weight: interval overlap at '{name}' (prev end {prev_end} > begin {begin})"
+                )));
+            }
+        }
+        previous = Some((begin, end));
+    }
+    Ok(())
+}
+
+/// 命名权重集合。
+#[derive(Clone, Debug, Default)]
+pub struct WeightBag {
+    tensors: HashMap<String, WeightEntry>,
+    metadata: HashMap<String, String>,
+    format: FormatKind,
+}
+
+impl WeightBag {
+    pub fn new(format: FormatKind) -> Self {
+        Self {
+            tensors: HashMap::new(),
+            metadata: HashMap::new(),
+            format,
+        }
+    }
+
+    pub fn format(&self) -> FormatKind {
+        self.format
+    }
+
+    /// 登记一条权重；非法参数名返回校验错误，不写入表。
+    pub fn insert(&mut self, name: impl Into<String>, entry: WeightEntry) -> Result<()> {
+        let name = name.into();
+        validate_name(&name)?;
+        self.tensors.insert(name, entry);
+        Ok(())
+    }
+
+    /// 条目数。
+    pub fn entry_count(&self) -> usize {
+        self.tensors.len()
+    }
+
+    /// 元素总数（连乘溢出受控报错）。
+    pub fn param_count(&self) -> Result<usize> {
+        self.tensors.values().try_fold(0usize, |acc, entry| {
+            acc.checked_add(entry.tensor.numel_checked()?)
+                .ok_or_else(|| FrameError::InvalidState("weight: param count overflow".into()))
+        })
+    }
+
+    /// 驻留字节数：优先取主机存储实长，设备侧视图按精度块布局推算。
+    pub fn stored_bytes(&self) -> usize {
+        self.tensors.values().map(entry_bytes).sum()
+    }
+
+    /// 包级度量：条目数、参数数、工件体积、FP16 参考体积与无损标志，全程饱和求和。
+    pub fn metrics(&self) -> Result<Metrics> {
+        let mut params = 0u64;
+        let mut artifact_bytes = 0u64;
+        let mut lossless = true;
+        for entry in self.tensors.values() {
+            let numel = entry.tensor.numel_checked()?;
+            params = params.saturating_add(numel as u64);
+            artifact_bytes = artifact_bytes.saturating_add(entry_bytes(entry) as u64);
+            lossless = lossless && !entry.tensor.dtype().is_quantized();
+        }
+        Ok(Metrics {
+            entries: self.tensors.len(),
+            params,
+            artifact_bytes,
+            fp16_reference_bytes: params.saturating_mul(2),
+            lossless,
+        })
+    }
+
+    pub fn get(&self, name: &str) -> Option<&WeightEntry> {
+        self.tensors.get(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.tensors.keys()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &WeightEntry)> {
+        self.tensors.iter()
+    }
+
+    pub fn set_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.metadata.insert(key.into(), value.into());
+    }
+
+    pub fn metadata(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
+    }
+
+    /// 全部自由形式元数据（格式层清单往返用）。
+    pub fn metadata_map(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
+    /// 按维度切出本 rank 的分片视图（零拷贝切片，不复制权重字节）。
+    pub fn slice_shard(&self, dim: usize, rank: u32, world: u32) -> Result<WeightBag> {
+        if world == 0 {
+            return Err(FrameError::InvalidState("shard world must be > 0".into()));
+        }
+        if rank >= world {
+            return Err(FrameError::InvalidState(format!(
+                "shard rank {rank} out of range for world {world}"
+            )));
+        }
+        let world_n = world as usize;
+        let rank_n = rank as usize;
+        let mut out = WeightBag::new(self.format);
+        for (name, entry) in &self.tensors {
+            let size = entry.tensor.shape().dim_checked(dim)?;
+            let chunk = size.div_ceil(world_n);
+            let start = rank_n
+                .checked_mul(chunk)
+                .ok_or_else(|| FrameError::InvalidState("shard start overflow".into()))?;
+            let end = start
+                .checked_add(chunk)
+                .ok_or_else(|| FrameError::InvalidState("shard end overflow".into()))?;
+            let end = end.min(size);
+            let tensor = entry.tensor.slice(dim, start, end)?;
+            let mut shard_entry = WeightEntry::new(tensor);
+            shard_entry.quant = entry.quant.clone();
+            shard_entry.shard = Some(ShardMeta { dim, rank, world });
+            out.insert(name.clone(), shard_entry)?;
+        }
+        out.metadata = self.metadata.clone();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::{assert_dims, fixture_view};
+
+    crate::rstest!(insert_and_lookup, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "weight",
+            WeightEntry::new(fixture_view(&[2, 3]).expect("view")),
+        )
+        .expect("valid name");
+        assert!(bag.get("weight").is_some());
+        assert!(bag.names().any(|n| n == "weight"));
+    });
+
+    crate::rstest!(name_accepts_dotted_segments, [] {
+        assert!(validate_name("layers.0.attn_q.weight").is_ok());
+        assert!(validate_name("a.b_c1").is_ok());
+    });
+
+    crate::rstest!(name_rejects_empty_and_illegal, [] {
+        for bad in ["", "a..b", ".a", "a.", "a-b", "a b", "a/b"] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+    });
+
+    crate::rstest!(metrics_count_entries_params_and_bytes, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "a",
+            WeightEntry::new(fixture_view(&[2]).expect("view")),
+        )
+        .expect("valid name");
+        bag.insert(
+            "b",
+            WeightEntry::new(fixture_view(&[3]).expect("view")),
+        )
+        .expect("valid name");
+        assert_eq!(bag.entry_count(), 2);
+        assert_eq!(bag.param_count().expect("params"), 5);
+        assert_eq!(bag.stored_bytes(), 20);
+    });
+
+    crate::rstest!(metadata_roundtrip, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.set_metadata("arch", "test");
+        assert_eq!(bag.metadata("arch"), Some("test"));
+    });
+
+    crate::rstest!(slice_shard_split_first_dim, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w",
+            WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
+        )
+        .expect("valid name");
+
+        let rank0 = bag.slice_shard(0, 0, 2).expect("shard 0");
+        let rank1 = bag.slice_shard(0, 1, 2).expect("shard 1");
+
+        let e0 = rank0.get("w").expect("entry 0");
+        let e1 = rank1.get("w").expect("entry 1");
+        assert_dims(&e0.tensor, &[2, 2]);
+        assert_dims(&e1.tensor, &[2, 2]);
+        assert_eq!(e0.shard.expect("shard").rank, 0);
+        assert_eq!(e1.shard.expect("shard").world, 2);
+    });
+
+    crate::rstest!(slice_shard_rejects_zero_world, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w",
+            WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
+        )
+        .expect("valid name");
+        assert!(bag.slice_shard(0, 0, 0).is_err());
+    });
+
+    crate::rstest!(quant_meta_derived_from_codec, [] {
+        let meta = QuantMeta::for_dtype(DType::Q8_0, 64).expect("registered codec");
+        assert_eq!(meta.block_len, 32);
+        assert_eq!(meta.block_bytes, 34);
+        assert_eq!(meta.group_size, 64);
+        assert!(QuantMeta::for_dtype(DType::F32, 0).is_none());
+    });
+
+    crate::rstest!(slice_shard_rejects_rank_out_of_range, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w",
+            WeightEntry::new(fixture_view(&[4, 2]).expect("view")),
+        )
+        .expect("valid name");
+        assert!(bag.slice_shard(0, 2, 2).is_err());
+        assert!(bag.slice_shard(0, 3, 2).is_err());
+    });
+
+    crate::rstest!(metrics_reports_volume_and_lossless_flag, [] {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "a",
+            WeightEntry::new(fixture_view(&[2]).expect("view")),
+        )
+        .expect("valid name");
+        bag.insert(
+            "b",
+            WeightEntry::new(fixture_view(&[3]).expect("view")),
+        )
+        .expect("valid name");
+        let metrics = bag.metrics().expect("metrics");
+        assert_eq!(metrics.entries(), 2);
+        assert_eq!(metrics.params(), 5);
+        assert_eq!(metrics.artifact_bytes(), 20);
+        assert_eq!(metrics.fp16_reference_bytes(), 10);
+        assert!(metrics.lossless());
+        assert!((metrics.ratio() - 2.0).abs() < 1e-12);
+        assert!(!metrics.e8_pass());
+    });
+
+    crate::rstest!(interval_valid_non_overlapping_ok, [] {
+        let items = vec![
+            ("a".into(), 0u64, 8u64),
+            ("b".into(), 8u64, 16u64),
+        ];
+        assert!(validate_intervals(&items, 0).is_ok());
+    });
+
+    crate::rstest!(interval_rejects_duplicate_overlap_before_start_inverted, [] {
+        let duplicate = vec![("a".into(), 0u64, 8u64), ("a".into(), 8u64, 16u64)];
+        assert!(validate_intervals(&duplicate, 0).is_err());
+
+        let overlap = vec![("a".into(), 0u64, 8u64), ("b".into(), 4u64, 12u64)];
+        assert!(validate_intervals(&overlap, 0).is_err());
+
+        let before_start = vec![("a".into(), 4u64, 8u64)];
+        assert!(validate_intervals(&before_start, 8).is_err());
+
+        let inverted = vec![("a".into(), 8u64, 4u64)];
+        assert!(validate_intervals(&inverted, 0).is_err());
+    });
+
+    crate::rstest!(registry_probe_magic_extension_and_tier, [] {
+        assert_eq!(probe(b"GGUF....", None), Some(FormatKind::Gguf));
+        assert_eq!(probe(b"L2MF....", None), Some(FormatKind::L2m));
+        let mut safe = vec![0u8; 10];
+        safe[0..8].copy_from_slice(&2u64.to_le_bytes());
+        safe[8] = b'{';
+        assert_eq!(probe(&safe, None), Some(FormatKind::SafeTensors));
+
+        assert_eq!(probe(&[], Some("gguf")), Some(FormatKind::Gguf));
+        assert_eq!(probe(&[], Some("ST")), Some(FormatKind::SafeTensors));
+        assert_eq!(probe(&[], Some("onnx")), None);
+        assert_eq!(probe(b"????", None), None);
+
+        assert_eq!(FormatKind::L2m.tier(), Tier::Native);
+        assert_eq!(FormatKind::Gguf.tier(), Tier::ImportReady);
+        assert_eq!(FormatKind::SafeTensors.tier(), Tier::ImportReady);
+        for descriptor in REGISTRY {
+            assert_eq!(descriptor.short, descriptor.kind.short_name());
+            assert_eq!(descriptor.extensions, descriptor.kind.extensions());
+        }
+    });
+}

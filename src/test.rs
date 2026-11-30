@@ -32,9 +32,9 @@ use crate::device::DeviceId;
 #[cfg(test)]
 use crate::dtype::DType;
 #[cfg(test)]
-use crate::pipeline::dispatch::Dispatcher;
+use crate::reference::register_reference;
 #[cfg(test)]
-use crate::pipeline::reference::register_reference;
+use crate::registry::Dispatcher;
 #[cfg(test)]
 use crate::std::error::Result;
 #[cfg(test)]
