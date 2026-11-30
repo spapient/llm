@@ -277,7 +277,8 @@ fn ports_for(
         return crate::device::vendor::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "opencl")]
-    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "opencl"
+    if driver.binding == crate::device::registry::DriverBinding::Libloading
+        && driver.name == "opencl"
     {
         return crate::device::vendor::ports(driver, firmware, ownership);
     }

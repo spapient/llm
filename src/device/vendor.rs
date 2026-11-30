@@ -13,7 +13,9 @@
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 mod metal {
     use crate::device::driver::NativeDriver;
-    use crate::device::framework::{owned, Capability, CapabilityFlag, NativeHandle, Ownership, Ports};
+    use crate::device::framework::{
+        owned, Capability, CapabilityFlag, NativeHandle, Ownership, Ports,
+    };
     use crate::device::hardware::{DetectedDevice, DeviceProbe};
     use crate::device::registry::{DriverEntry, FirmwareEntry};
     use crate::device::{DeviceId, FirmwareInfo, FirmwareReport, Health, Vendor};
@@ -23,541 +25,723 @@ mod metal {
     use objc2_metal::{MTLCommandQueue, MTLCopyAllDevices, MTLDevice, MTLGPUFamily};
     use std::sync::{Arc, OnceLock};
 
-// ── 共享上下文（设备 + 命令队列）────────────────────────────────────────────
+    // ── 共享上下文（设备 + 命令队列）────────────────────────────────────────────
 
-/// 进程级 Metal 上下文：首块设备 + 命令队列。无设备时为 `None`。
-pub(crate) struct MetalContext {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
-    #[cfg_attr(not(feature = "metal-mps"), allow(dead_code))]
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-}
-
-impl MetalContext {
-    fn new() -> Result<Self> {
-        let devices = MTLCopyAllDevices();
-        let device = devices
-            .firstObject()
-            .ok_or_else(|| FrameError::InvalidState("metal: no device".into()))?;
-        let queue = device
-            .newCommandQueue()
-            .ok_or_else(|| FrameError::InvalidState("metal: newCommandQueue failed".into()))?;
-        Ok(Self { device, queue })
-    }
-}
-
-static CONTEXT: OnceLock<Option<Arc<MetalContext>>> = OnceLock::new();
-
-/// 进程级上下文懒初始化；无 Metal 设备返回 `None`（端口 / 工厂据此降级，不伪接通）。
-pub(crate) fn context() -> Option<Arc<MetalContext>> {
-    CONTEXT
-        .get_or_init(|| MetalContext::new().ok().map(Arc::new))
-        .clone()
-}
-
-// ── L3 端口：探测 / 驱动 / 固件 ─────────────────────────────────────────────
-
-/// Metal 探测：`MTLCopyAllDevices` 枚举本机全部 GPU，型号取设备名。
-struct MetalProbe;
-
-impl DeviceProbe for MetalProbe {
-    fn probe(&self) -> Result<Vec<DetectedDevice>> {
-        let devices = MTLCopyAllDevices();
-        let mut out = Vec::new();
-        for i in 0..devices.count() {
-            let dev = devices.objectAtIndex(i);
-            out.push(DetectedDevice {
-                id: DeviceId::gpu(Vendor::new("apple"), i as u32),
-                model: Some(dev.name().to_string()),
-            });
-        }
-        Ok(out)
-    }
-}
-
-/// Metal 驱动：归属判定复用档案快照；句柄取设备 `registryID`（真实非零）。
-struct MetalDriver {
-    ownership: Ownership,
-    ctx: Option<Arc<MetalContext>>,
-}
-
-impl NativeDriver for MetalDriver {
-    fn supports(&self, device: &DeviceId) -> bool {
-        owned(&self.ownership, device) && self.ctx.is_some()
+    /// 进程级 Metal 上下文：首块设备 + 命令队列。无设备时为 `None`。
+    pub(crate) struct MetalContext {
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        #[cfg_attr(not(feature = "metal-mps"), allow(dead_code))]
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     }
 
-    fn open(&self, device: &DeviceId) -> Result<()> {
-        if self.supports(device) {
-            Ok(())
-        } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
+    impl MetalContext {
+        fn new() -> Result<Self> {
+            let devices = MTLCopyAllDevices();
+            let device = devices
+                .firstObject()
+                .ok_or_else(|| FrameError::InvalidState("metal: no device".into()))?;
+            let queue = device
+                .newCommandQueue()
+                .ok_or_else(|| FrameError::InvalidState("metal: newCommandQueue failed".into()))?;
+            Ok(Self { device, queue })
         }
     }
 
-    fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
-        if !self.supports(device) {
-            return Err(FrameError::UnsupportedDevice(device.to_string()));
-        }
-        let ctx = self.ctx.as_ref().expect("supports ensures ctx");
-        Ok(NativeHandle {
-            raw: ctx.device.registryID() as usize,
-        })
-    }
-}
+    static CONTEXT: OnceLock<Option<Arc<MetalContext>>> = OnceLock::new();
 
-/// Metal 固件：驱动版本恒为 Metal；健康常驻；实测 fp16（Apple GPU 全系支持），余量回退档案。
-struct MetalFirmware {
-    ownership: Ownership,
-    ctx: Option<Arc<MetalContext>>,
-}
-
-impl FirmwareReport for MetalFirmware {
-    fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
-        if !owned(&self.ownership, device) {
-            return Err(FrameError::UnsupportedDevice(device.to_string()));
-        }
-        Ok(FirmwareInfo {
-            driver_version: Some("Metal".into()),
-            firmware_version: None,
-        })
+    /// 进程级上下文懒初始化；无 Metal 设备返回 `None`（端口 / 工厂据此降级，不伪接通）。
+    pub(crate) fn context() -> Option<Arc<MetalContext>> {
+        CONTEXT
+            .get_or_init(|| MetalContext::new().ok().map(Arc::new))
+            .clone()
     }
 
-    fn health(&self, device: &DeviceId) -> Result<Health> {
-        if owned(&self.ownership, device) && self.ctx.is_some() {
-            Ok(Health::Healthy)
-        } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
+    // ── L3 端口：探测 / 驱动 / 固件 ─────────────────────────────────────────────
+
+    /// Metal 探测：`MTLCopyAllDevices` 枚举本机全部 GPU，型号取设备名。
+    struct MetalProbe;
+
+    impl DeviceProbe for MetalProbe {
+        fn probe(&self) -> Result<Vec<DetectedDevice>> {
+            let devices = MTLCopyAllDevices();
+            let mut out = Vec::new();
+            for i in 0..devices.count() {
+                let dev = devices.objectAtIndex(i);
+                out.push(DetectedDevice {
+                    id: DeviceId::gpu(Vendor::new("apple"), i as u32),
+                    model: Some(dev.name().to_string()),
+                });
+            }
+            Ok(out)
         }
     }
 
-    fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
-        if !owned(&self.ownership, device) {
-            return Capability::default();
+    /// Metal 驱动：归属判定复用档案快照；句柄取设备 `registryID`（真实非零）。
+    struct MetalDriver {
+        ownership: Ownership,
+        ctx: Option<Arc<MetalContext>>,
+    }
+
+    impl NativeDriver for MetalDriver {
+        fn supports(&self, device: &DeviceId) -> bool {
+            owned(&self.ownership, device) && self.ctx.is_some()
         }
-        let mut cap = fallback.with(CapabilityFlag::Fp16);
-        if let Some(ctx) = &self.ctx {
-            if ctx.device.supportsFamily(MTLGPUFamily::Apple9) {
-                cap = cap.with(CapabilityFlag::Bf16);
+
+        fn open(&self, device: &DeviceId) -> Result<()> {
+            if self.supports(device) {
+                Ok(())
+            } else {
+                Err(FrameError::UnsupportedDevice(device.to_string()))
             }
         }
-        cap
-    }
-}
 
-/// 端口工厂入口（`framework::ports_for` 按 `Objc2Metal` 绑定族分派至此）。
-pub(crate) fn ports(
-    driver: &DriverEntry,
-    firmware: Option<&FirmwareEntry>,
-    ownership: &Ownership,
-) -> Ports {
-    let _ = (driver, firmware);
-    let ctx = context();
-    Ports::new(
-        Some(Arc::new(MetalProbe)),
-        Some(Arc::new(MetalDriver {
-            ownership: ownership.clone(),
-            ctx: ctx.clone(),
-        })),
-        Some(Arc::new(MetalFirmware {
-            ownership: ownership.clone(),
-            ctx,
-        })),
-    )
-}
-
-// ── L4 厂商预置内核：配置读 Lib（dlopen）+ 配置读类名（AnyClass）─────────────────
-
-#[cfg(feature = "metal-mps")]
-mod mps {
-    use super::{context, MetalContext};
-    use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
-    use crate::device::registry::{DriverArchive, KernelArchive};
-    use crate::device::DeviceId;
-    use crate::dtype::DType;
-    use crate::prof::operator::{OpDef, OpKind};
-    use crate::reference::host::{read_view, write_view};
-    use crate::std::error::{FrameError, Result};
-    use crate::std::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
-    use crate::tensor::TensorView;
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-    use objc2_metal::{
-        MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice,
-        MTLResourceOptions,
-    };
-    use std::collections::HashMap;
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
-    use std::sync::{Arc, OnceLock};
-
-    /// `MPSDataTypeFloat32`（FloatBit 0x10000000 | 32）。
-    const MPS_FLOAT32: u32 = 0x1000_0020;
-
-    /// 按名查 Objective-C 类（配置声明的厂商内核类名 / MPS 矩阵类）。
-    fn lookup_class(name: &str) -> Result<&'static AnyClass> {
-        let cname = std::ffi::CString::new(name)
-            .map_err(|_| FrameError::InvalidState(format!("invalid class name {name}")))?;
-        AnyClass::get(&cname)
-            .ok_or_else(|| FrameError::InvalidState(format!("MPS class {name} absent")))
-    }
-
-    /// 声明式内核档位：配置类名 → 编码模式（薄分派，非着色器）。
-    #[derive(Clone, Copy)]
-    enum MpsOp {
-        MatMul,
-        SoftMax,
-    }
-
-    impl MpsOp {
-        fn from_class(class: &str) -> Option<Self> {
-            match class {
-                "MPSMatrixMultiplication" => Some(Self::MatMul),
-                "MPSMatrixSoftMax" => Some(Self::SoftMax),
-                _ => None,
+        fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
+            if !self.supports(device) {
+                return Err(FrameError::UnsupportedDevice(device.to_string()));
             }
+            let ctx = self.ctx.as_ref().expect("supports ensures ctx");
+            Ok(NativeHandle {
+                raw: ctx.device.registryID() as usize,
+            })
         }
     }
 
-    /// 配置事实源：算子规范名 → (厂商内核类名, 策略档位)，取自随仓 `registry.toml`。
-    static MPS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
-
-    fn mps_map() -> &'static HashMap<String, (String, KernelStrategy)> {
-        MPS_MAP.get_or_init(|| {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(
-                paths
-                    .registry
-                    .to_str()
-                    .expect("registry archive path utf-8"),
-            )
-            .expect("registry archive parses");
-            let archive = KernelArchive::from_table(&table).expect("registry archive valid");
-            archive
-                .kernels
-                .iter()
-                .filter_map(|entry| {
-                    entry.mps.as_ref().map(|class| {
-                        (
-                            entry.kind.as_str().to_string(),
-                            (class.clone(), entry.strategy),
-                        )
-                    })
-                })
-                .collect()
-        })
+    /// Metal 固件：驱动版本恒为 Metal；健康常驻；实测 fp16（Apple GPU 全系支持），余量回退档案。
+    struct MetalFirmware {
+        ownership: Ownership,
+        ctx: Option<Arc<MetalContext>>,
     }
 
-    /// 配置读 Lib：从 `driver.toml` metal 条目 `library` 的当前平台分支取框架路径，
-    /// 运行期 `dlopen` 装载厂商框架（保持 `Library` 存活以维持类注册）。
-    static MPS_LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
+    impl FirmwareReport for MetalFirmware {
+        fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
+            if !owned(&self.ownership, device) {
+                return Err(FrameError::UnsupportedDevice(device.to_string()));
+            }
+            Ok(FirmwareInfo {
+                driver_version: Some("Metal".into()),
+                firmware_version: None,
+            })
+        }
 
-    fn mps_library() -> Option<&'static libloading::Library> {
-        MPS_LIB
-            .get_or_init(|| {
+        fn health(&self, device: &DeviceId) -> Result<Health> {
+            if owned(&self.ownership, device) && self.ctx.is_some() {
+                Ok(Health::Healthy)
+            } else {
+                Err(FrameError::UnsupportedDevice(device.to_string()))
+            }
+        }
+
+        fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
+            if !owned(&self.ownership, device) {
+                return Capability::default();
+            }
+            let mut cap = fallback.with(CapabilityFlag::Fp16);
+            if let Some(ctx) = &self.ctx {
+                if ctx.device.supportsFamily(MTLGPUFamily::Apple9) {
+                    cap = cap.with(CapabilityFlag::Bf16);
+                }
+            }
+            cap
+        }
+    }
+
+    /// 端口工厂入口（`framework::ports_for` 按 `Objc2Metal` 绑定族分派至此）。
+    pub(crate) fn ports(
+        driver: &DriverEntry,
+        firmware: Option<&FirmwareEntry>,
+        ownership: &Ownership,
+    ) -> Ports {
+        let _ = (driver, firmware);
+        let ctx = context();
+        Ports::new(
+            Some(Arc::new(MetalProbe)),
+            Some(Arc::new(MetalDriver {
+                ownership: ownership.clone(),
+                ctx: ctx.clone(),
+            })),
+            Some(Arc::new(MetalFirmware {
+                ownership: ownership.clone(),
+                ctx,
+            })),
+        )
+    }
+
+    // ── L4 厂商预置内核：配置读 Lib（dlopen）+ 配置读类名（AnyClass）─────────────────
+
+    #[cfg(feature = "metal-mps")]
+    mod mps {
+        use super::{context, MetalContext};
+        use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
+        use crate::device::registry::{DriverArchive, KernelArchive};
+        use crate::device::DeviceId;
+        use crate::dtype::DType;
+        use crate::prof::operator::{OpDef, OpKind};
+        use crate::reference::host::{read_view, write_view};
+        use crate::std::error::{FrameError, Result};
+        use crate::std::shape::MemoryLayout;
+        use crate::strategy::KernelStrategy;
+        use crate::tensor::TensorView;
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+        use objc2_metal::{
+            MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice,
+            MTLResourceOptions,
+        };
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use std::ptr::NonNull;
+        use std::sync::{Arc, OnceLock};
+
+        /// `MPSDataTypeFloat32`（FloatBit 0x10000000 | 32）。
+        const MPS_FLOAT32: u32 = 0x1000_0020;
+
+        /// 按名查 Objective-C 类（配置声明的厂商内核类名 / MPS 矩阵类）。
+        fn lookup_class(name: &str) -> Result<&'static AnyClass> {
+            let cname = std::ffi::CString::new(name)
+                .map_err(|_| FrameError::InvalidState(format!("invalid class name {name}")))?;
+            AnyClass::get(&cname)
+                .ok_or_else(|| FrameError::InvalidState(format!("MPS class {name} absent")))
+        }
+
+        /// 声明式内核档位：配置类名 → 编码模式（薄分派，非着色器）。
+        #[derive(Clone, Copy)]
+        enum MpsOp {
+            MatMul,
+            SoftMax,
+        }
+
+        impl MpsOp {
+            fn from_class(class: &str) -> Option<Self> {
+                match class {
+                    "MPSMatrixMultiplication" => Some(Self::MatMul),
+                    "MPSMatrixSoftMax" => Some(Self::SoftMax),
+                    _ => None,
+                }
+            }
+        }
+
+        /// 配置事实源：算子规范名 → (厂商内核类名, 策略档位)，取自随仓 `registry.toml`。
+        static MPS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
+
+        fn mps_map() -> &'static HashMap<String, (String, KernelStrategy)> {
+            MPS_MAP.get_or_init(|| {
                 let paths = crate::meta::archive_paths();
                 let table = crate::std::toml::load_table(
-                    paths.driver.to_str().expect("driver archive path utf-8"),
+                    paths
+                        .registry
+                        .to_str()
+                        .expect("registry archive path utf-8"),
                 )
-                .ok()?;
-                let archive = DriverArchive::from_table(&table).ok()?;
-                let entry = archive.get("metal")?;
-                let branch = entry
-                    .library
+                .expect("registry archive parses");
+                let archive = KernelArchive::from_table(&table).expect("registry archive valid");
+                archive
+                    .kernels
                     .iter()
-                    .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
-                // SAFETY: 配置声明的系统框架路径，dlopen 装载系统库。
-                unsafe { libloading::Library::new(&branch.path) }.ok()
+                    .filter_map(|entry| {
+                        entry.mps.as_ref().map(|class| {
+                            (
+                                entry.kind.as_str().to_string(),
+                                (class.clone(), entry.strategy),
+                            )
+                        })
+                    })
+                    .collect()
             })
-            .as_ref()
-    }
-
-    fn platform_matches(platform: &str) -> bool {
-        match platform {
-            "macos" => cfg!(target_os = "macos"),
-            "linux" => cfg!(target_os = "linux"),
-            "windows" => cfg!(target_os = "windows"),
-            "apple" => cfg!(target_vendor = "apple"),
-            _ => false,
-        }
-    }
-
-    /// 厂商预置内核：持上下文 + 配置类名 + 编码档位；前向经主机字节上下行 + 运行期调类。
-    struct MpsKernel {
-        def: OpDef,
-        key: OpKey,
-        ctx: Arc<MetalContext>,
-        class: String,
-        op: MpsOp,
-        strategy: KernelStrategy,
-    }
-
-    fn f32_bytes(x: &[f32]) -> &[u8] {
-        // SAFETY: f32 为 Pod。
-        unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) }
-    }
-
-    fn arity_err(op: &str, expected: usize, actual: usize) -> FrameError {
-        FrameError::InvalidState(format!(
-            "metal {op}: expected {expected} inputs, got {actual}"
-        ))
-    }
-
-    fn upload(ctx: &MetalContext, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        let ptr = NonNull::new(bytes.as_ptr() as *mut c_void)
-            .ok_or_else(|| FrameError::InvalidState("metal: null buffer ptr".into()))?;
-        // SAFETY: ptr 指向有效内存，长度匹配；Shared 存储主机可读写。
-        unsafe {
-            ctx.device.newBufferWithBytes_length_options(
-                ptr,
-                bytes.len() as _,
-                MTLResourceOptions::StorageModeShared,
-            )
-        }
-        .ok_or_else(|| FrameError::InvalidState("metal: newBufferWithBytes failed".into()))
-    }
-
-    fn alloc(ctx: &MetalContext, len: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        ctx.device
-            .newBufferWithLength_options(len as _, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| FrameError::InvalidState("metal: newBufferWithLength failed".into()))
-    }
-
-    /// 按名查 `MPSMatrixDescriptor` / `MPSMatrix` 类，把缓冲包装为行主序 f32 矩阵。
-    fn mps_matrix(
-        buf: &ProtocolObject<dyn MTLBuffer>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Retained<AnyObject>> {
-        let desc_cls = lookup_class("MPSMatrixDescriptor")?;
-        let mat_cls = lookup_class("MPSMatrix")?;
-        // SAFETY: 描述符 / 矩阵类已由配置 dlopen 注册；维度 / 行距与缓冲布局一致，dataType=f32。
-        unsafe {
-            let desc: *mut AnyObject = msg_send![
-                desc_cls,
-                matrixDescriptorWithRows: rows,
-                columns: cols,
-                rowBytes: cols * 4,
-                dataType: MPS_FLOAT32
-            ];
-            let mat: *mut AnyObject = msg_send![mat_cls, alloc];
-            let mat: *mut AnyObject = msg_send![mat, initWithBuffer: buf, descriptor: desc];
-            Retained::from_raw(mat)
-                .ok_or_else(|| FrameError::InvalidState("MPSMatrix init failed".into()))
-        }
-    }
-
-    fn submit(cmdbuf: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
-        cmdbuf.commit();
-        cmdbuf.waitUntilCompleted();
-        if cmdbuf.status() == MTLCommandBufferStatus::Error {
-            let msg = cmdbuf
-                .error()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown".into());
-            return Err(FrameError::InvalidState(format!(
-                "metal: dispatch error: {msg}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn download(buf: &ProtocolObject<dyn MTLBuffer>, out: &mut [f32]) {
-        // SAFETY: Shared 存储 contents 主机可读，派发已完成。
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                buf.contents().as_ptr() as *const f32,
-                out.as_mut_ptr(),
-                out.len(),
-            );
-        }
-    }
-
-    impl MpsKernel {
-        fn command_buffer(&self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-            self.ctx
-                .queue
-                .commandBuffer()
-                .ok_or_else(|| FrameError::InvalidState("metal: commandBuffer failed".into()))
         }
 
-        /// 矩阵乘：配置类名（`MPSMatrixMultiplication`）→ C = A·B。
-        fn run_matmul(
-            &self,
-            a: &[f32],
-            b: &[f32],
-            m: usize,
-            k: usize,
-            n: usize,
-        ) -> Result<Vec<f32>> {
-            if m * n == 0 {
-                return Ok(Vec::new());
+        /// 配置读 Lib：从 `driver.toml` metal 条目 `library` 的当前平台分支取框架路径，
+        /// 运行期 `dlopen` 装载厂商框架（保持 `Library` 存活以维持类注册）。
+        static MPS_LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
+
+        fn mps_library() -> Option<&'static libloading::Library> {
+            MPS_LIB
+                .get_or_init(|| {
+                    let paths = crate::meta::archive_paths();
+                    let table = crate::std::toml::load_table(
+                        paths.driver.to_str().expect("driver archive path utf-8"),
+                    )
+                    .ok()?;
+                    let archive = DriverArchive::from_table(&table).ok()?;
+                    let entry = archive.get("metal")?;
+                    let branch = entry
+                        .library
+                        .iter()
+                        .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
+                    // SAFETY: 配置声明的系统框架路径，dlopen 装载系统库。
+                    unsafe { libloading::Library::new(&branch.path) }.ok()
+                })
+                .as_ref()
+        }
+
+        fn platform_matches(platform: &str) -> bool {
+            match platform {
+                "macos" => cfg!(target_os = "macos"),
+                "linux" => cfg!(target_os = "linux"),
+                "windows" => cfg!(target_os = "windows"),
+                "apple" => cfg!(target_vendor = "apple"),
+                _ => false,
             }
-            let ab = upload(&self.ctx, f32_bytes(a))?;
-            let bb = upload(&self.ctx, f32_bytes(b))?;
-            let cb = alloc(&self.ctx, m * n * 4)?;
-            let am = mps_matrix(&ab, m, k)?;
-            let bm = mps_matrix(&bb, k, n)?;
-            let cm = mps_matrix(&cb, m, n)?;
-            let cls = lookup_class(&self.class)?;
-            let cmdbuf = self.command_buffer()?;
-            // SAFETY: 类已注册；设备 / 缓冲 / 矩阵在编码执行期存活，维度 m×k·k×n→m×n 一致。
+        }
+
+        /// 厂商预置内核：持上下文 + 配置类名 + 编码档位；前向经主机字节上下行 + 运行期调类。
+        struct MpsKernel {
+            def: OpDef,
+            key: OpKey,
+            ctx: Arc<MetalContext>,
+            class: String,
+            op: MpsOp,
+            strategy: KernelStrategy,
+        }
+
+        fn f32_bytes(x: &[f32]) -> &[u8] {
+            // SAFETY: f32 为 Pod。
+            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) }
+        }
+
+        fn arity_err(op: &str, expected: usize, actual: usize) -> FrameError {
+            FrameError::InvalidState(format!(
+                "metal {op}: expected {expected} inputs, got {actual}"
+            ))
+        }
+
+        fn upload(
+            ctx: &MetalContext,
+            bytes: &[u8],
+        ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
+            let ptr = NonNull::new(bytes.as_ptr() as *mut c_void)
+                .ok_or_else(|| FrameError::InvalidState("metal: null buffer ptr".into()))?;
+            // SAFETY: ptr 指向有效内存，长度匹配；Shared 存储主机可读写。
             unsafe {
-                let kernel: *mut AnyObject = msg_send![cls, alloc];
-                let kernel: *mut AnyObject = msg_send![
-                    kernel,
-                    initWithDevice: &*self.ctx.device,
-                    resultRows: m,
-                    resultColumns: n,
-                    interiorColumns: k
-                ];
-                let _: () = msg_send![
-                    kernel,
-                    encodeToCommandBuffer: &*cmdbuf,
-                    leftMatrix: &*am,
-                    rightMatrix: &*bm,
-                    resultMatrix: &*cm
-                ];
+                ctx.device.newBufferWithBytes_length_options(
+                    ptr,
+                    bytes.len() as _,
+                    MTLResourceOptions::StorageModeShared,
+                )
             }
-            submit(&cmdbuf)?;
-            let mut out = vec![0f32; m * n];
-            download(&cb, &mut out);
-            Ok(out)
+            .ok_or_else(|| FrameError::InvalidState("metal: newBufferWithBytes failed".into()))
         }
 
-        /// 行 softmax：配置类名（`MPSMatrixSoftMax`）→ 每行 cols 维归一。
-        fn run_softmax(&self, x: &[f32], rows: usize, d: usize) -> Result<Vec<f32>> {
-            if rows == 0 {
-                return Ok(Vec::new());
-            }
-            let xb = upload(&self.ctx, f32_bytes(x))?;
-            let yb = alloc(&self.ctx, x.len() * 4)?;
-            let xm = mps_matrix(&xb, rows, d)?;
-            let ym = mps_matrix(&yb, rows, d)?;
-            let cls = lookup_class(&self.class)?;
-            let cmdbuf = self.command_buffer()?;
-            // SAFETY: 类已注册；输入 / 输出矩阵缓冲存活，维度 rows×d 一致。
+        fn alloc(
+            ctx: &MetalContext,
+            len: usize,
+        ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
+            ctx.device
+                .newBufferWithLength_options(len as _, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| FrameError::InvalidState("metal: newBufferWithLength failed".into()))
+        }
+
+        /// 按名查 `MPSMatrixDescriptor` / `MPSMatrix` 类，把缓冲包装为行主序 f32 矩阵。
+        fn mps_matrix(
+            buf: &ProtocolObject<dyn MTLBuffer>,
+            rows: usize,
+            cols: usize,
+        ) -> Result<Retained<AnyObject>> {
+            let desc_cls = lookup_class("MPSMatrixDescriptor")?;
+            let mat_cls = lookup_class("MPSMatrix")?;
+            // SAFETY: 描述符 / 矩阵类已由配置 dlopen 注册；维度 / 行距与缓冲布局一致，dataType=f32。
             unsafe {
-                let kernel: *mut AnyObject = msg_send![cls, alloc];
-                let kernel: *mut AnyObject = msg_send![kernel, initWithDevice: &*self.ctx.device];
-                let _: () = msg_send![
-                    kernel,
-                    encodeToCommandBuffer: &*cmdbuf,
-                    inputMatrix: &*xm,
-                    resultMatrix: &*ym
+                let desc: *mut AnyObject = msg_send![
+                    desc_cls,
+                    matrixDescriptorWithRows: rows,
+                    columns: cols,
+                    rowBytes: cols * 4,
+                    dataType: MPS_FLOAT32
                 ];
+                let mat: *mut AnyObject = msg_send![mat_cls, alloc];
+                let mat: *mut AnyObject = msg_send![mat, initWithBuffer: buf, descriptor: desc];
+                Retained::from_raw(mat)
+                    .ok_or_else(|| FrameError::InvalidState("MPSMatrix init failed".into()))
             }
-            submit(&cmdbuf)?;
-            let mut out = vec![0f32; x.len()];
-            download(&yb, &mut out);
-            Ok(out)
-        }
-    }
-
-    impl Operator for MpsKernel {
-        fn def(&self) -> &OpDef {
-            &self.def
         }
 
-        fn forward(
-            &self,
-            ctx: &dyn ExecutionContext,
-            inputs: &[TensorView],
-        ) -> Result<Vec<TensorView>> {
-            let dev = ctx.device();
-            let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
-            if dt != DType::F32 {
-                return Err(FrameError::UnsupportedDtype(dt.as_str()));
+        fn submit(cmdbuf: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+            cmdbuf.commit();
+            cmdbuf.waitUntilCompleted();
+            if cmdbuf.status() == MTLCommandBufferStatus::Error {
+                let msg = cmdbuf
+                    .error()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                return Err(FrameError::InvalidState(format!(
+                    "metal: dispatch error: {msg}"
+                )));
             }
-            match self.op {
-                MpsOp::MatMul => {
-                    let [a, b] = inputs else {
-                        return Err(arity_err("matmul", 2, inputs.len()));
-                    };
-                    let a = read_view::<f32>(a)?;
-                    let b = read_view::<f32>(b)?;
-                    if a.dims.len() != 2 || b.dims.len() != 2 {
-                        return Err(FrameError::shape_mismatch(
-                            &[2, 2],
-                            &[a.dims.len(), b.dims.len()],
-                        ));
-                    }
-                    let (m, k) = (a.dims[0], a.dims[1]);
-                    let (k2, n) = (b.dims[0], b.dims[1]);
-                    if k != k2 {
-                        return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                    }
-                    let out = self.run_matmul(&a.elems, &b.elems, m, k, n)?;
-                    Ok(vec![write_view(&[m, n], &out, dev)?])
+            Ok(())
+        }
+
+        fn download(buf: &ProtocolObject<dyn MTLBuffer>, out: &mut [f32]) {
+            // SAFETY: Shared 存储 contents 主机可读，派发已完成。
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf.contents().as_ptr() as *const f32,
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+        }
+
+        impl MpsKernel {
+            fn command_buffer(&self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+                self.ctx
+                    .queue
+                    .commandBuffer()
+                    .ok_or_else(|| FrameError::InvalidState("metal: commandBuffer failed".into()))
+            }
+
+            /// 矩阵乘：配置类名（`MPSMatrixMultiplication`）→ C = A·B。
+            fn run_matmul(
+                &self,
+                a: &[f32],
+                b: &[f32],
+                m: usize,
+                k: usize,
+                n: usize,
+            ) -> Result<Vec<f32>> {
+                if m * n == 0 {
+                    return Ok(Vec::new());
                 }
-                MpsOp::SoftMax => {
-                    let [x] = inputs else {
-                        return Err(arity_err("softmax", 1, inputs.len()));
-                    };
-                    let a = read_view::<f32>(x)?;
-                    let d = *a
-                        .dims
-                        .last()
-                        .ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
-                    let rows = a.elems.len() / d;
-                    let out = self.run_softmax(&a.elems, rows, d)?;
-                    Ok(vec![write_view(&a.dims, &out, dev)?])
+                let ab = upload(&self.ctx, f32_bytes(a))?;
+                let bb = upload(&self.ctx, f32_bytes(b))?;
+                let cb = alloc(&self.ctx, m * n * 4)?;
+                let am = mps_matrix(&ab, m, k)?;
+                let bm = mps_matrix(&bb, k, n)?;
+                let cm = mps_matrix(&cb, m, n)?;
+                let cls = lookup_class(&self.class)?;
+                let cmdbuf = self.command_buffer()?;
+                // SAFETY: 类已注册；设备 / 缓冲 / 矩阵在编码执行期存活，维度 m×k·k×n→m×n 一致。
+                unsafe {
+                    let kernel: *mut AnyObject = msg_send![cls, alloc];
+                    let kernel: *mut AnyObject = msg_send![
+                        kernel,
+                        initWithDevice: &*self.ctx.device,
+                        resultRows: m,
+                        resultColumns: n,
+                        interiorColumns: k
+                    ];
+                    let _: () = msg_send![
+                        kernel,
+                        encodeToCommandBuffer: &*cmdbuf,
+                        leftMatrix: &*am,
+                        rightMatrix: &*bm,
+                        resultMatrix: &*cm
+                    ];
+                }
+                submit(&cmdbuf)?;
+                let mut out = vec![0f32; m * n];
+                download(&cb, &mut out);
+                Ok(out)
+            }
+
+            /// 行 softmax：配置类名（`MPSMatrixSoftMax`）→ 每行 cols 维归一。
+            fn run_softmax(&self, x: &[f32], rows: usize, d: usize) -> Result<Vec<f32>> {
+                if rows == 0 {
+                    return Ok(Vec::new());
+                }
+                let xb = upload(&self.ctx, f32_bytes(x))?;
+                let yb = alloc(&self.ctx, x.len() * 4)?;
+                let xm = mps_matrix(&xb, rows, d)?;
+                let ym = mps_matrix(&yb, rows, d)?;
+                let cls = lookup_class(&self.class)?;
+                let cmdbuf = self.command_buffer()?;
+                // SAFETY: 类已注册；输入 / 输出矩阵缓冲存活，维度 rows×d 一致。
+                unsafe {
+                    let kernel: *mut AnyObject = msg_send![cls, alloc];
+                    let kernel: *mut AnyObject =
+                        msg_send![kernel, initWithDevice: &*self.ctx.device];
+                    let _: () = msg_send![
+                        kernel,
+                        encodeToCommandBuffer: &*cmdbuf,
+                        inputMatrix: &*xm,
+                        resultMatrix: &*ym
+                    ];
+                }
+                submit(&cmdbuf)?;
+                let mut out = vec![0f32; x.len()];
+                download(&yb, &mut out);
+                Ok(out)
+            }
+        }
+
+        impl Operator for MpsKernel {
+            fn def(&self) -> &OpDef {
+                &self.def
+            }
+
+            fn forward(
+                &self,
+                ctx: &dyn ExecutionContext,
+                inputs: &[TensorView],
+            ) -> Result<Vec<TensorView>> {
+                let dev = ctx.device();
+                let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
+                if dt != DType::F32 {
+                    return Err(FrameError::UnsupportedDtype(dt.as_str()));
+                }
+                match self.op {
+                    MpsOp::MatMul => {
+                        let [a, b] = inputs else {
+                            return Err(arity_err("matmul", 2, inputs.len()));
+                        };
+                        let a = read_view::<f32>(a)?;
+                        let b = read_view::<f32>(b)?;
+                        if a.dims.len() != 2 || b.dims.len() != 2 {
+                            return Err(FrameError::shape_mismatch(
+                                &[2, 2],
+                                &[a.dims.len(), b.dims.len()],
+                            ));
+                        }
+                        let (m, k) = (a.dims[0], a.dims[1]);
+                        let (k2, n) = (b.dims[0], b.dims[1]);
+                        if k != k2 {
+                            return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                        }
+                        let out = self.run_matmul(&a.elems, &b.elems, m, k, n)?;
+                        Ok(vec![write_view(&[m, n], &out, dev)?])
+                    }
+                    MpsOp::SoftMax => {
+                        let [x] = inputs else {
+                            return Err(arity_err("softmax", 1, inputs.len()));
+                        };
+                        let a = read_view::<f32>(x)?;
+                        let d = *a
+                            .dims
+                            .last()
+                            .ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
+                        let rows = a.elems.len() / d;
+                        let out = self.run_softmax(&a.elems, rows, d)?;
+                        Ok(vec![write_view(&a.dims, &out, dev)?])
+                    }
                 }
             }
         }
-    }
 
-    impl Kernel for MpsKernel {
-        fn key(&self) -> OpKey {
-            self.key.clone()
+        impl Kernel for MpsKernel {
+            fn key(&self) -> OpKey {
+                self.key.clone()
+            }
+
+            fn strategy(&self) -> KernelStrategy {
+                self.strategy
+            }
         }
 
-        fn strategy(&self) -> KernelStrategy {
-            self.strategy
+        /// 厂商内核工厂（`KernelFactoryFn` 契约）：工厂键 `metal-<算子名>` → 配置声明的预置内核。
+        /// 类名 / 策略由 `registry.toml` 的 `mps` 字段驱动；框架库由 `driver.toml` 的 `library`
+        /// 驱动 dlopen。无设备 / 非 f32 / 未配置 / 框架装载失败返回 `None`（回退参考，不伪接通）。
+        pub fn metal_factory(
+            name: &str,
+            device: DeviceId,
+            dtype: DType,
+            layout: MemoryLayout,
+        ) -> Option<Arc<dyn Kernel>> {
+            if dtype != DType::F32 {
+                return None;
+            }
+            let op_name = name.strip_prefix("metal-")?.replace('-', "_");
+            let (class, strategy) = mps_map().get(&op_name)?;
+            let op = MpsOp::from_class(class)?;
+            let ctx = context()?;
+            mps_library()?;
+            let kind = OpKind::from_name(&op_name);
+            Some(Arc::new(MpsKernel {
+                def: OpDef::new(kind.clone(), name),
+                key: OpKey {
+                    kind,
+                    device,
+                    dtype,
+                    layout,
+                },
+                ctx,
+                class: class.clone(),
+                op,
+                strategy: *strategy,
+            }))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use crate::contract::ExecutionContext;
+            use crate::device::{FrameworkArchive, KernelEntry, Vendor};
+            use crate::reference::host::{self, read_view};
+            use crate::registry::Dispatcher;
+            use crate::std::shape::MemoryLayout;
+
+            fn ctx_or_skip() -> Arc<MetalContext> {
+                context().expect("Apple Silicon 真机应有 Metal 设备")
+            }
+
+            fn gpu() -> DeviceId {
+                DeviceId::gpu(Vendor::new("apple"), 0)
+            }
+
+            struct GpuCtx;
+            impl ExecutionContext for GpuCtx {
+                fn device(&self) -> DeviceId {
+                    gpu()
+                }
+            }
+
+            fn shipped_frameworks() -> FrameworkArchive {
+                let paths = crate::meta::archive_paths();
+                let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
+                    .expect("framework archive parses");
+                FrameworkArchive::from_table(&table).expect("framework archive valid")
+            }
+
+            fn mps_archive() -> KernelArchive {
+                let entries: &[(&str, OpKind, KernelStrategy, &str)] = &[
+                    (
+                        "metal-matmul",
+                        OpKind::Matmul,
+                        KernelStrategy::Vendor,
+                        "MPSMatrixMultiplication",
+                    ),
+                    (
+                        "metal-softmax",
+                        OpKind::Softmax,
+                        KernelStrategy::Vectorized,
+                        "MPSMatrixSoftMax",
+                    ),
+                ];
+                KernelArchive {
+                    kernels: entries
+                        .iter()
+                        .map(|(name, kind, strategy, mps)| KernelEntry {
+                            name: (*name).to_string(),
+                            kind: kind.clone(),
+                            strategy: *strategy,
+                            backend: "metal-mps".to_string(),
+                            fallback: false,
+                            dtypes: vec![DType::F32],
+                            mps: Some((*mps).to_string()),
+                            cublas: None,
+                        })
+                        .collect(),
+                }
+            }
+
+            fn mps_dispatcher() -> Dispatcher {
+                let mut dispatcher =
+                    Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+                crate::reference::register_kernels(
+                    &mut dispatcher,
+                    &mps_archive(),
+                    gpu(),
+                    &shipped_frameworks(),
+                    metal_factory,
+                );
+                dispatcher
+            }
+
+            fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
+                write_view(dims, elems, gpu()).expect("view")
+            }
+
+            fn run_mps(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
+                let kernel = dispatcher
+                    .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
+                    .expect("select metal mps kernel");
+                let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
+                read_view::<f32>(&outs[0]).expect("read output").elems
+            }
+
+            fn assert_close(actual: &[f32], expected: &[f32]) {
+                assert_eq!(actual.len(), expected.len(), "length mismatch");
+                for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (a - e).abs() <= 1e-4 + 1e-4 * e.abs(),
+                        "index {i}: metal {a} vs reference {e}"
+                    );
+                }
+            }
+
+            // 配置读 Lib：driver.toml 声明的框架路径成功 dlopen，MPS 类按名可查。
+            crate::rstest!(metal_mps_library_loaded_from_config, [] {
+                let _ = ctx_or_skip();
+                assert!(mps_library().is_some(), "配置声明的 MPS 框架应装载成功");
+                assert!(lookup_class("MPSMatrixMultiplication").is_ok());
+                assert!(lookup_class("MPSMatrixSoftMax").is_ok());
+            });
+
+            // 矩阵乘：配置驱动厂商内核 vs 主机 oracle。
+            crate::rstest!(metal_mps_matmul_matches_reference, [] {
+                let _ = ctx_or_skip();
+                let d = mps_dispatcher();
+                let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+                let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+                let expected =
+                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                        .unwrap();
+                let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
+                assert_close(&actual, &expected);
+            });
+
+            // 行 softmax：配置驱动厂商内核 vs 主机 oracle。
+            crate::rstest!(metal_mps_softmax_matches_reference, [] {
+                let _ = ctx_or_skip();
+                let d = mps_dispatcher();
+                let x = f32_view(&[2, 4], &[1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, 1.0]);
+                let xv = read_view::<f32>(&x).unwrap();
+                let expected = host::softmax(&xv).unwrap();
+                let actual = run_mps(&d, OpKind::Softmax, std::slice::from_ref(&x));
+                assert_close(&actual, &expected);
+            });
+
+            // 生产装配：MPS 精确键挂 gpu:apple:0，cpu 查询走参考兜底。
+            crate::rstest!(metal_mps_production_assembly_wires_gpu_and_cpu, [] {
+                let _ = ctx_or_skip();
+                let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+                let d = crate::pipeline::assemble_dispatcher(&profile);
+                let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+                let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+                let gpu_kernel = d
+                    .select(
+                        OpKind::Matmul,
+                        gpu(),
+                        DType::F32,
+                        MemoryLayout::RowMajor,
+                        &[a.clone(), b.clone()],
+                    )
+                    .expect("gpu select");
+                assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
+                let cpu_kernel = d
+                    .select(
+                        OpKind::Matmul,
+                        DeviceId::cpu(),
+                        DType::F32,
+                        MemoryLayout::RowMajor,
+                        &[a, b],
+                    )
+                    .expect("cpu select");
+                assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
+            });
+
+            // 配置事实源：mps 映射取自 registry.toml。
+            crate::rstest!(metal_mps_map_is_config_driven, [] {
+                let map = mps_map();
+                assert_eq!(
+                    map.get("matmul").map(|(c, _)| c.as_str()),
+                    Some("MPSMatrixMultiplication")
+                );
+                assert_eq!(
+                    map.get("softmax").map(|(c, _)| c.as_str()),
+                    Some("MPSMatrixSoftMax")
+                );
+                assert!(!map.contains_key("add"));
+            });
         }
     }
 
-    /// 厂商内核工厂（`KernelFactoryFn` 契约）：工厂键 `metal-<算子名>` → 配置声明的预置内核。
-    /// 类名 / 策略由 `registry.toml` 的 `mps` 字段驱动；框架库由 `driver.toml` 的 `library`
-    /// 驱动 dlopen。无设备 / 非 f32 / 未配置 / 框架装载失败返回 `None`（回退参考，不伪接通）。
-    pub fn metal_factory(
-        name: &str,
-        device: DeviceId,
-        dtype: DType,
-        layout: MemoryLayout,
-    ) -> Option<Arc<dyn Kernel>> {
-        if dtype != DType::F32 {
-            return None;
-        }
-        let op_name = name.strip_prefix("metal-")?.replace('-', "_");
-        let (class, strategy) = mps_map().get(&op_name)?;
-        let op = MpsOp::from_class(class)?;
-        let ctx = context()?;
-        mps_library()?;
-        let kind = OpKind::from_name(&op_name);
-        Some(Arc::new(MpsKernel {
-            def: OpDef::new(kind.clone(), name),
-            key: OpKey {
-                kind,
-                device,
-                dtype,
-                layout,
-            },
-            ctx,
-            class: class.clone(),
-            op,
-            strategy: *strategy,
-        }))
-    }
+    #[cfg(feature = "metal-mps")]
+    pub use mps::metal_factory;
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::contract::ExecutionContext;
-        use crate::device::{FrameworkArchive, KernelEntry, Vendor};
-        use crate::reference::host::{self, read_view};
-        use crate::registry::Dispatcher;
-        use crate::std::shape::MemoryLayout;
+        use crate::device::framework::Capability;
+        use crate::device::{DeviceKind, Health};
 
         fn ctx_or_skip() -> Arc<MetalContext> {
             context().expect("Apple Silicon 真机应有 Metal 设备")
@@ -567,222 +751,47 @@ mod mps {
             DeviceId::gpu(Vendor::new("apple"), 0)
         }
 
-        struct GpuCtx;
-        impl ExecutionContext for GpuCtx {
-            fn device(&self) -> DeviceId {
-                gpu()
-            }
+        fn apple_ownership() -> Ownership {
+            let mut ownership = Ownership::default();
+            ownership
+                .entry(DeviceKind::Gpu)
+                .or_default()
+                .insert(Box::from("apple"), Capability::default());
+            ownership
         }
 
-        fn shipped_frameworks() -> FrameworkArchive {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                .expect("framework archive parses");
-            FrameworkArchive::from_table(&table).expect("framework archive valid")
-        }
-
-        fn mps_archive() -> KernelArchive {
-            let entries: &[(&str, OpKind, KernelStrategy, &str)] = &[
-                (
-                    "metal-matmul",
-                    OpKind::Matmul,
-                    KernelStrategy::Vendor,
-                    "MPSMatrixMultiplication",
-                ),
-                (
-                    "metal-softmax",
-                    OpKind::Softmax,
-                    KernelStrategy::Vectorized,
-                    "MPSMatrixSoftMax",
-                ),
-            ];
-            KernelArchive {
-                kernels: entries
-                    .iter()
-                    .map(|(name, kind, strategy, mps)| KernelEntry {
-                        name: (*name).to_string(),
-                        kind: kind.clone(),
-                        strategy: *strategy,
-                        backend: "metal-mps".to_string(),
-                        fallback: false,
-                        dtypes: vec![DType::F32],
-                        mps: Some((*mps).to_string()),
-                        cublas: None,
-                    })
-                    .collect(),
-            }
-        }
-
-        fn mps_dispatcher() -> Dispatcher {
-            let mut dispatcher =
-                Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
-            crate::reference::register_kernels(
-                &mut dispatcher,
-                &mps_archive(),
-                gpu(),
-                &shipped_frameworks(),
-                metal_factory,
-            );
-            dispatcher
-        }
-
-        fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            write_view(dims, elems, gpu()).expect("view")
-        }
-
-        fn run_mps(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
-            let kernel = dispatcher
-                .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
-                .expect("select metal mps kernel");
-            let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
-            read_view::<f32>(&outs[0]).expect("read output").elems
-        }
-
-        fn assert_close(actual: &[f32], expected: &[f32]) {
-            assert_eq!(actual.len(), expected.len(), "length mismatch");
-            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() <= 1e-4 + 1e-4 * e.abs(),
-                    "index {i}: metal {a} vs reference {e}"
-                );
-            }
-        }
-
-        // 配置读 Lib：driver.toml 声明的框架路径成功 dlopen，MPS 类按名可查。
-        crate::rstest!(metal_mps_library_loaded_from_config, [] {
-            let _ = ctx_or_skip();
-            assert!(mps_library().is_some(), "配置声明的 MPS 框架应装载成功");
-            assert!(lookup_class("MPSMatrixMultiplication").is_ok());
-            assert!(lookup_class("MPSMatrixSoftMax").is_ok());
+        crate::rstest!(metal_probe_enumerates_real_device, [] {
+            let devices = MetalProbe.probe().expect("probe");
+            assert!(!devices.is_empty(), "本机应枚举到 Metal 设备");
+            assert_eq!(devices[0].id.vendor.as_str(), "apple");
+            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
         });
 
-        // 矩阵乘：配置驱动厂商内核 vs 主机 oracle。
-        crate::rstest!(metal_mps_matmul_matches_reference, [] {
-            let _ = ctx_or_skip();
-            let d = mps_dispatcher();
-            let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-            let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
-            let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
-            assert_close(&actual, &expected);
+        crate::rstest!(metal_driver_real_handle, [] {
+            let driver = MetalDriver {
+                ownership: apple_ownership(),
+                ctx: Some(ctx_or_skip()),
+            };
+            assert!(driver.supports(&gpu()));
+            let handle = driver.handle(&gpu()).expect("handle");
+            assert_ne!(handle.raw, 0, "真实 registryID 非零");
+            let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
+            assert!(!driver.supports(&nvidia));
+            assert!(driver.handle(&nvidia).is_err());
         });
 
-        // 行 softmax：配置驱动厂商内核 vs 主机 oracle。
-        crate::rstest!(metal_mps_softmax_matches_reference, [] {
-            let _ = ctx_or_skip();
-            let d = mps_dispatcher();
-            let x = f32_view(&[2, 4], &[1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, 1.0]);
-            let xv = read_view::<f32>(&x).unwrap();
-            let expected = host::softmax(&xv).unwrap();
-            let actual = run_mps(&d, OpKind::Softmax, std::slice::from_ref(&x));
-            assert_close(&actual, &expected);
-        });
-
-        // 生产装配：MPS 精确键挂 gpu:apple:0，cpu 查询走参考兜底。
-        crate::rstest!(metal_mps_production_assembly_wires_gpu_and_cpu, [] {
-            let _ = ctx_or_skip();
-            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-            let d = crate::pipeline::assemble_dispatcher(&profile);
-            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-            let gpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    gpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("gpu select");
-            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-            let cpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    DeviceId::cpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a, b],
-                )
-                .expect("cpu select");
-            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-        });
-
-        // 配置事实源：mps 映射取自 registry.toml。
-        crate::rstest!(metal_mps_map_is_config_driven, [] {
-            let map = mps_map();
-            assert_eq!(
-                map.get("matmul").map(|(c, _)| c.as_str()),
-                Some("MPSMatrixMultiplication")
-            );
-            assert_eq!(
-                map.get("softmax").map(|(c, _)| c.as_str()),
-                Some("MPSMatrixSoftMax")
-            );
-            assert!(!map.contains_key("add"));
+        crate::rstest!(metal_firmware_reports_real, [] {
+            let fw = MetalFirmware {
+                ownership: apple_ownership(),
+                ctx: Some(ctx_or_skip()),
+            };
+            let info = fw.info(&gpu()).expect("info");
+            assert_eq!(info.driver_version.as_deref(), Some("Metal"));
+            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
+            let cap = fw.measure_capability(&gpu(), &Capability::default());
+            assert!(cap.supports(CapabilityFlag::Fp16));
         });
     }
-}
-
-#[cfg(feature = "metal-mps")]
-pub use mps::metal_factory;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::device::framework::Capability;
-    use crate::device::{DeviceKind, Health};
-
-    fn ctx_or_skip() -> Arc<MetalContext> {
-        context().expect("Apple Silicon 真机应有 Metal 设备")
-    }
-
-    fn gpu() -> DeviceId {
-        DeviceId::gpu(Vendor::new("apple"), 0)
-    }
-
-    fn apple_ownership() -> Ownership {
-        let mut ownership = Ownership::default();
-        ownership
-            .entry(DeviceKind::Gpu)
-            .or_default()
-            .insert(Box::from("apple"), Capability::default());
-        ownership
-    }
-
-    crate::rstest!(metal_probe_enumerates_real_device, [] {
-        let devices = MetalProbe.probe().expect("probe");
-        assert!(!devices.is_empty(), "本机应枚举到 Metal 设备");
-        assert_eq!(devices[0].id.vendor.as_str(), "apple");
-        assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
-    });
-
-    crate::rstest!(metal_driver_real_handle, [] {
-        let driver = MetalDriver {
-            ownership: apple_ownership(),
-            ctx: Some(ctx_or_skip()),
-        };
-        assert!(driver.supports(&gpu()));
-        let handle = driver.handle(&gpu()).expect("handle");
-        assert_ne!(handle.raw, 0, "真实 registryID 非零");
-        let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
-        assert!(!driver.supports(&nvidia));
-        assert!(driver.handle(&nvidia).is_err());
-    });
-
-    crate::rstest!(metal_firmware_reports_real, [] {
-        let fw = MetalFirmware {
-            ownership: apple_ownership(),
-            ctx: Some(ctx_or_skip()),
-        };
-        let info = fw.info(&gpu()).expect("info");
-        assert_eq!(info.driver_version.as_deref(), Some("Metal"));
-        assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
-        let cap = fw.measure_capability(&gpu(), &Capability::default());
-        assert!(cap.supports(CapabilityFlag::Fp16));
-    });
-}
 }
 
 // ── NVIDIA CUDA / cuBLAS 绑定族（cudarc，配置驱动厂商库内核）─────────────────────
@@ -980,7 +989,14 @@ mod cuda {
 
     impl CudaKernel {
         /// 矩阵乘：配置函数名（`cublasSgemm`）→ C = A·B。行主序经列主序转置等价式落地。
-        fn run_matmul(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+        fn run_matmul(
+            &self,
+            a: &[f32],
+            b: &[f32],
+            m: usize,
+            k: usize,
+            n: usize,
+        ) -> Result<Vec<f32>> {
             use cudarc::cublas::{sys::cublasOperation_t, CudaBlas, Gemm, GemmConfig};
             let stream = &self.ctx.stream;
             let blas = CudaBlas::new(stream.clone()).map_err(cuda_err)?;
@@ -1285,8 +1301,13 @@ mod opencl {
     const CL_DEVICE_VENDOR: u32 = 0x102C;
 
     type FnGetPlatformIDs = unsafe extern "C" fn(ClUint, *mut ClPlatformId, *mut ClUint) -> ClInt;
-    type FnGetDeviceIDs =
-        unsafe extern "C" fn(ClPlatformId, ClDeviceType, ClUint, *mut ClDeviceId, *mut ClUint) -> ClInt;
+    type FnGetDeviceIDs = unsafe extern "C" fn(
+        ClPlatformId,
+        ClDeviceType,
+        ClUint,
+        *mut ClDeviceId,
+        *mut ClUint,
+    ) -> ClInt;
     type FnGetDeviceInfo =
         unsafe extern "C" fn(ClDeviceId, u32, usize, *mut c_void, *mut usize) -> ClInt;
 
@@ -1400,8 +1421,10 @@ mod opencl {
         unsafe {
             let get_platforms: libloading::Symbol<FnGetPlatformIDs> =
                 lib.get(platform_sym.as_bytes()).ok()?;
-            let get_devices: libloading::Symbol<FnGetDeviceIDs> = lib.get(ids_sym.as_bytes()).ok()?;
-            let get_info: libloading::Symbol<FnGetDeviceInfo> = lib.get(info_sym.as_bytes()).ok()?;
+            let get_devices: libloading::Symbol<FnGetDeviceIDs> =
+                lib.get(ids_sym.as_bytes()).ok()?;
+            let get_info: libloading::Symbol<FnGetDeviceInfo> =
+                lib.get(info_sym.as_bytes()).ok()?;
             let mut np: ClUint = 0;
             if get_platforms(0, std::ptr::null_mut(), &mut np) != CL_SUCCESS || np == 0 {
                 return None;
@@ -1413,15 +1436,25 @@ mod opencl {
             let mut out = Vec::new();
             for platform in platforms {
                 let mut nd: ClUint = 0;
-                if get_devices(platform, CL_DEVICE_TYPE_GPU, 0, std::ptr::null_mut(), &mut nd)
-                    != CL_SUCCESS
+                if get_devices(
+                    platform,
+                    CL_DEVICE_TYPE_GPU,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut nd,
+                ) != CL_SUCCESS
                     || nd == 0
                 {
                     continue;
                 }
                 let mut devices: Vec<ClDeviceId> = vec![std::ptr::null_mut(); nd as usize];
-                if get_devices(platform, CL_DEVICE_TYPE_GPU, nd, devices.as_mut_ptr(), &mut nd)
-                    != CL_SUCCESS
+                if get_devices(
+                    platform,
+                    CL_DEVICE_TYPE_GPU,
+                    nd,
+                    devices.as_mut_ptr(),
+                    &mut nd,
+                ) != CL_SUCCESS
                 {
                     continue;
                 }
@@ -1634,7 +1667,7 @@ pub(crate) fn ports(
     Ports::new(None, None, None)
 }
 
-#[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
-pub use metal::metal_factory;
 #[cfg(feature = "cuda")]
 pub use cuda::cuda_factory;
+#[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
+pub use metal::metal_factory;
