@@ -29,7 +29,7 @@
 | --- | --- | --- | --- |
 | `mod.rs` | 22 | 模块声明 + 公共再导出 | `src/device/mod.rs:1-22` |
 | `device.rs` | 220 | 身份值对象 + `require_cpu` 守卫（含测试） | `src/device/device.rs:1-220` |
-| `framework.rs` | 563 | 适配 trait、`Platform`、两种内置平台、能力画像、平台注册表（含测试） | `src/device/framework.rs:1-563`；决策记录见 `docs/device-framework-architecture.md` |
+| `framework.rs` | 619 | 适配 trait、`Platform`、两种内置平台、能力画像、平台注册表 + 门控/绑定对账测试 | `src/device/framework.rs:1-619`；决策记录见 `docs/device-framework-architecture.md` |
 | `registry.rs` | 512 | 档案条目结构、解析、校验、派生反查、栈优先级序、键白名单分组，已落地（含测试） | `src/device/registry.rs:1-512` |
 | `hardware.rs` | 58 | 探测端口 `DeviceProbe` + CPU 参考实现 `CpuProbe`（含测试） | `src/device/hardware.rs:1-58` |
 | `driver.rs` | 61 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`（含测试） | `src/device/driver.rs:1-61` |
@@ -277,16 +277,17 @@ pub trait FirmwareReport: Send + Sync {
 
 ### 4.5 平台捆绑装配（已落地）
 
-`FrameworkRegistry::from_archives(&DeviceArchive, &FrameworkArchive)` 以 [`Platform`] 为装配单元：一条栈 = 一个 `Platform`（自身实现 `FrameworkAdapter`），探测 / 驱动 / 上报端口可选（未落地回 `None`）。两种内置平台按不变量分型：`ReferencePlatform` 常驻 CPU 参考路径并捆绑全套参考实现；`BundlePlatform` 按 `compiled()` 门控登记，归属与能力在装配期收敛为 `kind → vendor → 画像` 快照（`HashMap` 按键直取，不回扫档案）。
+`FrameworkRegistry::from_archives(&DeviceArchive, &FrameworkArchive, &DriverArchive, &FirmwareArchive)` 以 [`Platform`] 为装配单元：一条栈 = 一个 `Platform`（自身实现 `FrameworkAdapter`），探测 / 驱动 / 上报三端口收敛为 `Ports` 聚合（未落地为 `None`）。两种内置平台按不变量分型：`ReferencePlatform` 常驻 CPU 参考路径并捆绑全套参考实现；`BundlePlatform` 按 `compiled()` 门控登记，归属与能力在装配期收敛为 `kind → vendor → 画像` 快照（`HashMap` 按键直取，不回扫档案）。每栈的 L3 端口由 `driver.toml` / `firmware.toml` 配置驱动生成（`ports_for` 按栈名取驱动 / 固件条目装配；未登记驱动的栈端口留空）。
 
 ```text
-from_archives(&device, &frameworks)
-  ├─ 注册 ReferencePlatform：native 适配 + CpuProbe + CpuDriver + CpuFirmware，supports = is_cpu
-  ├─ BundlePlatform::all() 一趟扫描按栈分桶 → 按 compiled() 门控登记（桶序 = 最优栈优先序，三端口默认 None）
-  └─ 探测结果 overlay 进上下文、实测能力校正 Capability —— P1 接通
+from_archives(&device, &frameworks, &drivers, &firmwares)
+  ├─ 注册 ReferencePlatform：native 适配 + Ports{CpuProbe, CpuDriver, CpuFirmware}，supports = is_cpu
+  ├─ BundlePlatform::all() 一趟扫描按栈分桶 → 按 compiled() 门控登记（桶序 = 最优栈优先序）
+  │    └─ ports_for(driver, firmware, ownership)：配置驱动生成三端口（骨架期占位，P2 按 binding 填 FFI）
+  └─ 探测结果 overlay 进上下文、实测能力校正 Capability —— P2 接通
 ```
 
-新增栈只实现一个 `Platform` 并调一次 `register`，不改注册表遍历与解析逻辑；适配 / 端口查询均经 `platform_for(device, Option<&Framework>)` 收口，`resolve` = 声明栈命中 → 回退 `select`。
+新增栈只实现一个 `Platform` 并调一次 `register`，不改注册表遍历与解析逻辑；适配 / 端口查询均经 `platform_for(device, Option<&Framework>)` 收口，`resolve` = 声明栈命中 → 回退 `select`。骨架期端口占位语义与 `placeholder_handle` 一致：探测不枚举（空列表）、驱动归属内占位句柄 / 归属外 `UnsupportedDevice`、固件版本留空 / 健康常驻 / 能力回退档案，不伪接通；真实 FFI（cudarc / objc2-metal / libloading 三分族）属 P2，届时只改 `ports_for` 内部原语，不改装配。
 
 ---
 

@@ -38,6 +38,12 @@ pub fn validate_meta(meta: Option<&Table>, owner: &str) -> Result<()> {
 const DEFAULT_DEVICE: &str = ".cargo/device/device.toml";
 const DEFAULT_FRAMEWORK: &str = ".cargo/device/framework.toml";
 const DEFAULT_OPERATORS: &str = ".cargo/device/operators.toml";
+/// 内核注册表（L4：内核实现与算子族 / 后端 / 策略的绑定关系）。
+const DEFAULT_REGISTRY: &str = ".cargo/device/registry.toml";
+/// 驱动 / 探测端口档案（L3：库名、符号、原语、句柄）。
+const DEFAULT_DRIVER: &str = ".cargo/device/driver.toml";
+/// 固件上报端口档案（L3：版本、健康、能力实测映射）。
+const DEFAULT_FIRMWARE: &str = ".cargo/device/firmware.toml";
 /// 随仓运行画像基线（精度 / 并行 / 量化 / 引擎预算）。
 const DEFAULT_PROFILE: &str = ".cargo/profile.toml";
 /// 顶层用户覆写档案；段存在即覆盖画像基线，缺失段保留基线。
@@ -48,7 +54,7 @@ fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// 档案布局锚点：设备 / 算子 / 画像基线 / 顶层覆写档案绝对路径。
+/// 档案布局锚点：设备 / 栈 / 算子 / 驱动 / 固件 / 画像基线 / 顶层覆写档案绝对路径。
 /// 相对路径由清单 `[package.metadata.paths]` 声明。
 #[derive(Clone, Debug)]
 pub struct ArchivePaths {
@@ -58,6 +64,12 @@ pub struct ArchivePaths {
     pub framework: PathBuf,
     /// 算子档案绝对路径。
     pub operators: PathBuf,
+    /// 内核注册表绝对路径。
+    pub registry: PathBuf,
+    /// 驱动 / 探测端口档案绝对路径。
+    pub driver: PathBuf,
+    /// 固件上报端口档案绝对路径。
+    pub firmware: PathBuf,
     /// 随仓运行画像基线绝对路径。
     pub profile: PathBuf,
     /// 顶层用户覆写档案绝对路径。
@@ -79,6 +91,15 @@ impl ArchivePaths {
         let operators = paths
             .and_then(|paths| extract::<&str>(paths, "operators_archive"))
             .unwrap_or(DEFAULT_OPERATORS);
+        let registry = paths
+            .and_then(|paths| extract::<&str>(paths, "registry_archive"))
+            .unwrap_or(DEFAULT_REGISTRY);
+        let driver = paths
+            .and_then(|paths| extract::<&str>(paths, "driver_archive"))
+            .unwrap_or(DEFAULT_DRIVER);
+        let firmware = paths
+            .and_then(|paths| extract::<&str>(paths, "firmware_archive"))
+            .unwrap_or(DEFAULT_FIRMWARE);
         let profile = paths
             .and_then(|paths| extract::<&str>(paths, "profile_archive"))
             .unwrap_or(DEFAULT_PROFILE);
@@ -90,6 +111,9 @@ impl ArchivePaths {
             device: root.join(device),
             framework: root.join(framework),
             operators: root.join(operators),
+            registry: root.join(registry),
+            driver: root.join(driver),
+            firmware: root.join(firmware),
             profile: root.join(profile),
             llm: root.join(llm),
         }
@@ -142,11 +166,17 @@ mod tests {
         assert!(paths.device.starts_with(workspace_root()));
         assert!(paths.framework.starts_with(workspace_root()));
         assert!(paths.operators.starts_with(workspace_root()));
+        assert!(paths.registry.starts_with(workspace_root()));
+        assert!(paths.driver.starts_with(workspace_root()));
+        assert!(paths.firmware.starts_with(workspace_root()));
         assert!(paths.profile.starts_with(workspace_root()));
         assert!(paths.llm.starts_with(workspace_root()));
         assert!(paths.device.ends_with("device.toml"));
         assert!(paths.framework.ends_with("framework.toml"));
         assert!(paths.operators.ends_with("operators.toml"));
+        assert!(paths.registry.ends_with("registry.toml"));
+        assert!(paths.driver.ends_with("driver.toml"));
+        assert!(paths.firmware.ends_with("firmware.toml"));
         assert!(paths.profile.ends_with("profile.toml"));
         assert!(paths.llm.ends_with("llm.toml"));
     });
@@ -156,19 +186,25 @@ mod tests {
         assert_eq!(paths.device, workspace_root().join(DEFAULT_DEVICE));
         assert_eq!(paths.framework, workspace_root().join(DEFAULT_FRAMEWORK));
         assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
+        assert_eq!(paths.registry, workspace_root().join(DEFAULT_REGISTRY));
+        assert_eq!(paths.driver, workspace_root().join(DEFAULT_DRIVER));
+        assert_eq!(paths.firmware, workspace_root().join(DEFAULT_FIRMWARE));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
     });
 
     crate::rstest!(metadata_paths_section_overrides_defaults, [] {
         let table: Table = parse(
-            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
         )
         .expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
         assert_eq!(paths.device, workspace_root().join("data/custom-device.toml"));
         assert_eq!(paths.framework, workspace_root().join("data/custom-framework.toml"));
         assert_eq!(paths.operators, workspace_root().join("data/custom-ops.toml"));
+        assert_eq!(paths.registry, workspace_root().join("data/custom-registry.toml"));
+        assert_eq!(paths.driver, workspace_root().join("data/custom-driver.toml"));
+        assert_eq!(paths.firmware, workspace_root().join("data/custom-firmware.toml"));
         assert_eq!(paths.profile, workspace_root().join("data/custom-profile.toml"));
         assert_eq!(paths.llm, workspace_root().join("data/custom-llm.toml"));
     });
@@ -181,6 +217,9 @@ mod tests {
         assert_eq!(paths.device, PathBuf::from("/var/lib/device.toml"));
         assert_eq!(paths.framework, workspace_root().join(DEFAULT_FRAMEWORK));
         assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
+        assert_eq!(paths.registry, workspace_root().join(DEFAULT_REGISTRY));
+        assert_eq!(paths.driver, workspace_root().join(DEFAULT_DRIVER));
+        assert_eq!(paths.firmware, workspace_root().join(DEFAULT_FIRMWARE));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
     });

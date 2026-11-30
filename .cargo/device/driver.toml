@@ -1,0 +1,89 @@
+# 驱动 / 探测端口档案（标准 TOML，toml crate 解析）。与 `.cargo/device/framework.toml`
+# 按 `name` 对应：framework.toml 回答“这条栈编不编、绑什么依赖、处于什么接通阶段”，
+# 本档案回答“这条栈怎么枚举设备、怎么打开上下文 / 队列、句柄是什么类别”。
+#
+# 设计原则：只声明“事实 + 原语选择”，不写控制流。控制流模板（原语）在代码里实现一次，
+# 配置按栈选择原语并填库名 / 符号名，由装配层生成 FFI glue；主框架只认 trait，不认栈名。
+#
+# 字段：
+# - `binding` 符号来源分三族：
+#     `cudarc`        高层 Rust 绑定，符号在 crate 内，无需 `library` / `symbols`；
+#     `objc2-metal`   系统 framework 直绑（消息发送），无需 `library` / `symbols`；
+#     `libloading`    运行期 dlopen，必须给 `library` 与 `symbols`。
+# - `library` 库名：单串 / 按平台分表 / 按 vendor 分支（同一栈多厂商库名不同）。
+# - `probe` 探测原语：indexed（count→逐 index 取名）/ enumerate（一次拉全）/
+#   cuda-enum / metal-devices / none（占位）。
+# - `driver` 驱动原语：init-context / opencl-queue / vulkan-chain / cuda-context /
+#   metal-queue / none。
+# - `handle` 句柄类别：opaque（不透明指针）/ queue（命令队列）/ pointer / integer。
+# - `sync` 句柄是否 Send + Sync（跨线程调度安全）。
+
+[meta]
+schema_version = 1
+
+# ── CUDA：cudarc 高层绑定，符号在 crate 内 ────────────────────────────────
+[[drivers]]
+name = "cuda"
+binding = "cudarc"
+probe = "cuda-enum"          # cudarc 设备枚举
+driver = "cuda-context"      # device → 主上下文
+handle = "opaque"
+sync = true
+
+# ── Metal：objc2 直绑系统 framework ───────────────────────────────────────
+[[drivers]]
+name = "metal"
+binding = "objc2-metal"
+probe = "metal-devices"      # MTLCopyAllDevices
+driver = "metal-queue"       # MTLDevice → MTLCommandQueue
+handle = "queue"
+sync = true
+
+# ── ROCm：libloading 符号装载；AMD 与海光 DCU 库名不同，按 vendor 分支 ─────
+[[drivers]]
+name = "rocm"
+binding = "libloading"
+library = [
+    { vendor = "amd",   path = "libamdhip64.so" },
+    { vendor = "hygon", path = "libhygonhip64.so" },
+]
+probe = "indexed"            # count → 逐 index 取名
+probe_symbols = { count = "hipGetDeviceCount", name = "hipGetDeviceName" }
+driver = "init-context"      # init → 按 index 建上下文
+driver_symbols = { init = "hipInit", open = "hipCtxCreate" }
+handle = "opaque"
+sync = true
+
+# ── OpenCL：一次枚举全设备，队列即句柄 ────────────────────────────────────
+[[drivers]]
+name = "opencl"
+binding = "libloading"
+library = { linux = "libOpenCL.so", windows = "OpenCL.dll", macos = "/System/Library/Frameworks/OpenCL.framework/OpenCL", android = "libOpenCL.so" }
+probe = "enumerate"          # 一次拉全设备
+probe_symbols = { ids = "clGetDeviceIDs", info = "clGetDeviceInfo" }
+driver = "opencl-queue"      # platform → context → command queue
+driver_symbols = { platform = "clGetPlatformIDs", context = "clCreateContext", queue = "clCreateCommandQueue" }
+handle = "queue"
+sync = true
+
+# ── Vulkan：多层对象链（instance → device → queue）────────────────────────
+[[drivers]]
+name = "vulkan"
+binding = "libloading"
+library = { linux = "libvulkan.so", windows = "vulkan-1.dll", macos = "libvulkan.dylib", android = "libvulkan.so" } # macos 实际走 MoltenVK ICD
+probe = "enumerate"
+probe_symbols = { ids = "vkEnumeratePhysicalDevices", props = "vkGetPhysicalDeviceProperties" }
+driver = "vulkan-chain"
+driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue" }
+handle = "queue"
+sync = true
+
+# ── SYCL：无稳定 C ABI，占位声明；真实实现走 oneAPI / DPC++ 绑定（escape hatch）──
+[[drivers]]
+name = "sycl"
+binding = "libloading"
+library = { linux = "libsycl.so" }
+probe = "none"
+driver = "none"
+handle = "opaque"
+sync = true

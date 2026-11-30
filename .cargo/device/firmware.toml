@@ -1,0 +1,83 @@
+# 固件上报端口档案（标准 TOML，toml crate 解析）。与 `.cargo/device/framework.toml`
+# 按 `name` 对应：声明版本读取、健康判定、运行时能力实测映射。
+# 测不到的字段回退 `device.toml` 的静态画像，不新增画像轴。
+#
+# 字段：
+# - `driver_version` / `runtime_version` 版本符号名；`none` 表示该栈无此概念。
+# - `health` 健康判定原语：always-healthy（恒健康）/ probe-online（调符号判在线）/
+#   none（占位）。
+# - `[capability]` 能力实测：`shared_mem` / `max_threads` / `arch` 指向读取入口，
+#   `arch_flags` 把架构代际映射成 `CapabilityFlag`（fp16 / bf16 / fp8 / int8 / tensor_core）。
+
+[meta]
+schema_version = 1
+
+# ── CUDA：版本 + 恒健康 + compute capability 代际映射能力 ──────────────────
+[[firmwares]]
+name = "cuda"
+driver_version = "cuDriverGetVersion"
+runtime_version = "cudaRuntimeGetVersion"
+health = "always-healthy"
+
+[firmwares.capability]
+shared_mem = { fn = "cuDeviceGetAttribute", attr = "SHARED_MEMORY_PER_BLOCK" }
+max_threads = { fn = "cuDeviceGetAttribute", attr = "MAX_THREADS_PER_BLOCK" }
+arch = { fn = "cuDeviceGetAttribute", attr = "COMPUTE_CAPABILITY" }
+arch_flags = [
+    { min = 7000, flags = ["fp16"] },
+    { min = 8000, flags = ["bf16", "tensor_core"] },
+    { min = 8900, flags = ["fp8"] },
+]
+
+# ── ROCm：与 CUDA 同构，符号换成 HIP；代际按 gfx 映射 ──────────────────────
+[[firmwares]]
+name = "rocm"
+driver_version = "hipDriverGetVersion"
+runtime_version = "hipRuntimeGetVersion"
+health = "always-healthy"
+
+[firmwares.capability]
+shared_mem = { fn = "hipDeviceGetAttribute", attr = "hipDeviceAttributeMaxSharedMemoryPerBlock" }
+max_threads = { fn = "hipDeviceGetAttribute", attr = "hipDeviceAttributeMaxThreadsPerBlock" }
+arch = { fn = "hipDeviceGetName" }
+arch_flags = [
+    { min = "gfx900", flags = ["fp16", "int8"] },
+    { min = "gfx1100", flags = ["bf16"] },
+]
+
+# ── OpenCL：版本 + 设备属性读能力 ─────────────────────────────────────────
+[[firmwares]]
+name = "opencl"
+driver_version = "clGetPlatformInfo"
+health = "always-healthy"
+
+[firmwares.capability]
+shared_mem = { fn = "clGetDeviceInfo", attr = "CL_DEVICE_LOCAL_MEM_SIZE" }
+max_threads = { fn = "clGetDeviceInfo", attr = "CL_DEVICE_MAX_WORK_GROUP_SIZE" }
+arch_flags = [
+    { min = 0, flags = ["fp16"] },
+]
+
+# ── Metal：版本走系统，能力走设备属性（escape hatch，objc2 直写）───────────
+[[firmwares]]
+name = "metal"
+driver_version = "none"
+health = "always-healthy"
+
+[firmwares.capability]
+shared_mem = { prop = "maxThreadgroupMemoryLength" }
+max_threads = { prop = "maxThreadsPerThreadgroup" }
+arch_flags = [
+    { min = 0, flags = ["fp16", "bf16"] },
+]
+
+# ── Vulkan / SYCL：占位声明，待对应驱动原语落地后再补 ─────────────────────
+[[firmwares]]
+name = "vulkan"
+driver_version = "none"
+health = "none"
+
+[[firmwares]]
+name = "sycl"
+driver_version = "none"
+health = "none"

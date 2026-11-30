@@ -6,9 +6,12 @@
 //! [`BundlePlatform`] 按档案归属快照装加速器栈，端口待对应栈落地。
 
 use crate::device::driver::{CpuDriver, NativeDriver};
-use crate::device::firmware::{CpuFirmware, FirmwareReport};
-use crate::device::hardware::{CpuProbe, DeviceProbe};
-use crate::device::registry::{DeviceArchive, DeviceEntry, FrameworkArchive, FrameworkStatus};
+use crate::device::firmware::{CpuFirmware, FirmwareInfo, FirmwareReport, Health};
+use crate::device::hardware::{CpuProbe, DetectedDevice, DeviceProbe};
+use crate::device::registry::{
+    DeviceArchive, DeviceEntry, DriverArchive, DriverEntry, FirmwareArchive, FirmwareEntry,
+    FrameworkArchive, FrameworkStatus,
+};
 use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
@@ -151,21 +154,132 @@ pub trait Platform: FrameworkAdapter {
     }
 }
 
+/// 一条栈的三端口聚合；未落地端口为 `None`，落地程度由装配入口按配置注入。
+#[derive(Default)]
+pub(crate) struct Ports {
+    probe: Option<Arc<dyn DeviceProbe>>,
+    driver: Option<Arc<dyn NativeDriver>>,
+    report: Option<Arc<dyn FirmwareReport>>,
+}
+
+impl Ports {
+    fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
+        self.probe.clone()
+    }
+    fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
+        self.driver.clone()
+    }
+    fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
+        self.report.clone()
+    }
+}
+
+/// 归属判定：档案快照按键直取（与 [`BundlePlatform`] 同一口径）。
+fn owned(ownership: &Ownership, device: &DeviceId) -> bool {
+    ownership
+        .get(&device.kind)
+        .and_then(|vendors| vendors.get(device.vendor.as_str()))
+        .is_some()
+}
+
+/// 配置驱动探测端口（骨架）：不枚举设备；P2 按 binding 填真实枚举。
+struct ConfigProbe;
+
+impl DeviceProbe for ConfigProbe {
+    fn probe(&self) -> Result<Vec<DetectedDevice>> {
+        Ok(Vec::new())
+    }
+}
+
+/// 配置驱动驱动端口（骨架）：归属判定复用档案快照，句柄占位；P2 填真实上下文。
+struct ConfigDriver {
+    ownership: Ownership,
+}
+
+impl NativeDriver for ConfigDriver {
+    fn supports(&self, device: &DeviceId) -> bool {
+        owned(&self.ownership, device)
+    }
+
+    fn open(&self, device: &DeviceId) -> Result<()> {
+        if self.supports(device) {
+            Ok(())
+        } else {
+            Err(FrameError::UnsupportedDevice(device.to_string()))
+        }
+    }
+
+    fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
+        placeholder_handle(device, self.supports(device))
+    }
+}
+
+/// 配置驱动固件端口（骨架）：版本留空、健康常驻、能力回退档案；P2 填实测。
+struct ConfigFirmware {
+    ownership: Ownership,
+}
+
+impl FirmwareReport for ConfigFirmware {
+    fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
+        if owned(&self.ownership, device) {
+            Ok(FirmwareInfo::default())
+        } else {
+            Err(FrameError::UnsupportedDevice(device.to_string()))
+        }
+    }
+
+    fn health(&self, device: &DeviceId) -> Result<Health> {
+        if owned(&self.ownership, device) {
+            Ok(Health::Healthy)
+        } else {
+            Err(FrameError::UnsupportedDevice(device.to_string()))
+        }
+    }
+
+    fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
+        if owned(&self.ownership, device) {
+            *fallback
+        } else {
+            Capability::default()
+        }
+    }
+}
+
+/// 配置驱动端口工厂：骨架期占位（probe 空 / driver 占位句柄 / report 回退档案）；
+/// P2 按 `driver.binding` 分族填真实 FFI（cudarc / objc2-metal / libloading），
+/// 并按 `firmware` 配置填版本 / 健康 / 能力实测。
+fn ports_for(
+    driver: &DriverEntry,
+    firmware: Option<&FirmwareEntry>,
+    ownership: &Ownership,
+) -> Ports {
+    let _ = (driver, firmware); // P2 按 binding / 原语 / 句柄类别 / 能力映射分族
+    Ports {
+        probe: Some(Arc::new(ConfigProbe)),
+        driver: Some(Arc::new(ConfigDriver {
+            ownership: ownership.clone(),
+        })),
+        report: Some(Arc::new(ConfigFirmware {
+            ownership: ownership.clone(),
+        })),
+    }
+}
+
 /// 常驻 CPU 参考平台：不受档案门控影响，对任意 CPU 实例生效，捆绑主机探测 / 驱动 / 固件。
 struct ReferencePlatform {
     framework: Framework,
-    probe: Arc<dyn DeviceProbe>,
-    driver: Arc<dyn NativeDriver>,
-    report: Arc<dyn FirmwareReport>,
+    ports: Ports,
 }
 
 impl ReferencePlatform {
     fn new() -> Self {
         Self {
             framework: Framework::native(),
-            probe: Arc::new(CpuProbe),
-            driver: Arc::new(CpuDriver),
-            report: Arc::new(CpuFirmware),
+            ports: Ports {
+                probe: Some(Arc::new(CpuProbe)),
+                driver: Some(Arc::new(CpuDriver)),
+                report: Some(Arc::new(CpuFirmware)),
+            },
         }
     }
 }
@@ -190,15 +304,15 @@ impl FrameworkAdapter for ReferencePlatform {
 
 impl Platform for ReferencePlatform {
     fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
-        Some(self.probe.clone())
+        self.ports.probe()
     }
 
     fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
-        Some(self.driver.clone())
+        self.ports.driver()
     }
 
     fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
-        Some(self.report.clone())
+        self.ports.report()
     }
 }
 
@@ -210,6 +324,7 @@ type Ownership = HashMap<DeviceKind, HashMap<Box<str>, Capability>>;
 struct BundlePlatform {
     framework: Framework,
     ownership: Ownership,
+    ports: Ports,
 }
 
 impl BundlePlatform {
@@ -232,6 +347,7 @@ impl BundlePlatform {
                         bundles.push(Self {
                             framework,
                             ownership: Ownership::new(),
+                            ports: Ports::default(),
                         });
                         bundles.len() - 1
                     }
@@ -258,6 +374,12 @@ impl BundlePlatform {
             .get(device.vendor.as_str())
             .copied()
     }
+
+    /// 注入配置驱动装配出的端口（装配入口按 driver/firmware 档案生成）。
+    fn with_ports(mut self, ports: Ports) -> Self {
+        self.ports = ports;
+        self
+    }
 }
 
 impl FrameworkAdapter for BundlePlatform {
@@ -278,7 +400,19 @@ impl FrameworkAdapter for BundlePlatform {
     }
 }
 
-impl Platform for BundlePlatform {}
+impl Platform for BundlePlatform {
+    fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
+        self.ports.probe()
+    }
+
+    fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
+        self.ports.driver()
+    }
+
+    fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
+        self.ports.report()
+    }
+}
 
 /// 骨架期统一句柄语义：归属内返回零值占位（P2 懒初始化原生上下文，不解引用），
 /// 归属外回带 `UnsupportedDevice`，不静默发零句柄。
@@ -330,13 +464,29 @@ impl FrameworkRegistry {
     }
 
     /// 从档案装配：常驻 CPU 参考平台；归属快照一趟扫描按栈分桶后，只登记本机已编译、
-    /// 平台命中的栈（桶序即最优栈优先序）。档案变更后需重建注册表。
-    pub fn from_archives(device: &DeviceArchive, frameworks: &FrameworkArchive) -> Self {
+    /// 平台命中的栈（桶序即最优栈优先序）。每栈的 L3 端口由 `driver.toml` /
+    /// `firmware.toml` 配置驱动生成（未登记驱动的栈端口留空）。档案变更后需重建注册表。
+    pub fn from_archives(
+        device: &DeviceArchive,
+        frameworks: &FrameworkArchive,
+        drivers: &DriverArchive,
+        firmwares: &FirmwareArchive,
+    ) -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(ReferencePlatform::new()));
         for bundle in BundlePlatform::all(device) {
             if compiled(bundle.framework.as_str(), frameworks) {
-                registry.register(Arc::new(bundle));
+                let ports = drivers
+                    .get(bundle.framework.as_str())
+                    .map(|driver| {
+                        ports_for(
+                            driver,
+                            firmwares.get(bundle.framework.as_str()),
+                            &bundle.ownership,
+                        )
+                    })
+                    .unwrap_or_default();
+                registry.register(Arc::new(bundle.with_ports(ports)));
             }
         }
         registry
@@ -419,31 +569,70 @@ impl FrameworkRegistry {
 mod tests {
     use super::*;
     use crate::device::Vendor;
-    use crate::std::toml::load_table;
+    use crate::std::toml::{load_table, Table, Value};
     use crate::test::fixture_archives;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     /// 装配随仓档案；测试与装配入口共享同一路径事实源。
-    fn shipped() -> (DeviceArchive, FrameworkArchive) {
+    fn shipped() -> (
+        DeviceArchive,
+        FrameworkArchive,
+        DriverArchive,
+        FirmwareArchive,
+    ) {
         fixture_archives().expect("shipped archives valid")
     }
 
     fn shipped_registry() -> (FrameworkArchive, FrameworkRegistry) {
-        let (archive, frameworks) = shipped();
-        let registry = FrameworkRegistry::from_archives(&archive, &frameworks);
+        let (archive, frameworks, drivers, firmwares) = shipped();
+        let registry =
+            FrameworkRegistry::from_archives(&archive, &frameworks, &drivers, &firmwares);
         (frameworks, registry)
     }
 
-    /// 读清单 `[features]` 段键名：对账档案登记的 feature 名已在 manifest 声明。
-    fn manifest_features() -> HashSet<String> {
+    /// 读仓根 `Cargo.toml`：门控与绑定对账只回查清单自身，不内联第二份映射。
+    fn cargo_manifest() -> Table {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let table = load_table(path.to_str().expect("manifest path is utf-8"))
-            .expect("cargo manifest parses");
-        table
+        load_table(path.to_str().expect("manifest path is utf-8")).expect("cargo manifest parses")
+    }
+
+    /// 清单 `[features]` 段键名。
+    fn manifest_features() -> HashSet<String> {
+        cargo_manifest()
             .get("features")
             .and_then(|features| features.as_table())
             .map(|table| table.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// 清单可选依赖索引：`crate 名 → (版本约束, 是否 optional)`；覆盖 `[dependencies]`
+    /// 与 `[target.*.dependencies]` 两段，绑定 crate 落位即在此处收口。
+    fn optional_deps(manifest: &Table) -> HashMap<String, (String, bool)> {
+        let mut deps = HashMap::new();
+        let mut collect = |table: Option<&Table>| {
+            if let Some(table) = table {
+                for (name, value) in table {
+                    let entry = value.as_table().expect("dependency declared as table");
+                    let version = entry
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let optional = entry
+                        .get("optional")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    deps.insert(name.clone(), (version, optional));
+                }
+            }
+        };
+        collect(manifest.get("dependencies").and_then(Value::as_table));
+        if let Some(targets) = manifest.get("target").and_then(Value::as_table) {
+            for target in targets.values().filter_map(Value::as_table) {
+                collect(target.get("dependencies").and_then(Value::as_table));
+            }
+        }
+        deps
     }
 
     fn vendor(name: &str) -> Vendor {
@@ -455,7 +644,7 @@ mod tests {
     }
 
     crate::rstest!(bundle_supports_listed_devices_with_their_profile, [] {
-        let (archive, _) = shipped();
+        let (archive, _, _, _) = shipped();
         let bundles = BundlePlatform::all(&archive);
         let bundle = |name: &str| {
             bundles
@@ -487,7 +676,7 @@ mod tests {
 
     crate::rstest!(capability_derived_from_entry_profile, [] {
         use CapabilityFlag::{Bf16, Fp16, Fp8, Int8, TensorCore};
-        let (archive, _) = shipped();
+        let (archive, _, _, _) = shipped();
         let cap = |flags: &[CapabilityFlag]| {
             flags
                 .iter()
@@ -534,16 +723,45 @@ mod tests {
     });
 
     crate::rstest!(ports_follow_stack_landing, [] {
-        let (_, registry) = shipped_registry();
-        // CPU 参考平台三端口齐备；档案驱动平台待对应栈落地。
+        let (frameworks, registry) = shipped_registry();
+        // CPU 参考平台三端口齐备。
         let cpu = DeviceId::cpu();
         let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
         assert!(registry.probe(&cpu).is_some() && registry.driver(&cpu).is_some() && registry.report(&cpu).is_some());
-        assert!(registry.probe(&nvidia).is_none() && registry.driver(&nvidia).is_none() && registry.report(&nvidia).is_none());
+        // 加速器端口随栈落地：本机编译 cuda 且档案登记驱动时三端口由配置生成，否则留空。
+        let landed = compiled("cuda", &frameworks);
+        assert_eq!(registry.probe(&nvidia).is_some(), landed);
+        assert_eq!(registry.driver(&nvidia).is_some(), landed);
+        assert_eq!(registry.report(&nvidia).is_some(), landed);
+    });
+
+    crate::rstest!(config_ports_skeleton_semantics, [] {
+        // 配置驱动骨架端口：探测不枚举、驱动归属内占位 / 归属外拒绝、固件能力回退档案。
+        let (_, _, drivers, firmwares) = shipped();
+        let driver = drivers.get("cuda").expect("cuda driver entry");
+        let mut ownership = Ownership::new();
+        ownership
+            .entry(DeviceKind::Gpu)
+            .or_default()
+            .insert("nvidia".into(), Capability::default());
+        let ports = ports_for(driver, firmwares.get("cuda"), &ownership);
+        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
+        let amd = DeviceId::gpu(vendor("amd"), 0);
+        assert!(ports.probe().expect("probe port").probe().expect("probe ok").is_empty());
+        let drv = ports.driver().expect("driver port");
+        assert!(drv.supports(&nvidia) && !drv.supports(&amd));
+        assert!(drv.handle(&nvidia).is_ok() && drv.handle(&amd).is_err());
+        assert!(drv.open(&nvidia).is_ok() && drv.open(&amd).is_err());
+        let rep = ports.report().expect("report port");
+        let profile = Capability::default().with(CapabilityFlag::Fp16);
+        assert_eq!(rep.measure_capability(&nvidia, &profile), profile);
+        assert_eq!(rep.measure_capability(&amd, &profile), Capability::default());
+        assert!(rep.info(&nvidia).is_ok() && rep.info(&amd).is_err());
+        assert!(rep.health(&nvidia).is_ok() && rep.health(&amd).is_err());
     });
 
     crate::rstest!(archive_features_align_with_manifest_and_gate_table, [] {
-        let (_, frameworks) = shipped();
+        let (_, frameworks, _, _) = shipped();
         let manifest = manifest_features();
         let gates: HashSet<&str> = GATED_FEATURES.iter().map(|(feature, _)| *feature).collect();
         for entry in &frameworks.frameworks {
@@ -557,6 +775,29 @@ mod tests {
             for main in &entry.requires {
                 let gated = frameworks.get(main).and_then(|entry| entry.feature.as_deref()).expect("main stack gated");
                 assert!(gates.contains(gated), "main stack `{main}` feature `{gated}` not in gate table");
+            }
+        }
+    });
+
+    crate::rstest!(binding_manifest_matches_archive, [] {
+        let (_, frameworks, _, _) = shipped();
+        let manifest = cargo_manifest();
+        let deps = optional_deps(&manifest);
+        let features = manifest.get("features").and_then(Value::as_table).expect("features table");
+        for entry in &frameworks.frameworks {
+            let Some(gate) = entry.feature.as_deref() else { continue };
+            let feature_list = features.get(gate).and_then(Value::as_array).expect("feature declared");
+            for dep in &entry.deps {
+                // 绑定 crate 必须在清单声明为 optional，版本与档案同键对账，防漂移。
+                let declared = deps.get(dep.crate_name.as_str()).expect("binding crate declared in Cargo");
+                assert!(declared.1, "{} must be optional", dep.crate_name);
+                assert_eq!(declared.0, dep.version, "{} version must match archive", dep.crate_name);
+                // 栈 feature 必须聚合该 crate：`dep:<crate>` 或 `crate/<子feature>` 两种接线。
+                let referenced = feature_list.iter().filter_map(Value::as_str).any(|item| {
+                    item == format!("dep:{}", dep.crate_name)
+                        || item.strip_prefix(&format!("{}/", dep.crate_name)).is_some()
+                });
+                assert!(referenced, "feature `{gate}` must aggregate {}", dep.crate_name);
             }
         }
     });

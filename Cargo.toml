@@ -8,9 +8,21 @@ license = "MIT"
 
 # Kernel backends, JSON codec and mmap remain pluggable behind traits; TOML is the only
 # config parser dependency (std + parse + serde; serde only exposes Value/Table, no derive)
-# so device/operator archives load offline.
+# so device/operator archives load offline. 原生绑定 crate 均为 optional：只有在对应
+# feature 开启时才参与编译；版本 / 子 feature 以 `.cargo/device/framework.toml` 为事实源。
 [dependencies]
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-12080"] }
+libloading = { version = "0.9.1", optional = true }
+
+# Apple 系绑定只在 Apple target 编译；feature 引用这些 optional 依赖时，非 Apple target 直接跳过。
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, features = ["NSObject", "NSString", "NSArray", "NSError", "NSRange"] }
+objc2-metal = { version = "0.3.2", optional = true, features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipeline", "MTLTexture", "MTLLibrary"] }
+block2 = { version = "0.6.2", optional = true, features = ["alloc"] }
+objc2-metal-performance-shaders = { version = "0.3.2", optional = true }
+objc2-metal-performance-shaders-graph = { version = "0.3.2", optional = true }
 
 [lib]
 name = "llm2"
@@ -24,33 +36,28 @@ path = "src/cli/main.rs"
 opt-level = 3
 lto = "thin"
 
-# 原生栈编译门控（L1）+ 子能力从属聚合（L2）。门控名与
-# `.cargo/device/framework.toml` 各条目 `feature` 对齐，档案为栈→构建关系单一事实源；
-# 未登记栈骨架期不编入。真实库探测 / FFI / 句柄注册留 P2。
+# 原生栈编译门控（L1）+ 绑定档案接线（L2）。门控名与 `.cargo/device/framework.toml`
+# 各条目 `feature` 对齐；`dep:<crate>` 聚合 optional 绑定 crate，`crate/<feature>`
+# 表达子能力位的增量 feature。档案为栈→构建关系单一事实源，对账测试防漂移。
 [features]
 default = []
 
 # ── 后端存在轴：一条栈一个 feature；default 零后端，参考路径 native 常驻编译。 ──
-cuda = []
-metal = []
-opencl = []
-sycl = []
-vulkan = []
-rocm = []
+cuda = ["dep:cudarc"]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
+opencl = ["dep:libloading"]
+sycl = ["dep:libloading"]
+vulkan = ["dep:libloading"]
+rocm = ["dep:libloading"]
 
 # ── 子能力轴：先有主栈再开对应绑定库子能力；从属关系同档案 `requires`。 ──
-cuda-cudnn = ["cuda"]
-cuda-nccl = ["cuda"]
-metal-mps = ["metal"]
-metal-mpsgraph = ["metal"]
+cuda-cudnn = ["cuda", "cudarc/cudnn"]
+cuda-nccl = ["cuda", "cudarc/nccl"]
+metal-mps = ["metal", "dep:objc2-metal-performance-shaders"]
+metal-mpsgraph = ["metal", "dep:objc2-metal-performance-shaders-graph"]
 
 # ── 聚合轴：一次选齐六条原生栈；全量构建 / 对拍用。 ──
 backends-all = ["cuda", "metal", "opencl", "sycl", "vulkan", "rocm"]
-
-# P2 接线位：后端 feature 经 `dep:` 聚合 optional 绑定 crate（cuda→cudarc，
-# metal→objc2-* + block2，opencl/sycl/vulkan/rocm→libloading）；Apple 绑定收
-# `[target.'cfg(target_vendor = "apple")'.dependencies]` 段别名；绑定 crate 版本、
-# 子 feature、链接模式与平台约束以 framework.toml 为事实源，不在清单重复登记。
 
 [workspace]
 members = ["xtask", "testkit"]
@@ -60,7 +67,11 @@ resolver = "2"
 # 缺段 / 缺键回退内置约定路径（见 `meta::ArchivePaths`）。cargo 本身忽略 metadata 下的自定义键。
 [package.metadata.paths]
 device_archive = ".cargo/device/device.toml"
+framework_archive = ".cargo/device/framework.toml"
 operators_archive = ".cargo/device/operators.toml"
+registry_archive = ".cargo/device/registry.toml"
+driver_archive = ".cargo/device/driver.toml"
+firmware_archive = ".cargo/device/firmware.toml"
 profile_archive = ".cargo/profile.toml"
 llm_archive = ".cargo/llm.toml"
 

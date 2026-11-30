@@ -13,11 +13,13 @@
 //! 不在条目里重复存字段。登记表只承载装配期元数据；真实句柄、运行时能力画像与内核注册
 //! 属后续阶段。
 
-use crate::device::framework::Framework;
+use crate::device::framework::{CapabilityFlag, Framework};
 use crate::device::{DeviceId, DeviceKind, IsaPreference};
 use crate::dtype::DType;
+use crate::prof::operator::OpKind;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{self, extract, extract_array, table_array, Table};
+use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
+use crate::strategy::KernelStrategy;
 use std::collections::{HashMap, HashSet};
 
 /// 活动设备绑定：运行时实例 + 选用框架栈。档案 `[active]` 段装配，属于设备目录侧概念。
@@ -336,6 +338,8 @@ impl TargetPlatform {
 pub struct FrameworkDep {
     /// 绑定 crate 名（可选包名别名见 Cargo target 段）。
     pub crate_name: String,
+    /// crate 版本约束；与 Cargo 清单 `[dependencies]` 同键对账，档案为单一事实源。
+    pub version: String,
     /// 按需开启的子 feature；空清单不额外取子 feature。
     pub features: Vec<String>,
 }
@@ -455,9 +459,9 @@ impl FrameworkArchive {
                 )));
             }
             for dep in &entry.deps {
-                if dep.crate_name.trim().is_empty() {
+                if dep.crate_name.trim().is_empty() || dep.version.trim().is_empty() {
                     return Err(FrameError::InvalidState(format!(
-                        "framework {} dependency crate must not be empty",
+                        "framework {} dependency crate and version must not be empty",
                         entry.name
                     )));
                 }
@@ -511,9 +515,11 @@ fn parse_framework(table: &Table) -> Result<FrameworkEntry> {
 fn parse_framework_dep(table: &Table) -> Result<FrameworkDep> {
     toml::reject_unknown(table, FRAMEWORK_DEP_KEYS, "framework dep")?;
     let crate_name = toml::required_str(table, "crate", "framework dep")?;
+    let version = toml::required_str(table, "version", "framework dep")?;
     let features = extract_array::<String>(table, "features");
     Ok(FrameworkDep {
         crate_name,
+        version,
         features,
     })
 }
@@ -563,7 +569,7 @@ const FRAMEWORK_ENTRY_KEYS: &[&str] = &[
 ];
 
 /// 栈依赖条目允许的键。
-const FRAMEWORK_DEP_KEYS: &[&str] = &["crate", "features"];
+const FRAMEWORK_DEP_KEYS: &[&str] = &["crate", "version", "features"];
 
 /// 档案根表允许的段；拼写漂移键名在装配期直接报错，不静默忽略。
 const ARCHIVE_KEYS: &[&str] = &["active", "devices", "meta", "compress"];
@@ -663,11 +669,505 @@ fn unique_refs<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
     out
 }
 
+// ── 驱动 / 探测端口档案（L3）：库名、符号、原语、句柄 ──────────────────────
+
+/// 符号来源分族：决定库名 / 符号从哪来。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriverBinding {
+    /// 高层 Rust 绑定（cudarc），符号在 crate 内。
+    #[default]
+    Cudarc,
+    /// 系统 framework 直绑（objc2-metal）。
+    Objc2Metal,
+    /// 运行期 dlopen（libloading），需库名与符号表。
+    Libloading,
+}
+
+crate::name_enum!(DriverBinding {
+    Cudarc => "cudarc",
+    Objc2Metal => "objc2-metal",
+    Libloading => "libloading",
+});
+
+/// 原生句柄类别。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandleKind {
+    /// 不透明指针。
+    #[default]
+    Opaque,
+    /// 命令队列。
+    Queue,
+    /// 裸指针。
+    Pointer,
+    /// 整数句柄。
+    Integer,
+}
+
+crate::name_enum!(HandleKind {
+    Opaque => "opaque",
+    Queue => "queue",
+    Pointer => "pointer",
+    Integer => "integer",
+});
+
+/// 一条库路径：可选厂商 / 平台限定 + 库名；同一栈多厂商 / 多平台库名不同。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryPath {
+    pub vendor: Option<String>,
+    pub platform: Option<String>,
+    pub path: String,
+}
+
+/// 驱动登记条目：探测原语 + 驱动原语 + 库名 / 符号 + 句柄类别。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DriverEntry {
+    pub name: String,
+    pub binding: DriverBinding,
+    pub library: Vec<LibraryPath>,
+    pub probe: String,
+    pub probe_symbols: HashMap<String, String>,
+    pub driver: String,
+    pub driver_symbols: HashMap<String, String>,
+    pub handle: HandleKind,
+    pub sync: bool,
+}
+
+/// 驱动档案：一条栈一条登记条目。
+#[derive(Clone, Debug, Default)]
+pub struct DriverArchive {
+    pub drivers: Vec<DriverEntry>,
+}
+
+impl DriverArchive {
+    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        toml::reject_unknown(table, DRIVER_ARCHIVE_KEYS, "driver archive")?;
+        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "driver archive")?;
+        let drivers = table_array(table, "drivers")
+            .iter()
+            .map(|entry| parse_driver(entry))
+            .collect::<Result<Vec<_>>>()?;
+        let archive = Self { drivers };
+        archive.validate()?;
+        Ok(archive)
+    }
+
+    /// 按栈名取条目。
+    pub fn get(&self, name: &str) -> Option<&DriverEntry> {
+        self.drivers.iter().find(|entry| entry.name == name)
+    }
+
+    /// 按名合并 overlay：同名单条整条覆盖，新条目并入。
+    pub fn merge(base: &Self, overlay: &Self) -> Self {
+        Self {
+            drivers: merge_by_key(&base.drivers, &overlay.drivers, |entry| entry.name.clone()),
+        }
+    }
+
+    /// 名非空唯一；原语名非空；libloading 族必须给库名。
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for entry in &self.drivers {
+            if entry.name.trim().is_empty() {
+                return Err(FrameError::InvalidState(
+                    "driver name must not be empty".into(),
+                ));
+            }
+            if !seen.insert(entry.name.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "duplicate driver: {}",
+                    entry.name
+                )));
+            }
+            if entry.probe.trim().is_empty() || entry.driver.trim().is_empty() {
+                return Err(FrameError::InvalidState(format!(
+                    "driver {} probe/driver primitive must not be empty",
+                    entry.name
+                )));
+            }
+            if entry.binding == DriverBinding::Libloading && entry.library.is_empty() {
+                return Err(FrameError::InvalidState(format!(
+                    "driver {} libloading requires library",
+                    entry.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_driver(table: &Table) -> Result<DriverEntry> {
+    toml::reject_unknown(table, DRIVER_ENTRY_KEYS, "driver")?;
+    let name = toml::required_str(table, "name", "driver")?;
+    let binding =
+        toml::enum_opt(table, "binding", &name, DriverBinding::from_name)?.unwrap_or_default();
+    let library = parse_library(table);
+    let probe = toml::required_str(table, "probe", "driver")?;
+    let probe_symbols = parse_symbols(table, "probe_symbols");
+    let driver = toml::required_str(table, "driver", "driver")?;
+    let driver_symbols = parse_symbols(table, "driver_symbols");
+    let handle = toml::enum_opt(table, "handle", &name, HandleKind::from_name)?.unwrap_or_default();
+    let sync = extract::<bool>(table, "sync").unwrap_or(false);
+    Ok(DriverEntry {
+        name,
+        binding,
+        library,
+        probe,
+        probe_symbols,
+        driver,
+        driver_symbols,
+        handle,
+        sync,
+    })
+}
+
+/// 库名三形态归一：缺失（高层绑定）/ 厂商分支数组 / 平台分表。
+fn parse_library(table: &Table) -> Vec<LibraryPath> {
+    let Some(value) = table.get("library") else {
+        return Vec::new();
+    };
+    if let Some(arr) = value.as_array() {
+        return arr
+            .iter()
+            .filter_map(|v| {
+                let t = v.as_table()?;
+                Some(LibraryPath {
+                    vendor: extract::<String>(t, "vendor"),
+                    platform: extract::<String>(t, "platform"),
+                    path: extract::<String>(t, "path")?,
+                })
+            })
+            .collect();
+    }
+    if let Some(t) = value.as_table() {
+        return t
+            .iter()
+            .filter_map(|(platform, path)| {
+                path.as_str().map(|s| LibraryPath {
+                    vendor: None,
+                    platform: Some(platform.clone()),
+                    path: s.to_string(),
+                })
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// 符号表：内联表全收（键开放，不同原语用不同符号名）。
+fn parse_symbols(table: &Table, key: &str) -> HashMap<String, String> {
+    table
+        .get(key)
+        .and_then(Value::as_table)
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ── 固件上报端口档案（L3）：版本、健康、能力实测映射 ──────────────────────
+
+/// 能力读取入口：`fn` + `attr`（C 符号 + 属性）或 `prop`（objc 属性）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttributeRef {
+    pub fn_name: Option<String>,
+    pub attr: Option<String>,
+    pub prop: Option<String>,
+}
+
+/// 架构代际 → 能力标志映射；`min` 兼容数值（sm 代际）与字符串（gfx 代号）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchFlag {
+    pub min: String,
+    pub flags: Vec<CapabilityFlag>,
+}
+
+/// 能力实测段：共享内存 / 线程数 / 架构读取入口 + 代际映射。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapabilityProbe {
+    pub shared_mem: Option<AttributeRef>,
+    pub max_threads: Option<AttributeRef>,
+    pub arch: Option<AttributeRef>,
+    pub arch_flags: Vec<ArchFlag>,
+}
+
+/// 固件登记条目：版本符号 + 健康原语 + 能力实测。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FirmwareEntry {
+    pub name: String,
+    pub driver_version: String,
+    pub runtime_version: Option<String>,
+    pub health: String,
+    pub capability: Option<CapabilityProbe>,
+}
+
+/// 固件档案：一条栈一条登记条目。
+#[derive(Clone, Debug, Default)]
+pub struct FirmwareArchive {
+    pub firmwares: Vec<FirmwareEntry>,
+}
+
+impl FirmwareArchive {
+    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        toml::reject_unknown(table, FIRMWARE_ARCHIVE_KEYS, "firmware archive")?;
+        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "firmware archive")?;
+        let firmwares = table_array(table, "firmwares")
+            .iter()
+            .map(|entry| parse_firmware(entry))
+            .collect::<Result<Vec<_>>>()?;
+        let archive = Self { firmwares };
+        archive.validate()?;
+        Ok(archive)
+    }
+
+    /// 按栈名取条目。
+    pub fn get(&self, name: &str) -> Option<&FirmwareEntry> {
+        self.firmwares.iter().find(|entry| entry.name == name)
+    }
+
+    /// 按名合并 overlay：同名单条整条覆盖，新条目并入。
+    pub fn merge(base: &Self, overlay: &Self) -> Self {
+        Self {
+            firmwares: merge_by_key(&base.firmwares, &overlay.firmwares, |entry| {
+                entry.name.clone()
+            }),
+        }
+    }
+
+    /// 名非空唯一；版本 / 健康原语名非空。
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for entry in &self.firmwares {
+            if entry.name.trim().is_empty() {
+                return Err(FrameError::InvalidState(
+                    "firmware name must not be empty".into(),
+                ));
+            }
+            if !seen.insert(entry.name.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "duplicate firmware: {}",
+                    entry.name
+                )));
+            }
+            if entry.driver_version.trim().is_empty() || entry.health.trim().is_empty() {
+                return Err(FrameError::InvalidState(format!(
+                    "firmware {} version/health must not be empty",
+                    entry.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_firmware(table: &Table) -> Result<FirmwareEntry> {
+    toml::reject_unknown(table, FIRMWARE_ENTRY_KEYS, "firmware")?;
+    let name = toml::required_str(table, "name", "firmware")?;
+    let driver_version = toml::required_str(table, "driver_version", "firmware")?;
+    let runtime_version = extract::<String>(table, "runtime_version");
+    let health = toml::required_str(table, "health", "firmware")?;
+    let capability = table
+        .get("capability")
+        .and_then(Value::as_table)
+        .map(parse_capability)
+        .transpose()?;
+    Ok(FirmwareEntry {
+        name,
+        driver_version,
+        runtime_version,
+        health,
+        capability,
+    })
+}
+
+fn parse_capability(table: &Table) -> Result<CapabilityProbe> {
+    toml::reject_unknown(table, CAPABILITY_KEYS, "capability")?;
+    let shared_mem = table
+        .get("shared_mem")
+        .and_then(Value::as_table)
+        .map(parse_attribute_ref);
+    let max_threads = table
+        .get("max_threads")
+        .and_then(Value::as_table)
+        .map(parse_attribute_ref);
+    let arch = table
+        .get("arch")
+        .and_then(Value::as_table)
+        .map(parse_attribute_ref);
+    let arch_flags = table_array(table, "arch_flags")
+        .iter()
+        .map(|entry| parse_arch_flag(entry))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(CapabilityProbe {
+        shared_mem,
+        max_threads,
+        arch,
+        arch_flags,
+    })
+}
+
+fn parse_attribute_ref(table: &Table) -> AttributeRef {
+    AttributeRef {
+        fn_name: extract::<String>(table, "fn"),
+        attr: extract::<String>(table, "attr"),
+        prop: extract::<String>(table, "prop"),
+    }
+}
+
+fn parse_arch_flag(table: &Table) -> Result<ArchFlag> {
+    toml::reject_unknown(table, ARCH_FLAG_KEYS, "arch flag")?;
+    let min = table
+        .get("min")
+        .map(|v| {
+            v.as_integer()
+                .map(|i| i.to_string())
+                .or_else(|| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let flags = toml::enum_list(
+        table,
+        "flags",
+        "arch flag",
+        "capability flag",
+        CapabilityFlag::from_name,
+    )?;
+    Ok(ArchFlag { min, flags })
+}
+
+// ── 内核注册表（L4）：内核实现与算子族 / 后端 / 策略的绑定 ────────────────
+
+/// 内核登记条目：工厂键 + 算子族 + 策略档位 + 后端 + 兜底标记 + 精度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelEntry {
+    pub name: String,
+    pub kind: OpKind,
+    pub strategy: KernelStrategy,
+    pub backend: String,
+    pub fallback: bool,
+    pub dtypes: Vec<DType>,
+}
+
+/// 内核档案：一条内核一条登记条目。
+#[derive(Clone, Debug, Default)]
+pub struct KernelArchive {
+    pub kernels: Vec<KernelEntry>,
+}
+
+impl KernelArchive {
+    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        toml::reject_unknown(table, KERNEL_ARCHIVE_KEYS, "kernel archive")?;
+        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "kernel archive")?;
+        let kernels = table_array(table, "kernels")
+            .iter()
+            .map(|entry| parse_kernel(entry))
+            .collect::<Result<Vec<_>>>()?;
+        let archive = Self { kernels };
+        archive.validate()?;
+        Ok(archive)
+    }
+
+    /// 按内核名取条目。
+    pub fn get(&self, name: &str) -> Option<&KernelEntry> {
+        self.kernels.iter().find(|entry| entry.name == name)
+    }
+
+    /// 名非空唯一；后端名非空；兜底内核每族至多一个。
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut fallback_kinds = HashSet::new();
+        for entry in &self.kernels {
+            if entry.name.trim().is_empty() {
+                return Err(FrameError::InvalidState(
+                    "kernel name must not be empty".into(),
+                ));
+            }
+            if !seen.insert(entry.name.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "duplicate kernel: {}",
+                    entry.name
+                )));
+            }
+            if entry.backend.trim().is_empty() {
+                return Err(FrameError::InvalidState(format!(
+                    "kernel {} backend must not be empty",
+                    entry.name
+                )));
+            }
+            if entry.fallback && !fallback_kinds.insert(entry.kind.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "kernel {}: duplicate fallback for kind {}",
+                    entry.name,
+                    entry.kind.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_kernel(table: &Table) -> Result<KernelEntry> {
+    toml::reject_unknown(table, KERNEL_ENTRY_KEYS, "kernel")?;
+    let name = toml::required_str(table, "name", "kernel")?;
+    let kind = OpKind::from_name(&toml::required_str(table, "kind", "kernel")?);
+    let strategy = toml::enum_opt(table, "strategy", &name, KernelStrategy::from_name)?
+        .ok_or_else(|| FrameError::Format(format!("kernel {name} missing 'strategy'")))?;
+    let backend = toml::required_str(table, "backend", "kernel")?;
+    let fallback = extract::<bool>(table, "fallback").unwrap_or(false);
+    let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
+    Ok(KernelEntry {
+        name,
+        kind,
+        strategy,
+        backend,
+        fallback,
+        dtypes,
+    })
+}
+
+/// 驱动档案根表允许的段。
+const DRIVER_ARCHIVE_KEYS: &[&str] = &["meta", "drivers"];
+/// 驱动条目允许的键。
+const DRIVER_ENTRY_KEYS: &[&str] = &[
+    "name",
+    "binding",
+    "library",
+    "probe",
+    "probe_symbols",
+    "driver",
+    "driver_symbols",
+    "handle",
+    "sync",
+];
+/// 固件档案根表允许的段。
+const FIRMWARE_ARCHIVE_KEYS: &[&str] = &["meta", "firmwares"];
+/// 固件条目允许的键。
+const FIRMWARE_ENTRY_KEYS: &[&str] = &[
+    "name",
+    "driver_version",
+    "runtime_version",
+    "health",
+    "capability",
+];
+/// 能力实测段允许的键。
+const CAPABILITY_KEYS: &[&str] = &["shared_mem", "max_threads", "arch", "arch_flags"];
+/// 代际映射条目允许的键。
+const ARCH_FLAG_KEYS: &[&str] = &["min", "flags"];
+/// 内核档案根表允许的段。
+const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
+/// 内核条目允许的键。
+const KERNEL_ENTRY_KEYS: &[&str] = &["name", "kind", "strategy", "backend", "fallback", "dtypes"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::Vendor;
-    use crate::std::toml::parse;
+    use crate::meta::archive_paths;
+    use crate::std::toml::{load_table, parse};
     use crate::test::fixture_archives;
 
     /// 装载随仓设备档案；测试不内联第二份设备画像，档案条目即配置事实源，
@@ -936,5 +1436,128 @@ mod tests {
                 entry.cross_platform() || entry.platform.iter().any(TargetPlatform::matches_current);
             assert_eq!(entry.platform_matches_current(), expected);
         }
+    });
+
+    // ── 驱动 / 固件 / 内核档案 ─────────────────────────────────────────────
+
+    /// 装载随仓驱动 / 固件 / 内核档案；与装配入口共享同一路径事实源。
+    fn shipped_port_archives() -> (DriverArchive, FirmwareArchive, KernelArchive) {
+        let paths = archive_paths();
+        let load = |path: &std::path::Path| {
+            load_table(path.to_str().expect("archive path utf-8")).expect("archive parses")
+        };
+        (
+            DriverArchive::from_table(&load(&paths.driver)).expect("driver archive valid"),
+            FirmwareArchive::from_table(&load(&paths.firmware)).expect("firmware archive valid"),
+            KernelArchive::from_table(&load(&paths.registry)).expect("kernel archive valid"),
+        )
+    }
+
+    crate::rstest!(driver_archive_loads_and_matches_framework, [] {
+        let (drivers, _, _) = shipped_port_archives();
+        let frameworks = shipped_framework_archive();
+        // 每条驱动声明的栈名都必须在栈档案登记，防死条目。
+        for entry in &drivers.drivers {
+            assert!(frameworks.get(&entry.name).is_some(), "driver {} not in framework archive", entry.name);
+        }
+        let cuda = drivers.get("cuda").expect("cuda driver");
+        assert_eq!(cuda.binding, DriverBinding::Cudarc);
+        assert_eq!(cuda.probe, "cuda-enum");
+        assert_eq!(cuda.handle, HandleKind::Opaque);
+        assert!(cuda.library.is_empty(), "cudarc needs no library");
+        // rocm 多厂商库名分支：AMD 与海光 DCU 各一条。
+        let rocm = drivers.get("rocm").expect("rocm driver");
+        assert_eq!(rocm.binding, DriverBinding::Libloading);
+        assert_eq!(rocm.library.len(), 2);
+        assert!(rocm.library.iter().any(|l| l.vendor.as_deref() == Some("hygon")));
+        assert_eq!(rocm.probe_symbols.get("count").map(String::as_str), Some("hipGetDeviceCount"));
+        // opencl 平台分表库名 + 队列句柄。
+        let opencl = drivers.get("opencl").expect("opencl driver");
+        assert!(opencl.library.iter().any(|l| l.platform.as_deref() == Some("linux")));
+        assert_eq!(opencl.handle, HandleKind::Queue);
+    });
+
+    crate::rstest!(firmware_archive_loads_with_capability_map, [] {
+        let (_, firmwares, _) = shipped_port_archives();
+        let frameworks = shipped_framework_archive();
+        for entry in &firmwares.firmwares {
+            assert!(frameworks.get(&entry.name).is_some(), "firmware {} not in framework archive", entry.name);
+        }
+        let cuda = firmwares.get("cuda").expect("cuda firmware");
+        assert_eq!(cuda.driver_version, "cuDriverGetVersion");
+        assert_eq!(cuda.health, "always-healthy");
+        let cap = cuda.capability.as_ref().expect("cuda capability");
+        assert_eq!(cap.arch_flags.len(), 3);
+        assert!(cap.arch_flags.iter().any(|f| f.min == "8000" && f.flags.contains(&CapabilityFlag::TensorCore)));
+        assert_eq!(cap.shared_mem.as_ref().and_then(|a| a.attr.as_deref()), Some("SHARED_MEMORY_PER_BLOCK"));
+        // metal 走 objc 属性，无 C 符号。
+        let metal = firmwares.get("metal").expect("metal firmware");
+        assert_eq!(metal.driver_version, "none");
+        let mcap = metal.capability.as_ref().expect("metal capability");
+        assert_eq!(mcap.shared_mem.as_ref().and_then(|a| a.prop.as_deref()), Some("maxThreadgroupMemoryLength"));
+    });
+
+    crate::rstest!(kernel_archive_loads_reference_kernels, [] {
+        let (_, _, kernels) = shipped_port_archives();
+        let frameworks = shipped_framework_archive();
+        // 14 个参考内核，全部 native 后端 + reference 策略 + 族兜底。
+        assert_eq!(kernels.kernels.len(), 14);
+        for entry in &kernels.kernels {
+            assert_eq!(entry.backend, "native");
+            assert_eq!(entry.strategy, KernelStrategy::Reference);
+            assert!(entry.fallback);
+            assert!(frameworks.get(&entry.backend).is_some());
+        }
+        let matmul = kernels.get("ref-matmul").expect("ref-matmul");
+        assert_eq!(matmul.kind, OpKind::Matmul);
+        assert_eq!(matmul.dtypes, vec![DType::F32]);
+        // 每族至多一个兜底（validate 已保证，此处回查）。
+        let mut kinds = HashSet::new();
+        for entry in &kernels.kernels {
+            assert!(kinds.insert(entry.kind.clone()), "duplicate fallback kind");
+        }
+    });
+
+    crate::rstest!(driver_unknown_key_rejected, [] {
+        let text = r#"
+        [[drivers]]
+        name = "cuda"
+        probe = "cuda-enum"
+        driver = "cuda-context"
+        bogus_field = 1
+        "#;
+        let table = parse(text).expect("toml");
+        assert!(DriverArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(driver_libloading_requires_library, [] {
+        let text = r#"
+        [[drivers]]
+        name = "rocm"
+        binding = "libloading"
+        probe = "indexed"
+        driver = "init-context"
+        "#;
+        let table = parse(text).expect("toml");
+        assert!(DriverArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(kernel_duplicate_fallback_rejected, [] {
+        let text = r#"
+        [[kernels]]
+        name = "a"
+        kind = "matmul"
+        strategy = "reference"
+        backend = "native"
+        fallback = true
+        [[kernels]]
+        name = "b"
+        kind = "matmul"
+        strategy = "reference"
+        backend = "native"
+        fallback = true
+        "#;
+        let table = parse(text).expect("toml");
+        assert!(KernelArchive::from_table(&table).is_err());
     });
 }

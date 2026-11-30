@@ -20,6 +20,8 @@ pub use framework::{
 };
 pub use hardware::{CpuProbe, DetectedDevice, DeviceProbe};
 pub use registry::{
-    DeviceArchive, DeviceConfig, DeviceEntry, FrameworkArchive, FrameworkDep, FrameworkEntry,
-    FrameworkStatus, LinkMode, TargetPlatform,
+    ArchFlag, AttributeRef, CapabilityProbe, DeviceArchive, DeviceConfig, DeviceEntry,
+    DriverArchive, DriverBinding, DriverEntry, FirmwareArchive, FirmwareEntry, FrameworkArchive,
+    FrameworkDep, FrameworkEntry, FrameworkStatus, HandleKind, KernelArchive, KernelEntry,
+    LibraryPath, LinkMode, TargetPlatform,
 };

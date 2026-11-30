@@ -1,0 +1,130 @@
+# 内核注册表（标准 TOML，toml crate 解析）。与 `.cargo/device/operators.toml` 正交：
+# operators.toml 登记算子签名、策略偏好链、回退链与基准档；本表登记内核实现清单与绑定关系。
+#
+# 内核实现是 Rust 代码（实现 `Kernel` trait），由内核工厂按 `name` 实例化；本表只声明
+# “绑哪个算子族、什么策略档位、走哪个后端、是否族兜底、注册哪些精度”。装配层按 `backend`
+# 门控 + `name` 查工厂注册到 Dispatcher，主框架不写死算子→内核映射。
+#
+# 字段：
+# - `name` 内核工厂键（代码唯一标识，同时作为内核名）；
+# - `kind` 绑定算子族（必须落在 operators.toml 已登记算子内）；
+# - `strategy` 策略档位：reference / vectorized / blas / vendor；
+# - `backend` 后端栈名（native = 主机参考；原生栈须在 framework.toml 登记且 feature 门控启用）；
+# - `fallback` 是否该算子族的兜底实现（true 登记族回退，false 登记精确键）；
+# - `dtypes` 注册精度集合（空表表示全精度；现状参考内核只注册 f32 精确键）。
+
+[meta]
+schema_version = 1
+
+# ── 主机参考内核：每族一个兜底，作对拍基准 ────────────────────────────────
+[[kernels]]
+name = "ref-matmul"
+kind = "matmul"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-add"
+kind = "add"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-sub"
+kind = "sub"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-mul"
+kind = "mul"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-scale"
+kind = "scale"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-sqrt"
+kind = "sqrt"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-recip"
+kind = "recip"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-maximum"
+kind = "maximum"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-silu"
+kind = "silu"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-rms-norm"
+kind = "rms_norm"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-layer-norm"
+kind = "layer_norm"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-softmax"
+kind = "softmax"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-gelu"
+kind = "gelu"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-embedding"
+kind = "embedding"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]

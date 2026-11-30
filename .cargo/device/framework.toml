@@ -40,7 +40,8 @@ link = "dynamic-loading"
 requires = []
 [[frameworks.deps]]
 crate = "cudarc"
-features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16"]
+version = "0.19.10"
+features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-12080"]
 
 # CUDA 深度学习原语：从属主栈，再开 cudnn 子库。
 [[frameworks]]
@@ -52,6 +53,7 @@ link = "dynamic-loading"
 requires = ["cuda"]
 [[frameworks.deps]]
 crate = "cudarc"
+version = "0.19.10"
 features = ["cudnn"]
 
 # CUDA 多卡通信：从属主栈，再开 nccl 子库。
@@ -64,6 +66,7 @@ link = "dynamic-loading"
 requires = ["cuda"]
 [[frameworks.deps]]
 crate = "cudarc"
+version = "0.19.10"
 features = ["nccl"]
 
 # ── Metal：绑定 Apple 系统 framework，objc2 系直连 ──
@@ -76,15 +79,19 @@ link = "system-framework"
 requires = []
 [[frameworks.deps]]
 crate = "objc2"
+version = "0.6.5"
 features = []
 [[frameworks.deps]]
 crate = "objc2-foundation"
+version = "0.3.2"
 features = ["NSObject", "NSString", "NSArray", "NSError", "NSRange"]
 [[frameworks.deps]]
 crate = "objc2-metal"
-features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipelineState", "MTLTexture", "MTLLibrary"]
+version = "0.3.2"
+features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipeline", "MTLTexture", "MTLLibrary"]
 [[frameworks.deps]]
 crate = "block2"
+version = "0.6.2"
 features = ["alloc"]
 
 # MPS BLAS / CNN 原语：从属 metal。
@@ -97,6 +104,7 @@ link = "system-framework"
 requires = ["metal"]
 [[frameworks.deps]]
 crate = "objc2-metal-performance-shaders"
+version = "0.3.2"
 features = []
 
 # MPSGraph 计算图：从属 metal。
@@ -109,6 +117,7 @@ link = "system-framework"
 requires = ["metal"]
 [[frameworks.deps]]
 crate = "objc2-metal-performance-shaders-graph"
+version = "0.3.2"
 features = []
 
 # ── 动态装载跨栈：共用 libloading，运行期解析厂商驱动符号 ──
@@ -121,6 +130,7 @@ link = "dynamic-loading"
 requires = []
 [[frameworks.deps]]
 crate = "libloading"
+version = "0.9.1"
 features = []
 
 [[frameworks]]
@@ -132,6 +142,7 @@ link = "dynamic-loading"
 requires = []
 [[frameworks.deps]]
 crate = "libloading"
+version = "0.9.1"
 features = []
 
 [[frameworks]]
@@ -143,6 +154,7 @@ link = "dynamic-loading"
 requires = []
 [[frameworks.deps]]
 crate = "libloading"
+version = "0.9.1"
 features = []
 
 [[frameworks]]
@@ -154,4 +166,5 @@ link = "dynamic-loading"
 requires = []
 [[frameworks.deps]]
 crate = "libloading"
+version = "0.9.1"
 features = []

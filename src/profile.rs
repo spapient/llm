@@ -17,7 +17,10 @@
 //! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
 
 use crate::device::framework::FrameworkRegistry;
-use crate::device::{DeviceArchive, DeviceConfig, DeviceId, FrameworkAdapter, FrameworkArchive};
+use crate::device::{
+    DeviceArchive, DeviceConfig, DeviceId, DriverArchive, FirmwareArchive, FrameworkAdapter,
+    FrameworkArchive,
+};
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::std::error::{FrameError, Result};
@@ -750,6 +753,10 @@ pub struct ProfileConfig {
     pub archive: DeviceArchive,
     /// 栈登记档案：编译门控 / 绑定元数据，与设备归属档案正交。
     pub frameworks: FrameworkArchive,
+    /// L3 驱动档案：探测 / 驱动原语与库绑定，端口装配的事实源。
+    pub drivers: DriverArchive,
+    /// L3 固件档案：版本 / 健康 / 能力实测原语，端口装配的事实源。
+    pub firmwares: FirmwareArchive,
     pub compress: CodecConfig,
 }
 
@@ -765,6 +772,8 @@ impl ProfileConfig {
             operators: OperatorSetConfig::merge(&base.operators, &overlay.operators),
             archive: DeviceArchive::merge(&base.archive, &overlay.archive),
             frameworks: FrameworkArchive::merge(&base.frameworks, &overlay.frameworks),
+            drivers: DriverArchive::merge(&base.drivers, &overlay.drivers),
+            firmwares: FirmwareArchive::merge(&base.firmwares, &overlay.firmwares),
             compress: overlay.compress,
         }
     }
@@ -785,6 +794,8 @@ impl ProfileConfig {
         self.operators.validate()?;
         self.archive.validate()?;
         self.frameworks.validate()?;
+        self.drivers.validate()?;
+        self.firmwares.validate()?;
         Ok(self)
     }
 
@@ -812,6 +823,18 @@ impl ProfileConfig {
         let framework_table = crate::std::toml::load_table(framework_path)?;
         let frameworks = FrameworkArchive::from_table(&framework_table)?;
 
+        let driver_path = paths
+            .driver
+            .to_str()
+            .ok_or_else(|| FrameError::Format("driver archive path is not utf-8".into()))?;
+        let drivers = DriverArchive::from_table(&crate::std::toml::load_table(driver_path)?)?;
+
+        let firmware_path = paths
+            .firmware
+            .to_str()
+            .ok_or_else(|| FrameError::Format("firmware archive path is not utf-8".into()))?;
+        let firmwares = FirmwareArchive::from_table(&crate::std::toml::load_table(firmware_path)?)?;
+
         let profile_path = paths
             .profile
             .to_str()
@@ -833,6 +856,8 @@ impl ProfileConfig {
             operators,
             archive,
             frameworks,
+            drivers,
+            firmwares,
             compress: parse_compress(&device_table)?,
         };
         apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
@@ -845,9 +870,15 @@ impl ProfileConfig {
         Self::load_device_file(archive_paths())
     }
 
-    /// 由设备档案装配框架注册表：加速器栈仅注册档案登记、本机已编译对应 feature 且平台命中的栈。
+    /// 由设备档案装配框架注册表：加速器栈仅注册档案登记、本机已编译对应 feature 且平台命中的栈；
+    /// 每栈 L3 端口由驱动 / 固件档案配置驱动生成。
     pub fn registry(&self) -> FrameworkRegistry {
-        FrameworkRegistry::from_archives(&self.archive, &self.frameworks)
+        FrameworkRegistry::from_archives(
+            &self.archive,
+            &self.frameworks,
+            &self.drivers,
+            &self.firmwares,
+        )
     }
 
     /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。

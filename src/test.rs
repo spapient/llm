@@ -28,7 +28,7 @@ macro_rules! rstest {
 }
 
 #[cfg(test)]
-use crate::device::registry::{DeviceArchive, FrameworkArchive};
+use crate::device::registry::{DeviceArchive, DriverArchive, FirmwareArchive, FrameworkArchive};
 #[cfg(test)]
 use crate::device::DeviceId;
 #[cfg(test)]
@@ -52,10 +52,15 @@ use crate::tensor::TensorView;
 #[cfg(test)]
 use std::sync::Arc;
 
-/// 随仓设备 / 栈档案夹具：测试与装配入口共享同一路径事实源，断言回查条目自身字段，
-/// 不在测试里内联第二份设备画像。
+/// 随仓设备 / 栈 / 驱动 / 固件档案夹具：测试与装配入口共享同一路径事实源，断言回查条目
+/// 自身字段，不在测试里内联第二份设备画像。
 #[cfg(test)]
-pub(crate) fn fixture_archives() -> Result<(DeviceArchive, FrameworkArchive)> {
+pub(crate) fn fixture_archives() -> Result<(
+    DeviceArchive,
+    FrameworkArchive,
+    DriverArchive,
+    FirmwareArchive,
+)> {
     fn load(path: &std::path::Path) -> Result<crate::std::toml::Table> {
         let text = path.to_str().ok_or_else(|| {
             FrameError::Format(format!("{}: archive path not utf-8", path.display()))
@@ -66,6 +71,8 @@ pub(crate) fn fixture_archives() -> Result<(DeviceArchive, FrameworkArchive)> {
     Ok((
         DeviceArchive::from_table(&load(&paths.device)?)?,
         FrameworkArchive::from_table(&load(&paths.framework)?)?,
+        DriverArchive::from_table(&load(&paths.driver)?)?,
+        FirmwareArchive::from_table(&load(&paths.firmware)?)?,
     ))
 }
 
