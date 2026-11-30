@@ -14,7 +14,7 @@ use llm2::prof::operator::{OpDef, OpKind};
 use llm2::std::error::{FrameError, Result};
 use llm2::std::shape::MemoryLayout;
 use llm2::tensor::TensorView;
-use llm2::weight::WeightBag;
+use llm2::weight::{WeightBag, WeightEntry};
 use std::sync::Arc;
 
 /// 回路阶段报告：阶段名、是否通过与失败原因（通过时为 `None`）。
@@ -109,11 +109,16 @@ fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> 
 }
 
 fn weight_roundtrip() -> Result<()> {
-    let bag = WeightBag::new(FormatKind::L2m);
+    let mut bag = WeightBag::new(FormatKind::L2m);
+    bag.insert("w", WeightEntry::new(crate::unit::fixture_view(&[2, 3])?));
     let mut out = Vec::new();
     write(FormatKind::L2m, &bag, &mut out)?;
     let back = read_as(FormatKind::L2m, &out)?;
     assert_eq!(back.format(), FormatKind::L2m);
+    let entry = back
+        .get("w")
+        .ok_or_else(|| FrameError::InvalidState("roundtrip lost weight".into()))?;
+    assert_eq!(entry.tensor.shape().dims(), &[2, 3]);
     Ok(())
 }
 

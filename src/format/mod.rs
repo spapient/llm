@@ -16,10 +16,45 @@ pub mod gguf;
 pub mod own;
 pub mod safe_tensors;
 
+use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
+use crate::std::shape::Shape;
+use crate::storage::Storage;
+use crate::tensor::TensorView;
 use crate::weight::WeightBag;
 
 pub use crate::weight::FormatKind;
+
+/// 取视图在主机存储上的连续字节段；非连续 / 设备侧 / 越界显式报错。
+pub(crate) fn view_host_bytes(view: &TensorView) -> Result<&[u8]> {
+    if !view.is_contiguous() {
+        return Err(FrameError::InvalidState(
+            "format: non-contiguous view cannot serialize".into(),
+        ));
+    }
+    let bytes = view
+        .storage()
+        .host_bytes()
+        .ok_or_else(|| FrameError::InvalidState("format: foreign (device) storage".into()))?;
+    let width = view.dtype().scalar_bytes().max(1);
+    let numel = view.numel_checked()?;
+    let len = numel
+        .checked_mul(width)
+        .ok_or_else(|| FrameError::InvalidState("format: byte length overflow".into()))?;
+    let offset = view
+        .elem_offset()
+        .checked_mul(width)
+        .ok_or_else(|| FrameError::InvalidState("format: offset overflow".into()))?;
+    bytes
+        .get(offset..offset + len)
+        .ok_or_else(|| FrameError::Format("format: view bytes truncated".into()))
+}
+
+/// 从主机字节段重建连续视图（CPU 路径；mmap 零拷贝为后续适配点）。
+pub(crate) fn view_from_bytes(dtype: DType, shape: &[usize], bytes: Vec<u8>) -> Result<TensorView> {
+    let storage = Storage::from_host(bytes, dtype, crate::device::DeviceId::cpu());
+    TensorView::contiguous(storage, Shape::new(shape))
+}
 
 /// 读取 `N` 字节小端正整数位；越界返回格式错误，不在切片上 `unwrap`。
 fn le_array<const N: usize>(
@@ -112,6 +147,7 @@ pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::weight::WeightEntry;
 
     crate::rstest!(detect_gguf_by_magic, [] {
         let mut bytes = vec![0u8; 16];
@@ -143,5 +179,34 @@ mod tests {
         write(FormatKind::L2m, &bag, &mut out).expect("write");
         let back = read_as(FormatKind::L2m, &out).expect("read");
         assert_eq!(back.format(), FormatKind::L2m);
+    });
+
+    crate::rstest!(auto_detect_roundtrips_weight_bag, [] {
+        use crate::test::{fixture_f32, read_f32};
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "head",
+            WeightEntry::new(fixture_f32(&[2], &[0.5, -0.5])),
+        );
+        bag.set_metadata("arch", "detect-roundtrip");
+
+        let mut l2mf = Vec::new();
+        write(FormatKind::L2m, &bag, &mut l2mf).expect("l2mf write");
+        let back_l2 = read(&l2mf).expect("l2mf detect+read");
+        assert_eq!(back_l2.format(), FormatKind::L2m);
+        assert_eq!(
+            read_f32(&back_l2.get("head").expect("entry").tensor),
+            vec![0.5, -0.5]
+        );
+        assert_eq!(back_l2.metadata("arch"), Some("detect-roundtrip"));
+
+        let mut safe = Vec::new();
+        write(FormatKind::SafeTensors, &bag, &mut safe).expect("safe write");
+        let back_safe = read(&safe).expect("safe detect+read");
+        assert_eq!(back_safe.format(), FormatKind::SafeTensors);
+        assert_eq!(
+            read_f32(&back_safe.get("head").expect("entry").tensor),
+            vec![0.5, -0.5]
+        );
     });
 }

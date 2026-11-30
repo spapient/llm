@@ -6,13 +6,21 @@
 
 use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
 use llm2::config::loader::parse_operators;
+use llm2::device::framework::Framework;
 use llm2::device::DeviceId;
 use llm2::dtype::DType;
 use llm2::engine::paged_kv::{PagedKvConfig, PagedKvManager};
-use llm2::format::detect;
+use llm2::engine::sampler::{GreedySampler, Sampler, SamplingConfig, TopPSampler};
+use llm2::format::{detect, read, write, FormatKind};
+use llm2::pipeline::context::Context;
 use llm2::pipeline::dispatch::Dispatcher;
+use llm2::pipeline::reference::register_reference;
+use llm2::prof::parameter::{Parameter, ParameterSet};
 use llm2::std::shape::{MemoryLayout, Shape, Strides};
-use llm2::weight::{FormatKind, WeightBag, WeightEntry};
+use llm2::storage::Storage;
+use llm2::tensor::TensorView;
+use llm2::train::optimizer::{AdamW, AdamWConfig, Optimizer, Sgd, SgdConfig};
+use llm2::weight::{WeightBag, WeightEntry};
 
 /// 基准边界契约：待测操作 + 标签 + 归属区域 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
 pub trait Boundary {
@@ -70,6 +78,18 @@ pub const REGISTRY: &[BoundaryMeta] = &[
     BoundaryMeta {
         name: FormatDetect::LABEL,
         area: FormatDetect::AREA,
+    },
+    BoundaryMeta {
+        name: SamplerSample::LABEL,
+        area: SamplerSample::AREA,
+    },
+    BoundaryMeta {
+        name: FormatRoundtrip::LABEL,
+        area: FormatRoundtrip::AREA,
+    },
+    BoundaryMeta {
+        name: OptimizerStep::LABEL,
+        area: OptimizerStep::AREA,
     },
 ];
 
@@ -243,6 +263,130 @@ impl Boundary for FormatDetect {
     fn step(&mut self, iter: u64) {
         let buffer = &self.buffers[iter as usize % self.buffers.len()];
         let _ = detect(buffer);
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
+/// 贪心 / top-p 抽取：固定 logits，逐轮切换两种采样器。
+pub struct SamplerSample {
+    logits: TensorView,
+    greedy: GreedySampler,
+    topp: TopPSampler,
+    cfg: SamplingConfig,
+}
+
+impl SamplerSample {
+    pub fn load() -> Self {
+        let bytes: Vec<u8> = (-4..=3).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        let storage = Storage::from_host(bytes, DType::F32, DeviceId::cpu());
+        let logits = TensorView::contiguous(storage, Shape::new(&[8])).expect("view");
+        Self {
+            logits,
+            greedy: GreedySampler,
+            topp: TopPSampler::new(1),
+            cfg: SamplingConfig::default(),
+        }
+    }
+}
+
+impl Boundary for SamplerSample {
+    const LABEL: &'static str = "sampler_sample";
+    const AREA: &'static str = "engine";
+
+    fn step(&mut self, iter: u64) {
+        let _ = if iter.is_multiple_of(2) {
+            self.greedy.sample(&self.logits, &self.cfg)
+        } else {
+            self.topp.sample(&self.logits, &self.cfg)
+        };
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
+/// 权重包编解码往返：逐轮在 L2MF 与 safetensors 间写出并读回。
+pub struct FormatRoundtrip {
+    bag: WeightBag,
+}
+
+impl FormatRoundtrip {
+    pub fn load() -> Self {
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w.a",
+            WeightEntry::new(fixture_view(&[8, 4]).expect("view")),
+        );
+        bag.insert(
+            "w.b",
+            WeightEntry::new(fixture_view(&[4, 8]).expect("view")),
+        );
+        Self { bag }
+    }
+}
+
+impl Boundary for FormatRoundtrip {
+    const LABEL: &'static str = "format_roundtrip";
+    const AREA: &'static str = "format";
+
+    fn step(&mut self, iter: u64) {
+        let kind = if iter.is_multiple_of(2) {
+            FormatKind::L2m
+        } else {
+            FormatKind::SafeTensors
+        };
+        let mut out = Vec::new();
+        if write(kind, &self.bag, &mut out).is_ok() {
+            let _ = read(&out);
+        }
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        8 * 4 * 4 * 2
+    }
+}
+
+/// 优化器步长：逐轮切换 SGD 与 AdamW，经参考注册表派发更新内核。
+pub struct OptimizerStep {
+    ctx: Context,
+    registry: Dispatcher,
+    params: ParameterSet,
+    sgd: Sgd,
+    adamw: AdamW,
+}
+
+impl OptimizerStep {
+    pub fn load() -> Self {
+        let mut registry = Dispatcher::new();
+        register_reference(&mut registry, DeviceId::cpu());
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let mut param = Parameter::trainable("w", fixture_view(&[8]).expect("view"));
+        param.set_grad(Some(fixture_view(&[8]).expect("view")));
+        let params = ParameterSet::new(vec![param]);
+        Self {
+            ctx,
+            registry,
+            params,
+            sgd: Sgd::new(SgdConfig::default()),
+            adamw: AdamW::new(AdamWConfig::default()),
+        }
+    }
+}
+
+impl Boundary for OptimizerStep {
+    const LABEL: &'static str = "optimizer_step";
+    const AREA: &'static str = "train";
+
+    fn step(&mut self, iter: u64) {
+        let _ = if iter.is_multiple_of(2) {
+            self.sgd.step(&mut self.params, &self.ctx, &self.registry)
+        } else {
+            self.adamw.step(&mut self.params, &self.ctx, &self.registry)
+        };
     }
 
     fn ops_per_iter(&self) -> u64 {

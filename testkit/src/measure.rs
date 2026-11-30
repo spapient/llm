@@ -56,6 +56,22 @@ pub fn sample<F: FnMut() -> R, R>(mut routine: F, rounds: usize, warmup: usize) 
         .collect()
 }
 
+/// 按迭代序号驱动一轮待测步骤的采样闭包；序号在暖身后自增，供 bench / iai 共用同一计数口径。
+///
+/// 与 [`sample`] 的区别：步骤只吃当前轮次 `iter`、无返回值，计数由本原语持有，
+/// 避免两个 harness 各写一遍 `iter += 1` 的闭包样板。
+pub fn sample_step<F: FnMut(u64)>(mut step: F, rounds: usize, warmup: usize) -> Vec<Duration> {
+    let mut iter = 0_u64;
+    sample(
+        || {
+            step(iter);
+            iter += 1;
+        },
+        rounds,
+        warmup,
+    )
+}
+
 /// 样本在给定比例（`0..=1`）处的线性插值分位；空样本返回 [`Duration::ZERO`]。
 ///
 /// 输入须已按升序排序，本函数不复制排序；比例越界时夹到 `[0, 1]`。插值在相邻两样本间按
@@ -212,6 +228,18 @@ pub fn quantile_label(ratio: f64) -> String {
         P999 => "p999".to_string(),
         other => format!("p{:.1}", other * 100.0),
     }
+}
+
+/// 把汇总分位拼成报告行尾串：`p50=.. p95=.. p99=.. p999=..`，档位顺序沿用汇总清单。
+///
+/// bench 与 iai 报告行共用同一套分位标签 / 单位口径，避免两层各抄一遍拼接映射。
+pub fn quantiles_tail(summary: &Summary) -> String {
+    summary
+        .quantiles
+        .iter()
+        .map(|&(ratio, duration)| format!("{}={}", quantile_label(ratio), fmt_duration(duration)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ── 区间统计：确定性 bootstrap 重采样与 A/B 门槛裁决 ──────────────────────────
@@ -460,6 +488,22 @@ mod tests {
         let samples = sample(|| calls += 1, 7, 3);
         assert_eq!(calls, 10);
         assert_eq!(samples.len(), 7);
+    });
+
+    rstest!(sample_step_passes_increasing_iter, [] {
+        let mut seen: Vec<u64> = Vec::new();
+        let samples = sample_step(|iter| seen.push(iter), 5, 2);
+        // 暖身轮同样驱动序号自增，样本轮接续计数；样本数只取 rounds。
+        assert_eq!(seen, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(samples.len(), 5);
+    });
+
+    rstest!(quantiles_tail_labels_standard, [] {
+        let report = Summary::summarize_standard(&durations(&[10, 20, 30])).expect("非空样本");
+        let tail = quantiles_tail(&report);
+        for label in ["p50=", "p95=", "p99=", "p999="] {
+            assert!(tail.contains(label));
+        }
     });
 
     rstest!(sample_black_boxes_return_value, [] {

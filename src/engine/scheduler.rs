@@ -118,7 +118,13 @@ impl Scheduler {
         let mut admitted = Vec::new();
         let mut remaining_waiting = Vec::new();
 
-        for req in self.waiting.drain(..) {
+        for mut req in self.waiting.drain(..) {
+            // 入队即达完成条件（如 max_new = 0）的请求不进批次，直接交接回收。
+            if req.is_finished() {
+                req.state = RequestState::Finished;
+                self.finished.push(req);
+                continue;
+            }
             let fits_batch = (self.running.len() + prefill.len()) < self.config.max_batch;
             let fits_budget = used_tokens + req.prompt.len() <= self.config.token_budget;
             if fits_batch && fits_budget && kv.available() > 0 {
@@ -150,4 +156,99 @@ impl Scheduler {
         m.insert("finished", self.finished.len());
         m
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtype::DType;
+    use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
+    use crate::engine::request::Request;
+    use crate::engine::sampler::SamplingConfig;
+
+    fn kv_pool(blocks: usize) -> PagedKvManager {
+        PagedKvManager::new(PagedKvConfig {
+            block_size: 16,
+            num_blocks: blocks,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        })
+    }
+
+    fn request(id: u64, prompt: Vec<u32>, max_new: usize) -> Request {
+        Request::new(id, prompt, max_new, SamplingConfig::default())
+    }
+
+    crate::rstest!(prefill_then_decode_groups_split_across_steps, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
+        scheduler.submit(request(1, vec![1, 2, 3], 4));
+        scheduler.submit(request(2, vec![4, 5], 4));
+
+        let first = scheduler.schedule(&kv_pool(8));
+        assert_eq!(first.prefill.len(), 2);
+        assert_eq!(first.decode.len(), 0);
+
+        let second = scheduler.schedule(&kv_pool(8));
+        assert_eq!(second.prefill.len(), 0);
+        assert_eq!(second.decode.len(), 2);
+    });
+
+    crate::rstest!(max_batch_cap_leaves_rest_waiting, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig {
+            max_batch: 1,
+            token_budget: 8192,
+            policy: SchedulePolicy::Fcfs,
+        });
+        scheduler.submit(request(1, vec![1, 2], 4));
+        scheduler.submit(request(2, vec![3, 4], 4));
+
+        let batch = scheduler.schedule(&kv_pool(8));
+        assert_eq!(batch.prefill.len(), 1);
+        assert_eq!(scheduler.status()["waiting"], 1);
+    });
+
+    crate::rstest!(token_budget_admits_only_fitting_prompt, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig {
+            max_batch: 32,
+            token_budget: 2,
+            policy: SchedulePolicy::Fcfs,
+        });
+        scheduler.submit(request(1, vec![1, 2], 4));
+        scheduler.submit(request(2, vec![3, 4, 5], 4));
+
+        let batch = scheduler.schedule(&kv_pool(8));
+        assert_eq!(batch.prefill.len(), 1);
+        assert_eq!(scheduler.status()["waiting"], 1);
+    });
+
+    crate::rstest!(finished_request_handed_to_finished_list, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
+        // max_new = 0：请求入队即达到完成条件。
+        scheduler.submit(request(1, vec![1], 0));
+        let _ = scheduler.schedule(&kv_pool(8));
+
+        let finished = scheduler.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].id, 1);
+        assert_eq!(finished[0].state, RequestState::Finished);
+    });
+
+    crate::rstest!(cache_aware_policy_orders_by_prefix_length, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig {
+            max_batch: 32,
+            token_budget: 8192,
+            policy: SchedulePolicy::CacheAwareLongestPrefix,
+        });
+        let mut short = request(1, vec![1, 2], 4);
+        short.prefix_match_len = 1;
+        let mut long = request(2, vec![3, 4], 4);
+        long.prefix_match_len = 7;
+        scheduler.submit(short);
+        scheduler.submit(long);
+
+        let batch = scheduler.schedule(&kv_pool(8));
+        assert_eq!(batch.prefill, vec![2, 1]);
+    });
 }

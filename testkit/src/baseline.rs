@@ -198,8 +198,8 @@ pub fn write_archive(path: &Path, records: &[Record]) -> std::io::Result<()> {
     std::fs::write(path, encode(records))
 }
 
-/// 归档文件名下划线分隔；同目录下按类别独立建档。
-fn archive_path(archive_dir: &str) -> PathBuf {
+/// 归档文件名下划线分隔；同目录下按类别独立建档。测试与 xtask 编排复用同一文件名事实源。
+pub fn archive_path(archive_dir: &str) -> PathBuf {
     Path::new(archive_dir).join("measure.tsv")
 }
 
@@ -328,7 +328,7 @@ mod tests {
         let text = "[shape] n=1000 min=41ns mean=95ns p999=10.1µs\n[archive] 21429 ops/s 0.108 GiB/s";
         let regressions = report_from_text(text, dir.to_str().expect("temp dir"), 0.20);
         assert!(regressions.is_empty());
-        let archived = read_archive(&dir.join("measure.tsv"));
+        let archived = read_archive(&archive_path(dir.to_str().expect("temp dir")));
         assert_eq!(archived.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     });

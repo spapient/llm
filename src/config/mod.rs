@@ -13,7 +13,8 @@
 //!   config 层只存画像与不依赖运行时视图的纯判定，视图 ↔ 签名的对账编排归内核装配 / 选核边界。
 //!
 //! 编解码：设备档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
-//! “表 → typed 结构”；算子 TOML 档案装载器见 [`loader`]；JSON codec 仍为适配点。
+//! “表 → typed 结构”；算子 TOML 档案装载器见 [`loader`]；权重 Manifest 走
+//! [`crate::std::json`] 最小子集，配置层 JSON 大对象反序列化仍为适配点。
 
 pub mod loader;
 pub mod meta;
@@ -286,7 +287,7 @@ mod tests {
     crate::rstest!(shipped_operator_loader_loads, [] {
         let profile = ProfileConfig::load_shipped()
             .expect("shipped device + operator archives load and validate");
-        assert_eq!(profile.operators.ops.len(), 21);
+        assert_eq!(profile.operators.ops.len(), 25);
 
         let matmul = profile.operators.get("matmul").expect("matmul present");
         assert!(matmul.enabled);

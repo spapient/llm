@@ -127,6 +127,11 @@ impl WeightBag {
         self.metadata.get(key).map(String::as_str)
     }
 
+    /// 全部自由形式元数据（格式层清单往返用）。
+    pub fn metadata_map(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
     /// 按维度切出本 rank 的分片视图（零拷贝切片，不复制权重字节）。
     pub fn slice_shard(&self, dim: usize, rank: u32, world: u32) -> Result<WeightBag> {
         if world == 0 {

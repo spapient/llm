@@ -182,6 +182,30 @@ mod tests {
         assert_eq!(reports[0].first.as_ref().expect("mismatch").index, 0);
     });
 
+    rstest!(configured_tolerance_widens_mismatch, [] {
+        let expected = f32_view(&[3], &[0.0, 0.0, 0.0]);
+        let drifted = f32_view(&[3], &[0.5, 0.5, 0.5]);
+        // 默认窄容差：0.5 偏离失配。
+        let narrow = compare_outputs(
+            std::slice::from_ref(&expected),
+            std::slice::from_ref(&drifted),
+            None,
+        )
+        .expect("compare");
+        assert!(!all_matched(&narrow));
+        // 显式放宽 `atol`：同一漂移落入容差判匹配，证明配置容差真实进入比对链路。
+        let wide = compare_outputs(
+            std::slice::from_ref(&expected),
+            std::slice::from_ref(&drifted),
+            Some(ToleranceSpec {
+                atol: 1.0,
+                rtol: 0.0,
+            }),
+        )
+        .expect("compare");
+        assert!(all_matched(&wide));
+    });
+
     /// 确定性偏置候选：首输入逐元素加固定偏置；用于走完整 `dual_run` 链路，
     /// 验证 harness 能把独立候选内核相对 oracle 的数值偏离判成失配（而非只自对自）。
     struct BiasKernel {

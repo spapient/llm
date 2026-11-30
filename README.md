@@ -104,7 +104,7 @@ archive   算子档案 TOML 表装配
 - **设备型号能力画像**：`DeviceEntry` 登记支持框架清单 `frameworks` 与最优框架 `optimal_framework`、精度集合 `dtypes`、指令集集合 `isas`、最优计算精度 `optimal_dtype` 与最优指令集 `optimal_isa`（各最优值必须落在对应集合内，启动期对账；最优值省略且清单仅一项时自动取该项兜底，单栈设备无需重复写最优框架）。ISA 集合：CPU 为 SIMD 指令集（avx2/avx512/neon），GPU/NPU/APU 为厂商原生指令路径（`vendor`），代际记在 `arch`。另附架构代号 `arch`（如 `sm86` / `gfx942` / `armv9.2`）、板载容量 `memory_mb`、核数 `compute_units` 与峰值算力 `compute_tops`（NPU 按 INT8 TOPS、GPU 按 Tensor TFLOPS）作目录元数据；可选加速器单元名 `accelerator`（如 `tensor_core` / `ane`），精度、核数、代际复用设备字段，加速器段不重复登记。运行时实测能力（fp16/bf16/int8 标志、tensor core、线程与共享内存）由适配器上报到 `framework::Capability`，静态目录与运行时探测两层不混。
 - **设备档案装配**：`ProfileConfig::load_device_file` 按 [`ArchivePaths`] 锚点读取设备档案，`[active]` 段绑定当前设备与偏好框架，`[[devices]]` 表数组登记设备条目；两档案相对路径由清单 `Cargo.toml` 的 `[package.metadata.paths]` 段声明（`config::archive_paths` 只读缓存，缺段 / 缺键回退内置约定），装配层与测试夹具一律回查该锚点，不在源码拼目录段；取值导航与组合收敛在 `std::toml`（`load_table` / `extract::<T>` / `extract_array::<T>` / `table_array`），`Value → T` 转换契约归 `std::convert`，toml 上层实现适配，元素类型由目标位置回推，装配层只写“表 → typed 结构”闭包，不重复造文件读取与类型判断；算子画像档案按锚点并列装载，叠到默认 profile 后统一 `resolve()` 校验。
 - **消息文案外置 i18n 字典**：代码只持有点状稳定键（`error.*` / `xtask.*`），模板落在 `.cargo/i18n/<lang>.toml`；`std::toml::lang(locale, key)` 按键取值、缺键回退 `en`，`std::toml::render(locale, key, args)` 取值并替换 `{name}` 占位符。机器身份（错误类别、算子名、设备键）不进翻译字典。环境语言自动解析、字典缓存与目录配置覆盖留 P2。
-- **算子档案装载**（`config/loader.rs`）：标准 TOML 表 → typed struct；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.toml` 登记 21 个内置族算子的精度集合、策略偏好链、回退链、内核属性（`[operator.attrs]` 标量子表）、输入/输出张量签名（`inputs`/`outputs` 槽位的秩/精度/布局契约，秩由 `dims` 长度派生）与代表形状基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
+- **算子档案装载**（`config/loader.rs`）：标准 TOML 表 → typed struct；未知精度/策略/布局/设备名在解析期报错。随仓基线清单 `.cargo/device/operators.toml` 登记 25 个内置族算子的精度集合、策略偏好链、回退链、内核属性（`[operator.attrs]` 标量子表）、输入/输出张量签名（`inputs`/`outputs` 槽位的秩/精度/布局契约，秩由 `dims` 长度派生）与代表形状基准档，由 `Dispatcher::from_profile` 批量装入；参考用例张量数据仍归测试档案，不混进运行时清单。
 - 设备、精度、三维并行、量化、引擎预算集中在 `config`，策略（调度、采样、优化器）以枚举切换。
 
 ### 4.3 其余原则
@@ -134,31 +134,32 @@ archive   算子档案 TOML 表装配
 | `config` | `src/config/` | 子模块：`operator`（算子画像 / 策略 / 资格谓词）、`profile`（引擎预算 / 精度 / 并行 / 量化运行子配置）、`loader`（算子档案装载）、`meta`（schema 校验）；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`KernelEligibility`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
+| `std::json` | `src/std/json.rs` | 无依赖最小 JSON 子集：对象 / 数组 / 字符串 / 数值 / 布尔 / null；序列化键排序保确定性；重复键解析拒绝、字符串转义闭合、未转义控制字符报错；供权重 Manifest 编解码使用，不引入 serde_json |
 | `config::loader` | `src/config/loader.rs` | 算子档案 TOML 表 → typed struct 装载 |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>` |
 | `dispatch` | `src/pipeline/dispatch/` | 子模块：`contract`（擦除 `Operator` 契约含可选 `adjoint` 反向钩子、`OpKey`、`Kernel`、`KernelRegistry` 查询/执行抽象）、`registry`（`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链；双轨“候选队列 + 回退”收敛为泛型 `CandidateTable<K,F>`；族路径策略链与按名路径同由算子配置 `policy.strategy_chain()` 派生，未登记退回参考档）；上层（`nn` / `pipeline` / 优化器）只依赖 `KernelRegistry` trait，不碰具体注册表结构；图编译产物改持中立 `ExecutableKernel` 句柄；族路径与按名路径候选解析各收敛到一个共享助手；同算子合格候选入队，按策略档位位次、autotune 代价排序，执行路径失败依次顺延（redispatch），首个成功返回，全失败回末一个错误 |
 | `pipeline::compare` | `src/pipeline/compare.rs` | 跨后端数值对拍比对器：结构对账先行，按候选 dtype 分级容差（`atol + rtol·|e|`）；主机字节解码统一上收 `DType::decode_host_f64` 单一事实源（覆盖 f32/f64/f16/bf16/FP8/整型/布尔），比对器只做结构对账与容差判定，失配定位首元素 |
-| `pipeline::reference` | `src/pipeline/reference/` | 子模块：`host`（`HostScalar` 小端编解码、物化 `Slice` 视图/索引、后端无关纯数学 helper）、`kernels`（参考内核私有契约与 matmul / add / mul / silu / rms_norm / layer_norm / softmax / gelu / embedding oracle 实现 + Add/Mul/Silu/Gelu 四族 adjoint）、`bridge`（单态 `HostKernel` 装配桥 + `register_reference` 登记回退）；反向图逆序回传到叶子参数；testkit `verify` 双跑 harness 复用本档与候选内核对拍 |
+| `pipeline::reference` | `src/pipeline/reference/` | 子模块：`host`（`HostScalar` 小端编解码、物化 `Slice` 视图/索引、后端无关纯数学 helper 与反传归约 helper）、`kernels`（参考内核私有契约与 matmul / add / sub / mul / scale / sqrt / recip / maximum / silu / rms_norm / layer_norm / softmax / gelu / embedding oracle 实现 + 矩阵乘 / 归一化 / softmax / embedding 及全部元素族 adjoint）、`bridge`（单态 `HostKernel` 装配桥 + `register_reference` 登记回退）；反向图逆序回传到叶子参数；testkit `verify` 双跑 harness 复用本档与候选内核对拍 |
 | `module` | `src/prof/module.rs` | 擦除 `Module` trait、泛型 `Forward<B,E>`、`ModuleTree`、状态树扁平/回填 |
 | `nn` | `src/nn/nn.rs` | `Layer` 擦除前向契约；`Linear`/`Embedding`/`RmsNorm`/`LayerNorm`/`Softmax`/`Gelu`/`GatedMlp`；`Sequential` 级联容器 / `Residual` 残差包装 |
 | `graph` | `src/graph.rs` | `Graph`/`Node`/`Edge`、`Pass`/`PassPipeline`、`Executable`、`VMExecutor` |
 | `train::autodiff` | `src/train/autodiff.rs` | `GradFn`（= `prof::operator::Adjoint` 别名）/`GradNode`/`GradEdge`/`GradGraph`/`AccumulateGrad`；反向契约下沉到算子 trait 可选钩子，前向反向关联同一算子 |
-| `train::optimizer` | `src/train/optimizer.rs` | 擦除 `Optimizer`、`Sgd`、`AdamW`（解耦衰减）、状态快照；`step` 经 `&dyn KernelRegistry` 派发参数更新，SGD 纯量通路落注册表，未实现变体显式 `NotImplemented` |
+| `train::optimizer` | `src/train/optimizer.rs` | 擦除 `Optimizer`、`Sgd`（耦合权重衰减 / 动量缓冲 / Nesterov 方向）、`AdamW`（一阶/二阶矩 + 偏差校正 + AMSGrad `vmax` + 预条件 + 解耦衰减）、每参数状态槽与快照；`step` 经 `&dyn KernelRegistry` 派发逐元素更新内核 |
 | `train::checkpoint` | `src/train/checkpoint.rs` | `Checkpoint`/`CheckpointIo` |
 | `comm` | `src/comm.rs` | 擦除 `Communicator`（all_reduce/all_gather/reduce_scatter/broadcast/send/recv/barrier）+ `ReduceOp`；并行基础设施契约，pipeline / train 单向依赖本模块；类型化通信通道留 P2 |
 | `tile::desc` | `src/tile/desc.rs` | `MemLevel`/`TileDim`/`ScheduleAnnot`/`TileBinding` |
 | `tile::dsl` | `src/tile/dsl.rs` | `TileStmt` 数据流 IR、`TileKernel`、`TileLowering`/`CompiledKernel` |
 | `tile::primitives` | `src/tile/primitives.rs` | 路由/分组量化/门控混合原语与配置 |
 | `format` | `src/format/mod.rs` | `FormatKind`/`WeightFormat`/`detect` |
-| `format::safe_tensors` | `src/format/safe_tensors.rs` | 头长/边界/懒加载结构校验 |
+| `format::safe_tensors` | `src/format/safe_tensors.rs` | 规范 dtype 名双向映射、JSON 头 + `__metadata__` 字符串表、偏移边界校验与主机字节段往返；mmap 零拷贝 / 单张量懒加载留适配点 |
 | `format::gguf` | `src/format/gguf.rs` | 魔数/版本/KV/张量表/对齐 |
-| `format::own` | `src/format/own.rs` | L2MF Manifest、条目描述、写出骨架 |
+| `format::own` | `src/format/own.rs` | L2MF Manifest JSON 往返、FNV-1a32 条目校验和、条目表元信息 / 偏移 / 对齐数据段完整往返，读取侧强制边界与重复名 / 校验和比对 |
 | `weight` | `src/weight.rs` | `WeightBag`/`WeightEntry`/`QuantMeta`/`ShardMeta`、分片切片 |
 | `pipeline` | `src/pipeline/pipeline.rs` | `PipelineStage`/`DevicePipeline` 阶段编排；`run_one` 单输出执行助手（nn / 优化器共用选核 → 前向 → 取首视图） |
 | `engine::request` | `src/engine/request.rs` | 请求状态机 |
 | `engine::paged_kv` | `src/engine/paged_kv.rs` | 块池/块表/引用计数/fork CoW/槽位映射 |
 | `engine::scheduler` | `src/engine/scheduler.rs` | 连续批处理、token 预算、三种调度策略 |
-| `engine::sampler` | `src/engine/sampler.rs` | `Sampler`/贪心/top-p |
+| `engine::sampler` | `src/engine/sampler.rs` | `Sampler` 契约、`GreedySampler`（平局取最小下标）、`TopPSampler`（种子化 xorshift64 原子 RNG、温度 ≤1e-5 回退贪心、top-k ∩ top-p 联合掩码、核内重归一化） |
 | `engine::tokenizer` | `src/engine/tokenizer.rs` | 分词契约 |
 | `engine` | `src/engine/mod.rs` | `Engine`/`EngineOutput` 装配 |
 
@@ -168,7 +169,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    234 passed（llm2 175 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed
+$ cargo test --workspace --all-targets    271 passed（llm2 210 + testkit 54 + xtask 7）+ 15 ignored（9 bench + 6 iai）/ 0 failed
 ```
 
 工作区含三个包：`llm2`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm2）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm2 与 testkit）。
@@ -179,10 +180,10 @@ $ cargo test --workspace --all-targets    234 passed（llm2 175 + testkit 52 + x
 `cpu` 非厂商名拒绝、未登记厂商按开放标签归一；设备档案单表装配、同型号多实例共享一份画像与
 关系派生查询、未知大类 / 精度拒绝、框架名非空校验、身份键重复拒绝、
 最优框架/精度/指令集越出支持清单拒绝、单一项省略最优值时自动兜底、加速器单元名装配与空名拒绝、档案未知键与不兼容 schema 版本拒绝，随仓 `device.toml` 装配校验
-（22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（21 个内置族算子，回退链可解析、无环；未知键 / 不兼容版本拒绝）；子配置不变量（精度域、引擎预算范围、基准档正数）与量化方案 ↔ 存储精度族对账拒绝；
+（22 台型号设备目录，CPU 登记 Intel / AMD / ARM / Apple 真实厂商，NPU / 加速器均挂真实软件栈）；随仓 `operators.toml` 装载校验（25 个内置族算子，回退链可解析、无环；未知键 / 不兼容版本拒绝）；子配置不变量（精度域、引擎预算范围、基准档正数）与量化方案 ↔ 存储精度族对账拒绝；
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`）。
-属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；主机参考内核数值核对（matmul / add 尾部维广播 / mul / silu / rms_norm / layer_norm / softmax / gelu / embedding 查表，F16 等不支持精度显式拒绝）；注册表抽象层（`nn` / 流水 / 优化器只面向 `KernelRegistry` trait）、跨后端容差对拍比对器与双跑 harness、参考档装配桥、算子 `adjoint` 反向钩子、优化器经注册表派发参数更新、量化块元信息与去量化由 `QuantCodec` 注册表派生；图 IR 访问者模式：算子族计数只读遍历、死分支整图消除，经 `VisitorPass` 接入既有 Pass 流水线，新增优化不改 `Node` 结构；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别六个纯逻辑入口，暖身后防优化采样，报 min/mean 与 p50/p95/p99/p999 分位及 ops/s、GiB/s 吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别四个入口，固定轮次无暖身，报 min/median/mean/max 与标准分位档位；覆盖率层登记六个纯逻辑边界场景并按配置行覆盖下限做计数、比例与裁决纯函数；testkit `baseline` 模块解析基准报告行、TSV 建档并按预登记容差比例裁决延迟 / 吞吐回归，xtask `bench` 阶段复用同一套纯函数完成首跑建档与回归比对。
+属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；主机参考内核数值核对（matmul / add / sub / mul / scale / sqrt / recip / maximum / silu / rms_norm / layer_norm / softmax / gelu / embedding 查表，F16 等不支持精度显式拒绝），反传对拍覆盖矩阵乘 / 归一化 / softmax / embedding 与全部元素族；SGD 耦合衰减 / 动量首步与 AdamW 首步数值对拍；采样贪心平局 / top-p 窄核 / 跨阈值保留 / top-k 截断 / 温度地板回退 / 种子可复现；L2MF 数值 / 形状 / 元数据存活、字节翻转被校验和检出、坏魔数 / 截断 manifest 拒绝，safetensors 往返与越界偏移拒绝；注册表抽象层（`nn` / 流水 / 优化器只面向 `KernelRegistry` trait）、跨后端容差对拍比对器与双跑 harness、参考档装配桥、算子 `adjoint` 反向钩子、优化器经注册表派发参数更新、量化块元信息与去量化由 `QuantCodec` 注册表派生；图 IR 访问者模式：算子族计数只读遍历、死分支整图消除，经 `VisitorPass` 接入既有 Pass 流水线，新增优化不改 `Node` 结构；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别、采样抽取、格式往返、优化器步长九个纯逻辑入口，暖身后防优化采样，报 min/mean 与 p50/p95/p99/p999 分位及 ops/s、GiB/s 吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别、采样抽取、格式往返六个入口，固定轮次无暖身，报 min/median/mean/max 与标准分位档位；覆盖率层登记九个纯逻辑边界场景并按配置行覆盖下限做计数、比例与裁决纯函数；testkit `baseline` 模块解析基准报告行、TSV 建档并按预登记容差比例裁决延迟 / 吞吐回归，xtask `bench` 阶段复用同一套纯函数完成首跑建档与回归比对。
 测试统一走自研 `rstest!` / `bench!` / `iai!` 宏登记，无裸 `#[test]`；`rstest!` 原语留在主 crate `src/testkit/test.rs`（lib 内部测试树与外置 testkit 经 `use llm2::rstest;` 复用），`bench!` / `iai!` 与跨层 harness 外置到工作区成员 `testkit/`（单向依赖 llm2），分层为：`gate` 门禁口径配置（bench/iai 轮次、归档目录、回归容差、覆盖下限，从 `.cargo/test.toml` 装配）、`baseline` 基线归档（报告行解析、TSV 建档与容差回归裁决纯函数）、`unit` 主机 CPU 夹具（存储 / 连续视图构造与随仓档案装载，路径回查 `archive_paths` 锚点）、`cases` 两 harness 共用的基准边界夹具（统一实现 `Boundary` 契约）、`measure` 防优化采样、分位汇总、吞吐换算与 bootstrap 置信区间 / A/B 裁决原语、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路、`bench` release wall-clock 计时基准（`#[ignore]`，经 xtask `bench` 阶段触发）、`iai` 确定性基准（`#[ignore]`，`iai_` 前缀，经 xtask `iai` 阶段过滤器触发）、`cov` 覆盖率场景登记与阈值裁决（行覆盖统计本体走 xtask `cov` 阶段外部 llvm-cov）。外置 harness 用例装在各自 `mod tests` 内 `cfg(test)` 编译，主 crate 内部夹具仅随 `cfg(test)` 装配；`gate` / `baseline` 与 harness 同属 testkit 工具层，不进生产 lib。门禁口径缺档回退内置默认并在启动期校验不变量；基准轮次仍允许环境变量临时覆写，env 优先于档案。libfuzzer 进程、llvm-cov 产物解析与场景到源码行回挂、设备侧真实执行留 P2。
 
 ## 7. 边界与后续（P2）
@@ -190,12 +191,18 @@ TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `conv
 以下在骨架中是 trait 适配点 / 结构占位，未接真实实现：
 
 - 各 framework 的原生句柄、FFI 与内核注册：`FrameworkRegistry::from_archive` 按档案条目装配，六栈 feature 为编译门控（`metal/cuda/opencl/sycl/vulkan/rocm`），后续按栈挂 optional 依赖（cuda→cudarc，metal→系统框架，opencl/sycl/vulkan/rocm→libloading），补运行时探测、上下文/队列/缓冲句柄与真实内核；
-- 设备侧 / BLAS / 厂商加速内核及其设备/精度分派（主机 CPU 参考 oracle 内核已落地：matmul / add / mul / silu / rms_norm / layer_norm / softmax / gelu / embedding，泛型标量 F32/F64，经 `Kernel` 抽象注册为参考档回退）；
+- 设备侧 / BLAS / 厂商加速内核及其设备/精度分派（主机 CPU 参考 oracle 内核已落地：matmul / add / sub / mul / scale / sqrt / recip / maximum / silu / rms_norm / layer_norm / softmax / gelu / embedding，泛型标量 F32/F64，经 `Kernel` 抽象注册为参考档回退）；
 - 量化身份轴仍封闭：`DType` 枚举变体与 `as_str` / `from_name` 名称表是类型身份锚点；块布局 / 位宽 / 标量字节 / 解包已归 `QuantCodec` 注册表，新增打包格式补 codec 条目即可，枚举与名称表仍需登记一行；窄化精度（f16/bf16/fp8）与量化类型不进标量栈，主机标量解码在参考边界显式拒绝；
 - 微缩放 4-bit（MXFP4 / NVFP4）未登记：二者元素均为 E2M1，MXFP4 每 32 值配一个 E8M0 纯指数块尺度，NVFP4 每 16 值配一个 E4M3 块尺度并叠一个 FP32 全局尺度；属 Blackwell / MI350 世代 W4A4 激活—权重格式，目标平台无对应内核，留待 E2M1 规格解码与双重量化回灌链路落地后再补 codec 条目；
-- JSON/二进制编解码落地、mmap 视图构造、校验和算法；
-- 优化器逐元素张量更新：SGD 纯量（momentum=0 / wd=0 / nesterov=false）经注册表派发 `Mul(grad, −lr) → Add(param, Δ)` 已落地；momentum / weight-decay / nesterov 变体与 AdamW 矩估计、预条件器、参数步长的逐元素更新留 P2；
-- 采样器数值实现、分词器词表；
+- mmap 零拷贝视图构造与单张量懒加载（当前走主机字节段往返；L2MF FNV-1a32 条目校验和、最小 JSON 子集编解码已落地）；
+- 优化器逐元素张量更新已闭环：SGD 耦合衰减 / 动量缓冲 / Nesterov、AdamW 矩估计 / 偏差校正 / AMSGrad / 预条件 / 解耦衰减经注册表派发；剩余参数分组、多上游梯度逐元素累加、状态持久化到检查点留后续；
+- 采样贪心 / top-p 数值实现已落地；min-p、温度惩罚 / 重复惩罚等 logits processor 与分词器词表（BPE / 词表文件）留适配点；
 - 分布式通信后端（NCCL/HCCL/XCCL/MPI/共享内存）；
+- 引擎前向 logits 产出与 stop-token 闭环（调度 / 采样状态机已落地，真实 token 产出属设备执行冻结边界）、KV 块池容量按显存 − 权重 − 激活推算（当前给固定下限）；
+- GGUF KV 段与张量表解析（魔数 / 版本 / 对齐骨架在位，类型化元数据段留适配点）、检查点 `CheckpointIo` 编解码（快照内容结构在位，持久化格式留适配点）；
+- 反向图同一输出多上游梯度的逐元素累加（当前保留首份，累加由注册内核完成）、图编译产物缓存复用（当前每次构造执行器）；
+- 算子签名派生布局集合 / 形状下界（当前空集合放行）、FP8 / 量化容差上界实测校准（当前保守宽限放行）、归一化 / 线性层 bias 参数；
+- 参数形状与待加载权重一致性断言（当前 `validate_shapes` 空钩子，模块树回填按名匹配后由后端 Kernel 写入前补齐）、上下文显存上限探测（当前给固定上限，真实值由引擎显存利用率探测回填）；
 - 错误与门禁提示按运行时环境语言渲染（错误 → 消息键/参数映射、环境语言自动解析、字典解析结果缓存、目录由配置层覆盖留 P2；占位符插值已由 `render` 落地；`FrameError::Display` 暂走内置英文口径）；
+- 装配现状与待决：参考档回退内核仅在 `pipeline::assemble_dispatcher` 单一装配桥登记，是否默认挂进所有生产上下文由后端接入阶段按策略决定；容差比对器落在 lib `pipeline::compare`，双跑编排在 testkit `verify`；`OpDef` 暂不携带 adjoint 声明名，反向钩子只挂运行时 `Operator` trait。
 - xtask 已接成依赖 lib 与 testkit 的 workspace bin（提示文案走 `llm2::std::toml::render`）；`bench` 阶段捕获报告行经 testkit `baseline` 模块建档并比对回归（告警不阻断，归档写入失败不阻断）；阈值与轮次经 testkit `gate` 从 `.cargo/test.toml` 注入；库成员（llm2 / testkit）由 runner 按根 manifest `[workspace] members` 枚举进入 orphans 阶段，typos 目录参数覆盖 `src` / `xtask` / `testkit`；分类/工具名改读自有 TOML 注册表留 P2，当前阶段表自洽校验只查 id 唯一与字段非空。

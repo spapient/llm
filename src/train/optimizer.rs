@@ -4,8 +4,8 @@
 //! 权重衰减与预条件器解耦——先对参数做均匀乘性收缩 `θ ← θ(1−ηλ)`，
 //! 一阶/二阶矩只由数据梯度 `g` 估计，不再把衰减混进动量/方差。
 //!
-//! 骨架阶段：状态生命周期、参数分组、衰减顺序与偏差校正系数是真实实现；
-//! 逐元素张量运算下沉到注册的优化器内核（通过 dispatcher），此处标记边界。
+//! 状态生命周期、矩估计 / 衰减顺序与偏差校正系数由本层真实持有；逐元素张量
+//! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组与状态持久化留后续。
 
 use crate::device::DeviceId;
 use crate::dtype::DType;
@@ -151,13 +151,9 @@ impl Optimizer for Sgd {
             // 动量缓冲：v ← μ·v + (1−dampening)·g；动量为零时直通梯度。
             let entry = self.state.entry(p.name().to_string()).or_default();
             let buf = if cfg.momentum != 0.0 {
-                let vel = entry
-                    .velocity
-                    .get_or_insert(zero_like(&param)?)
-                    .clone();
+                let vel = entry.velocity.get_or_insert(zero_like(&param)?).clone();
                 let vel_scaled = scale_view(ctx, registry, &vel, cfg.momentum, "momentum vel")?;
-                let g_scaled =
-                    scale_view(ctx, registry, &g, 1.0 - cfg.dampening, "momentum grad")?;
+                let g_scaled = scale_view(ctx, registry, &g, 1.0 - cfg.dampening, "momentum grad")?;
                 let next = crate::pipeline::run_one(
                     ctx,
                     registry,
@@ -186,13 +182,8 @@ impl Optimizer for Sgd {
             };
 
             let step = scale_view(ctx, registry, &direction, cfg.lr, "sgd step")?;
-            let updated = crate::pipeline::run_one(
-                ctx,
-                registry,
-                OpKind::Sub,
-                &[param, step],
-                "sgd update",
-            )?;
+            let updated =
+                crate::pipeline::run_one(ctx, registry, OpKind::Sub, &[param, step], "sgd update")?;
             p.set_tensor(updated);
         }
         Ok(())
@@ -301,15 +292,25 @@ impl Optimizer for AdamW {
             )?;
             let new_m = {
                 let m_scaled = scale_view(ctx, registry, &m, cfg.beta1, "adamw m β")?;
-                let g_scaled =
-                    scale_view(ctx, registry, &grad, 1.0 - cfg.beta1, "adamw m (1−β)")?;
-                crate::pipeline::run_one(ctx, registry, OpKind::Add, &[m_scaled, g_scaled], "adamw m")?
+                let g_scaled = scale_view(ctx, registry, &grad, 1.0 - cfg.beta1, "adamw m (1−β)")?;
+                crate::pipeline::run_one(
+                    ctx,
+                    registry,
+                    OpKind::Add,
+                    &[m_scaled, g_scaled],
+                    "adamw m",
+                )?
             };
             let new_v = {
                 let v_scaled = scale_view(ctx, registry, &v, cfg.beta2, "adamw v β")?;
-                let g2_scaled =
-                    scale_view(ctx, registry, &g2, 1.0 - cfg.beta2, "adamw v (1−β)")?;
-                crate::pipeline::run_one(ctx, registry, OpKind::Add, &[v_scaled, g2_scaled], "adamw v")?
+                let g2_scaled = scale_view(ctx, registry, &g2, 1.0 - cfg.beta2, "adamw v (1−β)")?;
+                crate::pipeline::run_one(
+                    ctx,
+                    registry,
+                    OpKind::Add,
+                    &[v_scaled, g2_scaled],
+                    "adamw v",
+                )?
             };
             entry.m = Some(new_m.clone());
             entry.v = Some(new_v.clone());
@@ -322,10 +323,7 @@ impl Optimizer for AdamW {
 
             // AMSGrad：维护 vmax = max(vmax, v̂)，以 vmax 替代 v̂ 进入预条件器。
             let vhat = if cfg.amsgrad {
-                let prev = entry
-                    .vmax
-                    .get_or_insert(zero_like(&param)?)
-                    .clone();
+                let prev = entry.vmax.get_or_insert(zero_like(&param)?).clone();
                 let capped = crate::pipeline::run_one(
                     ctx,
                     registry,
@@ -445,7 +443,55 @@ mod tests {
         assert!((next[1] - 1.9).abs() < 1e-6);
     });
 
-    crate::rstest!(adamw_unimplemented_boundary_explicit, [] {
+    crate::rstest!(sgd_weight_decay_couples_to_gradient, [] {
+        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
+        let mut params = ParameterSet::new(vec![param]);
+        params
+            .get_mut("w")
+            .expect("param")
+            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
+
+        let registry = fixture_reference_registry();
+        let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
+        let mut sgd = Sgd::new(SgdConfig {
+            lr: 0.1,
+            weight_decay: 0.1,
+            ..Default::default()
+        });
+        sgd.step(&mut params, &ctx, &registry)
+            .expect("sgd with weight decay steps");
+
+        let next = read_f32(params.get("w").expect("param").tensor());
+        // g′ = g + λ·p = [0.6, 1.2]；p ← p − η·g′ = [0.94, 1.88]。
+        assert!((next[0] - 0.94).abs() < 1e-6);
+        assert!((next[1] - 1.88).abs() < 1e-6);
+    });
+
+    crate::rstest!(sgd_momentum_first_step_matches_velocity, [] {
+        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
+        let mut params = ParameterSet::new(vec![param]);
+        params
+            .get_mut("w")
+            .expect("param")
+            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
+
+        let registry = fixture_reference_registry();
+        let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
+        let mut sgd = Sgd::new(SgdConfig {
+            lr: 0.1,
+            momentum: 0.9,
+            ..Default::default()
+        });
+        sgd.step(&mut params, &ctx, &registry)
+            .expect("sgd momentum steps");
+
+        let next = read_f32(params.get("w").expect("param").tensor());
+        // 首步缓冲初值为零：v = g；p ← p − η·v。
+        assert!((next[0] - 0.95).abs() < 1e-6);
+        assert!((next[1] - 1.9).abs() < 1e-6);
+    });
+
+    crate::rstest!(adamw_first_step_matches_preconditioned_update, [] {
         let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
         let mut params = ParameterSet::new(vec![param]);
         params
@@ -456,11 +502,15 @@ mod tests {
         let registry = fixture_reference_registry();
         let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
         let mut adamw = AdamW::new(AdamWConfig::default());
-        let result = adamw.step(&mut params, &ctx, &registry);
-        assert!(matches!(
-            result,
-            Err(FrameError::NotImplemented(_))
-        ));
+        adamw
+            .step(&mut params, &ctx, &registry)
+            .expect("adamw steps");
+
+        let next = read_f32(params.get("w").expect("param").tensor());
+        // 首步校正后 m̂=[0.5,1.0]、v̂=[0.25,1.0]；预条件步长 ≈[1,1]，
+        // 解耦衰减后 p ← p·(1−ηλ) − η·step ≈ [0.99899, 1.99898]。
+        assert!((next[0] - 0.99899).abs() < 1e-5);
+        assert!((next[1] - 1.99898).abs() < 1e-5);
     });
 
     struct DummyAdjoint;

@@ -12,7 +12,7 @@
 
 use crate::cases::Boundary;
 use crate::gate::GateConfig;
-use crate::measure::{self, fmt_duration, quantile_label, Summary};
+use crate::measure::{self, fmt_duration, Summary};
 
 /// 确定性报告：固定样本量的分布档位，统一纳秒口径。
 #[derive(Clone, Debug)]
@@ -30,15 +30,7 @@ pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
     let gate = GateConfig::resolved();
     let iterations = measure::rounds("LLM2_IAI_ITERS", gate.iai.iterations) as usize;
 
-    let mut iter = 0_u64;
-    let samples = measure::sample(
-        || {
-            case.step(iter);
-            iter += 1;
-        },
-        iterations,
-        0,
-    );
+    let samples = measure::sample_step(|iter| case.step(iter), iterations, 0);
 
     let summary = Summary::summarize_standard(&samples).expect("非空样本");
     let report = IaiReport {
@@ -65,13 +57,7 @@ macro_rules! iai {
 }
 
 fn emit(report: &IaiReport) {
-    let tail = report
-        .summary
-        .quantiles
-        .iter()
-        .map(|&(ratio, duration)| format!("{}={}", quantile_label(ratio), fmt_duration(duration)))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let tail = measure::quantiles_tail(&report.summary);
     eprintln!(
         "[{}] n={} min={} median={} mean={} max={} {tail}",
         report.name,
@@ -91,4 +77,6 @@ mod cases {
     crate::iai!(iai_archive_parse, boundary::ArchiveParse::load());
     crate::iai!(iai_dispatch_select, boundary::DispatchSelect::load());
     crate::iai!(iai_format_detect, boundary::FormatDetect::load());
+    crate::iai!(iai_sampler_sample, boundary::SamplerSample::load());
+    crate::iai!(iai_format_roundtrip, boundary::FormatRoundtrip::load());
 }

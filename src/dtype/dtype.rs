@@ -138,6 +138,11 @@ impl DType {
         })
     }
 
+    /// 枚举序号往返（磁盘格式紧凑编码用）；序号即 [`DType::ALL`] 下标。
+    pub fn from_repr(value: u8) -> Option<Self> {
+        Self::ALL.get(value as usize).copied()
+    }
+
     pub const fn is_float(&self) -> bool {
         matches!(
             self,

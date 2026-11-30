@@ -114,6 +114,38 @@ strategy = ["reference", "vectorized"]
 isa = "auto"
 
 [[operator]]
+name = "sub"
+kind = "sub"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "sqrt"
+kind = "sqrt"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "recip"
+kind = "recip"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
+name = "maximum"
+kind = "maximum"
+dtypes = ["f32", "f16", "bf16"]
+enabled = true
+strategy = ["reference", "vectorized"]
+isa = "auto"
+
+[[operator]]
 name = "rms_norm"
 kind = "rms_norm"
 dtypes = ["f32", "f16", "bf16"]

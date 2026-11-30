@@ -1,7 +1,17 @@
-//! 采样配置与采样器契约。
+//! 采样管线：logits → 温度缩放 → softmax → top-k → top-p 核 → 重归一化 → 抽取。
+//!
+//! 截断顺序对齐 vLLM / Hugging Face：温度先于截断（冷却会改变哪些词存活），top-k 先于
+//! top-p；核内至少保留 argmax，避免概率质量下溢时空集。惩罚项（重复 / 频率 / 存在）与
+//! min-p 属后续 logits-processor 适配点，不在本闭环内。
 
-use crate::std::error::Result;
+use crate::dtype::DType;
+use crate::std::error::{FrameError, Result};
+use crate::std::shape::Shape;
 use crate::tensor::TensorView;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 温度低于该阈值视同贪心（对齐 vLLM `_SAMPLING_EPS`），不再除法缩放。
+const TEMP_EPS: f32 = 1e-5;
 
 #[derive(Clone, Debug)]
 pub struct SamplingConfig {
@@ -29,24 +39,283 @@ pub trait Sampler: Send + Sync {
     fn sample(&self, logits: &TensorView, cfg: &SamplingConfig) -> Result<u32>;
 }
 
-/// 贪心：取 argmax。
+/// 贪心：argmax 原始 logits（不做温度 / 截断，对齐 vLLM greedy 分支）。
 pub struct GreedySampler;
 
 impl Sampler for GreedySampler {
-    fn sample(&self, _logits: &TensorView, _cfg: &SamplingConfig) -> Result<u32> {
-        Err(crate::std::error::FrameError::NotImplemented(
-            "greedy sampling kernel",
-        ))
+    fn sample(&self, logits: &TensorView, _cfg: &SamplingConfig) -> Result<u32> {
+        let vals = read_logits(logits)?;
+        Ok(argmax(&vals)? as u32)
     }
 }
 
-/// top-p（nucleus）采样。
-pub struct TopPSampler;
+/// top-p（nucleus）采样；内部持确定性 xorshift64 状态，种子可复现。
+pub struct TopPSampler {
+    state: AtomicU64,
+}
+
+impl TopPSampler {
+    /// `seed = 0` 时取固定非零初值，避免 xorshift 落入全零死状态。
+    pub fn new(seed: u64) -> Self {
+        let state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
+        Self {
+            state: AtomicU64::new(state),
+        }
+    }
+
+    fn next_u64(&self) -> u64 {
+        let mut x = self.state.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state.store(x, Ordering::Relaxed);
+        x
+    }
+
+    /// 返回 `[0, 1)` 均匀浮点（53 位尾数）。
+    fn next_f32(&self) -> f32 {
+        let bits = self.next_u64() >> 11;
+        bits as f32 / (1u64 << 53) as f32
+    }
+}
+
+impl Default for TopPSampler {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
 
 impl Sampler for TopPSampler {
-    fn sample(&self, _logits: &TensorView, _cfg: &SamplingConfig) -> Result<u32> {
-        Err(crate::std::error::FrameError::NotImplemented(
-            "top-p sampling kernel",
-        ))
+    fn sample(&self, logits: &TensorView, cfg: &SamplingConfig) -> Result<u32> {
+        let vals = read_logits(logits)?;
+
+        // 温度退化到 eps 以下视同贪心，避免除零与过尖数值。
+        if cfg.temperature <= TEMP_EPS {
+            return Ok(argmax(&vals)? as u32);
+        }
+
+        let scaled: Vec<f32> = vals.iter().map(|v| v / cfg.temperature).collect();
+        let probs = softmax(&scaled);
+        let keep = nucleus_mask(&probs, cfg.top_k, cfg.top_p);
+
+        let mut alive: Vec<(usize, f32)> = probs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(i, p)| (i, *p))
+            .collect();
+        if alive.is_empty() {
+            return Ok(argmax(&vals)? as u32);
+        }
+
+        // 核内重归一化：截断后存活概率重新合计为 1。
+        let mass: f32 = alive.iter().map(|(_, p)| *p).sum();
+        if mass <= 0.0 || !mass.is_finite() {
+            return Ok(argmax(&vals)? as u32);
+        }
+        for (_, p) in alive.iter_mut() {
+            *p /= mass;
+        }
+
+        let last = alive.last().expect("nucleus non-empty").0;
+        let u = self.next_f32();
+        let mut cum = 0.0;
+        for (id, p) in alive {
+            cum += p;
+            if u <= cum {
+                return Ok(id as u32);
+            }
+        }
+        // 浮点累计尾差兜底：取核内最后一个存活词。
+        Ok(last as u32)
     }
+}
+
+/// 解码一维 logits 为主机 f32 序列；设备侧不透明存储与不支持精度在此显式拒绝。
+fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
+    if view.rank() != 1 {
+        return Err(FrameError::ShapeMismatch {
+            expected: Shape::new(&[1]),
+            actual: view.shape().clone(),
+        });
+    }
+    let bytes = view.storage().host_bytes().ok_or_else(|| {
+        FrameError::InvalidState("sampler cannot read foreign (device) logits".into())
+    })?;
+    let n = view.numel_checked()?;
+    let mut out = Vec::with_capacity(n);
+    match view.dtype() {
+        DType::F32 => {
+            for i in 0..n {
+                let word: [u8; 4] = bytes[i * 4..i * 4 + 4]
+                    .try_into()
+                    .map_err(|_| FrameError::Format("logits bytes truncated".into()))?;
+                out.push(f32::from_le_bytes(word));
+            }
+        }
+        DType::F64 => {
+            for i in 0..n {
+                let word: [u8; 8] = bytes[i * 8..i * 8 + 8]
+                    .try_into()
+                    .map_err(|_| FrameError::Format("logits bytes truncated".into()))?;
+                out.push(f64::from_le_bytes(word) as f32);
+            }
+        }
+        other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+    }
+    Ok(out)
+}
+
+/// 取最大 logit 下标；平局取下标最小者（确定性）。空输入报内部错误。
+fn argmax(vals: &[f32]) -> Result<usize> {
+    vals.iter()
+        .enumerate()
+        .fold(None, |acc: Option<(usize, f32)>, (i, &v)| match acc {
+            Some((bi, bv)) if bv >= v => Some((bi, bv)),
+            _ => Some((i, v)),
+        })
+        .map(|(i, _)| i)
+        .ok_or_else(|| FrameError::InvalidState("sampler received empty logits".into()))
+}
+
+/// 数值稳定 softmax：先减最大值再取指数；全 -inf / 下溢时退化为均匀分布。
+fn softmax(vals: &[f32]) -> Vec<f32> {
+    let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let ex: Vec<f32> = vals.iter().map(|v| (v - max).exp()).collect();
+    let sum: f32 = ex.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        let uniform = 1.0 / ex.len() as f32;
+        return vec![uniform; ex.len()];
+    }
+    ex.iter().map(|e| e / sum).collect()
+}
+
+/// top-k 与 top-p 联合掩码。`top_k = 0` 关闭；`top_p >= 1.0` 关闭。
+fn nucleus_mask(probs: &[f32], top_k: usize, top_p: f32) -> Vec<bool> {
+    let n = probs.len();
+    let mut keep = vec![true; n];
+
+    if top_k > 0 && top_k < n {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|a, b| {
+            probs[*b]
+                .partial_cmp(&probs[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for &i in &order[top_k..] {
+            keep[i] = false;
+        }
+    }
+
+    if (0.0..1.0).contains(&top_p) {
+        let mut order: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+        order.sort_by(|a, b| {
+            probs[*b]
+                .partial_cmp(&probs[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut cum = 0.0;
+        for (rank, &i) in order.iter().enumerate() {
+            // 首词必留；此前累计已达阈值则后续截断，跨越阈值的词由上一步保留。
+            if rank > 0 && cum >= top_p {
+                keep[i] = false;
+            }
+            cum += probs[i];
+        }
+    }
+
+    // 兜底：掩码不得把核掏空，至少保留概率最大者。
+    if !keep.iter().any(|&k| k) {
+        if let Ok(top) = argmax(probs) {
+            keep[top] = true;
+        }
+    }
+    keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::fixture_f32;
+
+    crate::rstest!(greedy_picks_argmax, [] {
+        let logits = fixture_f32(&[3], &[0.1, 0.9, -0.2]);
+        let sampler = GreedySampler;
+        let cfg = SamplingConfig::default();
+        assert_eq!(sampler.sample(&logits, &cfg).expect("sample"), 1);
+    });
+
+    crate::rstest!(greedy_tie_keeps_lowest_index, [] {
+        let logits = fixture_f32(&[2], &[0.9, 0.9]);
+        let sampler = GreedySampler;
+        assert_eq!(
+            sampler
+                .sample(&logits, &SamplingConfig::default())
+                .expect("sample"),
+            0
+        );
+    });
+
+    crate::rstest!(topp_narrow_nucleus_keeps_only_top, [] {
+        // softmax([2.0, 1.0, -2.0]) ≈ [0.721, 0.265, 0.013]；top-p 0.5 只留首词。
+        let logits = fixture_f32(&[3], &[2.0, 1.0, -2.0]);
+        let sampler = TopPSampler::new(7);
+        let cfg = SamplingConfig {
+            top_p: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(sampler.sample(&logits, &cfg).expect("sample"), 0);
+    });
+
+    crate::rstest!(topp_crossing_token_stays_in_nucleus, [] {
+        // top-p 0.9：首词累计 0.721 < 0.9，第二词跨越阈值须保留；第三词被截断。
+        let logits = fixture_f32(&[3], &[2.0, 1.0, -2.0]);
+        let sampler = TopPSampler::new(11);
+        let cfg = SamplingConfig {
+            top_p: 0.9,
+            ..Default::default()
+        };
+        let picked = sampler.sample(&logits, &cfg).expect("sample");
+        assert!(picked == 0 || picked == 1);
+    });
+
+    crate::rstest!(topk_restricts_to_best_k, [] {
+        let logits = fixture_f32(&[3], &[2.0, 1.0, -2.0]);
+        let sampler = TopPSampler::new(3);
+        let cfg = SamplingConfig {
+            top_k: 1,
+            ..Default::default()
+        };
+        assert_eq!(sampler.sample(&logits, &cfg).expect("sample"), 0);
+    });
+
+    crate::rstest!(temperature_at_floor_falls_back_to_argmax, [] {
+        let logits = fixture_f32(&[3], &[0.1, 0.9, -0.2]);
+        let sampler = TopPSampler::new(1);
+        let cfg = SamplingConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(sampler.sample(&logits, &cfg).expect("sample"), 1);
+    });
+
+    crate::rstest!(sampler_rejects_rank_two_logits, [] {
+        let logits = fixture_f32(&[2, 2], &[0.1, 0.2, 0.3, 0.4]);
+        let sampler = TopPSampler::default();
+        assert!(sampler
+            .sample(&logits, &SamplingConfig::default())
+            .is_err());
+    });
+
+    crate::rstest!(sampler_seed_is_reproducible, [] {
+        let logits = fixture_f32(&[4], &[1.0, 0.8, 0.6, 0.4]);
+        let cfg = SamplingConfig::default();
+        let first = TopPSampler::new(42)
+            .sample(&logits, &cfg)
+            .expect("sample");
+        let second = TopPSampler::new(42)
+            .sample(&logits, &cfg)
+            .expect("sample");
+        assert_eq!(first, second);
+    });
 }

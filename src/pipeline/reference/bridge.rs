@@ -2,8 +2,7 @@
 
 use super::kernels::{
     RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMaximum, RefMul, RefRecip,
-    RefRmsNorm,
-    RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub, ReferenceKernel,
+    RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub, ReferenceKernel,
 };
 use crate::config::KernelStrategy;
 use crate::device::DeviceId;

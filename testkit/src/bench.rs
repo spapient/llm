@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::cases::Boundary;
 use crate::gate::GateConfig;
-use crate::measure::{self, fmt_duration, quantile_label, Summary, ThrReport, Workload};
+use crate::measure::{self, fmt_duration, Summary, ThrReport, Workload};
 
 /// 计时报告：分布汇总、吞吐速率与工作量口径。
 #[derive(Clone, Debug)]
@@ -36,15 +36,7 @@ pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
     let warmup = measure::rounds("LLM2_BENCH_WARMUP", gate.bench.warmup) as usize;
     let iterations = measure::rounds("LLM2_BENCH_ITERS", gate.bench.iterations) as usize;
 
-    let mut iter = 0_u64;
-    let samples = measure::sample(
-        || {
-            case.step(iter);
-            iter += 1;
-        },
-        iterations,
-        warmup,
-    );
+    let samples = measure::sample_step(|iter| case.step(iter), iterations, warmup);
 
     let summary = Summary::summarize_standard(&samples).expect("非空样本");
     let bytes = case.bytes_per_iter() as u64;
@@ -79,13 +71,7 @@ macro_rules! bench {
 }
 
 fn emit(report: &BenchReport) {
-    let tail = report
-        .summary
-        .quantiles
-        .iter()
-        .map(|&(ratio, duration)| format!("{}={}", quantile_label(ratio), fmt_duration(duration)))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let tail = measure::quantiles_tail(&report.summary);
     eprintln!(
         "[{}] n={} warmup={} min={} mean={} {tail}",
         report.name,
@@ -112,4 +98,7 @@ mod cases {
     crate::bench!(weight_shard, boundary::WeightShard::load());
     crate::bench!(paged_kv_cycle, boundary::PagedKvCycle::load());
     crate::bench!(format_detect, boundary::FormatDetect::load());
+    crate::bench!(sampler_sample, boundary::SamplerSample::load());
+    crate::bench!(format_roundtrip, boundary::FormatRoundtrip::load());
+    crate::bench!(optimizer_step, boundary::OptimizerStep::load());
 }

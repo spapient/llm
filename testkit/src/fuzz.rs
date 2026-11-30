@@ -31,6 +31,13 @@ pub struct Report {
     pub rejected: usize,
 }
 
+impl Report {
+    /// 目标名非空且至少喂入一条；harness 生效性判定，供各用例复用同一口径。
+    pub fn ran(&self) -> bool {
+        !self.target.is_empty() && self.fed > 0
+    }
+}
+
 /// 回灌种子语料并按确定性变异逐轮喂入；所有输入都必须让 `feed` 正常返回（接受或拒绝）。
 pub fn run_target(target: &dyn FuzzTarget, seeds: &[&[u8]], rounds: usize) -> Report {
     let mut report = Report {
@@ -161,21 +168,21 @@ mod tests {
 
     rstest!(fuzz_detect_format, [] {
         let report = run_target(&DetectFormat, &SEEDS, 8);
-        assert!(!report.target.is_empty() && report.fed > 0);
+        assert!(report.ran());
     });
 
     rstest!(fuzz_operator_loader, [] {
         let report = run_target(&OperatorLoader, &SEEDS, 8);
-        assert!(!report.target.is_empty() && report.fed > 0);
+        assert!(report.ran());
     });
 
     rstest!(fuzz_enum_names, [] {
         let report = run_target(&EnumNames, &SEEDS, 8);
-        assert!(!report.target.is_empty() && report.fed > 0);
+        assert!(report.ran());
     });
 
     rstest!(fuzz_le_reader, [] {
         let report = run_target(&LeReader, &SEEDS, 8);
-        assert!(!report.target.is_empty() && report.fed > 0);
+        assert!(report.ran());
     });
 }
