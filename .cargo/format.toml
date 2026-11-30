@@ -1,0 +1,145 @@
+# 权重格式档案（标准 TOML）：线格式的**全部数据**——魔数 / 版本 / 索引段上限 / 对齐 / 校验和 /
+# 容器成员命名 / 精度 ↔ 线码位表。代码侧只留编解码算法，改线参数与增删精度只改本表。
+#
+# 与 `.cargo/weight.toml` 正交：weight 层管权重包语义（分片 / 量化 / 探测仲裁），本表管线格式几何。
+# 装配入口 `format::spec(kind)` / `format::limits()`。两层装配：本文件在编译期嵌入为内置层，
+# `Cargo.toml [package.metadata.paths] format_archive` 指向的运行期档案按字段覆盖内置层；
+# 档案缺失即只用内置层，行为与随仓一致。未知键、未知格式名、category 与代码分类不符、
+# 非法数值一律装载期报错，不静默降级。
+#
+# 字段：
+# - `name`            格式短名，必须命中 `FormatKind::short_name()`；
+# - `category`        线协议拓扑：flat（单流直编）/ archive（多成员容器），须与代码分类一致；
+# - `magic`           文件头魔数（可空；safetensors 无魔数，靠头结构识别）。按码位书写：
+#                     `\u0093` 即字节 0x93，不做 UTF-8 编码；超出一字节的码位装载期报错；
+# - `version`         写出线版本（读侧按此校验 / 嗅探字节序）；
+# - `header_cap`      索引段字节上限（防 DoS；0 表示该格式索引段不走长度前缀）；
+# - `alignment`       数据段起点默认对齐；文件级参数（L2MF 清单 / GGUF KV）可覆盖；
+# - `entries_aligned` 条目间是否同样对齐（false 为紧凑排布）；
+# - `checksum`        条目校验和算法（仅 fnv1a32；缺省表示该格式不带校验和）；
+# - `alignment_key`   文件内声明对齐的元数据键（GGUF）；
+# - `index_member`    索引成员名（torch 检查点）；
+# - `member_prefix`   存储成员名前缀（torch 检查点）；
+# - `member_suffix`   权重成员名后缀（numpy `.npz`）；
+# - `[formats.dtypes]` 精度 ↔ 线码位单源表：键为仓内精度名（`DType::from_name`），值为线码位
+#                     （字符串名或整数码）。一张表同时服务写出与读入；表外精度两侧均显式拒绝。
+#                     L2MF 用仓内精度 repr 字节，无需码位表。
+
+[meta]
+schema_version = 1
+
+# 跨格式共用限额：预分配上限防谎报计数换巨额分配；秩上限防线格式声明畸形形状。
+[limits]
+max_prealloc = 4096
+max_rank = 8
+
+# ── 自有格式：唯一原生写出与最终部署格式 ──────────────────────────────────
+[[formats]]
+name = "l2mf"
+category = "flat"
+magic = "L2MF"
+version = 1
+header_cap = 67108864      # 64 MiB 清单上限
+alignment = 32
+entries_aligned = true
+checksum = "fnv1a32"
+
+# ── 主流单流格式 ──────────────────────────────────────────────────────────
+[[formats]]
+name = "safetensors"
+category = "flat"
+version = 1
+header_cap = 104857600     # 100 MiB 头上限（对齐上游 DOS 保护）
+alignment = 1              # 紧凑数据段，无填充
+entries_aligned = false
+
+[formats.dtypes]
+f64 = "F64"
+f32 = "F32"
+f16 = "F16"
+bf16 = "BF16"
+fp8_e4m3 = "F8E4M3"
+fp8_e5m2 = "F8E5M2"
+i64 = "I64"
+i32 = "I32"
+i16 = "I16"
+i8 = "I8"
+u64 = "U64"
+u32 = "U32"
+u16 = "U16"
+u8 = "U8"
+bool = "BOOL"
+
+[[formats]]
+name = "gguf"
+category = "flat"
+magic = "GGUF"
+version = 3
+alignment = 32
+entries_aligned = false
+alignment_key = "general.alignment"
+
+# GGML 张量类型码；未列出的码位读入显式拒绝，不猜参数。
+[formats.dtypes]
+f32 = 0
+f16 = 1
+q4_0 = 2
+q4_1 = 3
+q5_0 = 6
+q5_1 = 7
+q8_0 = 8
+q8_1 = 9
+q2_k = 10
+q3_k = 11
+q4_k = 12
+q5_k = 13
+q6_k = 14
+q8_k = 15
+i8 = 24
+i16 = 25
+i32 = 26
+i64 = 27
+f64 = 28
+bf16 = 30
+
+# ── 多成员容器格式 ────────────────────────────────────────────────────────
+[[formats]]
+name = "torch"
+category = "archive"
+magic = "PK\u0003\u0004"
+index_member = "data.pkl"
+member_prefix = "data/"
+
+# storage 类名 ↔ 精度；清单外存储类显式拒绝，不执行任意可调用对象。
+[formats.dtypes]
+f32 = "FloatStorage"
+f16 = "HalfStorage"
+bf16 = "BFloat16Storage"
+f64 = "DoubleStorage"
+i64 = "LongStorage"
+i32 = "IntStorage"
+i16 = "ShortStorage"
+i8 = "CharStorage"
+u8 = "ByteStorage"
+bool = "BoolStorage"
+
+[[formats]]
+name = "numpy"
+category = "archive"
+magic = "\u0093NUMPY"
+member_suffix = ".npy"
+
+# npy typestring 后缀；端序前缀 `<` / `|` 由代码处理，`>` 大端拒绝。
+[formats.dtypes]
+i8 = "i1"
+i16 = "i2"
+i32 = "i4"
+i64 = "i8"
+u8 = "u1"
+u16 = "u2"
+u32 = "u4"
+u64 = "u8"
+f16 = "f2"
+f32 = "f4"
+f64 = "f8"
+bool = "?1"

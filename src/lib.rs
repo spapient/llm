@@ -38,7 +38,7 @@
 //!   `engine::scheduler` 每步按 token 预算在 waiting/running 间混批。
 //! - **反向图节点化**（PyTorch autograd）：`GradNode` 持 `GradFn` 与入边，叶子接 `AccumulateGrad`
 //!   累积梯度；引擎按拓扑逆序执行。
-//! - **权重格式**（safetensors/gguf）：`format` 适配主流格式，`format::l2mf` 取二者之长、避二者之短。
+//! - **权重格式**（safetensors/gguf）：`format` 适配主流格式；自有 L2MF 为 `format::stream` 的 `ManifestIndex`，取二者之长、避二者之短。
 
 #![allow(clippy::new_without_default)]
 

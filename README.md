@@ -43,12 +43,12 @@ archive   算子档案 TOML 表装配
 | vLLM | PagedAttention 固定块 + 逻辑/物理块表 + 按需分配 + 引用计数 CoW；free block 池；连续批处理每步选候选；KV 预算由显存利用率 − 权重 − 激活推算 | `engine::paged_kv`、`engine::scheduler`、`config::EngineConfig` |
 | SGLang | RadixAttention 前缀树复用；cache-aware 调度按最长共享前缀优先，避免缓存抖动 | `engine::scheduler::SchedulePolicy::CacheAwareLongestPrefix`、`Request.prefix_match_len` |
 | PyTorch autograd | 前向同步记录 `grad_fn` 节点；`Edge` 连上下游；叶子挂 `AccumulateGrad` 累积 `.grad`；引擎拓扑逆序链式传播；图每轮重建 | `train::autodiff::{GradFn, GradNode, GradEdge, GradGraph}` |
-| safetensors | 8B 头长 + JSON 头 + 原始字节；无可执行代码；偏移边界校验；零拷贝 mmap；单张量懒加载；头大小上限 | `format::safe_tensors` |
-| gguf | 魔数 + 版本 + 计数；类型化 KV 自描述（架构/上下文/词表/量化）；张量表登记类型与对齐偏移；对齐数据段 | `format::gguf` |
+| safetensors | 8B 头长 + JSON 头 + 原始字节；无可执行代码；偏移边界校验；零拷贝 mmap；单张量懒加载；头大小上限 | `format::stream::JsonIndex` |
+| gguf | 魔数 + 版本 + 计数；类型化 KV 自描述（架构/上下文/词表/量化）；张量表登记类型与对齐偏移；对齐数据段 | `format::stream::KvIndex` |
 | AdamW (Loshchilov & Hutter) | 权重衰减与预条件解耦：先乘性收缩 `θ(1−ηλ)`，矩估计只由梯度；偏差校正；可选 AMSGrad | `train::optimizer::AdamW` |
 | TVM Relax / VM | 图级 IR 描述算子与数据流；VM 寄存器式解释器（Call/Ret/Goto/If），自身不算数学，只派发给编译好的内核；Pass 流水线融合/布局/内存规划 | `graph::{Graph, PassPipeline, VMInstruction, VMExecutor}` |
 
-## 3. 自有权重格式 L2MF（`format::own.rs`）
+## 3. 自有权重格式 L2MF（`format/stream.rs` 的 `ManifestIndex`）
 
 ### 取主流之长
 - 继承 safetensors：纯声明式、无可执行代码段；偏移相对数据段、读取前边界校验；头长度上限；重复键拒绝；保留 mmap 零拷贝与单张量懒加载锚点。
@@ -152,10 +152,11 @@ archive   算子档案 TOML 表装配
 | `tile::desc` | `src/tile/desc.rs` | `MemLevel`/`TileDim`/`ScheduleAnnot`/`TileBinding` |
 | `tile::dsl` | `src/tile/dsl.rs` | `TileStmt` 数据流 IR、`TileKernel`、`TileLowering`/`CompiledKernel` |
 | `tile::primitives` | `src/tile/primitives.rs` | 路由/分组量化/门控混合原语与配置 |
-| `format` | `src/format/mod.rs` | `FormatKind`/`WeightFormat`/`detect`/`read`/`read_as`/`write`，主机字节段连续性 / 主机存储 / 越界共享校验助手 |
-| `format::safe_tensors` | `src/format/safe_tensors.rs` | 规范 dtype 名双向映射、JSON 头 + `__metadata__` 字符串表、偏移边界校验与主机字节段往返；mmap 零拷贝 / 单张量懒加载留适配点 |
-| `format::gguf` | `src/format/gguf.rs` | 魔数/版本/KV/张量表/对齐 |
-| `format::own` | `src/format/own.rs` | L2MF Manifest JSON 往返、FNV-1a32 条目校验和、条目表元信息 / 偏移 / 对齐数据段完整往返，读取侧强制边界与重复名 / 校验和比对 |
+| `format` | `src/format/mod.rs` | 门面：`FormatKind`/`WeightCodec`/`detect`/`read`/`read_as`/`write`，格式族注册表分派 |
+| `format::wire` | `src/format/wire.rs` | 线原语：字节游标 / 写出器 / 定界小端读取 / 对齐 / 校验和；精度 ↔ 线码位单源表；条目 ↔ 记录规划 / 物化；数据段布局与区间校验 |
+| `format::stream` | `src/format/stream.rs` | 单流直编族（`StreamIndex` 模板：解析索引 → 区间校验 → 切片物化；规划 → 布局 → 索引 → 载荷）+ 三个索引适配器 `JsonIndex`（safetensors）/ `KvIndex`（gguf）/ `ManifestIndex`（L2MF：JSON 清单、FNV-1a32 条目校验和、量化块字段、逐条对齐） |
+| `format::container` | `src/format/container.rs` | 多成员容器族：ZIP STORED 核心 + `PickleContainer`（torch 检查点：索引成员引用存储成员）/ `ArrayContainer`（NumPy：`.npy` 头字典编解码，单成员 / `.npz`） |
+| `format::format` | `src/format/format.rs` | 线格式规格档案：装载 `.cargo/format.toml`，线参数单源 |
 | `weight` | `src/weight.rs` | `WeightBag`/`WeightEntry`/`QuantMeta`/`ShardMeta`、分片切片 |
 | `pipeline` | `src/pipeline/pipeline.rs` | `PipelineStage`/`DevicePipeline` 阶段编排；`run_one` 单输出执行助手（nn / 优化器共用选核 → 前向 → 取首视图） |
 | `engine::request` | `src/engine/request.rs` | 请求状态机 |

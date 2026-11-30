@@ -1,6 +1,6 @@
 //! 训练检查点：参数张量 + 优化器状态 + 元数据的保存 / 恢复。
 //!
-//! 落盘走 `format::WeightFormat`（自有权重格式或 safetensors 兼容导出），
+//! 落盘走 `format::WeightCodec`（自有权重格式或 safetensors 兼容导出），
 //! 本结构只描述快照内容；`CheckpointIo` 是编解码适配点。
 
 use super::optimizer::OptimizerSnapshot;

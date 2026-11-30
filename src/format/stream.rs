@@ -1,0 +1,1036 @@
+//! 单流直编格式族：Template Method 骨架 + 三个索引适配器。
+//!
+//! 一条自描述字节流的拓扑固定为 `[头][索引][对齐][数据段]`，本文件顶部固定两条主干——
+//! - 读入：`decode_index` → [`check_ranges`] 一次性校验 → 校验和 → [`payload`] 切片 → [`materialize`]；
+//! - 写出：[`plan`] 规划 → [`Layout::segment`] 布局 → 组记录 → `encode_index` → [`Layout::pad`] → 载荷。
+//!
+//! 适配器只实现 [`StreamIndex`]（头与索引怎么编解码），任何 `StreamIndex` 经 blanket `impl`
+//! 自动成为 [`WeightCodec`]，不能再绕开主干自写一遍读 / 写流程。三种线格式的差异全部落在索引：
+//!
+//! | 适配器 | 索引编码 | 线格式 | 额外钩子 |
+//! |---|---|---|---|
+//! | [`JsonIndex`] | JSON 头表：`name → {dtype, shape, data_offsets}` | safetensors | — |
+//! | [`KvIndex`] | 类型化 KV 自描述 + 张量表（只登记偏移，长度由精度 / 形状推出） | GGUF v3 | 段起点对齐 |
+//! | [`ManifestIndex`] | 文件级 Manifest JSON + 条目表（校验和、量化块字段） | L2MF（自有） | 按清单对齐、校验和 |
+
+use crate::dtype::DType;
+use crate::format::wire::{
+    align_up, check_ranges, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
+    prefixed_text, str_map_from_json, Cursor, DTypeTable, Endian, Layout, Planned, Record, Writer,
+};
+use crate::format::WeightCodec;
+use crate::format::{limits, spec};
+use crate::std::error::{FrameError, Result};
+use crate::std::json::{encode, parse, Json};
+use crate::weight::{FormatKind, QuantMeta, WeightBag};
+
+pub(crate) use json::JsonIndex;
+pub(crate) use kv::KvIndex;
+pub(crate) use manifest::ManifestIndex;
+
+/// 索引解码结果：数据段绝对起点、记录表与随文件携带的自由元数据。
+pub(super) struct Index {
+    /// 数据段在整份字节流中的绝对偏移；记录 `range` 相对此处。
+    pub(super) data_start: usize,
+    pub(super) records: Vec<Record>,
+    pub(super) metadata: Vec<(String, String)>,
+}
+
+/// 单流直编格式的索引钩子：头与索引的编码 / 解码由各线格式实现，其余主干由本模块承担。
+pub(super) trait StreamIndex: Send + Sync {
+    /// 格式族标签。
+    const KIND: FormatKind;
+
+    /// 解析头与索引：校验魔数 / 版本 / 上限，给出数据段起点、记录表与元数据。
+    fn decode_index(bytes: &[u8]) -> Result<Index>;
+
+    /// 编码头与索引（不含数据段）；`records[].range` 已由布局算出，元数据取自 `bag`。
+    fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>>;
+
+    /// 本次写出采用的数据段布局：默认取档案规格；需要按文件级参数（如清单声明的对齐）
+    /// 决定时覆盖本钩子。
+    fn layout(_bag: &WeightBag) -> Layout {
+        spec(Self::KIND).layout()
+    }
+
+    /// 由计划项与已算出的区间生成写出记录；默认只搬名字 / 精度 / 形状 / 区间，
+    /// 需要随记录携带校验和或量化字段的格式在此追加。
+    fn records(planned: &[Planned<'_>], ranges: &[[usize; 2]]) -> Vec<Record> {
+        planned
+            .iter()
+            .zip(ranges)
+            .map(|(item, range)| Record::new(item.name, item.dtype, item.shape.clone(), *range))
+            .collect()
+    }
+}
+
+/// 读入主干：索引 → 区间校验 → 校验和 → 切片 → 物化。
+fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
+    let what = I::KIND.short_name();
+    let index = I::decode_index(bytes)?;
+    let data = bytes
+        .get(index.data_start..)
+        .ok_or_else(|| FrameError::Format(format!("{what}: data segment overruns body")))?;
+    check_ranges(what, &index.records, data.len())?;
+
+    let mut bag = WeightBag::new(I::KIND);
+    for (key, value) in index.metadata {
+        bag.set_metadata(key, value);
+    }
+    for record in index.records {
+        let body = payload(data, &record)?;
+        if let Some(expected) = record.checksum {
+            if fnv1a32(body) != expected {
+                return Err(FrameError::Format(format!(
+                    "{what}: checksum mismatch for '{}'",
+                    record.name
+                )));
+            }
+        }
+        materialize(&mut bag, record, body)?;
+    }
+    Ok(bag)
+}
+
+/// 写出主干：规划 → 布局 → 记录 → 索引 → 对齐 → 载荷。数据段起点按档案自身起点计算，
+/// 因此先在独立缓冲装配整份档案，再追加进 `out`（写出契约为追加语义）。
+fn write<I: StreamIndex>(bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
+    let planned = plan(bag)?;
+    let layout = I::layout(bag);
+    let (data, ranges) = layout.segment(&planned);
+    let records = I::records(&planned, &ranges);
+    let mut archive = I::encode_index(&records, bag)?;
+    layout.pad(&mut archive);
+    archive.extend_from_slice(&data);
+    out.extend_from_slice(&archive);
+    Ok(())
+}
+
+/// Template Method 落点：任何索引钩子实现自动获得完整编解码契约。
+impl<T: StreamIndex> WeightCodec for T {
+    fn kind(&self) -> FormatKind {
+        T::KIND
+    }
+
+    fn read(&self, bytes: &[u8]) -> Result<WeightBag> {
+        read::<T>(bytes)
+    }
+
+    fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
+        write::<T>(bag, out)
+    }
+}
+
+/// 数据段起点按对齐取整并校验不越过正文（三种单流格式收尾共用）。
+fn data_start(cur: &Cursor<'_>, bytes_len: usize, alignment: usize, what: &str) -> Result<usize> {
+    let start = align_up(cur.pos(), alignment.max(1));
+    if start > bytes_len {
+        return Err(FrameError::Format(format!(
+            "{what}: data segment overruns body"
+        )));
+    }
+    Ok(start)
+}
+
+// ── JSON 头表索引 ───────────────────────────────────────────────────────────────
+
+mod json {
+    //! 磁盘布局：`[8B u64 LE: 头字节长度][N B UTF-8 JSON 头][紧凑数据段]`。
+    //! 头：`{ name: { "dtype": "F32", "shape": [...], "data_offsets": [begin, end] }, ... }`，
+    //! 偏移相对数据段起点；`__metadata__` 的值必须全部为字符串。
+    //!
+    //! 安全属性：头中不含可执行代码 / callable，反序列化无 RCE 面；头大小上限 100MB 防 DoS；
+    //! 区间重名 / 越界 / 重叠由 [`super`] 主干在切片前统一拒绝。
+
+    use super::*;
+
+    const METADATA_KEY: &str = "__metadata__";
+
+    /// 档案声明的精度 ↔ dtype 名表。
+    pub(super) fn names() -> &'static DTypeTable {
+        &spec(FormatKind::SafeTensors).dtypes
+    }
+
+    /// JSON 头表索引：紧凑数据段，无对齐填充。
+    pub(crate) struct JsonIndex;
+
+    /// 头条目必填字段；缺失归格式错误并带条目名。
+    fn field<'a>(name: &str, value: &'a Json, key: &str) -> Result<&'a Json> {
+        value
+            .get(key)
+            .ok_or_else(|| FrameError::Format(format!("safetensors: '{name}' missing {key}")))
+    }
+
+    /// 头中一条张量条目 → 记录。
+    fn record(name: &str, value: &Json) -> Result<Record> {
+        let bad = |what: &str| FrameError::Format(format!("safetensors: '{name}' {what}"));
+        let dtype_name = field(name, value, "dtype")?
+            .as_str()
+            .ok_or_else(|| bad("bad dtype"))?;
+        let dtype = names()
+            .dtype(dtype_name)
+            .ok_or_else(|| bad("unknown dtype"))?;
+        let shape: Vec<usize> = field(name, value, "shape")?
+            .as_arr()
+            .ok_or_else(|| bad("bad shape"))?
+            .iter()
+            .map(Json::as_usize)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("bad shape"))?;
+        let range = match field(name, value, "data_offsets")?.as_arr() {
+            Some([begin, end]) => [
+                begin.as_usize().ok_or_else(|| bad("bad offset"))?,
+                end.as_usize().ok_or_else(|| bad("bad offset"))?,
+            ],
+            _ => return Err(bad("offsets must be pair")),
+        };
+        Ok(Record::new(name, dtype, shape, range))
+    }
+
+    /// 记录 → 头中一条张量条目。
+    fn entry(record: &Record) -> Result<Json> {
+        Ok(Json::Obj(
+            [
+                (
+                    "dtype".to_string(),
+                    Json::Str(names().encode(record.dtype)?.to_string()),
+                ),
+                ("shape".to_string(), json_usizes(&record.shape)),
+                ("data_offsets".to_string(), json_usizes(&record.range)),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    }
+
+    /// `8B 长度 + JSON 文本` → `(解析结果, 数据段起点)`；头必须是对象。
+    fn header(bytes: &[u8]) -> Result<(Json, usize)> {
+        let (text, data_start) = prefixed_text(
+            bytes,
+            0,
+            spec(FormatKind::SafeTensors).header_cap,
+            "safetensors header",
+        )?;
+        if !text.starts_with('{') {
+            return Err(FrameError::Format(
+                "safetensors header: must start with '{'".into(),
+            ));
+        }
+        Ok((parse(text)?, data_start))
+    }
+
+    impl StreamIndex for JsonIndex {
+        const KIND: FormatKind = FormatKind::SafeTensors;
+
+        fn decode_index(bytes: &[u8]) -> Result<Index> {
+            let (header, data_start) = header(bytes)?;
+            let header_map = header
+                .as_obj()
+                .ok_or_else(|| FrameError::Format("safetensors: header must be object".into()))?;
+
+            let mut metadata = Vec::new();
+            if let Some(meta) = header_map.get(METADATA_KEY) {
+                let map = str_map_from_json(Some(meta));
+                let declared = meta.as_obj().map_or(0, |map| map.len());
+                if map.len() != declared {
+                    return Err(FrameError::Format(
+                        "safetensors: metadata must be string".into(),
+                    ));
+                }
+                metadata = map.into_iter().collect();
+            }
+
+            let records = header_map
+                .iter()
+                .filter(|(name, _)| name.as_str() != METADATA_KEY)
+                .map(|(name, value)| record(name, value))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Index {
+                data_start,
+                records,
+                metadata,
+            })
+        }
+
+        fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>> {
+            let mut header: Vec<(String, Json)> = records
+                .iter()
+                .map(|record| Ok((record.name.clone(), entry(record)?)))
+                .collect::<Result<_>>()?;
+            if !bag.metadata_map().is_empty() {
+                header.push((METADATA_KEY.into(), json_str_map(bag.metadata_map())));
+            }
+            let text = encode(&Json::Obj(header.into_iter().collect()));
+            let mut out = Vec::with_capacity(8 + text.len());
+            Writer::new(&mut out).u64(text.len() as u64).text(&text);
+            Ok(out)
+        }
+    }
+}
+
+// ── 类型化 KV 索引 ──────────────────────────────────────────────────────────────
+
+mod kv {
+    //! 磁盘布局（小端；版本字段大端命中时整流按大端解码）：
+    //! ```text
+    //! [magic u32 = 0x46554747]["GGUF"]
+    //! [version u32][tensor_count u64][kv_count u64]
+    //! [KV: key(string) · type u32 · value]
+    //! [tensor: name · n_dims u32 · dims u64[] · ggml_type u32 · offset u64]
+    //! [数据段：起点按 `general.alignment`（默认 32B）对齐，条目紧凑排布]
+    //! ```
+    //!
+    //! 本模块只解析线结构并把已注册类型映射到 [`DType`]；未注册的 GGML 码位显式拒绝，
+    //! 不猜参数、不静默降级。KV 标量 / 字符串展平进权重包元数据，数组值仅接受字符串数组。
+
+    use super::*;
+
+    const MAX_ARRAY_DEPTH: usize = 8;
+
+    /// 本格式线规格（魔数 / 版本 / 对齐 / 对齐键均取自 `.cargo/format.toml`）。
+    fn spec() -> &'static crate::format::Spec {
+        super::spec(FormatKind::Gguf)
+    }
+
+    /// GGUF 元数据值：整数按有无符号归类，浮点统一 f64，数组保留同类型序列。
+    #[derive(Clone, Debug)]
+    enum Value {
+        Uint(u64),
+        Int(i64),
+        Float(f64),
+        Bool(bool),
+        Str(String),
+        Arr(Vec<Value>),
+    }
+
+    /// 标量类型码 → `(宽度字节, 归类)`；码位外归 `Format` 拒绝。
+    fn scalar_width(kind: u32) -> Option<usize> {
+        Some(match kind {
+            0..=1 => 1,
+            2..=3 => 2,
+            4..=6 => 4,
+            10..=12 => 8,
+            _ => return None,
+        })
+    }
+
+    fn read_scalar(cur: &mut Cursor<'_>, kind: u32) -> Result<Value> {
+        scalar_width(kind)
+            .ok_or_else(|| FrameError::Format(format!("gguf: unknown value type {kind}")))?;
+        Ok(match kind {
+            0 => Value::Uint(u64::from(cur.u8()?)),
+            2 => Value::Uint(u64::from(cur.u16()?)),
+            4 => Value::Uint(u64::from(cur.u32()?)),
+            10 => Value::Uint(cur.u64()?),
+            1 => Value::Int(i64::from(cur.i8()?)),
+            3 => Value::Int(i64::from(cur.i16()?)),
+            5 => Value::Int(i64::from(cur.i32()?)),
+            11 => Value::Int(cur.i64()?),
+            6 => Value::Float(f64::from(cur.f32()?)),
+            12 => Value::Float(cur.f64()?),
+            _ => unreachable!("宽度分支已覆盖已知标量码"),
+        })
+    }
+
+    fn read_array(cur: &mut Cursor<'_>, depth: usize) -> Result<Value> {
+        if depth >= MAX_ARRAY_DEPTH {
+            return Err(FrameError::Format("gguf: array nested too deep".into()));
+        }
+        let element_kind = cur.u32()?;
+        let count = cur.usize()?;
+        let mut items = Vec::with_capacity(count.min(limits().max_prealloc));
+        for _ in 0..count {
+            items.push(read_value(cur, element_kind, depth + 1)?);
+        }
+        Ok(Value::Arr(items))
+    }
+
+    fn read_value(cur: &mut Cursor<'_>, kind: u32, depth: usize) -> Result<Value> {
+        match kind {
+            7 => Ok(Value::Bool(cur.u8()? != 0)),
+            8 => cur.text_len_u64().map(Value::Str),
+            9 => read_array(cur, depth),
+            _ => read_scalar(cur, kind),
+        }
+    }
+
+    /// 张量表条目 → 记录：长度由精度与形状推出，索引只登记段内偏移。
+    fn read_tensor(cur: &mut Cursor<'_>) -> Result<Record> {
+        let name = cur.text_len_u64()?;
+        let rank = cur.u32()?;
+        let max_rank = limits().max_rank as u32;
+        if rank > max_rank {
+            return Err(FrameError::Format(format!(
+                "gguf: rank {rank} exceeds {max_rank}"
+            )));
+        }
+        let shape = cur.dims(rank as usize)?;
+        let code = cur.u32()?;
+        let dtype = spec()
+            .dtypes
+            .decode(&code.to_string())
+            .map_err(|_| FrameError::Format(format!("gguf: unsupported tensor code {code}")))?;
+        Record::at(name, dtype, shape, cur.usize()?)
+    }
+
+    /// 元数据值展平为字符串；数组只接受全字符串数组并以 `,` 连接。
+    fn value_text(value: &Value) -> Option<String> {
+        match value {
+            Value::Str(text) => Some(text.clone()),
+            Value::Uint(n) => Some(n.to_string()),
+            Value::Int(n) => Some(n.to_string()),
+            Value::Float(f) => Some(f.to_string()),
+            Value::Bool(flag) => Some(if *flag { "true" } else { "false" }.to_string()),
+            Value::Arr(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Str(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|strings| strings.join(",")),
+        }
+    }
+
+    /// 嗅探版本字段的字节序：小端 / 大端命中其一，否则按小端值报不支持。
+    fn sniff_endian(bytes: &[u8]) -> Result<Endian> {
+        let expected = spec().version;
+        let version = bytes
+            .get(4..8)
+            .ok_or_else(|| FrameError::Format("gguf: version truncated".into()))?;
+        let le = u32::from_le_bytes(version.try_into().unwrap_or_default());
+        let be = u32::from_be_bytes(version.try_into().unwrap_or_default());
+        if le == expected {
+            Ok(Endian::Le)
+        } else if be == expected {
+            Ok(Endian::Be)
+        } else {
+            Err(FrameError::Format(format!(
+                "gguf: unsupported version {le}"
+            )))
+        }
+    }
+
+    /// 类型化 KV 索引：数据段起点对齐、条目紧凑。
+    pub(crate) struct KvIndex;
+
+    impl StreamIndex for KvIndex {
+        const KIND: FormatKind = FormatKind::Gguf;
+
+        fn decode_index(bytes: &[u8]) -> Result<Index> {
+            if !bytes.starts_with(&spec().magic) {
+                return Err(FrameError::Format("gguf: bad magic".into()));
+            }
+            let mut cur = Cursor::le(bytes, "gguf");
+            cur.set_endian(sniff_endian(bytes)?);
+            cur.seek(8)?;
+
+            let tensor_count = cur.usize()?;
+            let kv_count = cur.usize()?;
+            let mut meta = Vec::with_capacity(kv_count.min(limits().max_prealloc));
+            for _ in 0..kv_count {
+                let key = cur.text_len_u64()?;
+                let kind = cur.u32()?;
+                meta.push((key, read_value(&mut cur, kind, 0)?));
+            }
+
+            let mut records = Vec::with_capacity(tensor_count.min(limits().max_prealloc));
+            for _ in 0..tensor_count {
+                let record = read_tensor(&mut cur)?;
+                records.push(match QuantMeta::for_dtype(record.dtype, 0) {
+                    Some(quant) => record.with_quant(quant),
+                    None => record,
+                });
+            }
+
+            let declared = spec();
+            let alignment = meta
+                .iter()
+                .find(|(key, _)| Some(key.as_str()) == declared.alignment_key.as_deref())
+                .and_then(|(_, value)| match value {
+                    Value::Uint(n) => usize::try_from(*n).ok(),
+                    _ => None,
+                })
+                .filter(|&n| n > 0)
+                .unwrap_or(declared.alignment);
+            let data_start = super::data_start(&cur, bytes.len(), alignment, "gguf")?;
+
+            let mut metadata = vec![("gguf.version".to_string(), declared.version.to_string())];
+            metadata.extend(
+                meta.into_iter()
+                    .filter_map(|(key, value)| value_text(&value).map(|text| (key, text))),
+            );
+            Ok(Index {
+                data_start,
+                records,
+                metadata,
+            })
+        }
+
+        fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>> {
+            let meta: Vec<(&String, &String)> = bag.metadata_map().iter().collect();
+            let mut out = Vec::new();
+            {
+                let mut w = Writer::new(&mut out);
+                w.u32(u32::from_le_bytes(
+                    spec().magic[..4].try_into().expect("gguf 魔数 4 字节"),
+                ))
+                .u32(spec().version)
+                .u64(records.len() as u64)
+                .u64(meta.len() as u64);
+                for (key, value) in &meta {
+                    w.text_len_u64(key).u32(8).text_len_u64(value);
+                }
+                for record in records {
+                    let code = spec().dtypes.encode(record.dtype)?;
+                    let code = code
+                        .parse::<u32>()
+                        .map_err(|_| FrameError::Format(format!("gguf: bad code '{code}'")))?;
+                    w.text_len_u64(&record.name)
+                        .u32(record.shape.len() as u32)
+                        .dims(&record.shape)
+                        .u32(code)
+                        .u64(record.range[0] as u64);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+// ── Manifest 条目表索引 ─────────────────────────────────────────────────────────
+
+mod manifest {
+    //! ## 设计目标：集成主流优点，规避主流缺点
+    //!
+    //! | 维度 | safetensors（优点/短板） | gguf（优点/短板） | L2MF 取舍 |
+    //! |---|---|---|---|
+    //! | 安全性 | 无可执行代码 / callable | 数据为主，但解析栈偏 C 中心化 | 纯声明式字节，零代码段，反序列化无 RCE 面 |
+    //! | 加载性能 | 偏移表 + mmap 零拷贝、单张量懒加载 | 对齐数据段便于 SIMD | 保留相对偏移表 + 对齐填充，支持按需 mmap |
+    //! | 边界安全 | 读取前校验偏移、头大小上限 | 依赖解析器自律 | 强制偏移区间校验 + 头长度上限 + 重复键拒绝 |
+    //! | 自描述 | 短板：缺量化块元信息 / 模型结构 | 长项：typed KV、量化类型、词表随文件 | 内置 Manifest：架构、量化方案、组大小、对齐、分片、校验和 |
+    //! | 量化表达 | 短板：子字节类型只能靠 dtype 字符串 | 长项：每张量 ggml_type + 块尺寸 | 每条目登记块内权重数 / 块字节数 / 组大小 |
+    //! | 可演进性 | 结构简单但扩展靠约定 | 版本号 + 类型枚举 | 魔数 + 版本号 + 类型枚举，旧版本按版本兼容解析 |
+    //!
+    //! ## 二进制布局（v1，小端）
+    //! ```text
+    //! [4B  magic "L2MF"]
+    //! [4B  version u32]
+    //! [8B  manifest_len u64]
+    //! [manifest_len B  Manifest JSON]
+    //! [8B  tensor_count u64]
+    //! [entries ×]
+    //!   name_len u64 · name bytes
+    //!   dtype u8 · rank u8 · dims u64[rank]
+    //!   block_len u32 · block_bytes u32 · group_size u32
+    //!   offsets [u64;2] · checksum u32
+    //! [按清单对齐的数据段，条目间同样对齐]
+    //! ```
+    //! 区间重名 / 越界 / 重叠由 [`super`] 主干在切片前统一拒绝；逐条 FNV-1a 校验和由主干核对。
+
+    use super::*;
+
+    /// 本格式线规格（魔数 / 版本 / 清单上限 / 对齐 / 校验和算法均取自档案）。
+    fn spec() -> &'static crate::format::Spec {
+        super::spec(FormatKind::L2m)
+    }
+
+    /// 档案声明的校验和算法。
+    pub(super) fn checksum_algo() -> &'static str {
+        spec().checksum.as_deref().unwrap_or("fnv1a32")
+    }
+    /// 清单长度字段位置（魔数 + 版本之后）。
+    pub(super) const MANIFEST_LEN_AT: usize = 8;
+
+    /// 文件级自描述清单。
+    #[derive(Clone, Debug, Default)]
+    struct Manifest {
+        architecture: String,
+        quant_scheme: String,
+        group_size: usize,
+        alignment: usize,
+        shard_dim: Option<usize>,
+        checksum_algo: String,
+        metadata: std::collections::HashMap<String, String>,
+    }
+
+    impl Manifest {
+        /// 由权重包元数据派生清单：架构 / 量化方案 / 组大小 / 对齐 / 分片维度均从元数据取，
+        /// 缺段回退默认；自由元数据原样随清单往返。
+        fn from_bag(bag: &WeightBag) -> Self {
+            let metadata = bag.metadata_map().clone();
+            let text = |key: &str, fallback: &str| {
+                metadata
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| fallback.into())
+            };
+            let number = |key: &str| metadata.get(key).and_then(|s| s.parse().ok());
+            Self {
+                architecture: text("arch", "unknown"),
+                quant_scheme: text("quant_scheme", "none"),
+                group_size: number("group_size").unwrap_or(0),
+                alignment: number("alignment").unwrap_or(spec().alignment),
+                shard_dim: number("shard_dim"),
+                checksum_algo: checksum_algo().into(),
+                metadata,
+            }
+        }
+
+        fn to_json(&self) -> Json {
+            Json::Obj(
+                [
+                    (
+                        "architecture".to_string(),
+                        Json::Str(self.architecture.clone()),
+                    ),
+                    (
+                        "quant_scheme".to_string(),
+                        Json::Str(self.quant_scheme.clone()),
+                    ),
+                    ("group_size".to_string(), Json::Num(self.group_size as f64)),
+                    ("alignment".to_string(), Json::Num(self.alignment as f64)),
+                    (
+                        "shard_dim".to_string(),
+                        self.shard_dim.map_or(Json::Null, |d| Json::Num(d as f64)),
+                    ),
+                    (
+                        "checksum_algo".to_string(),
+                        Json::Str(self.checksum_algo.clone()),
+                    ),
+                    ("metadata".to_string(), json_str_map(&self.metadata)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        }
+
+        fn from_json(value: &Json) -> Result<Self> {
+            let text = |key: &str, fallback: &str| {
+                value
+                    .get(key)
+                    .and_then(Json::as_str)
+                    .unwrap_or(fallback)
+                    .to_string()
+            };
+            let number = |key: &str| value.get(key).and_then(Json::as_usize);
+            let manifest = Self {
+                architecture: text("architecture", "unknown"),
+                quant_scheme: text("quant_scheme", "none"),
+                group_size: number("group_size").unwrap_or(0),
+                alignment: number("alignment").unwrap_or(spec().alignment),
+                shard_dim: number("shard_dim"),
+                checksum_algo: text("checksum_algo", checksum_algo()),
+                metadata: str_map_from_json(value.get("metadata")),
+            };
+            if manifest.checksum_algo != checksum_algo() {
+                return Err(FrameError::Format(format!(
+                    "unsupported: l2mf checksum algo '{}'",
+                    manifest.checksum_algo
+                )));
+            }
+            Ok(manifest)
+        }
+
+        /// 写出采用的布局：数据段起点按清单对齐；条目间是否同样对齐由档案决定。
+        fn layout(&self) -> Layout {
+            Layout::of(self.alignment.max(1), spec().entries_aligned)
+        }
+    }
+
+    /// Manifest 条目表索引：数据段与条目间均按清单对齐，逐条校验和。
+    pub(crate) struct ManifestIndex;
+
+    /// 校验魔数、版本与清单上限，返回 `(清单, 清单之后的游标位置, 版本)`。
+    fn header(bytes: &[u8]) -> Result<(Manifest, usize, u32)> {
+        if !bytes.starts_with(&spec().magic) {
+            return Err(FrameError::Format("l2mf: bad magic".into()));
+        }
+        let version = crate::format::le_u32(bytes, 4, "l2mf version")?;
+        let (text, after) =
+            prefixed_text(bytes, MANIFEST_LEN_AT, spec().header_cap, "l2mf manifest")?;
+        Ok((Manifest::from_json(&parse(text)?)?, after, version))
+    }
+
+    impl StreamIndex for ManifestIndex {
+        const KIND: FormatKind = FormatKind::L2m;
+
+        fn decode_index(bytes: &[u8]) -> Result<Index> {
+            let (manifest, after_manifest, version) = header(bytes)?;
+            let mut cur = Cursor::le(bytes, "l2mf");
+            cur.seek(after_manifest)?;
+            let tensor_count = cur.usize()?;
+            let mut records = Vec::with_capacity(tensor_count.min(limits().max_prealloc));
+            for _ in 0..tensor_count {
+                let name = cur.text_len_u64()?;
+                let dtype = DType::from_repr(cur.u8()?)
+                    .ok_or_else(|| FrameError::Format("l2mf: unknown dtype tag".into()))?;
+                let rank = cur.u8()? as usize;
+                let shape = cur.dims(rank)?;
+                let mut block = [0usize; 3];
+                for slot in &mut block {
+                    *slot = cur.usize32()?;
+                }
+                let begin = cur.usize()?;
+                let end = cur.usize()?;
+                let record =
+                    Record::new(name, dtype, shape, [begin, end]).with_checksum(cur.u32()?);
+                records.push(if block[0] > 0 {
+                    record.with_quant(QuantMeta {
+                        dtype,
+                        block_len: block[0],
+                        block_bytes: block[1],
+                        group_size: block[2],
+                    })
+                } else {
+                    record
+                });
+            }
+
+            let data_start = super::data_start(&cur, bytes.len(), manifest.alignment, "l2mf")?;
+            let mut metadata = vec![("l2mf.version".to_string(), version.to_string())];
+            metadata.extend(manifest.metadata);
+            Ok(Index {
+                data_start,
+                records,
+                metadata,
+            })
+        }
+
+        fn layout(bag: &WeightBag) -> Layout {
+            Manifest::from_bag(bag).layout()
+        }
+
+        fn records(planned: &[Planned<'_>], ranges: &[[usize; 2]]) -> Vec<Record> {
+            planned
+                .iter()
+                .zip(ranges)
+                .map(|(item, range)| {
+                    Record::new(item.name, item.dtype, item.shape.clone(), *range)
+                        .with_checksum(fnv1a32(&item.bytes))
+                        .with_quant(item.quant_meta())
+                })
+                .collect()
+        }
+
+        fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>> {
+            let manifest = Manifest::from_bag(bag);
+            let text = encode(&manifest.to_json());
+            let mut out = Vec::new();
+            {
+                let mut w = Writer::new(&mut out);
+                w.bytes(&spec().magic)
+                    .u32(spec().version)
+                    .u64(text.len() as u64)
+                    .text(&text)
+                    .u64(records.len() as u64);
+                for record in records {
+                    let quant = record.quant.clone().unwrap_or(QuantMeta {
+                        dtype: record.dtype,
+                        block_len: 0,
+                        block_bytes: 0,
+                        group_size: 0,
+                    });
+                    w.text_len_u64(&record.name)
+                        .u8(record.dtype as u8)
+                        .u8(record.shape.len() as u8)
+                        .dims(&record.shape)
+                        .u32(quant.block_len as u32)
+                        .u32(quant.block_bytes as u32)
+                        .u32(quant.group_size as u32)
+                        .u64(record.range[0] as u64)
+                        .u64(record.range[1] as u64)
+                        .u32(record.checksum.unwrap_or(0));
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::{fixture_f32, read_f32};
+    use crate::weight::WeightEntry;
+    use std::collections::HashMap;
+
+    fn bag_of(kind: FormatKind, entries: &[(&str, usize, &[f32])]) -> WeightBag {
+        let mut bag = WeightBag::new(kind);
+        for (name, len, values) in entries {
+            bag.insert(*name, WeightEntry::new(fixture_f32(&[*len], values)))
+                .expect("valid name");
+        }
+        bag
+    }
+
+    fn roundtrip<I: StreamIndex>(bag: &WeightBag) -> WeightBag {
+        let mut bytes = Vec::new();
+        write::<I>(bag, &mut bytes).expect("write");
+        read::<I>(&bytes).expect("read")
+    }
+
+    fn value(bag: &WeightBag, name: &str) -> Vec<f32> {
+        read_f32(&bag.get(name).expect("entry").tensor)
+    }
+
+    // ── JSON 头表索引 ──
+
+    fn header_only(entries: Vec<(String, Json)>) -> Vec<u8> {
+        let text = encode(&Json::Obj(entries.into_iter().collect()));
+        let mut out = (text.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    fn entry(dtype: &str, shape: Vec<usize>, offsets: [usize; 2]) -> Json {
+        Json::Obj(
+            [
+                ("dtype".to_string(), Json::Str(dtype.into())),
+                ("shape".to_string(), json_usizes(&shape)),
+                ("data_offsets".to_string(), json_usizes(&offsets)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+
+    crate::rstest!(safetensors_roundtrip_values_and_metadata, [] {
+        let mut bag = bag_of(
+            FormatKind::SafeTensors,
+            &[("w.a", 2, &[1.0, 2.0]), ("w.b", 3, &[3.0, 4.0, 5.0])],
+        );
+        bag.set_metadata("arch", "llm2-test");
+        let back = roundtrip::<JsonIndex>(&bag);
+        assert_eq!(value(&back, "w.a"), vec![1.0, 2.0]);
+        assert_eq!(value(&back, "w.b"), vec![3.0, 4.0, 5.0]);
+        assert_eq!(back.metadata("arch"), Some("llm2-test"));
+    });
+
+    crate::rstest!(safetensors_rejects_out_of_bounds_offset, [] {
+        // 数据段为空：偏移 [0,999) 必然越界。
+        let out = header_only(vec![("bad".into(), entry("F32", vec![2], [0, 999]))]);
+        assert!(read::<JsonIndex>(&out).is_err());
+    });
+
+    crate::rstest!(safetensors_rejects_overlapping_and_duplicate, [] {
+        // 区间重叠：主干在切片前拒绝。
+        let mut bytes = header_only(vec![
+            ("a".into(), entry("F32", vec![1], [0, 4])),
+            ("b".into(), entry("F32", vec![1], [2, 6])),
+        ]);
+        bytes.extend_from_slice(&[0u8; 6]);
+        assert!(read::<JsonIndex>(&bytes).is_err());
+
+        // 重复键：JSON 对象层不允许同名键，手构头文本亦被拒绝。
+        let text = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+        let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        assert!(read::<JsonIndex>(&bytes).is_err());
+    });
+
+    crate::rstest!(safetensors_rejects_unknown_dtype_and_non_string_metadata, [] {
+        let out = header_only(vec![("q".into(), entry("BOGUS", vec![2], [0, 8]))]);
+        assert!(read::<JsonIndex>(&out).is_err());
+        assert!(json::names().code(DType::Q8_0).is_none());
+        assert!(json::names().dtype("BOGUS").is_none());
+
+        let mut meta = Json::Obj(HashMap::new());
+        if let Json::Obj(map) = &mut meta {
+            map.insert("n".into(), Json::Num(1.0));
+        }
+        let out = header_only(vec![("__metadata__".into(), meta)]);
+        assert!(read::<JsonIndex>(&out).is_err());
+    });
+
+    crate::rstest!(safetensors_dtype_names_roundtrip, [] {
+        for (dtype, name) in json::names().iter() {
+            assert_eq!(json::names().code(*dtype), Some(name.as_str()));
+            assert_eq!(json::names().dtype(name), Some(*dtype));
+        }
+    });
+
+    // ── 类型化 KV 索引 ──
+
+    /// 档案声明的 GGUF 线规格（测试手构档案与生产写出共用同一来源）。
+    fn gguf_spec() -> &'static crate::format::Spec {
+        spec(FormatKind::Gguf)
+    }
+
+    /// 手构单张量档案：F32 × `dim`，载荷按 32B 对齐落位。
+    fn kv_build(dim: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        Writer::new(&mut out)
+            .bytes(&gguf_spec().magic)
+            .u32(gguf_spec().version)
+            .u64(1)
+            .u64(1)
+            .text_len_u64("general.name")
+            .u32(8)
+            .text_len_u64("demo")
+            .text_len_u64("blk.weight")
+            .u32(1)
+            .u64(dim)
+            .u32(0)
+            .u64(0);
+        out.resize(align_up(out.len(), 32), 0);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    crate::rstest!(gguf_parses_kv_and_scalar_tensor, [] {
+        let payload: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bag = read::<KvIndex>(&kv_build(2, &payload)).expect("parse valid gguf");
+        assert_eq!(bag.metadata("general.name"), Some("demo"));
+        assert_eq!(bag.metadata("gguf.version"), Some("3"));
+        assert_eq!(bag.get("blk.weight").expect("tensor").tensor.shape().dims(), &[2]);
+        assert_eq!(value(&bag, "blk.weight"), vec![1.0, 2.0]);
+    });
+
+    crate::rstest!(gguf_rejects_bad_magic_and_truncation, [] {
+        let mut file = kv_build(2, &[0u8; 8]);
+        file[..4].copy_from_slice(b"XXXX");
+        assert!(read::<KvIndex>(&file).is_err());
+        assert!(read::<KvIndex>(&kv_build(2, &[0u8; 8])[..16]).is_err());
+    });
+
+    crate::rstest!(gguf_rejects_unknown_tensor_code, [] {
+        let mut out = Vec::new();
+        Writer::new(&mut out)
+            .bytes(&gguf_spec().magic)
+            .u32(gguf_spec().version)
+            .u64(1)
+            .u64(0)
+            .text_len_u64("blk.weight")
+            .u32(1)
+            .u64(2)
+            .u32(99)
+            .u64(0);
+        assert!(read::<KvIndex>(&out).is_err());
+    });
+
+    crate::rstest!(gguf_rejects_duplicate_tensor_names, [] {
+        let mut out = Vec::new();
+        {
+            let mut w = Writer::new(&mut out);
+            w.bytes(&gguf_spec().magic)
+                .u32(gguf_spec().version)
+                .u64(2)
+                .u64(0);
+            for _ in 0..2 {
+                w.text_len_u64("w").u32(1).u64(1).u32(0).u64(0);
+            }
+        }
+        out.resize(align_up(out.len(), 32), 0);
+        out.extend_from_slice(&[0u8; 4]);
+        assert!(read::<KvIndex>(&out).is_err());
+    });
+
+    crate::rstest!(gguf_code_mapping_roundtrip, [] {
+        let codes = &spec(FormatKind::Gguf).dtypes;
+        for (dtype, code) in codes.iter() {
+            assert_eq!(codes.dtype(code), Some(*dtype));
+            assert_eq!(codes.code(*dtype), Some(code.as_str()));
+        }
+        assert!(codes.dtype("99").is_none());
+        assert!(codes.code(DType::Q8_K).is_some());
+    });
+
+    crate::rstest!(gguf_write_read_roundtrip, [] {
+        let mut bag = bag_of(FormatKind::Gguf, &[("blk.weight", 2, &[1.0, 2.0])]);
+        bag.set_metadata("general.name", "demo");
+        let back = roundtrip::<KvIndex>(&bag);
+        assert_eq!(back.metadata("general.name"), Some("demo"));
+        assert_eq!(value(&back, "blk.weight"), vec![1.0, 2.0]);
+    });
+
+    crate::rstest!(gguf_reads_big_endian_header, [] {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&gguf_spec().version.to_be_bytes());
+        out.extend_from_slice(&1u64.to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&1u64.to_be_bytes());
+        out.extend_from_slice(b"w");
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&2u64.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.resize(align_up(out.len(), 32), 0);
+        out.extend_from_slice(&[1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let bag = read::<KvIndex>(&out).expect("BE gguf");
+        assert_eq!(value(&bag, "w"), vec![1.0, 2.0]);
+    });
+
+    // ── Manifest 条目表索引 ──
+
+    fn manifest_bag() -> WeightBag {
+        let mut bag = bag_of(
+            FormatKind::L2m,
+            &[("w.a", 2, &[1.0, 2.0]), ("w.b", 4, &[3.0, 4.0, 5.0, 6.0])],
+        );
+        for (key, val) in [
+            ("arch", "llm2-test"),
+            ("quant_scheme", "fp32"),
+            ("group_size", "64"),
+        ] {
+            bag.set_metadata(key, val);
+        }
+        bag
+    }
+
+    crate::rstest!(l2mf_roundtrip_values_shapes_and_metadata, [] {
+        let back = roundtrip::<ManifestIndex>(&manifest_bag());
+        assert_eq!(value(&back, "w.a"), vec![1.0, 2.0]);
+        assert_eq!(value(&back, "w.b"), vec![3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(back.get("w.b").expect("entry").tensor.shape().dims(), &[4]);
+        assert_eq!(back.metadata("arch"), Some("llm2-test"));
+        assert_eq!(back.metadata("quant_scheme"), Some("fp32"));
+        assert_eq!(back.metadata("group_size"), Some("64"));
+        assert_eq!(back.metadata("l2mf.version"), Some("1"));
+    });
+
+    crate::rstest!(l2mf_checksum_detects_corruption, [] {
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
+        // 翻转数据段最后一个字节；条目校验和应不匹配。
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        assert!(read::<ManifestIndex>(&bytes).is_err());
+    });
+
+    crate::rstest!(l2mf_rejects_bad_magic_and_truncated_manifest, [] {
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
+        bytes[0..4].copy_from_slice(b"XXXX");
+        assert!(read::<ManifestIndex>(&bytes).is_err());
+
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
+        bytes.truncate(20);
+        assert!(read::<ManifestIndex>(&bytes).is_err());
+    });
+
+    crate::rstest!(l2mf_respects_manifest_alignment, [] {
+        let mut bag = manifest_bag();
+        bag.set_metadata("alignment", "64");
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&bag, &mut bytes).expect("write");
+        let index = ManifestIndex::decode_index(&bytes).expect("index");
+        assert_eq!(index.data_start % 64, 0);
+        assert_eq!(index.records[1].range[0] % 64, 0, "条目间同样对齐");
+        assert_eq!(read::<ManifestIndex>(&bytes).expect("read").entry_count(), 2);
+    });
+
+    crate::rstest!(l2mf_rejects_unknown_checksum_algo, [] {
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
+        let len = crate::format::le_u64(&bytes, manifest::MANIFEST_LEN_AT, "len").expect("len") as usize;
+        let start = manifest::MANIFEST_LEN_AT + 8;
+        let text = std::str::from_utf8(&bytes[start..start + len]).expect("utf-8");
+        let swapped = text.replace(manifest::checksum_algo(), "fnv1a64");
+        assert_ne!(swapped, text, "清单含校验和算法字段");
+        bytes[start..start + len].copy_from_slice(swapped.as_bytes());
+        assert!(ManifestIndex::decode_index(&bytes).is_err());
+    });
+}

@@ -45,6 +45,8 @@ const DEFAULT_DRIVER: &str = ".cargo/device/driver.toml";
 /// 固件上报端口档案（L3：版本、健康、能力实测映射）。
 const DEFAULT_FIRMWARE: &str = ".cargo/device/firmware.toml";
 /// 随仓运行画像基线（精度 / 并行 / 量化 / 引擎预算）。
+/// 权重线格式档案（魔数 / 版本 / 索引段上限 / 对齐 / 成员命名）。
+const DEFAULT_FORMAT: &str = ".cargo/format.toml";
 const DEFAULT_PROFILE: &str = ".cargo/profile.toml";
 /// 顶层用户覆写档案；段存在即覆盖画像基线，缺失段保留基线。
 const DEFAULT_LLM: &str = ".cargo/llm.toml";
@@ -70,6 +72,8 @@ pub struct ArchivePaths {
     pub driver: PathBuf,
     /// 固件上报端口档案绝对路径。
     pub firmware: PathBuf,
+    /// 权重线格式档案绝对路径。
+    pub format: PathBuf,
     /// 随仓运行画像基线绝对路径。
     pub profile: PathBuf,
     /// 顶层用户覆写档案绝对路径。
@@ -100,6 +104,9 @@ impl ArchivePaths {
         let firmware = paths
             .and_then(|paths| extract::<&str>(paths, "firmware_archive"))
             .unwrap_or(DEFAULT_FIRMWARE);
+        let format = paths
+            .and_then(|paths| extract::<&str>(paths, "format_archive"))
+            .unwrap_or(DEFAULT_FORMAT);
         let profile = paths
             .and_then(|paths| extract::<&str>(paths, "profile_archive"))
             .unwrap_or(DEFAULT_PROFILE);
@@ -114,6 +121,7 @@ impl ArchivePaths {
             registry: root.join(registry),
             driver: root.join(driver),
             firmware: root.join(firmware),
+            format: root.join(format),
             profile: root.join(profile),
             llm: root.join(llm),
         }
@@ -169,6 +177,7 @@ mod tests {
         assert!(paths.registry.starts_with(workspace_root()));
         assert!(paths.driver.starts_with(workspace_root()));
         assert!(paths.firmware.starts_with(workspace_root()));
+        assert!(paths.format.starts_with(workspace_root()));
         assert!(paths.profile.starts_with(workspace_root()));
         assert!(paths.llm.starts_with(workspace_root()));
         assert!(paths.device.ends_with("device.toml"));
@@ -177,6 +186,7 @@ mod tests {
         assert!(paths.registry.ends_with("registry.toml"));
         assert!(paths.driver.ends_with("driver.toml"));
         assert!(paths.firmware.ends_with("firmware.toml"));
+        assert!(paths.format.ends_with("format.toml"));
         assert!(paths.profile.ends_with("profile.toml"));
         assert!(paths.llm.ends_with("llm.toml"));
     });
@@ -189,13 +199,14 @@ mod tests {
         assert_eq!(paths.registry, workspace_root().join(DEFAULT_REGISTRY));
         assert_eq!(paths.driver, workspace_root().join(DEFAULT_DRIVER));
         assert_eq!(paths.firmware, workspace_root().join(DEFAULT_FIRMWARE));
+        assert_eq!(paths.format, workspace_root().join(DEFAULT_FORMAT));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
     });
 
     crate::rstest!(metadata_paths_section_overrides_defaults, [] {
         let table: Table = parse(
-            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nformat_archive = \"data/custom-format.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
         )
         .expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
@@ -205,6 +216,7 @@ mod tests {
         assert_eq!(paths.registry, workspace_root().join("data/custom-registry.toml"));
         assert_eq!(paths.driver, workspace_root().join("data/custom-driver.toml"));
         assert_eq!(paths.firmware, workspace_root().join("data/custom-firmware.toml"));
+        assert_eq!(paths.format, workspace_root().join("data/custom-format.toml"));
         assert_eq!(paths.profile, workspace_root().join("data/custom-profile.toml"));
         assert_eq!(paths.llm, workspace_root().join("data/custom-llm.toml"));
     });
@@ -220,6 +232,7 @@ mod tests {
         assert_eq!(paths.registry, workspace_root().join(DEFAULT_REGISTRY));
         assert_eq!(paths.driver, workspace_root().join(DEFAULT_DRIVER));
         assert_eq!(paths.firmware, workspace_root().join(DEFAULT_FIRMWARE));
+        assert_eq!(paths.format, workspace_root().join(DEFAULT_FORMAT));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
     });
