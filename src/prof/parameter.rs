@@ -80,6 +80,13 @@ impl Parameter {
     }
 }
 
+/// 优化步遍历条目：可变参数句柄 + 已克隆梯度 + 参数视图。
+pub struct GradEntry<'a> {
+    pub param: &'a mut Parameter,
+    pub grad: TensorView,
+    pub tensor: TensorView,
+}
+
 /// 参数集合：优化器按名取状态，检查点按名存取。
 #[derive(Debug, Default)]
 pub struct ParameterSet {
@@ -101,6 +108,23 @@ impl ParameterSet {
 
     pub fn trainable(&self) -> impl Iterator<Item = &Parameter> {
         self.params.iter().filter(|p| p.requires_grad)
+    }
+
+    /// 遍历「可训练且已挂梯度」的参数；冻结参数与无梯度参数在此统一跳过，
+    /// 优化器 / 反向累加各自不再重复同一道资格判断。
+    pub fn grad_entries(&mut self) -> impl Iterator<Item = GradEntry<'_>> {
+        self.params.iter_mut().filter_map(|p| {
+            if !p.requires_grad() {
+                return None;
+            }
+            let grad = p.grad().cloned()?;
+            let tensor = p.tensor().clone();
+            Some(GradEntry {
+                param: p,
+                grad,
+                tensor,
+            })
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<&Parameter> {

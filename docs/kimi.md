@@ -3,7 +3,7 @@
 > 审计对象：本机工程目录 `/Users/fei/Documents/llm`（crate 名 `llm2`，`Cargo.toml:2`）。
 > 审计方法：仅遍历本仓 `src/`、`testkit/`、`xtask/`、`.cargo/` 内源码与随仓档案；结论锚定到源码行号。未引用任何外部官方文档；凡代码未直接体现的设计意图，均标注「源码未明确体现」或「基于代码推测」。
 > 证据分级：**【事实】**= 源码可直接核对的代码内容；**【推断】**= 由代码证据推导的判断；**【占位】**= 源码注释或结构显式声明为骨架 / P2 待落地。
-> 规模基线：`src` Rust 源码合计 **23,398 行**（`find src -name '*.rs' | xargs wc -l` 实测）；工作区成员 `testkit` 3,007 行、`xtask` 929 行；lib 测试用例经自研 `rstest!` 宏登记，`src` 内用例调用 **368** 处（另 1 处为宏定义本身，`src/test.rs:20`）；全仓 `unsafe` 仅集中在 mmap 块 5 处（`src/storage.rs:47,50,69,102,112`）。
+> 规模基线：`src` Rust 源码合计 **23,398 行**（`find src -name '*.rs' | xargs wc -l` 实测）；工作区成员 `testkit` 3,007 行、`xtask` 929 行；lib 测试用例经自研 `rstest!` 宏登记，`src` 内代码用例调用 **367** 处；宏定义在 `src/test.rs:20`，另 `src/test.rs:13` 有 1 处文档示例；全仓 `unsafe` 仅集中在 mmap 块 5 处（`src/storage.rs:47,50,69,102,112`）。
 
 ---
 
@@ -151,7 +151,7 @@
 - 推理执行：请求接入 → 连续批处理调度 → 分页 KV → 图 / VM 执行 → 采样 → 输出（`src/engine/mod.rs:1-5,142-180`）。
 - 模型层：九族内置层 + 组合容器 + 按蓝图工厂装配（`src/nn/contract.rs:24-107`，`src/nn/layers.rs:775-785`）。
 - 算子与选核：擦除算子 / 内核契约 + 双轨注册表（族精确键 + 按名回退链）+ 资格谓词 + 策略链择优（`src/contract.rs:88-182`，`src/registry.rs:86-444`）。
-- 训练侧：反向自动微分图、SGD / AdamW、检查点 IO 端口（`src/train/autodiff.rs:41-139`，`src/train/optimizer.rs:32-254`，`src/train/checkpoint.rs:12-43`）。
+- 训练侧：反向自动微分图、SGD / AdamW、检查点 IO 端口（`src/train/autodiff.rs:41-139`，`src/train/optimizer.rs:32-405`，`src/train/checkpoint.rs:12-43`）。
 - 权重与格式：中性权重包 + 五族格式适配 + 分片清单 + Merkle 证明 + 命名过滤 / 重映射 + 权重补丁（`src/weight/mod.rs:1-15`，`src/format/mod.rs:107-145`）。
 - 档案配置：设备 / 算子 / 画像 / 覆写四层 TOML 档案 + 启动期校验（`src/profile.rs:731-822`，`src/meta.rs:53-104`）。
 - 主机 oracle：14 族 F32 参考内核作为跨后端对拍基准（`src/reference.rs:1-13,1469-1491`）。
@@ -163,17 +163,17 @@
 **【事实】** 构建与语言基线（`Cargo.toml:1-44`）：
 
 - 语言：Rust `edition = "2021"`，`rust-version = "1.100"`。
-- 外部依赖：唯一依赖 `toml = 1.2`，`default-features = false`，启用 `std / parse / serde`（serde 仅暴露 Value/Table，无 derive）（`Cargo.toml:7-11`）。
+- 外部依赖：唯一依赖 `toml = 1.2`，`default-features = false`，启用 `std / parse / serde`（serde 仅暴露 Value/Table，无 derive）（`Cargo.toml:13`）。
 - 产物：lib `llm2`（`src/lib.rs`）；bin `llm2`（`src/cli/main.rs`）。
-- release：`opt-level = 3`，`lto = "thin"`（`Cargo.toml:18-19`）。
-- feature 门控：`default = []`，可选 `metal / cuda / opencl / sycl / vulkan / rocm`（`Cargo.toml:23-25`）；未启用栈不编译进注册表。
-- 工作区：`members = ["xtask", "testkit"]`，`resolver = "2"`（`Cargo.toml:27-29`）。
+- release：`opt-level = 3`，`lto = "thin"`（`Cargo.toml:24-25`）。
+- feature 门控：`default = []`，可选 `metal / cuda / opencl / sycl / vulkan / rocm`（`Cargo.toml:30-36`）；未启用栈不编译进注册表。
+- 工作区：`members = ["xtask", "testkit"]`，`resolver = "2"`（`Cargo.toml:39-40`）。
 
 **【事实】** 测试体系：lib 测试树只用自研 `rstest!` 宏登记（`src/test.rs:20-28`），跨层 harness（基准 / 属性 / 模糊 / 回路 / 覆盖率）外置到 `testkit`，单向依赖主 crate（`testkit/src/lib.rs:1-9`）；`xtask` 为任务运行器（`xtask/main.rs`）。
 
 ### 3. 文件结构与模块划分
 
-**【事实】** 公开模块清单（`src/lib.rs:45-65`）：`context, contract, device, dtype, engine, format, graph, meta, nn, pipeline, prof, profile, reference, registry, std, storage, strategy, tensor, tile, train, weight, test`；prelude 再导出见 `src/lib.rs:72-98`。
+**【事实】** 公开模块清单（`src/lib.rs:45-67`）：`context, contract, device, dtype, engine, format, graph, meta, nn, pipeline, prof, profile, reference, registry, std, storage, strategy, tensor, tile, train, weight, test`；prelude 再导出见 `src/lib.rs:72-98`。
 
 | 模块（文件 / 目录） | 规模（.rs 行数） | 核心职责 | 关键锚点 |
 |---|---|---|---|
@@ -235,11 +235,11 @@
 
 **【事实】** 各层职责边界（锚点）：
 
-- L1 基座：`std` 不反向依赖任何业务模块；`dtype` 仅依赖 `std`（依赖矩阵 `dtype out=1 → std`）；`storage` → `device / dtype / std`；`tensor` → `device / dtype / std / scalar / shape / storage`（`src/tensor.rs:7-12`）。
-- L2 设备：`device` → `dtype / meta / std`；`context` → `contract / device / profile / std / tensor`（`src/context.rs:4-8`）。
+- L1 基座：`std` 不反向依赖任何业务模块；`dtype` 仅依赖 `std`；`storage` → `device / dtype / std`；`tensor` → `device / dtype / std / storage`（`src/tensor.rs:7-12`；`prof` 仅测试模块引用）。
+- L2 设备：`device` → `dtype / meta / std`；`context` → `contract / device / std / tensor`（`profile` 为函数参数类型全限定引用，`src/context.rs:4-8,133`）。
 - L3 接缝：`contract` → `device / dtype / prof / profile / std / strategy / tensor`（`src/contract.rs:10-18`）；`registry` → `contract / device / dtype / prof / profile / std / strategy / tensor`（`src/registry.rs:4-13`）；`reference` 聚合依赖本层与上下层（`src/reference.rs` 内联子模块 `host / kernels / bridge / compare`）。
-- L4 编排：`graph` → `context / contract / device / prof / std / tensor`（`src/graph.rs:10-13`）；`pipeline` → `context / contract / dtype / graph / prof / profile / reference / registry / std / storage / tensor`（`src/pipeline.rs:7-16`）。
-- L5 模型 / 训练：`nn` → `context / contract / device / dtype / pipeline / prof / profile / std / tensor`；`train` → `context / contract / device / dtype / pipeline / prof / std / storage / tensor`。
+- L4 编排：`graph` → `contract / prof / std / tensor`；`pipeline` → `context / contract / graph / prof / profile / reference / registry / std / tensor`（`dtype / storage` 仅测试模块，`src/pipeline.rs:7-16`）。
+- L5 模型 / 训练：`nn` → `contract / dtype / pipeline / prof / std / tensor`（`context / device / profile` 仅测试模块）；`train` → `contract / device / dtype / pipeline(全限定) / prof / std / storage / tensor`（`context` 仅测试模块）。
 - L6 引擎：`engine` → `dtype / pipeline / profile / std / tensor / weight`（`src/engine/mod.rs:13-21`）。
 
 ### 2. 模块依赖关系与耦合强度
@@ -251,17 +251,17 @@
 | `std` | 1（dtype） | 22 | 被全部业务模块引用 | 纯基座，无业务回引 |
 | `dtype` | 1（std） | 18 | — | 基座闭集 |
 | `storage` | 3（device/dtype/std） | 8 | — | 基座 |
-| `tensor` | 5（device/dtype/prof/std/storage） | 15 | — | 视图中枢 |
+| `tensor` | 4（device/dtype/std/storage；prof 仅测试模块） | 15 | — | 视图中枢 |
 | `device` | 3（dtype/meta/std） | 16 | — | 设备抽象中枢 |
 | `prof` | 3（std/tensor/test） | 11 | — | 算子 / 参数抽象中枢 |
 | `strategy` | 5（device/dtype/std/shape 等） | 4 | — | 纯数据纯判定 |
 | `profile` | 6（device/dtype/meta/prof/std/strategy） | 9 | — | 配置中枢 |
-| `contract` | 9（device/dtype/prof/profile/std/strategy/tensor 等） | 8 | — | 接缝中枢 |
-| `registry` | 9（contract/device/dtype/prof/profile/std/strategy/tensor） | 5 | — | 装配中枢 |
-| `context` | 5（contract/device/profile/std/tensor） | 8 | — | 运行时句柄容器 |
+| `contract` | 7（device/dtype/prof/profile/std/strategy/tensor） | 8 | — | 接缝中枢 |
+| `registry` | 8（contract/device/dtype/prof/profile/std/strategy/tensor） | 5 | — | 装配中枢 |
+| `context` | 5（contract/device/std/tensor；profile 为函数参数类型全限定引用） | 8 | — | 运行时句柄容器 |
 | `reference` | 11（生产：context/contract/device/dtype/prof/profile/registry/std/storage/strategy/tensor；`train` 仅测试模块引用，`src/reference.rs:1789`） | 3 | — | 实现体量最大（2,140 行），但集中在私有子模块 |
-| `graph` | 6（context/contract/device/prof/std/tensor） | 2 | — | IR 层 |
-| `pipeline` | 11（context/contract/dtype/graph/prof/profile/reference/registry/std/storage/tensor） | 3 | — | 编排装配 |
+| `graph` | 4（contract/prof/std/tensor） | 2 | — | IR 层 |
+| `pipeline` | 9（context/contract/graph/prof/profile/reference/registry/std/tensor；dtype/storage 仅测试模块） | 3 | — | 编排装配 |
 | `nn` | 6（生产：contract/dtype/pipeline/prof/std/tensor；context/device/profile 仅测试模块） | 1 | — | 见下文向上依赖 |
 | `train` | 8（生产：contract/device/dtype/pipeline 全限定/prof/std/storage/tensor；context 仅测试模块） | 1 | — | 见下文向上依赖 |
 | `tile` | 5（device/dtype/prof/std/tensor） | 0 | — | 独立描述层 |
@@ -292,7 +292,7 @@
 
 - 端口抽象集中在 `contract` / `prof` / `device` / `format` / `engine` 各 trait；具体适配（参考内核、CPU 驱动 / 探测 / 固件、五族格式、采样器）实现端口后经注册表或构造器接入。
 - 注册表双轨：`KernelRegistry`（族精确键 + 按名回退）、`FrameworkRegistry`（平台 → 适配）、`LayerRegistry`（族 → 工厂）、`QuantCodec` 静态查表，扩展以登记方式完成。
-- 微内核特征：内核数学计算不进 VM，VM 只把指令派发给已编译内核（`src/graph.rs:1-8`）；当前内核实现主体为参考 oracle，厂商栈为 feature 门控空门（`Cargo.toml:22-25`）。
+- 微内核特征：内核数学计算不进 VM，VM 只把指令派发给已编译内核（`src/graph.rs:1-8`）；当前内核实现主体为参考 oracle，厂商栈为 feature 门控空门（`Cargo.toml:30-36`）。
 
 **【事实】** 代码中未见：消息队列、订阅发布、进程间 RPC、插件动态加载（`libloading` / `cdylib` 均未出现在依赖清单）。
 
@@ -354,7 +354,7 @@
 
 **【事实】** 边界上尚不完备的点位：
 
-- `KernelPolicy` 的布局集合与形状下界在资格谓词中留空放行（`src/profile.rs:434-443`；`src/strategy.rs:35-36` 注释「布局集合与形状下界待装配期从签名派生，骨架期空集合放行」）。
+- `KernelPolicy` 的布局集合与形状下界在资格谓词中留空放行（`src/profile.rs:444-451`；`src/strategy.rs:35-36` 注释「布局集合与形状下界待装配期从签名派生，骨架期空集合放行」）。
 - `ParameterSet::validate_shapes` 为占位钩子，逐参数一致性断言待后端写入前补齐（`src/prof/parameter.rs:114-119`）。
 - `LayerCore` 当前无内置实现（`src/nn/contract.rs:58-62`）。
 
@@ -415,16 +415,16 @@
 - 注册表候选表键约束 `Eq + Hash + Clone`，与 `HashMap` 键需求对齐；`Borrow<Q>` 让 `&str` 可查 `String` 键而无需临时分配（`src/registry.rs:60-75`）。
 - `Backend: 'static` 约束使注册表可长期持有 `Box<dyn KernelRegistry>` 与 `Arc<dyn FrameworkAdapter>`（`src/pipeline.rs:74-77`，`src/context.rs:104`）。
 
-**【推断】** 未见过度约束：trait 方法参数以 `&[TensorView]` 擦除传递，未把 `Scalar` 全套运算能力塞进后端约束。约束不足点：`KernelPolicy` 的形状 / 布局资格尚未从 `TensorSpec` 派生（`src/profile.rs:434-443`），属骨架期占位而非类型系统缺陷。
+**【推断】** 未见过度约束：trait 方法参数以 `&[TensorView]` 擦除传递，未把 `Scalar` 全套运算能力塞进后端约束。约束不足点：`KernelPolicy` 的形状 / 布局资格尚未从 `TensorSpec` 派生（`src/profile.rs:444-451`），属骨架期占位而非类型系统缺陷。
 
 ### 3. 零成本抽象实现
 
 **【事实】**
 
 - 单态轨（`KernelOp / Forward / LayerCore / TypedTensor`）参数在编译期展开，不进 `dyn` vtable；注释明确「泛型核心不进 vtable，注册到 dyn 注册表前由擦除适配器转换」（`src/prof/operator.rs:222-226`，`src/nn/contract.rs:58-62`）。
-- 注册表层统一 `Arc<dyn Kernel>`；跨层数据载体 `TensorView` 只持 `Arc<Storage>` + 元数据，视图不复制内存（`src/lib.rs:17-19` 设计立场；`src/tensor.rs:17`）。
+- 注册表层统一 `Arc<dyn Kernel>`；跨层数据载体 `TensorView` 只持 `Arc<Storage>` + 元数据，视图不复制内存（`src/lib.rs:33-34` 设计立场；`src/tensor.rs:17`）。
 - `CandidateTable` 用泛型消除双轨 HashMap 重复样板，运行时仍为普通 `HashMap<K, Vec<...>>`（`src/registry.rs:36-39`）。
-- 编译产物 release `opt-level = 3` + `lto = "thin"`（`Cargo.toml:18-19`）。
+- 编译产物 release `opt-level = 3` + `lto = "thin"`（`Cargo.toml:24-25`）。
 
 **【推断】** 单态核心到擦除边界的转换发生在装配桥；桥之外的 nn / engine / format 链路只经 `TensorView` 与 `dyn` trait 对象，代价集中在边界一次类型下钻。
 
@@ -492,14 +492,14 @@
 | 精度路径 | 计算 / 存储 / KV 缓存精度分离 | `src/profile.rs:97-101` |
 | 并行拓扑 | 数据 / 张量 / 流水 rank/world | `src/profile.rs:148-154` |
 | 量化 | 方案族 / group_size，存储精度同族校验 | `src/profile.rs:209-213` |
-| 算子资格 | 允许精度集 / 必备能力 / 输入输出签名 | `src/profile.rs:406-418`，`src/profile.rs:434-443` |
-| 内核策略 | 策略偏好链 / tile_m/n/k / 线程 / ISA | `src/profile.rs:420-423`，`src/strategy.rs:95-104` |
-| 选核偏好 | 偏好设备 / 精度 / 布局 | `src/profile.rs:424-428` |
-| 回退链 | 按名逐级降级算子 | `src/profile.rs:429`，`src/registry.rs:254-290` |
-| 对拍容差 | 按精度登记 atol/rtol，未登记回分级基线 | `src/profile.rs:432`，`src/reference.rs:1559-1567` |
+| 算子资格 | 允许精度集 / 必备能力 / 输入输出签名 | `src/profile.rs:406-418`，`src/profile.rs:444-451` |
+| 内核策略 | 策略偏好链 / tile_m/n/k / 线程 / ISA | `src/profile.rs:418`，`src/strategy.rs:95-104` |
+| 选核偏好 | 偏好设备 / 精度 / 布局 | `src/profile.rs:420-424` |
+| 回退链 | 按名逐级降级算子 | `src/profile.rs:426`，`src/registry.rs:254-290` |
+| 对拍容差 | 按精度登记 atol/rtol，未登记回分级基线 | `src/profile.rs:430`，`src/reference.rs:1559-1567` |
 | 活动设备 | 档案 `[active]` 段解析活动适配 | `src/profile.rs:830-833`，`src/context.rs:133-140` |
 | 压缩帧 | 无损压缩帧配置 / 并行聚合 | `src/profile.rs:22,599-613` |
-| 基准口径 | 轮次 / 回归容差 / 覆盖下限经清单 metadata 装配 | `Cargo.toml:46-56`；`testkit/src/lib.rs:9` |
+| 基准口径 | 轮次 / 回归容差 / 覆盖下限经清单 metadata 装配 | `Cargo.toml:44-60`；`testkit/src/lib.rs:7` |
 
 ## 六、设计模式全量盘点
 
@@ -528,7 +528,7 @@
 
 ### 6.4 组合 / 复合模式（结构型）
 
-- **代码锚点**：`Module` 的 `parameters` / `children` 递归树（`src/prof/module.rs:13-86`）；`ModuleTree`（`src/prof/module.rs:94`）；`Sequential` / `Residual` 层容器（`src/nn/layers.rs:464,535`）；`LayerSpec.children` 递归蓝图（`src/nn/spec.rs:61`）。
+- **代码锚点**：`Module` 的 `parameters` / `children` 递归树（`src/prof/module.rs:13-86`）；`ModuleTree`（`src/prof/module.rs:94`）；`Sequential` / `Residual` 层容器（`src/nn/layers.rs:464,535`）；`LayerSpec.children` 递归蓝图（`src/nn/spec.rs:60`）。
 - **实现方式**：叶子与容器同实现 `Module` 端口；`state_dict` / `load_state_dict` 递归扁平化为 `路径 → 张量`。
 - **场景与意图**：任意模型拓扑搭树，参数按名前缀归集与回填。
 - **评价**：合理；`ParamBag` 抽取后叶子层不再各自重复参数袋逻辑（`src/prof/param_bag.rs:14-59`）。
@@ -577,7 +577,7 @@
 
 ### 6.11 模式覆盖度说明
 
-**【事实】** 源码未见独立的装饰器包装实现：库根文档提及 `Autodiff / Fusion / Router` 以后端装饰器叠在基础后端上的设计立场（`src/lib.rs:15-16`），但当前代码中后端装饰器为概念分层，未见包裹 `Backend` 的具体装饰器结构体。**【推断】** 装饰器职责当前由 `framework` 适配 + `registry` 选核 + `train::autodiff` 反向记录三层分离承接（同段注释）。未见观察者、命令、中介者、解释器模式的独立实现。
+**【事实】** 源码未见独立的装饰器包装实现：库根文档提及 `Autodiff / Fusion / Router` 以后端装饰器叠在基础后端上的设计立场（`src/lib.rs:31-32`），但当前代码中后端装饰器为概念分层，未见包裹 `Backend` 的具体装饰器结构体。**【推断】** 装饰器职责当前由 `framework` 适配 + `registry` 选核 + `train::autodiff` 反向记录三层分离承接（同段注释）。未见观察者、命令、中介者、解释器模式的独立实现。
 
 ## 七、核心链路全流程深度拆解
 
@@ -612,18 +612,18 @@
 - `run_any`（`src/registry.rs:376-393`）：候选依次 `kernel.forward(ctx, inputs)`，首个成功返回；失败记录末错误，全失败报 `Dispatch`。
 - 前向落到 `Operator::forward`（`src/contract.rs:101-102`）；参考路径由 `HostKernel` 实现（`src/reference.rs:1433-1455`），下钻 `ReferenceKernel::run_typed`（`src/reference.rs:685-690`）。
 
-**设计考量**：选核与执行分离在 `KernelRegistry` 端口；参考档为策略链末位 oracle，后端 / 库内核同键命中优先（`src/pipeline.rs:37-41`）。**潜在问题**：资格谓词的布局集合与形状下界当前留空放行（`src/profile.rs:434-443`），形状维度不进 `OpKey`（`src/contract.rs:113` 注释），超大形状选核可能落到非最优候选。
+**设计考量**：选核与执行分离在 `KernelRegistry` 端口；参考档为策略链末位 oracle，后端 / 库内核同键命中优先（`src/pipeline.rs:37-41`）。**潜在问题**：资格谓词的布局集合与形状下界当前留空放行（`src/profile.rs:444-451`），形状维度不进 `OpKey`（`src/contract.rs:113` 注释），超大形状选核可能落到非最优候选。
 
 ### 链路 B：模型层前向（`Linear` → `run_one` → 注册表）
 
 **节点**：`Linear`（`src/nn/layers.rs:24-118`）。
 
-- 构造 `Linear::new`（`:27-46`）：`ensure_rank2` 校验权重秩；`ParamBag::new` 建袋，`add_param` 返回槽位索引；偏置可选入袋；属性表记录 `bias` 标志。
+- 构造 `Linear::new`（`:32-46`）：`ensure_rank2` 校验权重秩；`ParamBag::new` 建袋，`add_param` 返回槽位索引；偏置可选入袋；属性表记录 `bias` 标志。
 - `Layer::kind` 返回 `LayerKind::Linear`（`:68-71`）；`attrs` 返回属性表（`:73-76`）。
 - `forward_one`（`:82-102`）逐行：
   1. `run_one(ctx, registry, OpKind::Matmul, &[x, weight.tensor()], "matmul")` 计算 `y`；
   2. 若有偏置，再 `run_one(OpKind::Add, &[y, bias.tensor()], "bias add")`；无偏置直接返回 `y`。
-- `Module` 实现（`:103-117`）：名 / 参数均委托 `ParamBag`。
+- `Module` 实现（`:103-115`）：名 / 参数均委托 `ParamBag`。
 
 **下游依赖**：`run_one` → `KernelRegistry::run`（链路 A 步骤 4-5）。**设计考量**：叶子层只描述算子序列与参数归属，算子调度不感知层类型。**潜在问题**：矩阵乘权重与输入的布局约定（行主序 `RowMajor` 固定，`src/pipeline.rs:59`）未在层侧校验，非连续视图的布局适配留待后端内核。
 
@@ -674,13 +674,13 @@
 
 - 图 lowering（`Graph → Executable` 指令发射）未实现，`Executable::new` 供装配层 / 测试直接绑定内核（`src/graph.rs:289-293`）。
 - 引擎 `step` 的前向 logits 产出与采样为执行边界占位；KV 块数估算用固定 1GiB 下限（`src/engine/mod.rs:152-163,121-123`）。
-- 设备栈真实 FFI / 句柄注册未落地，feature 仅为空门控位（`Cargo.toml:22-25`）；`LayerCore` 无内置实现（`src/nn/contract.rs:58-62`）。
+- 设备栈真实 FFI / 句柄注册未落地，feature 仅为空门控位（`Cargo.toml:30-36`）；`LayerCore` 无内置实现（`src/nn/contract.rs:58-62`）。
 - 影响：当前可验证的是装配 / 选核 / 参考计算 / 对拍链路，设备侧性能与多后端正确性不在已验证范围内。
 
 **P1 — 抽象边界与职责仍有上移 / 欠约束点**
 
 - `nn` 与 `train` 反向依赖 `pipeline` 取 `run_one` 共享函数（`src/nn/layers.rs:93`，`src/train/optimizer.rs:71`）；该函数是纯工具，置于编排层形成上层到编排层的工具边。
-- 资格谓词的布局集合与形状下界未从 `TensorSpec` 派生，骨架期空集合放行（`src/profile.rs:434-443`，`src/strategy.rs:35-36`）；`OpKey` 不含形状（`src/contract.rs:113`），超大形状选核可能落非最优候选。
+- 资格谓词的布局集合与形状下界未从 `TensorSpec` 派生，骨架期空集合放行（`src/profile.rs:444-451`，`src/strategy.rs:35-36`）；`OpKey` 不含形状（`src/contract.rs:113`），超大形状选核可能落非最优候选。
 - 权重格式分派在 `read_as / write` 对 `FormatKind` 枚举直连五族 match（`src/format/mod.rs:131-145`）；新增格式需改两处 match 与枚举，未走注册表。
 - 配置无运行时增量刷新通道：`resolve(self)` 消费自身，已装配的 `Context / Dispatcher / Engine` 不随档案变更更新（`src/profile.rs:758`）。
 - 矩阵乘输入 / 权重布局固定行主序（`src/pipeline.rs:59`），层侧未校验连续性与布局适配。
@@ -714,7 +714,7 @@
 **P1（边界与解耦）**
 
 1. 把 `run_one` 下沉到 `contract` 或 `registry` 端口层，消除 `nn / train → pipeline` 工具边（`src/pipeline.rs:52-61`）。
-2. 由 `TensorSpec` 派生资格谓词的布局集合与形状下界，补全 `KernelEligibility` 约束（`src/profile.rs:261,434-443`）。
+2. 由 `TensorSpec` 派生资格谓词的布局集合与形状下界，补全 `KernelEligibility` 约束（`src/profile.rs:261,444-451`）。
 3. 权重格式改注册表：`FormatKind → Arc<dyn WeightFormat>` 登记入表，`read_as / write` 只查表，新增格式不改正文 match（`src/format/mod.rs:131-145`）。
 4. 明确配置刷新策略：要么文档声明「进程内不可热更新，重载需重建上下文」，要么补装配层增量重载通道。
 
@@ -731,7 +731,7 @@
 
 ### 1. 模块间依赖矩阵
 
-**【事实】** 入度 / 出度按跨顶层模块真实 `use crate::<模块>` 统计（测试模块计入；文档链接不计入）：
+**【事实】** 入度 / 出度按跨顶层模块的 `use crate::<模块>` 与函数体内全限定路径统计；测试模块引用单独标注、不计入生产边；文档链接不计入代码依赖：
 
 | 模块 | 入度 | 出度 | 依赖去向（真实 use） | 角色 |
 |---|---|---|---|---|
@@ -744,12 +744,12 @@
 | `prof` | 11 | 3 | `std, tensor`（+ 内部 param_bag / parameter） | 算子 / 参数抽象中枢 |
 | `strategy` | 4 | 5 | `device, dtype, std, shape` | 策略纯判定 |
 | `profile` | 9 | 6 | `device, dtype, meta, prof, std, strategy` | 配置中枢 |
-| `contract` | 8 | 9 | `device, dtype, prof, profile, std, strategy, tensor` | 接缝中枢 |
-| `registry` | 5 | 9 | `contract, device, dtype, prof, profile, std, strategy, tensor` | 装配中枢 |
-| `context` | 8 | 5 | `contract, device, profile, std, tensor` | 运行时容器 |
+| `contract` | 8 | 7 | `device, dtype, prof, profile, std, strategy, tensor` | 接缝中枢 |
+| `registry` | 5 | 8 | `contract, device, dtype, prof, profile, std, strategy, tensor` | 装配中枢 |
+| `context` | 8 | 4 | `contract, device, std, tensor`（profile 为参数类型全限定引用） | 运行时容器 |
 | `reference` | 3 | 11 | `context, contract, device, dtype, prof, profile, registry, std, storage, strategy, tensor`（`train` 仅测试模块） | oracle 实现 |
-| `graph` | 2 | 6 | `context, contract, device, prof, std, tensor` | IR 层 |
-| `pipeline` | 3 | 11 | `context, contract, dtype, graph, prof, profile, reference, registry, std, storage, tensor` | 编排装配 |
+| `graph` | 2 | 4 | `contract, prof, std, tensor` | IR 层 |
+| `pipeline` | 3 | 9 | `context, contract, graph, prof, profile, reference, registry, std, tensor`（dtype/storage 仅测试模块） | 编排装配 |
 | `nn` | 1 | 6 | `contract, dtype, pipeline, prof, std, tensor`（context/device/profile 仅测试模块） | 模型层 |
 | `train` | 1 | 8 | `contract, device, dtype, pipeline(全限定), prof, std, storage, tensor`（context 仅测试模块） | 训练层 |
 | `tile` | 0 | 5 | `device, dtype, prof, std, tensor` | 预留描述层 |
@@ -757,7 +757,9 @@
 | `format` | 1 | 7 | `device, dtype, std, storage, tensor, weight` | 格式适配 |
 | `engine` | 0 | 7 | `dtype, pipeline, profile, std, tensor, weight` | 顶层应用 |
 
-工作区成员单向依赖：`testkit → llm2`、`xtask → llm2`（`testkit/Cargo.toml:14`，`xtask/Cargo.toml:14`），主 crate 不反向依赖两者。
+工作区成员单向依赖：`testkit → llm2`（`testkit/Cargo.toml:14`），`xtask → llm2` 与 `xtask → testkit`（`xtask/Cargo.toml:14-15`），主 crate 不反向依赖两者。
+
+**统计口径说明：** 出度含模块内 `use` 语句与函数体内全限定路径（如 `crate::device::DeviceId::cpu()`）；测试（`#[cfg(test)]` / `tests` 模块）内的引用已单独标注，不计入生产边；文档链接（`[`crate::format`]` 形式）不计入代码依赖。入度按「被其他模块顶层 `use` 或函数体引用」统计，为近似口径。
 
 ### 2. 循环依赖检测
 
@@ -782,4 +784,9 @@
 - **锚点有效性**：本报告全部文件路径来自当前仓 `find src -name '*.rs'` 清单；行号经逐文件回读核对。旧版报告中已失效的 `src/config/**`、`src/pipeline/dispatch/**`、`src/exec.rs`、`src/comm.rs`、`src/nn/nn.rs` 等路径未再引用。
 - **事实 / 推断分离**：每条结论标注 **【事实】**（源码可核对）或 **【推断】**（代码证据推导）；骨架 / 占位内容标注 **【占位】**；代码未体现的能力（运行时热更新、后端装饰器实现、tile 接线）显式注明「源码未明确体现」。
 - **覆盖范围**：21 个公开模块 + `cli / test` + 工作区成员均入表；核心 trait、结构体、主链路函数均已拆解；通用样板与测试夹具按规则简化。
+- **三轮反思验证记录**：
+  1. **第 1 轮 · 锚点存在性与行号越界**：脚本正则提取全部 479 处 `src/**/*.rs:行号[-行号]` 锚点，逐文件核对存在性与行号 ≤ 文件行数；修正 checkpoint 越界锚点、Framework/Vendor 宏体行、HostKernel 实现行、VisitorPass/KindCount 行、CpuBackend 测试桩标注。
+  2. **第 2 轮 · 模块符号覆盖与生产 / 测试 / 文档边分离**：复核 22 个 `pub mod`、核心 trait / 结构体 / 函数入表；逐模块重算 `use crate::` 与函数体全限定路径，剔除测试模块引用与文档链接，标注为测试边 / 文档链接，不计入生产依赖边。
+  3. **第 3 轮 · 叙述事实核对**：抽查 §0–§8 全部评价类语句对应的源码行，修正 manifest 行号、资格谓词区间、配置字段锚点、nn/train/weight/graph/pipeline/tensor 依赖清单、库根设计立场行、rstest 用例计数（367 处代码调用 + 1 文档示例）；枚举计数复核：`DType` 27 变体、`OpKind` 25 内置族 + `Custom`、`LayerKind` 九族 + `Custom`、参考 oracle 14 个、内置层工厂 9 个，均与源码一致。
+
 

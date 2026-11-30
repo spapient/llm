@@ -14,7 +14,7 @@
 | 工作区 | 同上 | `testkit` **56 passed / 15 ignored**；`xtask` **19 passed / 0 failed** |
 | 十阶段门禁 | `cargo run -p xtask` | all 10 stages passed（orphans / dupes / typos 等） |
 
-源码规模实测：`src/` 下 Rust 文件合计 **23 398 行**；lib 内 `crate::rstest!` 用例 **369**（含 `#[cfg(test)]` 模块）；随仓设备档案 **22** 条 `[[devices]]`；算子档案 **25** 条 `[[operator]]`（另含 3 条 `[[operator.bench]]` 子表）（计数锚点：`.cargo/device/device.toml`、`.cargo/device/operators.toml`）。
+源码规模实测：`src/` 下 Rust 文件合计 **23 398 行**；`crate::rstest!` 宏挂载 **369** 处，展开后 lib **355**、bin **12** 个测试用例通过（计数锚点：`src/test.rs:20`）；随仓设备档案 **22** 条 `[[devices]]`；算子档案 **25** 条 `[[operator]]`（另含 3 条 `[[operator.bench]]` 子表）（计数锚点：`.cargo/device/device.toml`、`.cargo/device/operators.toml`）。
 
 依赖面实测：唯一第三方依赖为 `toml`（`std + parse + serde`，无 derive），`Cargo.toml:13`；六条原生栈 feature（`metal/cuda/opencl/sycl/vulkan/rocm`）均为空门控位，无 optional 依赖，`Cargo.toml:29-37`。
 
@@ -154,13 +154,13 @@
 ### 3.9 权重/格式层
 
 - `WeightBag`：`HashMap<String, WeightEntry>` + 元数据 + 格式族（`src/weight/mod.rs:381-385`）；`slice_shard` 沿维度切分片视图，注释声明零拷贝（`src/weight/mod.rs:472-502`，底层走 `TensorView::slice`，`src/tensor.rs:130-155`）；`Metrics` 现算条目/参数/工件字节/FP16 参考体积/无损标志，不缓存派生值（`src/weight/mod.rs:427-444`）。
-- 格式族 L2MF/SafeTensors/Gguf/Torch/Numpy/Own，档位 Native/ImportReady/Reserved（`src/weight/mod.rs:24-42`、`src/format/mod.rs:15-20`）；魔数 + 扩展名双路探测（`src/weight/mod.rs:135-177`）。
+- 格式族 `L2m/SafeTensors/Gguf/Torch/Numpy`，档位 `Native/ImportReady/Reserved`（`src/weight/mod.rs:24-42`、`src/format/mod.rs:15-20`）；魔数 + 扩展名双路探测（`src/weight/mod.rs:135-177`）。
 - `Source/Reader/Loader`：`SourceSlice` 借用路径可省一次 `Vec<u8>` 拷贝（`src/weight/source.rs:19-34`）；`SourceOwned` 持有 Vec（`src/weight/source.rs:36-46`）。
 
 ### 3.10 中立基础设施
 
 - `comm`：`ReduceOp` Sum/Mean/Max/Min；`Communicator` 全归约/全收集/归约散列/广播/P2P/屏障（`src/contract.rs:50-77`）；真实后端接 NCCL/HCCL/XCCL/MPI 属注释方向，源码未明确体现实现。
-- `tile`：`RouterConfig`/`TilePrimitive`/`RoutingResult` 数据结构 + `TilePrimitiveKernel` trait（`src/tile/primitives.rs:13-39`）；无内置内核。
+- `tile`：`RouterConfig`/`TilePrimitive`（枚举）/`RoutingResult` 数据结构 + `TilePrimitiveKernel` trait（`src/tile/primitives.rs:13-39`）；无内置内核。
 
 ---
 
@@ -176,7 +176,7 @@
 
 - **族路径（`select`）**：按 `OpKey{kind, device, dtype, layout}` 取精确候选，策略链排序；精确表空则回落族回退（`src/registry.rs:145-155`、`src/registry.rs:166-190`）。
 - **按名路径（`select_name`）**：先应用配置偏好（设备/精度/布局/策略链），候选按策略档 + 代价排序，再走按名回退与配置 fallback 链（`src/registry.rs:202-285`）。
-- 资格/能力谓词（`KernelEligibility` 过滤）只在按名路径参与；族路径候选未做 capability 过滤——源码核对：`kind_candidates` 仅构造 `OpKey` 并查精确表（`src/registry.rs:174-190`），未调用能力谓词；按名路径经 `eligible_named` 过滤（`src/registry.rs:266-282`）。
+- 资格/能力谓词（`KernelEligibility` 过滤）只在按名路径参与；族路径候选未做 capability 过滤——源码核对：`kind_candidates` 仅构造 `OpKey` 并查精确表（`src/registry.rs:174-190`），未调用能力谓词；按名路径经 `eligible_named` 过滤（定义 `src/registry.rs:344-360`，调用点 `src/registry.rs:266`）。
 
 ### 4.3 配置字段消费现状
 
@@ -207,7 +207,7 @@
 | KV token 数溢出 | `src/engine/paged_kv.rs:80-83` |
 | 量化块尺寸两轴核对 | `src/dtype/codec.rs:75-84` |
 | 解码字节越界/宽度不符 | `src/reference.rs:126-141`、`src/dtype/codec.rs:137-148` |
-| 设备档案身份/最优值/未知键 | `src/device/registry.rs:178-209`、`src/device/registry.rs:239-254` |
+| 设备档案身份/最优值/未知键 | `src/device/registry.rs:178-209`、`src/device/registry.rs:102-121` |
 | 并行 rank 越界 | `src/profile.rs:171-182` |
 | 参数 state dict 形状不符报错 | `src/prof/module.rs:61-65` |
 
@@ -240,7 +240,7 @@
 ### 6.3 测试缺口
 
 - 参考内核 14 族有夹具覆盖；Attention/RoPE/路由/通信/量化算子无 oracle 也无对拍用例（对照 `src/reference.rs:1469-1487` 与 `src/prof/operator.rs:17-48`）。
-- 反传链路用例覆盖 silu/gelu adjoint 与优化器步长（`src/train/optimizer.rs:430-500`）；多路径梯度汇聚已由 Add 内核累加实现（见 §7.3），跨广播梯度归约的边界用例仍以现有夹具为限。
+- 反传链路用例覆盖 silu/gelu adjoint 与优化器步长（`src/train/optimizer.rs:421-554`）；多路径梯度汇聚已由 Add 内核累加实现（见 §7.3），跨广播梯度归约的边界用例仍以现有夹具为限。
 
 ---
 
@@ -428,14 +428,14 @@ Engine::submit(prompt, sampling)
 #### 9.2.1 对称量化（Q4_0/Q5_0/Q8_0 族）
 
 1. 块内扫描：`max_abs(v)` = `max(|min|, |max|)`（`src/dtype/codec.rs:86-89`）；
-2. 尺度：`d = max_abs / range`（`src/dtype/codec.rs:356` 附近）；`inv = safe_inv(d)`，`d==0` 时 `inv=0`（`src/dtype/codec.rs:184-194`）；
+2. 尺度：`d = max_abs / range`（`src/dtype/codec.rs:352`）；`inv = safe_inv(d)`，`d==0` 时 `inv=0`（`src/dtype/codec.rs:184-194`）；
 3. 编码：`code = nearest_int(v * inv)`，`nearest_int` = `(value).round() as i32`，Rust `f32::round` 半值远离零（`src/dtype/codec.rs:179-181`）；无符号码域经 `clamp_code` 回卷（`src/dtype/codec.rs:174-176`）；
 4. 尺度落盘：`f32 → f16` RNE 截断写入块头（`src/dtype/codec.rs:99-103`；`src/dtype/float.rs:40-71`）；
 5. 解包：f16 尺度先回 f32，逐元素 `w = d · unpack(code)`（`src/dtype/codec.rs:110-132`、`src/dtype/codec.rs:276-320`）。
 
 #### 9.2.2 仿射 legacy（Q4_1/Q5_1/Q8_1）
 
-- `d = (max − min) / range`；`m = min`；`d==0` 时 inv=0、码全 0、重建值恒为 `min`（`src/dtype/codec.rs:389-414`）；重建 `w = m + d · code`。
+- `d = (max − min) / range`；`m = min`；`d==0` 时 inv=0、码全 0、重建值恒为 `min`（`src/dtype/codec.rs:386-414`）；重建 `w = m + d · code`。
 
 #### 9.2.3 K-quant 打包
 
@@ -558,7 +558,7 @@ Engine::submit(prompt, sampling)
 | P1-1 | 内存池未接分配路径；无跨尺寸复用/收缩 | `src/context.rs:53-81`、`src/storage.rs:157-185` | `Storage::alloc` 经池取槽；按尺寸类回收并引入跨尺寸归还与 LRU 收缩 | 降低反复分配峰值；容量会计真实可信 | 中 |
 | P1-2 | 每跳新建 Storage/Arc，无原地写回通道 | `src/reference.rs:147-158`、`src/storage.rs:188-197` | 引入可写缓冲句柄；同形状同 dtype 输出复用上游/池缓冲；算子支持 `&mut [E]` 写出 | 消灭每跳一次编码拷贝 + 一次堆分配 | 中 |
 | P1-3 | 参考内核纯 scalar，无分块/向量化入口 | `src/reference.rs:171-194`、`src/strategy.rs:98-102` | 先落地 M/N/K 分块循环；再按 ISA 单态化 NEON/SSE/AVX 向量路径（档案 tile 字段接通） | 算子吞吐数量级提升；缓存局部性改善 | 中 |
-| P1-4 | 族路径未做 capability/dtype 资格过滤 | `src/registry.rs:174-190`、`src/registry.rs:266-282` | 族候选同按能力谓词/dtype 清单过滤；与按名路径资格判定统一 | 选核正确性 | 中 |
+| P1-4 | 族路径未做 capability/dtype 资格过滤 | `src/registry.rs:174-190`、`src/registry.rs:344-360` | 族候选同按能力谓词/dtype 清单过滤；与按名路径资格判定统一 | 选核正确性 | 中 |
 | P1-5 | F16/BF16/FP8 无内核桥接（主机解码已具备） | `src/reference.rs:1443-1447`、`src/dtype/dtype.rs:225-228` | 桥位按 dtype 选解码标量；补窄化浮点参考内核；对拍通路放开非量化原生精度 | 低精度计算可测可对拍 | 中 |
 | P1-6 | VM 帧只增不回收；执行器每阶段重建 | `src/graph.rs:313-316`、`src/pipeline.rs:112-115` | 寄存器 liveness 分析复用槽位；Executable/VM 实例跨步缓存复用 | 长图内存下降；装配开销下降 | 中 |
 | P1-7 | 调度器每步重建 waiting、双列表线性查找 | `src/engine/scheduler.rs:75-80`、`src/engine/scheduler.rs:83-105` | waiting 按策略键索引/有序结构复用；请求句柄建 id 索引 | 调度开销从 O(n) 查找降到近 O(1) | 中 |
@@ -574,7 +574,7 @@ Engine::submit(prompt, sampling)
 | P2-4 | KV 无 CoW 拆分、无前缀缓存、物理缓冲未登记 | `src/engine/paged_kv.rs:102-113`、`src/engine/mod.rs:100-122` | fork 后写时复制拆块；radix 前缀复用；块物理张量归属登记；可用容量实测 | 多请求共享与显存管理正确落地 | 高 |
 | P2-5 | FP8/量化误差上界未标定，容差为保守宽限 | `src/profile.rs:301`、`src/profile.rs:320-351` | 建立标定语料与误差统计，回填各精度实测 atol/rtol；误差分布画像 | 对拍口径从宽限转为可验证上界 | 高 |
 | P2-6 | 集合通信与三维并行仅 trait 占位 | `src/contract.rs:58-77`、`src/profile.rs:113-149` | 接入真实通信后端；数据/张量/流水并行的切分、归约与调度闭环 | 多卡扩展能力 | 高 |
-| P2-7 | 能力画像静态，真机探测未落地 | `src/device/hardware.rs:33-45`、`src/device/firmware.rs:45`、`src/device/device.rs:41-49` | 启动期探测 ISA/向量宽度/显存与算力，回写能力画像；选核按实测择优 | 避免档案静态画像与真机不符 | 高 |
+| P2-7 | 能力画像静态，真机探测未落地 | `src/device/hardware.rs:33-45`、`src/device/firmware.rs:45`、`src/device/device.rs:35-45` | 启动期探测 ISA/向量宽度/显存与算力，回写能力画像；选核按实测择优 | 避免档案静态画像与真机不符 | 高 |
 
 ---
 
@@ -602,7 +602,7 @@ Engine::submit(prompt, sampling)
 ### 12.3 第三轮：边界、未体现清单与门禁复核
 
 - **门禁复核（本轮实测）**：`cargo fmt --check` 干净；`cargo clippy --workspace --all-targets` 无 warning/error；`cargo test --workspace --all-targets` lib 355 / bin 12 / testkit 56+15 / xtask 19 全绿；`cargo run -p xtask` 十阶段全过。
-- **代码侧先行修复**：xtask 双 target 探测原只认 `src/main.rs`，自定义 `[[bin]]` 路径（`src/cli/main.rs`）漏判导致 orphans 阶段未补 `--lib`；本轮改为解析 manifest `[[bin]]` 段判定双 target（`xtask/runner.rs:31-43`、`xtask/runner.rs:82-88`），修复后十阶段恢复全绿。
+- **代码侧先行修复**：xtask 双 target 探测原只认 `src/main.rs`，自定义 `[[bin]]` 路径（`src/cli/main.rs`）漏判导致 orphans 阶段未补 `--lib`；本轮改为解析 manifest `[[bin]]` 段判定双 target（`xtask/runner.rs:39`、`xtask/runner.rs:83-87`），修复后十阶段恢复全绿。
 - **「源码未明确体现」清单（不得当作已实现能力）**：
   1. 设备侧内核、FFI 符号、原生句柄与设备分配（`src/storage.rs:176-181`、`src/device/framework.rs:166-179`）。
   2. Attention/RoPE/Gate/RouteTopK/Quantize/Dequantize/通信族参考实现（`src/prof/operator.rs:18-46`）。

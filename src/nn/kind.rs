@@ -19,37 +19,14 @@ pub enum LayerKind {
     Custom(Box<str>),
 }
 
-impl LayerKind {
-    /// 规范蛇形名；自定义层直接用配置名。
-    pub fn as_str(&self) -> String {
-        match self {
-            Self::Linear => "linear".into(),
-            Self::Embedding => "embedding".into(),
-            Self::RmsNorm => "rms_norm".into(),
-            Self::LayerNorm => "layer_norm".into(),
-            Self::Softmax => "softmax".into(),
-            Self::Gelu => "gelu".into(),
-            Self::GatedMlp => "gated_mlp".into(),
-            Self::Sequential => "sequential".into(),
-            Self::Residual => "residual".into(),
-            Self::Custom(name) => name.to_string(),
-        }
-    }
-
-    /// 从规范名解析；未命中内置族即保留原拼写为 [`Self::Custom`]，不在此拒绝拼写漂移
-    /// （档案校验在装配层按白名单拦截）。
-    pub fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "linear" => Self::Linear,
-            "embedding" => Self::Embedding,
-            "rms_norm" => Self::RmsNorm,
-            "layer_norm" => Self::LayerNorm,
-            "softmax" => Self::Softmax,
-            "gelu" => Self::Gelu,
-            "gated_mlp" => Self::GatedMlp,
-            "sequential" => Self::Sequential,
-            "residual" => Self::Residual,
-            other => Self::Custom(Box::from(other)),
-        }
-    }
-}
+crate::open_enum!(LayerKind, Box<str>, Custom;
+    Linear => "linear",
+    Embedding => "embedding",
+    RmsNorm => "rms_norm",
+    LayerNorm => "layer_norm",
+    Softmax => "softmax",
+    Gelu => "gelu",
+    GatedMlp => "gated_mlp",
+    Sequential => "sequential",
+    Residual => "residual"
+);

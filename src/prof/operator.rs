@@ -48,71 +48,33 @@ pub enum OpKind {
     Custom(String),
 }
 
-impl OpKind {
-    /// 算子唯一名：内置族用蛇形小写，自定义直接用配置名。
-    pub fn as_str(&self) -> String {
-        match self {
-            OpKind::Matmul => "matmul".into(),
-            OpKind::Gemv => "gemv".into(),
-            OpKind::Add => "add".into(),
-            OpKind::Sub => "sub".into(),
-            OpKind::Mul => "mul".into(),
-            OpKind::Scale => "scale".into(),
-            OpKind::Sqrt => "sqrt".into(),
-            OpKind::Recip => "recip".into(),
-            OpKind::Maximum => "maximum".into(),
-            OpKind::RmsNorm => "rms_norm".into(),
-            OpKind::LayerNorm => "layer_norm".into(),
-            OpKind::Softmax => "softmax".into(),
-            OpKind::Silu => "silu".into(),
-            OpKind::Gelu => "gelu".into(),
-            OpKind::Attention => "attention".into(),
-            OpKind::RoPE => "rope".into(),
-            OpKind::Embedding => "embedding".into(),
-            OpKind::Gate => "gate".into(),
-            OpKind::RouteTopK => "route_topk".into(),
-            OpKind::Quantize => "quantize".into(),
-            OpKind::Dequantize => "dequantize".into(),
-            OpKind::AllReduce => "all_reduce".into(),
-            OpKind::AllGather => "all_gather".into(),
-            OpKind::ReduceScatter => "reduce_scatter".into(),
-            OpKind::Broadcast => "broadcast".into(),
-            OpKind::Custom(name) => name.clone(),
-        }
-    }
-
-    /// 从名字解析内置族；未命中返回 `OpKind::Custom(name)`（保留原拼写）。
-    pub fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "matmul" => OpKind::Matmul,
-            "gemv" => OpKind::Gemv,
-            "add" => OpKind::Add,
-            "sub" => OpKind::Sub,
-            "mul" => OpKind::Mul,
-            "scale" => OpKind::Scale,
-            "sqrt" => OpKind::Sqrt,
-            "recip" => OpKind::Recip,
-            "maximum" => OpKind::Maximum,
-            "rms_norm" => OpKind::RmsNorm,
-            "layer_norm" => OpKind::LayerNorm,
-            "softmax" => OpKind::Softmax,
-            "silu" => OpKind::Silu,
-            "gelu" => OpKind::Gelu,
-            "attention" => OpKind::Attention,
-            "rope" => OpKind::RoPE,
-            "embedding" => OpKind::Embedding,
-            "gate" => OpKind::Gate,
-            "route_topk" => OpKind::RouteTopK,
-            "quantize" => OpKind::Quantize,
-            "dequantize" => OpKind::Dequantize,
-            "all_reduce" => OpKind::AllReduce,
-            "all_gather" => OpKind::AllGather,
-            "reduce_scatter" => OpKind::ReduceScatter,
-            "broadcast" => OpKind::Broadcast,
-            _ => OpKind::Custom(name.to_string()),
-        }
-    }
-}
+crate::open_enum!(OpKind, String, Custom;
+    Matmul => "matmul",
+    Gemv => "gemv",
+    Add => "add",
+    Sub => "sub",
+    Mul => "mul",
+    Scale => "scale",
+    Sqrt => "sqrt",
+    Recip => "recip",
+    Maximum => "maximum",
+    RmsNorm => "rms_norm",
+    LayerNorm => "layer_norm",
+    Softmax => "softmax",
+    Silu => "silu",
+    Gelu => "gelu",
+    Attention => "attention",
+    RoPE => "rope",
+    Embedding => "embedding",
+    Gate => "gate",
+    RouteTopK => "route_topk",
+    Quantize => "quantize",
+    Dequantize => "dequantize",
+    AllReduce => "all_reduce",
+    AllGather => "all_gather",
+    ReduceScatter => "reduce_scatter",
+    Broadcast => "broadcast"
+);
 
 /// 标量 / 结构属性值。
 #[derive(Clone, Debug, PartialEq)]

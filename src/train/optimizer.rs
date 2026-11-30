@@ -11,7 +11,7 @@ use crate::contract::{ExecutionContext, KernelRegistry};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::OpKind;
-use crate::prof::parameter::ParameterSet;
+use crate::prof::parameter::{GradEntry, ParameterSet};
 use crate::std::error::Result;
 use crate::std::shape::Shape;
 use crate::storage::Storage;
@@ -126,17 +126,15 @@ impl Optimizer for Sgd {
         registry: &dyn KernelRegistry,
     ) -> Result<()> {
         let cfg = self.config;
-        for p in params.iter_mut() {
-            if !p.requires_grad() {
-                continue;
-            }
-            let Some(grad) = p.grad().cloned() else {
-                continue;
-            };
-            let param = p.tensor().clone();
+        for entry in params.grad_entries() {
+            let GradEntry {
+                param: p,
+                grad,
+                tensor: param,
+            } = entry;
+            let mut g = grad;
 
             // 耦合权重衰减：g ← g + λ·p（对齐 PyTorch SGD 的 weight_decay 口径）。
-            let mut g = grad;
             if cfg.weight_decay != 0.0 {
                 let wd_term = scale_view(ctx, registry, &param, cfg.weight_decay, "sgd wd")?;
                 g = crate::pipeline::run_one(
@@ -149,9 +147,9 @@ impl Optimizer for Sgd {
             }
 
             // 动量缓冲：v ← μ·v + (1−dampening)·g；动量为零时直通梯度。
-            let entry = self.state.entry(p.name().to_string()).or_default();
+            let slot = self.state.entry(p.name().to_string()).or_default();
             let buf = if cfg.momentum != 0.0 {
-                let vel = entry.velocity.get_or_insert(zero_like(&param)?).clone();
+                let vel = slot.velocity.get_or_insert(zero_like(&param)?).clone();
                 let vel_scaled = scale_view(ctx, registry, &vel, cfg.momentum, "momentum vel")?;
                 let g_scaled = scale_view(ctx, registry, &g, 1.0 - cfg.dampening, "momentum grad")?;
                 let next = crate::pipeline::run_one(
@@ -161,7 +159,7 @@ impl Optimizer for Sgd {
                     &[vel_scaled, g_scaled],
                     "momentum buf",
                 )?;
-                entry.velocity = Some(next.clone());
+                slot.velocity = Some(next.clone());
                 next
             } else {
                 g.clone()
@@ -259,15 +257,13 @@ impl Optimizer for AdamW {
         registry: &dyn KernelRegistry,
     ) -> Result<()> {
         let cfg = self.config;
-        for p in params.iter_mut() {
-            if !p.requires_grad() {
-                continue;
-            }
-            let Some(grad) = p.grad().cloned() else {
-                continue;
-            };
-            let param = p.tensor().clone();
-            let entry = self
+        for entry in params.grad_entries() {
+            let GradEntry {
+                param: p,
+                grad,
+                tensor: param,
+            } = entry;
+            let state = self
                 .state
                 .entry(p.name().to_string())
                 .or_insert(AdamWState {
@@ -276,11 +272,11 @@ impl Optimizer for AdamW {
                     vmax: None,
                     step: 0,
                 });
-            entry.step += 1;
-            let t = entry.step;
+            state.step += 1;
+            let t = state.step;
 
-            let m = entry.m.get_or_insert(zero_like(&param)?).clone();
-            let v = entry.v.get_or_insert(zero_like(&param)?).clone();
+            let m = state.m.get_or_insert(zero_like(&param)?).clone();
+            let v = state.v.get_or_insert(zero_like(&param)?).clone();
 
             // 一阶 / 二阶矩：m ← β1·m + (1−β1)·g；v ← β2·v + (1−β2)·g²。
             let g2 = crate::pipeline::run_one(
@@ -312,8 +308,8 @@ impl Optimizer for AdamW {
                     "adamw v",
                 )?
             };
-            entry.m = Some(new_m.clone());
-            entry.v = Some(new_v.clone());
+            state.m = Some(new_m.clone());
+            state.v = Some(new_v.clone());
 
             // 偏差校正：m̂ = m/(1−β1^t)，v̂ = v/(1−β2^t)。
             let bc1 = bias_correction(cfg.beta1, t);
@@ -323,7 +319,7 @@ impl Optimizer for AdamW {
 
             // AMSGrad：维护 vmax = max(vmax, v̂)，以 vmax 替代 v̂ 进入预条件器。
             let vhat = if cfg.amsgrad {
-                let prev = entry.vmax.get_or_insert(zero_like(&param)?).clone();
+                let prev = state.vmax.get_or_insert(zero_like(&param)?).clone();
                 let capped = crate::pipeline::run_one(
                     ctx,
                     registry,
@@ -331,7 +327,7 @@ impl Optimizer for AdamW {
                     &[prev, vhat],
                     "amsgrad vmax",
                 )?;
-                entry.vmax = Some(capped.clone());
+                state.vmax = Some(capped.clone());
                 capped
             } else {
                 vhat

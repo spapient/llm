@@ -51,6 +51,68 @@ pub(crate) fn parse_open_label(name: &str) -> Option<Box<str>> {
     (!name.is_empty()).then(|| Box::from(name))
 }
 
+/// 开放枚举自定义臂载荷的双向转换：`String` / `Box<str>` 各一份实现，供 [`open_enum!`] 复用。
+pub(crate) trait OpenPayload {
+    /// 载荷 → 规范文本。
+    fn open_to_text(&self) -> String;
+    /// 文本 → 载荷。
+    fn open_from_text(text: &str) -> Self;
+}
+
+impl OpenPayload for String {
+    fn open_to_text(&self) -> String {
+        self.clone()
+    }
+
+    fn open_from_text(text: &str) -> Self {
+        text.to_string()
+    }
+}
+
+impl OpenPayload for Box<str> {
+    fn open_to_text(&self) -> String {
+        self.to_string()
+    }
+
+    fn open_from_text(text: &str) -> Self {
+        Box::from(text)
+    }
+}
+
+/// 为带单一 `Custom(payload)` 臂的开放枚举生成双向名表：名表只写一份，
+/// 同时展开 `as_str`（枚举 → 规范名）与 `from_name`（规范名 → 枚举，未命中回退 `Custom`）。
+///
+/// 调用：
+/// ```text
+/// open_enum!(OpKind, String, Custom; Matmul => "matmul", Add => "add");
+/// ```
+#[macro_export]
+macro_rules! open_enum {
+    ($Name:ident, $Payload:ty, $Custom:ident; $($Variant:ident => $label:expr),+ $(,)?) => {
+        impl $Name {
+            /// 规范蛇形名；自定义臂直接用配置名。
+            pub fn as_str(&self) -> String {
+                match self {
+                    $( Self::$Variant => $label.to_string(), )+
+                    Self::$Custom(name) => {
+                        $crate::std::name::OpenPayload::open_to_text(name)
+                    }
+                }
+            }
+
+            /// 从规范名解析；未命中内置族即回退 [`Self::$Custom`]，不在此拒绝拼写漂移
+            /// （档案校验在装配层按白名单拦截）。
+            pub fn from_name(name: &str) -> Self {
+                let trimmed = name.trim();
+                match trimmed {
+                    $( $label => Self::$Variant, )+
+                    _ => Self::$Custom(<$Payload as $crate::std::name::OpenPayload>::open_from_text(trimmed)),
+                }
+            }
+        }
+    };
+}
+
 /// 为开放字符串标签生成包裹 `Box<str>` 的新类型、`as_str` 与 `Display`。
 ///
 /// 调用：

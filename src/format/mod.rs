@@ -26,6 +26,8 @@ use crate::std::shape::Shape;
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 use crate::weight::WeightBag;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 pub use crate::weight::FormatKind;
 
@@ -110,6 +112,30 @@ pub trait WeightFormat: Send + Sync {
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>;
 }
 
+/// 格式族 → 编解码实现注册表；新增格式只在此登记一次，读 / 写分派共用同一查找表，
+/// 不再各维护一条按族 `match` 分支。
+fn registry() -> &'static HashMap<FormatKind, Arc<dyn WeightFormat>> {
+    static REG: OnceLock<HashMap<FormatKind, Arc<dyn WeightFormat>>> = OnceLock::new();
+    REG.get_or_init(|| {
+        let formats: Vec<Arc<dyn WeightFormat>> = vec![
+            Arc::new(safe_tensors::SafeTensorsFormat),
+            Arc::new(gguf::GgufFormat),
+            Arc::new(own::L2mFormat),
+            Arc::new(torch::TorchFormat),
+            Arc::new(npy::NpyFormat),
+        ];
+        formats.into_iter().map(|f| (f.kind(), f)).collect()
+    })
+}
+
+/// 取格式族对应的编解码实现；未登记返回显式错误。
+fn format_of(kind: FormatKind) -> Result<Arc<dyn WeightFormat>> {
+    registry()
+        .get(&kind)
+        .cloned()
+        .ok_or_else(|| FrameError::Format(format!("weight format `{kind:?}` not registered")))
+}
+
 /// 按字节头自动识别格式。识别失败返回显式错误。
 pub fn detect(bytes: &[u8]) -> Result<FormatKind> {
     crate::weight::probe(bytes, None)
@@ -129,24 +155,12 @@ pub fn read_file(path: &std::path::Path) -> Result<WeightBag> {
 
 /// 按指定格式族读取。
 pub fn read_as(kind: FormatKind, bytes: &[u8]) -> Result<WeightBag> {
-    match kind {
-        FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.read(bytes),
-        FormatKind::Gguf => gguf::GgufFormat.read(bytes),
-        FormatKind::L2m => own::L2mFormat.read(bytes),
-        FormatKind::Torch => torch::TorchFormat.read(bytes),
-        FormatKind::Numpy => npy::NpyFormat.read(bytes),
-    }
+    format_of(kind)?.read(bytes)
 }
 
 /// 以指定格式族写出。
 pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
-    match kind {
-        FormatKind::SafeTensors => safe_tensors::SafeTensorsFormat.write(bag, out),
-        FormatKind::Gguf => gguf::GgufFormat.write(bag, out),
-        FormatKind::L2m => own::L2mFormat.write(bag, out),
-        FormatKind::Torch => torch::TorchFormat.write(bag, out),
-        FormatKind::Numpy => npy::NpyFormat.write(bag, out),
-    }
+    format_of(kind)?.write(bag, out)
 }
 
 #[cfg(test)]

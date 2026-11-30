@@ -18,6 +18,27 @@ use crate::tensor::TensorView;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 袋持叶子层：模块名与参数遍历统一委托 [`ParamBag`]，各叶子层只实现本取出袋的视图，
+/// 不再重复四行 [`Module`] 委托样板；组合容器（带子层）不实现本轨，走显式 `children` 遍历。
+trait LeafBag {
+    fn bag(&self) -> &ParamBag;
+    fn bag_mut(&mut self) -> &mut ParamBag;
+}
+
+impl<T: LeafBag + Send + Sync> Module for T {
+    fn name(&self) -> &str {
+        self.bag().name()
+    }
+
+    fn parameters(&self) -> Vec<&Parameter> {
+        self.bag().parameters()
+    }
+
+    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
+        self.bag_mut().parameters_mut()
+    }
+}
+
 // ── 线性层 ──────────────────────────────────────────────────────────────
 
 /// 线性层：`y = xW + b`。权重形状 `[in, out]`（行主序），偏置可选。
@@ -100,17 +121,13 @@ impl Layer for Linear {
     }
 }
 
-impl Module for Linear {
-    fn name(&self) -> &str {
-        self.bag.name()
+impl LeafBag for Linear {
+    fn bag(&self) -> &ParamBag {
+        &self.bag
     }
 
-    fn parameters(&self) -> Vec<&Parameter> {
-        self.bag.parameters()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.bag.parameters_mut()
+    fn bag_mut(&mut self) -> &mut ParamBag {
+        &mut self.bag
     }
 }
 
@@ -164,17 +181,13 @@ impl Layer for Embedding {
     }
 }
 
-impl Module for Embedding {
-    fn name(&self) -> &str {
-        self.bag.name()
+impl LeafBag for Embedding {
+    fn bag(&self) -> &ParamBag {
+        &self.bag
     }
 
-    fn parameters(&self) -> Vec<&Parameter> {
-        self.bag.parameters()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.bag.parameters_mut()
+    fn bag_mut(&mut self) -> &mut ParamBag {
+        &mut self.bag
     }
 }
 
@@ -236,17 +249,13 @@ impl Layer for RmsNorm {
     }
 }
 
-impl Module for RmsNorm {
-    fn name(&self) -> &str {
-        self.bag.name()
+impl LeafBag for RmsNorm {
+    fn bag(&self) -> &ParamBag {
+        &self.bag
     }
 
-    fn parameters(&self) -> Vec<&Parameter> {
-        self.bag.parameters()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.bag.parameters_mut()
+    fn bag_mut(&mut self) -> &mut ParamBag {
+        &mut self.bag
     }
 }
 
@@ -306,17 +315,13 @@ impl Layer for LayerNorm {
     }
 }
 
-impl Module for LayerNorm {
-    fn name(&self) -> &str {
-        self.bag.name()
+impl LeafBag for LayerNorm {
+    fn bag(&self) -> &ParamBag {
+        &self.bag
     }
 
-    fn parameters(&self) -> Vec<&Parameter> {
-        self.bag.parameters()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.bag.parameters_mut()
+    fn bag_mut(&mut self) -> &mut ParamBag {
+        &mut self.bag
     }
 }
 
@@ -356,9 +361,13 @@ impl Layer for Softmax {
     }
 }
 
-impl Module for Softmax {
-    fn name(&self) -> &str {
-        self.bag.name()
+impl LeafBag for Softmax {
+    fn bag(&self) -> &ParamBag {
+        &self.bag
+    }
+
+    fn bag_mut(&mut self) -> &mut ParamBag {
+        &mut self.bag
     }
 }
 
@@ -390,9 +399,13 @@ impl Layer for Gelu {
     }
 }
 
-impl Module for Gelu {
-    fn name(&self) -> &str {
-        self.bag.name()
+impl LeafBag for Gelu {
+    fn bag(&self) -> &ParamBag {
+        &self.bag
+    }
+
+    fn bag_mut(&mut self) -> &mut ParamBag {
+        &mut self.bag
     }
 }
 
@@ -589,198 +602,120 @@ fn missing_param(name: &str) -> FrameError {
     FrameError::NotFound(format!("layer factory: param `{name}` missing"))
 }
 
-struct LinearFactory;
-impl LayerFactory for LinearFactory {
+/// 工厂构造闭包：蓝图 + 已解析参数 + 已装配子层 → 装箱层。
+type BuildLayer = Box<
+    dyn Fn(&LayerSpec, &ParameterSet, Vec<Box<dyn Layer>>) -> Result<Box<dyn Layer>> + Send + Sync,
+>;
+
+/// 函数式工厂：族标识与构造闭包成对登记，不再为每一族写一个空结构体 + trait 实现。
+struct FnFactory {
+    kind: LayerKind,
+    build: BuildLayer,
+}
+
+impl LayerFactory for FnFactory {
     fn kind(&self) -> LayerKind {
-        LayerKind::Linear
+        self.kind.clone()
     }
 
     fn build(
         &self,
         spec: &LayerSpec,
         params: &ParameterSet,
-        _children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        let weight = params
-            .get("weight")
-            .cloned()
-            .ok_or_else(|| missing_param("weight"))?;
-        let bias = params.get("bias").cloned();
-        Linear::new(&spec.name, weight, bias).map(|l| Box::new(l) as Box<dyn Layer>)
-    }
-}
-
-struct EmbeddingFactory;
-impl LayerFactory for EmbeddingFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Embedding
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        params: &ParameterSet,
-        _children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        let weight = params
-            .get("weight")
-            .cloned()
-            .ok_or_else(|| missing_param("weight"))?;
-        Embedding::new(&spec.name, weight).map(|l| Box::new(l) as Box<dyn Layer>)
-    }
-}
-
-struct RmsNormFactory;
-impl LayerFactory for RmsNormFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::RmsNorm
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        params: &ParameterSet,
-        _children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        let weight = params
-            .get("weight")
-            .cloned()
-            .ok_or_else(|| missing_param("weight"))?;
-        let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
-        Ok(Box::new(RmsNorm::new(&spec.name, weight, eps)))
-    }
-}
-
-struct LayerNormFactory;
-impl LayerFactory for LayerNormFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::LayerNorm
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        params: &ParameterSet,
-        _children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        let weight = params
-            .get("weight")
-            .cloned()
-            .ok_or_else(|| missing_param("weight"))?;
-        let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
-        Ok(Box::new(LayerNorm::new(&spec.name, weight, eps)))
-    }
-}
-
-struct SoftmaxFactory;
-impl LayerFactory for SoftmaxFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Softmax
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        _params: &ParameterSet,
-        _children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        Ok(Box::new(Softmax::new(&spec.name)))
-    }
-}
-
-struct GeluFactory;
-impl LayerFactory for GeluFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Gelu
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        _params: &ParameterSet,
-        _children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        Ok(Box::new(Gelu::new(&spec.name)))
-    }
-}
-
-struct GatedMlpFactory;
-impl LayerFactory for GatedMlpFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::GatedMlp
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        _params: &ParameterSet,
-        mut children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        let down = children
-            .pop()
-            .ok_or_else(|| FrameError::InvalidState("gated_mlp: down child missing".into()))?;
-        let up = children
-            .pop()
-            .ok_or_else(|| FrameError::InvalidState("gated_mlp: up child missing".into()))?;
-        let gate = children
-            .pop()
-            .ok_or_else(|| FrameError::InvalidState("gated_mlp: gate child missing".into()))?;
-        Ok(Box::new(GatedMlp::new(&spec.name, gate, up, down)))
-    }
-}
-
-struct SequentialFactory;
-impl LayerFactory for SequentialFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Sequential
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        _params: &ParameterSet,
         children: Vec<Box<dyn Layer>>,
     ) -> Result<Box<dyn Layer>> {
-        let mut seq = Sequential::new(&spec.name);
-        for child in children {
-            seq.push(child);
-        }
-        Ok(Box::new(seq))
+        (self.build)(spec, params, children)
     }
 }
 
-struct ResidualFactory;
-impl LayerFactory for ResidualFactory {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Residual
-    }
-
-    fn build(
-        &self,
-        spec: &LayerSpec,
-        _params: &ParameterSet,
-        mut children: Vec<Box<dyn Layer>>,
-    ) -> Result<Box<dyn Layer>> {
-        let inner = children
-            .pop()
-            .ok_or_else(|| FrameError::InvalidState("residual: inner child missing".into()))?;
-        Ok(Box::new(Residual::new(&spec.name, inner)))
-    }
+fn factory(kind: LayerKind, build: BuildLayer) -> Arc<dyn LayerFactory> {
+    Arc::new(FnFactory { kind, build })
 }
 
-/// 内置层族注册表：九族工厂常驻；新层族实现 [`LayerFactory`] 后经
-/// [`LayerRegistry::register`] 加入，不改本函数以外的派发代码。
+/// 取必填参数；缺失进工厂错误。
+fn require_param(params: &ParameterSet, name: &str) -> Result<Parameter> {
+    params.get(name).cloned().ok_or_else(|| missing_param(name))
+}
+
+/// 内置层族注册表：九族工厂常驻；新层族写一条构造闭包经 [`LayerRegistry::register`]
+/// 加入，不改本函数以外的派发代码。
 pub fn builtin_registry() -> LayerRegistry {
     let mut registry = LayerRegistry::new();
-    registry.register(Arc::new(LinearFactory));
-    registry.register(Arc::new(EmbeddingFactory));
-    registry.register(Arc::new(RmsNormFactory));
-    registry.register(Arc::new(LayerNormFactory));
-    registry.register(Arc::new(SoftmaxFactory));
-    registry.register(Arc::new(GeluFactory));
-    registry.register(Arc::new(GatedMlpFactory));
-    registry.register(Arc::new(SequentialFactory));
-    registry.register(Arc::new(ResidualFactory));
+
+    registry.register(factory(
+        LayerKind::Linear,
+        Box::new(|spec, params, _| {
+            let weight = require_param(params, "weight")?;
+            let bias = params.get("bias").cloned();
+            Linear::new(&spec.name, weight, bias).map(|l| Box::new(l) as Box<dyn Layer>)
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::Embedding,
+        Box::new(|spec, params, _| {
+            let weight = require_param(params, "weight")?;
+            Embedding::new(&spec.name, weight).map(|l| Box::new(l) as Box<dyn Layer>)
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::RmsNorm,
+        Box::new(|spec, params, _| {
+            let weight = require_param(params, "weight")?;
+            let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
+            Ok(Box::new(RmsNorm::new(&spec.name, weight, eps)))
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::LayerNorm,
+        Box::new(|spec, params, _| {
+            let weight = require_param(params, "weight")?;
+            let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
+            Ok(Box::new(LayerNorm::new(&spec.name, weight, eps)))
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::Softmax,
+        Box::new(|spec, _params, _| Ok(Box::new(Softmax::new(&spec.name)))),
+    ));
+    registry.register(factory(
+        LayerKind::Gelu,
+        Box::new(|spec, _params, _| Ok(Box::new(Gelu::new(&spec.name)))),
+    ));
+    registry.register(factory(
+        LayerKind::GatedMlp,
+        Box::new(|spec, _params, mut children| {
+            let down = children
+                .pop()
+                .ok_or_else(|| FrameError::InvalidState("gated_mlp: down child missing".into()))?;
+            let up = children
+                .pop()
+                .ok_or_else(|| FrameError::InvalidState("gated_mlp: up child missing".into()))?;
+            let gate = children
+                .pop()
+                .ok_or_else(|| FrameError::InvalidState("gated_mlp: gate child missing".into()))?;
+            Ok(Box::new(GatedMlp::new(&spec.name, gate, up, down)))
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::Sequential,
+        Box::new(|spec, _params, children| {
+            let mut seq = Sequential::new(&spec.name);
+            for child in children {
+                seq.push(child);
+            }
+            Ok(Box::new(seq))
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::Residual,
+        Box::new(|spec, _params, mut children| {
+            let inner = children
+                .pop()
+                .ok_or_else(|| FrameError::InvalidState("residual: inner child missing".into()))?;
+            Ok(Box::new(Residual::new(&spec.name, inner)))
+        }),
+    ));
+
     registry
 }
 
