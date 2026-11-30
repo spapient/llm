@@ -28,8 +28,8 @@ use crate::device::framework::CapabilityFlag;
 use crate::device::IsaPreference;
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
-use crate::std::convert::FromSource;
 use crate::std::shape::MemoryLayout;
+use crate::std::toml::FromSource;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

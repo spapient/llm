@@ -1,20 +1,35 @@
 //! 内部 TOML 装载原语：文件读入 + 取值导航 + `toml::Value` 适配 + 组合入口。
+//! 取值导航与转换契约同处本模块：`toml::Value → T` 的抽取经 [`FromSource`] 绑定；
+//! 装配层只写“表 → typed 结构”的装配闭包，不重复造文件读取与类型判断。
 //! 文案目录与占位符插值归 [`crate::std::i18n`]，不混进装载原语。
 //!
-//! 装配层只写“表 → typed 结构”的装配闭包，不重复造文件读取与类型判断；档案缺失回退
-//! 空表，非法 TOML 统一归到 [`FrameError::Format`]。
-//!
-//! 取值导航（[`value`]）与转换契约（[`crate::std::convert::FromSource`]）解耦；本模块只承担
-//! `toml::Value → T` 的上层适配，不把中性转换契约绑死在 TOML 上。
-//!
-//! 路径边界：底层原语只接收路径字符串，不反向依赖上层配置；档案布局锚点（相对路径声明、
-//! 仓根解析、只读缓存）归 `config` 配置层职责。
+//! 档案缺失回退空表，非法 TOML 统一归到 [`FrameError::Format`]。底层原语只接收路径
+//! 字符串，不反向依赖上层配置；档案布局锚点（相对路径声明、仓根解析、只读缓存）归
+//! `config` 配置层职责。
 
-use crate::std::convert::{from_many, from_source, FromSource};
 use crate::std::error::{FrameError, Result};
 
 /// 档案表 / 值节点类型：由本边界模块对外再导出，上层只依赖 `std::toml`，不直连外部解析 crate。
 pub(crate) use toml::{Table, Value};
+
+// ── 中性转换契约：源值 S → 目标 T；源类型由实现侧绑定 ────────────────────
+
+/// 从源值 `S` 抽取目标类型；类型不符或越界返回 `None`。
+///
+/// `'a` 绑定源值生命周期：借用视图随源值借用，自有类型忽略该参数。
+pub(crate) trait FromSource<'a, S>: Sized {
+    fn from_source(source: &'a S) -> Option<Self>;
+}
+
+/// 通用抽取入口：源值 `S` → 目标 `T`；类型由目标位置回推。单态化、静态分派，无对象开销。
+pub(crate) fn from_source<'a, T: FromSource<'a, S>, S>(source: &'a S) -> Option<T> {
+    T::from_source(source)
+}
+
+/// 批量抽取：源值切片 → 目标清单；不符条目跳过，缺省为空。
+pub(crate) fn from_many<'a, T: FromSource<'a, S>, S>(entries: &'a [S]) -> Vec<T> {
+    entries.iter().filter_map(from_source).collect()
+}
 
 /// 解析档案文本；非法 TOML 报 [`FrameError::Format`]。
 pub(crate) fn parse(text: &str) -> Result<Table> {

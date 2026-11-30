@@ -192,14 +192,16 @@ fn nucleus_mask(probs: &[f32], top_k: usize, top_p: f32) -> Vec<bool> {
     let mut keep = vec![true; n];
 
     if top_k > 0 && top_k < n {
+        // 部分选择：只需前 k 个最大概率，不做全量排序；平局由后续核内抽样顺序兜底。
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|a, b| {
+        let (top, _, _) = order.select_nth_unstable_by(top_k, |a, b| {
             probs[*b]
                 .partial_cmp(&probs[*a])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        for &i in &order[top_k..] {
-            keep[i] = false;
+        keep.fill(false);
+        for i in top {
+            keep[*i] = true;
         }
     }
 

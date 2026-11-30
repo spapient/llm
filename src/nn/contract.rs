@@ -5,8 +5,7 @@
 //! 对标 [`Operator`](crate::contract::Operator) 擦除契约与
 //! [`FrameworkAdapter`](crate::device::framework::FrameworkAdapter) 工厂注册表范式。
 
-use crate::context::Context;
-use crate::contract::KernelRegistry;
+use crate::contract::{ExecutionContext, KernelRegistry};
 use crate::nn::kind::LayerKind;
 use crate::nn::spec::LayerSpec;
 use crate::prof::module::Module;
@@ -34,7 +33,7 @@ pub trait Layer: Module + Send + Sync + 'static {
     /// 多入多出前向；默认包装单入单出 [`Layer::forward_one`]，多 IO 层可覆写本方法。
     fn forward(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         inputs: &[TensorView],
     ) -> Result<Vec<TensorView>> {
@@ -50,7 +49,7 @@ pub trait Layer: Module + Send + Sync + 'static {
     /// 单入单出前向；叶子层实现此方法即可。
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView>;

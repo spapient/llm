@@ -5,10 +5,12 @@
 //! 累加进参数 `.grad`；引擎按拓扑逆序从根（loss）向叶子传播链式法则。
 //! 图每次迭代重建，支持任意控制流（骨架阶段节点由 `record` 逐条登记）。
 
-use crate::context::Context;
+use crate::contract::{ExecutionContext, KernelRegistry};
+use crate::prof::operator::OpKind;
 use crate::prof::parameter::ParameterSet;
-use crate::std::error::Result;
-use crate::tensor::TensorView;
+use crate::std::error::{FrameError, Result};
+use crate::std::shape::MemoryLayout;
+use crate::tensor::{first_view, TensorView};
 use std::collections::HashMap;
 
 /// 局部反向函数：与前向算子同族的 adjoint 契约
@@ -78,11 +80,15 @@ impl GradGraph {
     }
 
     /// 反向传播：从根梯度出发，逆序遍历节点，把梯度累积到叶子参数。
+    ///
+    /// 多路径汇聚的梯度经注册表 `Add` 内核逐元素累加；叶子参数已有梯度时同样累加，
+    /// 不再取首份或覆盖丢弃。
     pub fn backward(
         &self,
         root_grad: &[TensorView],
         params: &mut ParameterSet,
-        _ctx: &Context,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
     ) -> Result<()> {
         // node_id -> 各输出槽位已收到的上游梯度列表（多路径汇聚时按分量累加）。
         let mut grads: HashMap<usize, Vec<Vec<TensorView>>> = HashMap::new();
@@ -95,14 +101,21 @@ impl GradGraph {
             let incoming = grads.remove(&node.id).unwrap_or_default();
             let grad_out: Vec<TensorView> = incoming
                 .into_iter()
-                .map(accumulate)
+                .map(|list| accumulate(list, ctx, registry))
                 .collect::<Result<Vec<_>>>()?;
 
             if let Some(param_name) = &node.leaf_param {
-                // AccumulateGrad：梯度写入叶子参数槽（真实逐元素相加走内核）。
+                // AccumulateGrad：梯度累积进叶子参数槽；已有梯度经 Add 内核叠加。
                 if let Some(p) = params.get_mut(param_name) {
-                    if let Some(g) = grad_out.into_iter().next() {
-                        p.set_grad(Some(g));
+                    let g = grad_out.into_iter().next().ok_or_else(|| {
+                        FrameError::InvalidState("empty leaf gradient branch".into())
+                    })?;
+                    match p.grad().cloned() {
+                        Some(existing) => {
+                            let summed = add_views(ctx, registry, existing, g)?;
+                            p.set_grad(Some(summed));
+                        }
+                        None => p.set_grad(Some(g)),
                     }
                 }
                 continue;
@@ -138,9 +151,38 @@ impl GradFn for AccumulateGrad {
     }
 }
 
-/// 同一输出的多条上游梯度累加；骨架阶段保留首份，逐元素加法由注册内核完成。
-fn accumulate(list: Vec<TensorView>) -> Result<TensorView> {
-    list.into_iter()
+/// 逐元素相加两个同形同精度视图；形状 / 精度不符提前报错，不静默广播或降级。
+fn add_views(
+    ctx: &dyn ExecutionContext,
+    registry: &dyn KernelRegistry,
+    a: TensorView,
+    b: TensorView,
+) -> Result<TensorView> {
+    if a.shape() != b.shape() {
+        return Err(FrameError::shape_mismatch(
+            a.shape().dims(),
+            b.shape().dims(),
+        ));
+    }
+    if a.dtype() != b.dtype() {
+        return Err(FrameError::UnsupportedDtype(b.dtype().as_str()));
+    }
+    let outs = registry.run(OpKind::Add, ctx, &[a, b], MemoryLayout::RowMajor)?;
+    first_view(outs, "gradient accumulate")
+}
+
+/// 同一输出的多条上游梯度经 Add 内核逐元素累加；空分支报内部状态错误。
+fn accumulate(
+    list: Vec<TensorView>,
+    ctx: &dyn ExecutionContext,
+    registry: &dyn KernelRegistry,
+) -> Result<TensorView> {
+    let mut iter = list.into_iter();
+    let mut acc = iter
         .next()
-        .ok_or_else(|| crate::std::error::FrameError::InvalidState("empty gradient branch".into()))
+        .ok_or_else(|| FrameError::InvalidState("empty gradient branch".into()))?;
+    for g in iter {
+        acc = add_views(ctx, registry, acc, g)?;
+    }
+    Ok(acc)
 }

@@ -7,8 +7,7 @@
 //! 状态生命周期、矩估计 / 衰减顺序与偏差校正系数由本层真实持有；逐元素张量
 //! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组与状态持久化留后续。
 
-use crate::context::Context;
-use crate::contract::KernelRegistry;
+use crate::contract::{ExecutionContext, KernelRegistry};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::OpKind;
@@ -34,7 +33,7 @@ pub trait Optimizer: Send + Sync {
     fn step(
         &mut self,
         params: &mut ParameterSet,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
     ) -> Result<()>;
 
@@ -51,17 +50,18 @@ fn scalar_view(value: f32, device: DeviceId) -> Result<TensorView> {
     TensorView::contiguous(storage, Shape::new(&[]))
 }
 
-/// 与视图同形的零张量（优化器状态缓冲初始化用，F32 主机路径）。
+/// 与视图同形的零张量（优化器状态缓冲初始化用）；宽度按视图精度取，量化子字节类型按 1B 兜底。
 fn zero_like(view: &TensorView) -> Result<TensorView> {
     let numel = view.numel_checked()?;
-    let bytes = vec![0u8; numel * 4];
-    let storage = Storage::from_host(bytes, DType::F32, view.device());
+    let width = view.dtype().scalar_bytes().max(1);
+    let bytes = vec![0u8; numel * width];
+    let storage = Storage::from_host(bytes, view.dtype(), view.device());
     TensorView::contiguous(storage, view.shape().clone())
 }
 
 /// 经注册表按标量乘缩放张量；标签进错误定位。
 fn scale_view(
-    ctx: &Context,
+    ctx: &dyn ExecutionContext,
     registry: &dyn KernelRegistry,
     x: &TensorView,
     value: f32,
@@ -122,7 +122,7 @@ impl Optimizer for Sgd {
     fn step(
         &mut self,
         params: &mut ParameterSet,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
     ) -> Result<()> {
         let cfg = self.config;
@@ -255,7 +255,7 @@ impl Optimizer for AdamW {
     fn step(
         &mut self,
         params: &mut ParameterSet,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
     ) -> Result<()> {
         let cfg = self.config;

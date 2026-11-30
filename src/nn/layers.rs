@@ -4,8 +4,7 @@
 //! 每层只声明族标识、属性表与前向本体。新增层族 = 层结构体 + 前向 + 工厂登记，
 //! 核心契约与注册表不写按层分支。
 
-use crate::context::Context;
-use crate::contract::KernelRegistry;
+use crate::contract::{ExecutionContext, KernelRegistry};
 use crate::nn::contract::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::kind::LayerKind;
 use crate::nn::spec::LayerSpec;
@@ -77,7 +76,7 @@ impl Layer for Linear {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -151,7 +150,7 @@ impl Layer for Embedding {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         ids: &TensorView,
     ) -> Result<TensorView> {
@@ -223,7 +222,7 @@ impl Layer for RmsNorm {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -293,7 +292,7 @@ impl Layer for LayerNorm {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -343,7 +342,7 @@ impl Layer for Softmax {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -383,7 +382,7 @@ impl Layer for Gelu {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -430,7 +429,7 @@ impl Layer for GatedMlp {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -496,7 +495,7 @@ impl Layer for Sequential {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -554,7 +553,7 @@ impl Layer for Residual {
 
     fn forward_one(
         &self,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<TensorView> {
@@ -813,6 +812,7 @@ pub fn subset_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Context;
     use crate::device::framework::Framework;
     use crate::device::DeviceId;
     use crate::nn::spec::ParamSpec;
@@ -842,7 +842,7 @@ mod tests {
 
         fn forward_one(
             &self,
-            _ctx: &Context,
+            _ctx: &dyn ExecutionContext,
             _registry: &dyn KernelRegistry,
             x: &TensorView,
         ) -> Result<TensorView> {

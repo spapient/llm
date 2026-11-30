@@ -1,8 +1,7 @@
 //! 注册表装配：`Dispatcher` 双轨登记（精确键 + 族回退 / 按名 + 按名回退），
 //! 候选资格过滤、策略链位次与 autotune 代价排序，执行路径失败依次顺延（redispatch）。
 
-use crate::context::Context;
-use crate::contract::{Kernel, KernelRegistry, OpKey};
+use crate::contract::{ExecutionContext, Kernel, KernelRegistry, OpKey};
 use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
@@ -88,6 +87,8 @@ pub struct Dispatcher {
     exact: CandidateTable<OpKey, OpKind>,
     named: CandidateTable<String, String>,
     op_configs: HashMap<String, OperatorConfig>,
+    /// 族 → 配置名索引：族路径反查配置走哈希，不再全表线性扫描。
+    kind_index: HashMap<OpKind, String>,
 }
 
 impl Dispatcher {
@@ -115,6 +116,7 @@ impl Dispatcher {
 
     /// 登记算子配置（签名/偏好/回退），不绑定内核。
     pub fn register_config(&mut self, config: OperatorConfig) {
+        self.kind_index.insert(config.kind(), config.name.clone());
         self.op_configs.insert(config.name.clone(), config);
     }
 
@@ -190,7 +192,9 @@ impl Dispatcher {
 
     /// 按算子族反查配置；族路径的策略链由此派生，未登记时退回参考档基线。
     fn config_by_kind(&self, kind: &OpKind) -> Option<&OperatorConfig> {
-        self.op_configs.values().find(|c| c.kind() == *kind)
+        self.kind_index
+            .get(kind)
+            .and_then(|name| self.op_configs.get(name))
     }
 
     /// 按算子名选核：先应用配置偏好（设备 / 精度 / 布局 / 策略链），再在候选里按
@@ -288,7 +292,7 @@ impl Dispatcher {
     pub fn run_named(
         &self,
         name: &str,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
@@ -318,7 +322,7 @@ impl Dispatcher {
     pub fn run(
         &self,
         kind: OpKind,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
@@ -371,7 +375,7 @@ impl Dispatcher {
     /// 依次尝试候选内核：首个成功即返回；全部执行失败时返回末一个错误。
     fn run_any(
         kernels: &[Arc<dyn Kernel>],
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
     ) -> Result<Vec<TensorView>> {
         let mut last: Option<FrameError> = None;
@@ -415,7 +419,7 @@ impl KernelRegistry for Dispatcher {
     fn run(
         &self,
         kind: OpKind,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
@@ -425,7 +429,7 @@ impl KernelRegistry for Dispatcher {
     fn run_named(
         &self,
         name: &str,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
@@ -472,6 +476,7 @@ fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Context;
     use crate::contract::ExecutionContext;
     use crate::contract::Operator;
     use crate::device::framework::{CapabilityFlag, Framework};

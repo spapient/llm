@@ -5,8 +5,7 @@
 //! - 张量 / 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
 use crate::context::Context;
-use crate::contract::Communicator;
-use crate::contract::KernelRegistry;
+use crate::contract::{Communicator, ExecutionContext, KernelRegistry};
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
@@ -51,7 +50,7 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
 /// nn 层与优化器共用这一“选核 → 前向 → 取首视图”序列，避免两侧各写一遍
 /// `registry.run` + [`tensor::first_view`](crate::tensor::first_view)。
 pub fn run_one<R: KernelRegistry + ?Sized>(
-    ctx: &Context,
+    ctx: &dyn ExecutionContext,
     registry: &R,
     op: OpKind,
     inputs: &[TensorView],

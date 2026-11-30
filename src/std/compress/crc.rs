@@ -39,7 +39,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// 从已有内部状态续算分段字节；返回内部状态，取结果时再取反。
 #[must_use]
 #[inline]
-pub fn update(mut crc: u32, bytes: &[u8]) -> u32 {
+fn update(mut crc: u32, bytes: &[u8]) -> u32 {
     let (words, rest) = bytes.as_chunks::<8>();
     for word in words {
         let head = crc ^ u32::from_le_bytes([word[0], word[1], word[2], word[3]]);

@@ -5,7 +5,7 @@
 
 use crate::prof::param_bag::ParamBag;
 use crate::prof::parameter::Parameter;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
 use crate::tensor::{Backend, TensorView};
 use std::collections::HashMap;
@@ -55,12 +55,18 @@ pub trait Module: Send + Sync {
     fn load(&mut self, prefix: &str, state: &HashMap<String, TensorView>) -> Result<()> {
         for p in self.parameters_mut() {
             let key = crate::prof::join_path(prefix, p.name());
-            if let Some(t) = state.get(&key) {
-                // 骨架：形状校验由后端 Kernel 在真正写入前完成。
-                if t.shape() == p.tensor().shape() {
-                    p.set_grad(None);
-                }
+            let Some(t) = state.get(&key) else {
+                continue;
+            };
+            if t.shape() != p.tensor().shape() {
+                return Err(FrameError::shape_mismatch(
+                    p.tensor().shape().dims(),
+                    t.shape().dims(),
+                ));
             }
+            // 形状一致：回填权重数据并清掉旧梯度；设备侧真正写入仍由后端 Kernel 落地。
+            p.set_tensor(t.clone());
+            p.set_grad(None);
         }
         for c in self.children_mut() {
             let child_prefix = crate::prof::join_path(prefix, c.name());
@@ -130,4 +136,35 @@ impl Module for ModuleTree {
             .map(|c| &mut **c as &mut (dyn Module + '_))
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::{fixture_f32, read_f32};
+
+    crate::rstest!(module_load_backfills_matching_shape, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[2], &[0.0, 0.0])));
+
+        let state = HashMap::from([(
+            String::from("w"),
+            fixture_f32(&[2], &[3.0, 4.0]),
+        )]);
+        tree.load_state_dict(&state).expect("loads matching shape");
+
+        let w = tree.parameters().first().expect("param").tensor().clone();
+        assert_eq!(read_f32(&w), &[3.0, 4.0]);
+    });
+
+    crate::rstest!(module_load_rejects_shape_mismatch, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[2], &[0.0, 0.0])));
+
+        let state = HashMap::from([(
+            String::from("w"),
+            fixture_f32(&[3], &[1.0, 2.0, 3.0]),
+        )]);
+        assert!(tree.load_state_dict(&state).is_err());
+    });
 }

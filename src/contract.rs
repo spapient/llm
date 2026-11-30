@@ -7,7 +7,7 @@
 //! 所有端口方法吃擦除 [`TensorView`]；类型化（`E`-typed）通道待真实后端与类型化缓冲落地后
 //! 再进泛型核心层，骨架期不预埋。
 
-use crate::context::Context;
+use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::{Adjoint, OpDef, OpKind};
@@ -27,6 +27,11 @@ use std::sync::Arc;
 pub trait ExecutionContext: Send + Sync {
     /// 当前执行绑定的设备标识。
     fn device(&self) -> DeviceId;
+
+    /// 活动设备能力画像；中立接口默认无画像，具体上下文装配适配后覆盖。
+    fn capability(&self) -> Option<Capability> {
+        None
+    }
 }
 
 /// 可执行内核句柄：图编译产物只持有本契约，按寄存器帧派发改前向。
@@ -171,7 +176,7 @@ pub trait KernelRegistry: Send + Sync {
     fn run(
         &self,
         kind: OpKind,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>>;
@@ -180,7 +185,7 @@ pub trait KernelRegistry: Send + Sync {
     fn run_named(
         &self,
         name: &str,
-        ctx: &Context,
+        ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>>;

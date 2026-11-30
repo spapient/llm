@@ -76,6 +76,8 @@ impl MemoryPool {
     pub fn release(&mut self, slot: usize, bytes: usize, align: usize) {
         let class = size_class(bytes, align);
         self.free.entry(class).or_default().push(slot);
+        // 回补借出字节：`allocated_bytes` 跟踪当前在借总量，复用块再次 alloc 命中空闲链时不重复入账。
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
     }
 
     pub fn allocated_bytes(&self) -> usize {
@@ -199,5 +201,20 @@ mod tests {
         assert_eq!(adapter.framework(), Framework::native());
         let capability = ctx.capability().expect("host capability profile");
         assert!(!capability.tensor_core);
+    });
+
+    crate::rstest!(memory_pool_release_replenishes_allocated_bytes, [] {
+        let mut pool = MemoryPool::default();
+        let a = pool.alloc(32, 1).expect("alloc a");
+        let _b = pool.alloc(32, 1).expect("alloc b");
+        assert_eq!(pool.allocated_bytes(), 64);
+
+        pool.release(a, 32, 1);
+        assert_eq!(pool.allocated_bytes(), 32);
+
+        // 命中空闲链复用同尺寸块，不在借总量上重复入账。
+        let c = pool.alloc(32, 1).expect("reuse slot");
+        assert_eq!(pool.allocated_bytes(), 32);
+        let _ = c;
     });
 }

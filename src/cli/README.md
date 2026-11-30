@@ -1,0 +1,131 @@
+# CLI 命令行入口（`src/cli`）
+
+> 范围：`src/cli/` 全部源码 + 根清单 `[[bin]]` 目标。
+> 口径：标注【事实】的内容可在对应文件 / 符号中直接读到；标注【P2】的为预留未落地。
+> 锚点约定：只记「文件 + 公共符号」，不记行号——行号随编辑漂移，文件路径与符号名稳定。
+
+## 1. 定位
+
+- 根包 `llm2` 的**二进制入口**：根清单 `[[bin]]` 指向 `src/cli/main.rs`【事实，`Cargo.toml`】；`cli` 不挂载进 `llm2` lib，`src/lib.rs` 无 `cli` 模块声明。
+- 当前只做**随仓档案 / 画像检视**：读取 `ProfileConfig` 装载结果并打印，不启设备句柄、不跑真实推理 / 训练【事实，`app.rs`】。
+- 调用方式：`cargo run -- <command>`，或构建后运行产物 `target/debug/llm2 <command>`。
+
+### 1.1 分层与依赖方向（自上而下，下层不反向引用上层）
+
+```text
+main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻辑
+ ├─► cli.rs    编排根：目录自检 → 解析 → 按表装载画像 → 动作绑定 → 退出码
+ │     ├─► cmd.rs   纯解析：命令目录表 + 封闭动作轴 + 选择结果 + 失败分流 + 健康自检
+ │     └─► app.rs   处理器：Ctx 上下文 + 各检视 Action 渲染
+ └─► llm2 lib       app 只依赖 lib 公开 API（profile / meta / FrameError）
+```
+
+`cmd.rs` 不依赖 `app.rs` 与档案装载；`app.rs` 不做参数解析与退出码编排；进程边界只在 `main.rs`。
+
+## 2. 文件与职责
+
+| 文件 | 符号 | 职责 |
+| --- | --- | --- |
+| `main.rs` | `main` | bin 根：声明 `mod app / mod cli / mod cmd`，收集 `env::args().skip(1)` 后调 `cli::run`，按返回码退出 |
+| `cmd.rs` | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health` | 命令目录事实源与参数解析；选择层纯函数，不触档案、不启进程 |
+| `app.rs` | `Ctx`、`Action`、`version`、`list_devices`、`list_profile`、`list_operators` | 检视处理器：从上下文取画像并格式化写屏；返回 `Result<()>` |
+| `cli.rs` | `run`、`dispatch`、`action`、`fail`、`command_list`、`print_help` | 编排：健康自检、解析分流、按 `needs_profile` 装载画像、绑定动作、退出码映射 |
+
+## 3. 命令目录（与 `cmd::COMMANDS` 一一对应）
+
+> 下表是 `COMMANDS` 表的可读镜像；新增 / 删除命令时两处必须同步。
+
+| 命令 id | 处理器（`app.rs`） | 需要画像 | 输出内容 |
+| --- | --- | --- | --- |
+| `version` | `version` | 否 | 包版本与档案 schema 版本，不解析任何 TOML 档案 |
+| `devices` | `list_devices` | 是 | 档案登记的设备画像清单 |
+| `profile` | `list_profile` | 是 | 活动设备与精度 / 量化 / 并行画像 |
+| `operators` | `list_operators` | 是 | 算子档案登记的算子名与族 |
+
+### 3.1 输出格式（照 `app.rs` 渲染，不另造格式）
+
+- `version`：两行——`llm2 <包版本>`、`schema <SCHEMA_VERSION>`。
+- `devices`：每台设备一行
+
+  ```text
+  <kind>:<vendor>:<model> | frameworks=<逗号分隔栈清单> dtypes=<逗号分隔精度> isas=<逗号分隔指令集>
+  ```
+
+- `profile`：四行
+
+  ```text
+  active: <device> [<framework>]
+  precision: compute=<dtype> storage=<dtype> kv_cache=<dtype>
+  quant: scheme=<方案> group_size=<整数>
+  parallel: data=<rank>/<world> tensor=<rank>/<world> pipeline=<stage>/<world>
+  ```
+
+- `operators`：每个算子一行——`<name> [<族>]`。
+
+## 4. 开关与解析规则（`cmd::parse`）
+
+| 输入 | 归类 | 行为 |
+| --- | --- | --- |
+| `--help` / `-h` | 全局开关 | 置 `help`，进入帮助视图 |
+| `--list` / `-l` | 全局开关 | 置 `list`，只列命令目录 |
+| 首个非开关词 | 位置参数 | 命中 `COMMANDS` 的命令 id；未命中返回 `ParseFailure::UnknownCommand` |
+| 命令之后的非开关词 | 尾随参数 | 收入 `Selection::trailing`（预留，当前不消费） |
+| 其余 `-` / `--` 前缀词 | 开关 | 未识别即返回 `ParseFailure::UnknownFlag`，不当作命令名 |
+
+- 空参、`--help`、`--list` 且无命令时：编排层回退帮助视图，退出码 `0`。
+- 解析失败分两支：`UnknownCommand`（附可选命令清单）与 `UnknownFlag`，提示文案在 `cli.rs` 渲染。
+
+## 5. 退出码（`cli::run`）
+
+| 码 | 含义 | 触发 |
+| --- | --- | --- |
+| `0` | 成功 | 帮助视图，或处理器 `Ok(())` |
+| `1` | 执行 / 档案失败 | 画像装载或处理器返回 `Err(FrameError)`，错误透传 stderr |
+| `2` | 目录缺陷 / 未知命令 / 未知开关 | `health` 自检失败、`UnknownCommand`、`UnknownFlag` |
+
+错误统一经 `fail(FrameError)` 一处映射到 stderr 与退出码 `1`，处理器内不重复写退出逻辑。
+
+## 6. 内部抽象
+
+- `Command`：目录条目，字段 `id` / `summary` / `handler` / `needs_profile`；`needs_profile` 是执行类别轴，入口据此决定是否装载画像，派发臂不为「免档案命令」与「检视命令」分别写分支。
+- `Handler`：封闭动作轴枚举（`Version / Devices / Profile / Operators`）；编排层 `action` 将其绑定到 `app.rs` 的 `Action`。
+- `Selection`：解析结果（命中命令、`help`、`list`、`trailing`）。
+- `ParseFailure`：解析失败封闭枚举（`UnknownCommand` / `UnknownFlag`）。
+- `Ctx<'a>`：处理器上下文，持 `Option<&ProfileConfig>`；`Ctx::profile()` 在缺档时返回类型化 `InvalidState`，不取 `expect/unwrap`。
+- `Action`：统一处理器签名 `fn(&Ctx) -> Result<()>`。
+- `health`：目录自洽校验——id 唯一、`id` 与 `summary` 非空；入口启动期调用，目录漂移早失败。
+
+### 6.1 运行数据流
+
+```text
+run(args)
+  ├─ health() 目录自检（失败 → 退出码 2）
+  ├─ parse(args) → Selection（失败 → 分流提示，退出码 2）
+  ├─ help/list/无命令 → print_help（退出码 0）
+  ├─ 按 command.needs_profile 决定是否 ProfileConfig::load_shipped()
+  │     └─ 装载失败 → fail(FrameError)（退出码 1）
+  ├─ 装配 Ctx { profile }
+  └─ action(handler)(&Ctx) → Ok(()) 退出 0 / Err → fail 退出 1
+```
+
+## 7. 扩展一个新命令（最小步骤）
+
+1. `cmd.rs::Handler` 追加一个变体；
+2. `cmd.rs::COMMANDS` 追加一行：`id`、`summary`、`handler`、`needs_profile`；
+3. `app.rs` 按 `Action` 签名新增一个处理器（需要画像时经 `Ctx::profile()` 取引用）；
+4. `cli.rs::action` 补一条 `Handler::变体 => app::处理器` 映射。
+
+不新增厂商 / 后端分支；命令的执行类别由表内 `needs_profile` 声明，解析层与处理器不重复判断。
+
+## 8. 边界与预留（P2）
+
+- `Selection::trailing`：命令后的位置参数，预留给未来档案覆写通道，当前不消费【P2】。
+- 尚无环境变量 / 命令行参数覆写档案的通道；CLI 不读环境配置【P2】。
+- 无 `run` / `serve` 一类推理或训练执行命令；真实设备装配、句柄与内核执行不在本层【P2】。
+
+## 9. 防漂移约定
+
+- 命令集合以 `cmd.rs::COMMANDS` 为唯一事实源；本文件 §3 表必须与之逐项对齐，新增命令两处同改。
+- 输出格式以 `app.rs` 各处理器的 `println!` 为准；调整格式时同步 §3.1。
+- 文档不记行号；符号改名时同步本文件的符号引用。
+- 测试沿用仓内自研 `llm2::rstest!`，禁止裸 `#[test]`；解析、分流、健康自检与退出码用例在 `cmd.rs` / `cli.rs` 各自 `#[cfg(test)]` 模块内。

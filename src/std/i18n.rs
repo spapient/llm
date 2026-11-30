@@ -9,7 +9,7 @@ use crate::std::toml::{extract, load_table, Table, Value};
 const CATALOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.cargo/i18n");
 
 /// 按约定目录取文案：`lang` 取 `en` / `zh`；先读对应目录，缺键回退 `en`；都缺返回 `None`。
-pub fn lang(lang: &str, key: &str) -> Option<String> {
+fn lang(lang: &str, key: &str) -> Option<String> {
     catalog(CATALOG_DIR, lang, key)
 }
 

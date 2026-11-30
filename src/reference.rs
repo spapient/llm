@@ -100,10 +100,6 @@ mod host {
         pub(crate) fn numel(&self) -> usize {
             self.elems.len()
         }
-
-        pub(crate) fn at(&self, coord: &[usize]) -> &E {
-            &self.elems[row_major_index(&self.dims, coord)]
-        }
     }
 
     /// 坐标 → 行主序扁平下标。
@@ -117,15 +113,13 @@ mod host {
         flat
     }
 
-    /// 扁平下标 → 行主序坐标。
-    fn unroll(dims: &[usize], flat: usize) -> Vec<usize> {
-        let mut coord = vec![0usize; dims.len()];
+    /// 扁平下标 → 行主序坐标，写入复用的坐标缓冲；避免逐元素新建 `Vec`。
+    fn unroll_into(dims: &[usize], flat: usize, coord: &mut [usize]) {
         let mut rest = flat;
         for (i, d) in dims.iter().enumerate().rev() {
             coord[i] = rest % d;
             rest /= d;
         }
-        coord
     }
 
     /// 从视图解码为物化向量；尊重步长与元素偏移。设备侧不透明存储在此显式拒绝。
@@ -137,9 +131,10 @@ mod host {
         let dims = view.shape().dims().to_vec();
         let strides = view.strides();
         let offset = view.elem_offset();
+        let mut coord = vec![0usize; dims.len()];
         let mut elems = Vec::with_capacity(numel);
         for flat in 0..numel {
-            let coord = unroll(&dims, flat);
+            unroll_into(&dims, flat, &mut coord);
             let elem_at = offset
                 .checked_add(strides.offset_checked(&coord)?)
                 .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
@@ -171,6 +166,8 @@ mod host {
     }
 
     /// 二维矩阵乘 `[M, K] × [K, N] → [M, N]`（行主序）。
+    ///
+    /// 循环序 `i-p-j`：内沿 `j` 连续访问 B 行与输出行，避免 B 列跨步 gather 与下标重算。
     pub(crate) fn matmul<E: HostScalar>(a: &Slice<E>, b: &Slice<E>) -> Result<Vec<E>> {
         if a.dims.len() != 2 || b.dims.len() != 2 {
             return Err(mismatch(&[2, 2], &[a.dims.len(), b.dims.len()]));
@@ -183,12 +180,14 @@ mod host {
         let zero = E::zero();
         let mut out = vec![zero; m * n];
         for i in 0..m {
-            for j in 0..n {
-                let mut acc = zero;
-                for p in 0..k {
-                    acc = acc + *a.at(&[i, p]) * *b.at(&[p, j]);
+            let a_row = &a.elems[i * k..(i + 1) * k];
+            let out_row = &mut out[i * n..(i + 1) * n];
+            for p in 0..k {
+                let ap = a_row[p];
+                let b_row = &b.elems[p * n..(p + 1) * n];
+                for (o, &bp) in out_row.iter_mut().zip(b_row.iter()) {
+                    *o = *o + ap * bp;
                 }
-                out[i * n + j] = acc;
             }
         }
         Ok(out)
@@ -203,8 +202,9 @@ mod host {
         let out_dims = broadcast_dims(&a.dims, &b.dims)?;
         let out_numel = out_dims.iter().product();
         let mut out = Vec::with_capacity(out_numel);
+        let mut coord = vec![0usize; out_dims.len()];
         for flat in 0..out_numel {
-            let coord = unroll(&out_dims, flat);
+            unroll_into(&out_dims, flat, &mut coord);
             let x = index_broadcast(a, &coord)?;
             let y = index_broadcast(b, &coord)?;
             out.push(op(x, y));
@@ -362,15 +362,15 @@ mod host {
                     max = v;
                 }
             }
+            let base = out.len();
             let mut sum = zero;
-            let mut exps = Vec::with_capacity(d);
             for &v in chunk {
                 let e = (v - max).exp();
-                exps.push(e);
+                out.push(e);
                 sum = sum + e;
             }
-            for e in exps {
-                out.push(e / sum);
+            for e in &mut out[base..] {
+                *e = *e / sum;
             }
         }
         Ok(out)
@@ -436,13 +436,13 @@ mod host {
         }
         let out_numel: usize = target.iter().product();
         let mut out = vec![E::zero(); out_numel];
+        let mut coord = vec![0usize; grad.dims.len()];
+        let mut tcoord = vec![0usize; target.len()];
         for flat in 0..grad.elems.len() {
-            let coord = unroll(&grad.dims, flat);
-            let tcoord: Vec<usize> = target
-                .iter()
-                .enumerate()
-                .map(|(i, &t)| if t == 1 { 0 } else { coord[offset + i] })
-                .collect();
+            unroll_into(&grad.dims, flat, &mut coord);
+            for (i, &t) in target.iter().enumerate() {
+                tcoord[i] = if t == 1 { 0 } else { coord[offset + i] };
+            }
             let idx = row_major_index(target, &tcoord);
             out[idx] = out[idx] + grad.elems[flat];
         }
@@ -637,9 +637,11 @@ mod host {
         let numel = view.numel_checked()?;
         let strides = view.strides();
         let offset = view.elem_offset();
+        let dims = view.shape().dims();
+        let mut coord = vec![0usize; dims.len()];
         let mut ids = Vec::with_capacity(numel);
         for flat in 0..numel {
-            let coord = unroll(view.shape().dims(), flat);
+            unroll_into(dims, flat, &mut coord);
             let elem_at = offset
                 .checked_add(strides.offset_checked(&coord)?)
                 .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
@@ -1205,11 +1207,12 @@ mod kernels {
         write_view(&wv.dims, &gw, gout.device())
     }
 
-    /// 构造与视图同形的零梯度占位（不可微输入槽位对齐用）。
+    /// 构造与视图同形的零梯度占位（不可微输入槽位对齐用）；宽度按视图精度取，量化子字节类型按 1B 兜底。
     fn zero_like(view: &TensorView) -> Result<TensorView> {
         let numel = view.numel_checked()?;
-        let bytes = vec![0u8; numel * 4];
-        let storage = Storage::from_host(bytes, DType::F32, view.device());
+        let width = view.dtype().scalar_bytes().max(1);
+        let bytes = vec![0u8; numel * width];
+        let storage = Storage::from_host(bytes, view.dtype(), view.device());
         TensorView::contiguous(storage, view.shape().clone())
     }
 
@@ -2004,15 +2007,55 @@ mod tests {
         graph.set_root(GradEdge { node, slot: 0 });
 
         let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let mut registry = Dispatcher::new();
+        register_reference(&mut registry, DeviceId::cpu());
         let grad = view_f32(&[2], &[1.0, 1.0]);
         graph
-            .backward(&[grad], &mut params, &ctx)
+            .backward(&[grad], &mut params, &ctx, &registry)
             .expect("backward propagates");
 
         let gx = read_f32(params.get("x").expect("x").grad().expect("grad"));
         let gy = read_f32(params.get("y").expect("y").grad().expect("grad"));
         assert_eq!(gx, &[3.0, 4.0]);
         assert_eq!(gy, &[1.0, 2.0]);
+    });
+
+    crate::rstest!(graph_backward_second_pass_accumulates_via_add, [] {
+        let x = view_f32(&[2], &[1.0, 2.0]);
+        let y = view_f32(&[2], &[3.0, 4.0]);
+        let mut params = ParameterSet::new(vec![
+            Parameter::trainable("x", x.clone()),
+            Parameter::trainable("y", y.clone()),
+        ]);
+        let mut graph = GradGraph::default();
+        let nx = graph.record_leaf("x".into());
+        let ny = graph.record_leaf("y".into());
+        let node = graph.record(
+            Box::new(MulAdjoint),
+            vec![
+                GradEdge { node: nx, slot: 0 },
+                GradEdge { node: ny, slot: 0 },
+            ],
+            vec![x, y],
+        );
+        graph.set_root(GradEdge { node, slot: 0 });
+
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let mut registry = Dispatcher::new();
+        register_reference(&mut registry, DeviceId::cpu());
+        let grad = view_f32(&[2], &[1.0, 1.0]);
+        graph
+            .backward(std::slice::from_ref(&grad), &mut params, &ctx, &registry)
+            .expect("first backward");
+        // 第二次反传经 Add 内核叠加到已有梯度上，不应覆盖首份。
+        graph
+            .backward(&[grad], &mut params, &ctx, &registry)
+            .expect("second backward");
+
+        let gx = read_f32(params.get("x").expect("x").grad().expect("grad"));
+        let gy = read_f32(params.get("y").expect("y").grad().expect("grad"));
+        assert_eq!(gx, &[6.0, 8.0]);
+        assert_eq!(gy, &[2.0, 4.0]);
     });
 
     crate::rstest!(matmul_adjoint_chain_rule, [] {

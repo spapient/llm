@@ -35,7 +35,8 @@ fn library_packages() -> Vec<Member> {
         let src = dir
             .map(|d| d.join("src"))
             .unwrap_or_else(|| std::path::PathBuf::from("src"));
-        let both_targets = src.join("lib.rs").exists() && src.join("main.rs").exists();
+        let has_bin = src.join("main.rs").exists() || has_bin_target(manifest);
+        let both_targets = src.join("lib.rs").exists() && has_bin;
         if !seen.contains(&name) {
             seen.push(name.clone());
             members.push(Member { name, both_targets });
@@ -76,6 +77,14 @@ fn manifest_package_name(manifest: &std::path::Path) -> Option<String> {
         }
     }
     None
+}
+
+/// manifest 是否声明 `[[bin]]` 目标（路径可自定义，未必落在 `src/main.rs`）。
+fn has_bin_target(manifest: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(manifest) else {
+        return false;
+    };
+    text.lines().any(|line| line.trim() == "[[bin]]")
 }
 
 /// 解析根 manifest `[workspace] members` 内联目录条目；含通配符的条目跳过留 P2。
