@@ -29,3 +29,4 @@
 "xtask.summary_failed" = "{n} stage(s) failed: {ids}"
 "xtask.list_row" = "{id} [{category}/{default}] {program} {args}"
 "xtask.no_members" = "no workspace library members found: {id}"
+"xtask.help" = "usage: xtask [--dry-run] [--list] [--help] [--exclude <stage>] [<stage|category|all>...]"

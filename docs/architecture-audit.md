@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 234 passed（llm2 175 + testkit 52 + xtask 7）+ 10 ignored（6 bench + 4 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored（9 bench + 6 iai）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -20,7 +20,7 @@
 ### 2.1 依赖层级（自底向上，依赖只能指向下层）
 
 ```text
-std(scalar/shape/convert/toml/error/name)
+std(scalar/shape/convert/toml/json/error/name/compress/weight)
   → dtype → storage → device(framework/registry) → tensor
   → weight / format → prof(operator/module/parameter) → config / tile
   → graph → train(autodiff/optimizer/checkpoint) → nn
@@ -195,3 +195,103 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - 模块 / 文件蛇形小写，类型 / trait 大驼峰，常量全大写，档案键 / 算子名蛇形；clippy 0 warning，无编译器命名违规。
 - 未发现隐晦缩写或自描述不足的公开类型名；`OpKey / KernelPolicy / TensorSpec / BenchSpec / ToleranceSpec` 等名字与职责对齐。
 - 后续新增模块沿用本报告 §2.1 层级归属，新公开类型先入 prelude 再在 README §5 登记。
+
+## 6. P5 终审复核（2026-11-30）
+
+> 本节为现行状态；§3 内早期轮次计数与桩描述为阶段时点记录，冻结边界以 README §7 与本节为准。
+
+### 6.1 门禁实测（全绿）
+
+| 项 | 实测 |
+| --- | --- |
+| `cargo check --workspace --all-targets` | 0 error |
+| `cargo clippy --workspace --all-targets` | 0 warning |
+| `cargo fmt --check` | 通过 |
+| `cargo test --workspace --all-targets` | 320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored（9 bench + 6 iai）/ 0 failed |
+| 生产路径 `NotImplemented` 返回 / `todo!` / `unimplemented!` / `FIXME` | 扫描为 0（`FrameError::NotImplemented` 变体保留供后端边界） |
+
+### 6.2 相对 §3 P2 清单的状态变迁
+
+- **已落地闭环**：优化器逐元素更新（SGD 耦合衰减 / 动量 / Nesterov，AdamW 矩估计 / 偏差校正 / AMSGrad / 预条件 / 解耦衰减，经 `KernelRegistry` 派发）；采样贪心 + top-p（种子化 xorshift64 RNG、温度地板回退、top-k ∩ top-p 联合掩码）；最小 JSON 子集（`std::json`，无 serde 依赖）；L2MF Manifest / 条目校验和 / 对齐数据段往返与 safetensors 头 / 偏移 / 元数据往返；参考算子补族 `Sub / Scale / Sqrt / Recip / Maximum` 及对应 adjoint；无损压缩基座 `std::compress`（位打包 + rANS 8-lane 熵帧 + 块级 `thread::scope` 并行聚合 + 择优回退不放大 + IEEE 802.3 CRC-32 八路查表、冻结向量回归，单文件 `src/std/compress.rs` 收口），`[compress]`/`[compress.parallel]` 段入设备档案由 config 层装配。
+- **基准边界**：注册表 9 个纯逻辑入口（shape / archive / dispatch / weight / kv / format-detect / sampler / format-roundtrip / optimizer），bench 9 例、iai 6 例；新增 `sampler_sample`、`format_roundtrip`、`optimizer_step`，release 计时 / 确定性档位两套 harness 同契约装配。
+- **仍冻结适配点**：各 framework 原生句柄 / FFI / 厂商内核；设备侧 / BLAS 加速分派；mmap 零拷贝与单张量懒加载；GGUF KV 段 / 张量表解析；`CheckpointIo` 编解码；BPE / 词表文件；min-p 与惩罚项 logits processor；引擎前向 logits 产出与 stop-token 闭环；分布式通信后端；i18n 环境解析与字典缓存；参数分组、多上游梯度逐元素累加、图编译产物缓存复用；签名派生布局 / 形状下界与 FP8 / 量化容差上界实测校准；tANS（FSE）后端未编译，帧标记码位 3 保留、解码显式拒绝；压缩吞吐基准与 testkit 边界登记留后续阶段。
+
+## 7. std 基座二次瘦身（2026-11-30）
+
+> 范围：`src/std/` 全树只读审计 + 零行为变更裁剪；压缩协议帧、标记闭集、CRC 冻结向量与档案键契约不动。
+
+### 7.1 标杆对照
+
+- **Burn 分层**：薄泛型方法调非泛型 helper，prelude 只收最常用类型——本仓 scalar trait 分层与 prelude 出口方向一致，保留。
+- **ndarray 布局**：视图返切片不复制，行主序为默认、步长与连续性分离判定——`Shape`/`Strides` 暴露 `&[usize]` 视图、`is_contiguous` 独立判布局，保留。
+- **SmallVec 栈内联**：小尺寸可栈内联、溢出落堆；本仓零非 `toml` 生产依赖，手写 cap-4 容器约 80 行，分配热点尚无 benchmark 佐证，形状 / 步长栈内联存储留 P2。
+- **错误模型**：库侧用可 match 的类型化枚举，`thiserror` 只生成样板不进公开 API，应用层才用 `anyhow`；gix-error 立场为最多一个操作相关公开错误类型、保留真实底层 cause。本仓单一 `FrameError` 扁平枚举 + `Display` + `From<io::Error>` 方向正确，不引入 `thiserror`/`anyhow`。
+
+### 7.2 已落地裁剪（confirmed：仓内零消费或等价重构）
+
+| 项 | 处置 | 回链 |
+| --- | --- | --- |
+| `Shape::is_scalar` | 零消费，删除 | `std/shape.rs` |
+| `Shape::with_axis_checked` | 零消费，删除 | `std/shape.rs` |
+| `Shape::matches` | 与派生 `PartialEq::eq` 等价；3 处调用改 `==` / `assert_eq!` | `compare.rs:87`、`pipeline.rs:156`、`module.rs:59`、`testkit/e2e.rs:103` |
+| `Strides::get` unchecked | 仅测试与 testkit 用；迁移到 `get_checked(...).expect` 与 `as_slice()` 索引 | `std/shape.rs`、`testkit/prop.rs:101,120` |
+| `Json::as_num` | 仅 `as_usize` 内部使用，匹配臂内联，公开面收窄 | `std/json.rs` |
+| `Crc32::checksum` | 零消费，删除；`finish()` 保留 | `std/compress.rs` |
+| `impl From<Vec<usize>> for Shape` | 无 `Shape::from` / `.into()` 调用，删除 | `std/shape.rs` |
+| `toml::value` | 模块内私有导航助手，可见性收窄为 `fn` | `std/toml.rs` |
+| 三处 splitmix64 测试 PRNG | 算法逐字节相同，收敛为 `test::splitmix_bytes` 共享夹具 | `test.rs`、`std/compress.rs`（原 `compress/mod.rs`/`parallel.rs`/`rans.rs`） |
+
+### 7.3 保留不裁（附取舍）
+
+- `FrameError::NotImplemented` / `FrameError::UnsupportedDevice`：当前仓内无生产者，作为后端 / 设备注册边界 P2 错误分类槽位保留；生产路径裸 `todo!` 扫描仍为 0。
+- compress 公开入口 `compress` / `compress_with` / `decompress` / `mark_code` / `pack_bits` / `unpack_bits`：权重格式层 P2 接线契约，未接线路径不删桩。
+- scalar 整数 `Scalar`/`Zero`/`One` 登记：供整数 GEMM / 归约内核 P2 单态化；blanket 已把重复 impl 压到登记行。
+- `MemoryLayout::Blocked(BlockTile)`：量化块布局 / tensor-core fragment 排布 P2 预留。
+- `std::toml` 内 i18n 段：环境语言解析、目录覆盖与字典缓存落地前不拆 `i18n.rs`；当前读取复用 `load_table`/`extract`，同模块内聚尚可。
+
+### 7.4 门禁实测（全绿）
+
+| 项 | 实测 |
+| --- | --- |
+| `cargo check --workspace --all-targets` | 0 error |
+| `cargo clippy --workspace --all-targets` | 0 warning |
+| `cargo fmt --check` | 通过 |
+| `cargo test --workspace --all-targets` | 320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored / 0 failed |
+| xtask 十阶段 | 全部通过 |
+| `src/std` 行数 | 2963 → 2879（净 −84）；PRNG 夹具上移 `src/test.rs` +15 |
+
+### 7.5 文件收口（零行为变更）
+
+- `src/std/compress/{mod,wire,bits,rans,parallel}.rs` 五子文件与 `src/std/crc.rs` 合并为单文件 `src/std/compress.rs`（1560 行）；`src/std/mod.rs` 移除 `pub mod crc;`，`pub mod compress;` 保留对应新文件，外部消费面 `config::mod` 的 `std::compress::{CodecConfig, CompressParallelConfig, FrameConfig}` 路径不变。
+- 段序自底向上：CRC-32 → 线序原语 → 位打包 → rANS 内核 → 块级聚合 → 外层帧容器；跨段 `wire::`/`rans::`/`parallel::`/`crc::`/`super::` 前缀全部改同文件直连，可见性与冻结协议常量原样保留。
+- 五份 `#[cfg(test)] mod tests` 收敛为单测试模块；rstest 用例名无重名，并行测试内配置引用改 `super::` 直连。
+- 合并后门禁：check 0 error、clippy 0 warning、fmt 干净、320 passed（245 + 56 + 19）+ 15 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 2841 行。
+
+### 7.6 权重无损压缩原型（`std::weight`）
+
+- 新增 `src/std/weight.rs`（497 行）：`.u` 容器记录（名 / DTag / 形状 / 原始字节），按标量宽可逆字节分段，每流复用 `std::compress` rANS 帧，记录头 + 帧体 + CRC-32 封装；入口 `compr` / `decompr`，零新增第三方依赖。
+- 设计与论证见 `docs/weight-compress-design.md`：熵下界与互逆证明、四层正交拆解、帕累托权衡、验证体系、风险清单与交叉审计提示词。
+- 测试：10 条 rstest 往返 / 边界 / 损坏注入用例 + 2 条 `#[ignore]` 基准（合成重尾、真实 `.safetensors` 经 `LLM2_WEIGHT_FILE` 注入）。
+- 落地后门禁：check 0 error、clippy 0 warning、fmt 干净、330 passed（255 + 56 + 19）+ 17 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 3339 行。
+
+### 7.7 `std::compress` 加固与精简（零行为变更）
+
+- **健壮性**：`decode_parallel` 块计数预留容量按剩余元数据字节上界截断（每条目 9B），拒绝超大计数触发的过量预留；`orig_len`/`comp_len` 累加改 checked add，溢出受控报错而非 wrapping。
+- **错误出口收敛**：位流截断复用 `truncated()` 助手，删除内联重复 Format；帧尾 CRC 字节数组转换改 `map_err(truncated)`，去除 `unwrap_or` 静默兜底。
+- **去耦合**：`worker_count` 收窄为纯函数 `(blocks, max_workers)`，解码路径不再为取 worker 数构造默认 `CompressParallelConfig`。
+- **回归用例**：伪造超大块计数、未知块类型码两条损坏注入用例，均受控报错不 panic。
+- 复核后门禁：check 0 error、clippy 0 warning、fmt 干净、332 passed（257 + 56 + 19）+ 17 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 3358 行，`compress.rs` 1579 行。
+
+### 7.8 `std::compress` 二轮结构精简（零行为变更）
+
+- **助手合并**：rANS `scatter`/`merge` 并入 `histogram`，`scaled`/`absorb` 并入 `normalize`；解码 `renorm`/`pair`/`trickle` 三层收敛为单一 `renorm`（仍保持最多补 2 字节、两字节快路径语义）；`EncodedBlock` 结构降为 `(u8, Vec<u8>)` 元组；三条一次性错误助手内联到调用点。
+- **缓冲改 push-based**：`encode_lanes` 固定零初始化缓冲改为 `Vec::with_capacity` 按需推送，去除整条 lane 的零填充与收尾 `truncate`；保留 8 lane 分流、状态链、频率表序列化与帧布局原样。
+- **冻结面**：公开 API（`crc32/update/Crc32/pack_bits/unpack_bits/compress/compress_with/decompress/mark_code` 与三层配置结构）、协议常量（魔数/版本/标记闭集/rANS 定点参数/CRC 反射多项式/位打包位宽）、31 条 rstest 用例全部保留；`config::mod`、`std::weight` 消费面编译不受影响。
+- **二轮清扫**：并行条目构建与载荷长度求和合并为一次遍历；测试侧随机向量 / 偏斜向量 / 块状模式三处重复生成表达式收口为 `random/blocky/skew` 夹具，用例数不变。
+- 复核后门禁：check 0 error、clippy 0 warning、fmt 干净、332 passed（257 + 56 + 19）+ 17 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 3092 行，`compress.rs` 1313 行（较 #48 基线 1579 行 −266 行）。
+
+### 7.9 `std::compress` 三轮收口：可见性收敛与不变量复核
+
+- **可见性收窄**：`take/read_u8/read_u16_le/read_u32_le/put_u8/put_u16_le/put_u32_le/code_mask/truncated/unknown_mark/size_mismatch/trailing` 等无跨仓消费方的内部条目由 `pub(crate)` 降为私有 `fn`；`from_fields` 保留 `pub(crate)`（config 装配期消费），rANS/并行四个入口按冻结边界保留 `pub(crate)`。
+- **缺陷修复**：`Crc32` 原 derive(Default) 把状态置 0，与 `new()` 的初值 `!0` 不一致；改为手工 `Default` 委托 `new()`，并补回归用例 `crc_default_matches_new` 锁定两者相等。
+- 复核后门禁：check 0 error、clippy 0 warning、fmt 干净、333 passed（258 + 56 + 19）+ 17 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 3102 行，`compress.rs` 1323 行。

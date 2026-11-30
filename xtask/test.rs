@@ -52,3 +52,33 @@ rstest!(iai_stage_filters_deterministic_cases, [] {
     assert_eq!(stage.id, "iai");
     assert!(stage.args.contains(&"iai"));
 });
+
+rstest!(help_flag_sets_view, [] {
+    let selection = stage::parse(vec!["--help".to_owned()]).expect("help");
+    assert!(selection.help);
+});
+
+rstest!(exclude_removes_stage_from_default_set, [] {
+    let selection =
+        stage::parse(vec!["--exclude".to_owned(), "check".to_owned()]).expect("exclude");
+    assert!(selection.stages.iter().all(|stage| stage.id != "check"));
+    assert!(!selection.stages.is_empty());
+});
+
+rstest!(exclude_removes_from_all, [] {
+    let selection = stage::parse(vec![
+        "all".to_owned(),
+        "--exclude".to_owned(),
+        "clippy".to_owned(),
+    ])
+    .expect("all exclude");
+    assert!(selection.stages.iter().all(|stage| stage.id != "clippy"));
+    assert_eq!(selection.stages.len(), stage::STAGES.len() - 1);
+});
+
+rstest!(exclude_without_value_is_unknown, [] {
+    assert!(matches!(
+        stage::parse(vec!["--exclude".to_owned()]),
+        Err(Unknown(_))
+    ));
+});

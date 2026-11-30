@@ -84,7 +84,7 @@ pub fn allclose(
             actual.dtype().as_str()
         )));
     }
-    if !expected.shape().matches(actual.shape()) {
+    if expected.shape() != actual.shape() {
         return Err(FrameError::ShapeMismatch {
             expected: expected.shape().clone(),
             actual: actual.shape().clone(),

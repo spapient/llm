@@ -98,7 +98,7 @@ mod tests {
                 return Err("row-major not contiguous".into());
             }
             let last = shape.rank() - 1;
-            (strides.get(last) == 1)
+            (strides.as_slice()[last] == 1)
                 .then_some(())
                 .ok_or_else(|| "last dim stride must be 1".to_string())
         }
@@ -117,7 +117,7 @@ mod tests {
             if !strides.is_contiguous(&shape, MemoryLayout::ColMajor) {
                 return Err("col-major not contiguous".into());
             }
-            (strides.get(0) == 1)
+            (strides.as_slice()[0] == 1)
                 .then_some(())
                 .ok_or_else(|| "first dim stride must be 1".to_string())
         }

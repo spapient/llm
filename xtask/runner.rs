@@ -150,9 +150,12 @@ impl Runner {
         Ok(())
     }
 
-    /// 执行所选阶段；`list` 打印全表阶段后退出。返回进程退出码。
+    /// 执行所选阶段；`list` / `help` 打印阶段表后退出。返回进程退出码。
     pub fn run(&self, selection: &Selection) -> i32 {
-        if selection.list {
+        if selection.list || selection.help {
+            if selection.help {
+                println!("{}", render("en", "xtask.help", &[]));
+            }
             let all: Vec<&'static Stage> = crate::stage::STAGES.iter().collect();
             print_table(&all);
             return 0;
@@ -394,4 +397,96 @@ fn print_table(stages: &[&Stage]) {
 /// 耗时格式化为秒，保留两位小数。
 fn format_elapsed(started: Instant) -> String {
     format!("{:.2}s", started.elapsed().as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm2::rstest;
+
+    /// 构造局部测试阶段（命令拼装类纯函数不要求 `'static` 生命周期）。
+    fn stage(id: &'static str, program: &'static str, args: &'static [&'static str]) -> Stage {
+        Stage {
+            id,
+            category: "lint",
+            tool: "test",
+            program,
+            args,
+            default: false,
+            per_package: false,
+        }
+    }
+
+    /// 从阶段表取一条 `'static` 条目，供需要 `&'static Stage` 的汇总结果复用。
+    fn static_stage(id: &str) -> &'static Stage {
+        crate::stage::STAGES
+            .iter()
+            .find(|candidate| candidate.id == id)
+            .expect("stage present in table")
+    }
+
+    rstest!(command_line_appends_extra_after_base_args, [] {
+        let stage = stage("check", "cargo", &["check", "--workspace"]);
+        let (program, args) = command_line(&stage, &["-p".into(), "llm2".into()]);
+        assert_eq!(program, "cargo");
+        assert_eq!(args, vec!["check", "--workspace", "-p", "llm2"]);
+    });
+
+    rstest!(package_extra_single_target_lib_only, [] {
+        let member = Member {
+            name: "llm2".into(),
+            both_targets: false,
+        };
+        assert_eq!(package_extra(&member), vec!["-p", "llm2"]);
+    });
+
+    rstest!(package_extra_dual_target_adds_lib, [] {
+        let member = Member {
+            name: "dual".into(),
+            both_targets: true,
+        };
+        assert_eq!(package_extra(&member), vec!["-p", "dual", "--lib"]);
+    });
+
+    rstest!(cov_stage_injects_floor_threshold, [] {
+        let gate = GateConfig::default();
+        let cov = stage("cov", "cargo", &["llvm-cov", "nextest"]);
+        let args = apply_gate_threshold(Vec::new(), &cov, &gate);
+        let at = args
+            .iter()
+            .position(|arg| arg == "--fail-under-lines")
+            .expect("floor flag injected");
+        assert_eq!(args[at + 1], gate.cov.line_floor_pct.to_string());
+    });
+
+    rstest!(other_stage_leaves_args_untouched, [] {
+        let gate = GateConfig::default();
+        let check = stage("check", "cargo", &["check"]);
+        assert_eq!(
+            apply_gate_threshold(Vec::new(), &check, &gate),
+            Vec::<String>::new()
+        );
+    });
+
+    rstest!(summarize_all_passed_is_zero, [] {
+        let outcomes = [Outcome {
+            stage: static_stage("check"),
+            passed: true,
+        }];
+        assert_eq!(summarize(&outcomes), 0);
+    });
+
+    rstest!(summarize_any_failure_is_one, [] {
+        let outcomes = [Outcome {
+            stage: static_stage("check"),
+            passed: false,
+        }];
+        assert_eq!(summarize(&outcomes), 1);
+    });
+
+    rstest!(capture_text_merges_streams_and_degrades_invalid_utf8, [] {
+        assert_eq!(capture_text(b"out", b"err"), "outerr");
+        let broken = capture_text(&[0xFF, 0xFE], b"");
+        assert!(broken.contains('\u{FFFD}'));
+    });
 }

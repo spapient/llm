@@ -27,3 +27,4 @@
 "xtask.summary_failed" = "{n} 个阶段失败：{ids}"
 "xtask.list_row" = "{id} [{category}/{default}] {program} {args}"
 "xtask.no_members" = "未发现工作区库成员：{id}"
+"xtask.help" = "用法：xtask [--dry-run] [--list] [--help] [--exclude <阶段>] [<阶段|分类|all>...]"

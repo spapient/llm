@@ -87,6 +87,21 @@ pub(crate) fn read_f32(view: &TensorView) -> Vec<f32> {
         .collect()
 }
 
+/// splitmix64 伪随机字节源：固定种子，失败 witness 可回查（测试夹具）。
+#[cfg(test)]
+pub(crate) fn splitmix_bytes(seed: u64) -> impl FnMut() -> u8 {
+    let mut state = seed;
+    move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        (z ^ (z >> 31)) as u8
+    }
+}
+
 /// 主机 CPU 参考注册表：登记全部参考内核，供测试经擦除 `&dyn KernelRegistry` 派发。
 #[cfg(test)]
 pub(crate) fn fixture_reference_registry() -> Dispatcher {

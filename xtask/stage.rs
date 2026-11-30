@@ -200,7 +200,7 @@ pub const STAGES: &[Stage] = &[
 ];
 
 /// 已解析的选择结果：待执行阶段列表与全局开关。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Selection {
     /// 按请求顺序去重后的阶段。
     pub stages: Vec<&'static Stage>,
@@ -208,54 +208,74 @@ pub struct Selection {
     pub dry_run: bool,
     /// 只列出阶段表后退出。
     pub list: bool,
+    /// 打印用法与阶段表后退出。
+    pub help: bool,
 }
 
 /// 选择失败：携带无法命中的请求键，由入口层渲染受控提示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unknown(pub String);
 
-/// 解析命令行参数：分离开关与位置请求，再展开为阶段列表。
+/// 解析命令行参数：分离开关与位置请求，再展开为阶段列表；`--exclude` 消费下一参数。
 pub fn parse(requested: Vec<String>) -> Result<Selection, Unknown> {
     let mut dry_run = false;
     let mut list = false;
+    let mut help = false;
+    let mut excludes: Vec<String> = Vec::new();
     let mut picks: Vec<String> = Vec::new();
-    for raw in requested {
-        match raw.as_str() {
+
+    let mut index = 0;
+    while index < requested.len() {
+        match requested[index].as_str() {
             "--dry-run" | "-n" => dry_run = true,
             "--list" | "-l" => list = true,
-            _ => picks.push(raw),
+            "--help" | "-h" => help = true,
+            "--exclude" | "-x" => {
+                let Some(next) = requested.get(index + 1) else {
+                    return Err(Unknown("exclude".to_owned()));
+                };
+                excludes.push(next.clone());
+                index += 1;
+            }
+            other => picks.push(other.to_owned()),
         }
+        index += 1;
     }
-    let stages = expand(&picks)?;
+
+    let stages = expand(&picks, &excludes)?;
     Ok(Selection {
         stages,
         dry_run,
         list,
+        help,
     })
 }
 
-/// 按请求展开阶段：空参取默认集；`all` 取全表；分类名整组展开；其余按 id 命中。
-fn expand(picks: &[String]) -> Result<Vec<&'static Stage>, Unknown> {
-    if picks.is_empty() {
-        return Ok(STAGES.iter().filter(|stage| stage.default).collect());
-    }
+/// 按请求展开阶段：空参取默认集；`all` 取全表；分类名整组展开；其余按 id 命中；
+/// 最后剔除 `excludes` 列出的阶段 id。
+fn expand(picks: &[String], excludes: &[String]) -> Result<Vec<&'static Stage>, Unknown> {
     let mut stages: Vec<&'static Stage> = Vec::new();
-    for pick in picks {
-        match pick.as_str() {
-            "all" => return Ok(STAGES.iter().collect()),
-            id => {
-                let Some(hit) = by_id(id) else {
-                    let group = by_category(id);
-                    if group.is_empty() {
-                        return Err(Unknown(id.to_owned()));
-                    }
-                    push_unique(&mut stages, &group);
-                    continue;
-                };
-                push_unique(&mut stages, &[hit]);
+    if picks.is_empty() {
+        stages.extend(STAGES.iter().filter(|stage| stage.default));
+    } else {
+        for pick in picks {
+            match pick.as_str() {
+                "all" => stages.extend(STAGES.iter()),
+                id => {
+                    let Some(hit) = by_id(id) else {
+                        let group = by_category(id);
+                        if group.is_empty() {
+                            return Err(Unknown(id.to_owned()));
+                        }
+                        push_unique(&mut stages, &group);
+                        continue;
+                    };
+                    push_unique(&mut stages, &[hit]);
+                }
             }
         }
     }
+    stages.retain(|stage| !excludes.iter().any(|excluded| excluded == stage.id));
     Ok(stages)
 }
 

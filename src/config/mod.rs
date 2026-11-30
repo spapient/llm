@@ -31,8 +31,9 @@ pub use profile::{
 
 use crate::device::framework::FrameworkRegistry;
 use crate::device::{DeviceArchive, DeviceConfig, FrameworkAdapter};
+use crate::std::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{extract, load_table, Table};
+use crate::std::toml::{extract, load_table, reject_unknown, Table};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -86,6 +87,40 @@ impl ArchivePaths {
     }
 }
 
+/// 解析档案 `[compress]` 段：帧尾校验和开关与块级并行边界；缺段回退默认配置。
+///
+/// 段与字段可选；边界越界（块大小 / 阈值为 0、worker 超硬顶）由
+/// [`CompressParallelConfig::from_fields`] 在装配期拒绝。
+fn parse_compress(table: &Table) -> Result<CodecConfig> {
+    let Some(entry) = extract::<&Table>(table, "compress") else {
+        return Ok(CodecConfig::default());
+    };
+    reject_unknown(entry, &["checksum", "parallel"], "compress")?;
+    let checksum = extract::<bool>(entry, "checksum").unwrap_or(true);
+
+    let parallel = match extract::<&Table>(entry, "parallel") {
+        Some(parallel_table) => {
+            reject_unknown(
+                parallel_table,
+                &["enabled", "block_size", "min_parallel", "max_workers"],
+                "compress.parallel",
+            )?;
+            let default = CompressParallelConfig::default();
+            let enabled = extract::<bool>(parallel_table, "enabled").unwrap_or(true);
+            let block_size =
+                extract::<usize>(parallel_table, "block_size").unwrap_or(default.block_size());
+            let min_parallel =
+                extract::<usize>(parallel_table, "min_parallel").unwrap_or(default.min_parallel());
+            let max_workers =
+                extract::<usize>(parallel_table, "max_workers").unwrap_or(default.max_workers());
+            CompressParallelConfig::from_fields(enabled, block_size, min_parallel, max_workers)?
+        }
+        None => CompressParallelConfig::default(),
+    };
+
+    Ok(CodecConfig::new(FrameConfig::new(checksum), parallel))
+}
+
 static PATHS: OnceLock<ArchivePaths> = OnceLock::new();
 
 /// 取只读缓存的档案布局锚点；首次调用时装配。
@@ -105,6 +140,7 @@ pub struct ProfileConfig {
     pub engine: EngineConfig,
     pub operators: OperatorSetConfig,
     pub archive: DeviceArchive,
+    pub compress: CodecConfig,
 }
 
 impl ProfileConfig {
@@ -118,6 +154,7 @@ impl ProfileConfig {
             engine: overlay.engine,
             operators: OperatorSetConfig::merge(&base.operators, &overlay.operators),
             archive: DeviceArchive::merge(&base.archive, &overlay.archive),
+            compress: overlay.compress,
         }
     }
 
@@ -162,6 +199,7 @@ impl ProfileConfig {
             engine: EngineConfig::default(),
             operators,
             archive,
+            compress: parse_compress(&table)?,
         };
         Self::merge(&Self::default(), &overlay).resolve()
     }
@@ -347,6 +385,46 @@ mod tests {
         let paths = ArchivePaths::from_table(&Table::new());
         assert_eq!(paths.device, workspace_root().join(DEFAULT_DEVICE));
         assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
+    });
+
+    crate::rstest!(compress_empty_table_falls_back_to_default, [] {
+        let table: Table = parse("").expect("empty table valid");
+        let cfg = parse_compress(&table).expect("default compress config parses");
+        assert_eq!(cfg, CodecConfig::default());
+    });
+
+    crate::rstest!(compress_section_fields_override_defaults, [] {
+        let table: Table = parse(
+            "[compress]\nchecksum = false\n[compress.parallel]\nenabled = false\nblock_size = 2048\nmin_parallel = 8192\nmax_workers = 3\n",
+        )
+        .expect("toml valid");
+        let cfg = parse_compress(&table).expect("override parses");
+        assert!(!cfg.frame().checksum());
+        let parallel = cfg.parallel();
+        assert!(!parallel.enabled());
+        assert_eq!(parallel.block_size(), 2048);
+        assert_eq!(parallel.min_parallel(), 8192);
+        assert_eq!(parallel.max_workers(), 3);
+    });
+
+    crate::rstest!(compress_rejects_unknown_section_key, [] {
+        let table: Table = parse("[compress]\nbogus = 1").expect("toml valid");
+        assert!(parse_compress(&table).is_err());
+    });
+
+    crate::rstest!(compress_rejects_invalid_parallel_boundary, [] {
+        let table: Table = parse("[compress.parallel]\nblock_size = 0").expect("toml valid");
+        assert!(parse_compress(&table).is_err());
+    });
+
+    crate::rstest!(shipped_compress_archive_loads_defaults, [] {
+        let profile = ProfileConfig::load_shipped().expect("shipped profile loads");
+        assert!(profile.compress.frame().checksum());
+        let parallel = profile.compress.parallel();
+        assert!(parallel.enabled());
+        assert_eq!(parallel.block_size(), 64 * 1024);
+        assert_eq!(parallel.min_parallel(), 256 * 1024);
+        assert_eq!(parallel.max_workers(), 0);
     });
 
     crate::rstest!(metadata_paths_section_overrides_defaults, [] {

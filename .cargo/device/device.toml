@@ -26,6 +26,17 @@ schema_version = 1
 device = "cpu"
 framework = "native"
 
+# 压缩基座帧策略：checksum 在帧尾附挂原始内容 CRC-32；parallel 为块级独立流聚合边界。
+# block_size 单块目标字节；min_parallel 低于该字节回退单块；max_workers = 0 按可用并行度自动取值，硬顶 64。
+[compress]
+checksum = true
+
+[compress.parallel]
+enabled = true
+block_size = 65536
+min_parallel = 262144
+max_workers = 0
+
 # ── 设备表 ───────────────────────────────────────────────────────────────
 
 [[devices]]

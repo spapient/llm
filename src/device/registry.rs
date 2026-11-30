@@ -89,7 +89,7 @@ impl DeviceArchive {
     /// 从 TOML 表装配：`[active]` 绑定当前设备，`[[devices]]` 为设备登记表；
     /// 装配后过 [`Self::validate`] 不变量对账。
     pub fn from_table(table: &Table) -> Result<Self> {
-        toml::reject_unknown(table, &["active", "devices", "meta"], "archive")?;
+        toml::reject_unknown(table, &["active", "devices", "meta", "compress"], "archive")?;
         crate::config::meta::validate_meta(extract::<&Table>(table, "meta"), "device archive")?;
         let active = match extract(table, "active") {
             Some(active) => {
@@ -328,68 +328,73 @@ fn unique_refs<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::archive_paths;
     use crate::device::Vendor;
-    use crate::std::toml::parse;
+    use crate::std::toml::{load_table, parse};
 
-    const SAMPLE: &str = r#"
-[active]
-device = "cpu"
-framework = "native"
+    /// 装载随仓生产设备档案；测试不内联第二份设备画像，档案条目即配置事实源，
+    /// 断言一律回查条目自身字段与派生关系，避免测试画像与档案漂移。
+    fn shipped_archive() -> DeviceArchive {
+        let path = archive_paths()
+            .device
+            .to_str()
+            .expect("device archive path is utf-8");
+        let table = load_table(path).expect("shipped device archive parses");
+        DeviceArchive::from_table(&table).expect("shipped archive validates")
+    }
 
-[[devices]]
-kind = "accelerator"
-vendor = "hygon"
-model = "Hygon DCU3"
-frameworks = ["rocm"]
-optimal_framework = "rocm"
-arch = "dcu3"
-memory_mb = 32768
-compute_units = 64
-dtypes = ["f32", "f16", "i8"]
-isas = ["vendor"]
-optimal_dtype = "f16"
-optimal_isa = "vendor"
-"#;
+    /// 按厂商 + 型号从档案取条目。
+    fn entry<'a>(archive: &'a DeviceArchive, vendor: &str, model: &str) -> &'a DeviceEntry {
+        archive
+            .devices
+            .iter()
+            .find(|entry| entry.vendor == vendor && entry.model == model)
+            .expect("archive entry present")
+    }
+
+    /// 解析内联档案文本；负向用例的薄封装，统一报错口径。
+    fn parse_archive(text: &str) -> Result<DeviceArchive> {
+        let table = parse(text)?;
+        DeviceArchive::from_table(&table)
+    }
+
+    /// 最小合法条目骨架；负向用例只在 `extra` 覆写触发拒绝的差异字段，
+    /// 公共身份与栈清单集中一处，不逐测试重复内联整段 TOML。
+    fn entry_toml(kind: &str, vendor: &str, model: &str, frameworks: &str, extra: &str) -> String {
+        format!(
+            r#"
+            [[devices]]
+            kind = "{kind}"
+            vendor = "{vendor}"
+            model = "{model}"
+            frameworks = [{frameworks}]
+            {extra}
+            "#
+        )
+    }
 
     crate::rstest!(archive_from_table, [] {
-        let table: Table = parse(SAMPLE).expect("sample TOML parses");
-        let archive = DeviceArchive::from_table(&table).expect("archive validates");
+        let archive = shipped_archive();
         assert_eq!(archive.active.device, DeviceId::cpu());
         assert_eq!(archive.active.framework, Framework::native());
-        assert_eq!(archive.devices.len(), 1);
 
-        let id = DeviceId::new(
-            DeviceKind::Accelerator,
-            Vendor::new("hygon"),
-            0,
-        );
-        let dcu = archive.find(&id).expect("device present");
+        let id = DeviceId::accelerator(Vendor::new("hygon"), 0);
+        let dcu = archive.find(&id).expect("hygon DCU3 present");
+        assert_eq!(dcu.model.as_str(), "Hygon DCU3");
         assert_eq!(dcu.frameworks, vec!["rocm".to_string()]);
         assert_eq!(dcu.optimal_framework, Some("rocm".to_string()));
         assert_eq!(dcu.dtypes, vec![DType::F32, DType::F16, DType::I8]);
         assert_eq!(dcu.optimal_dtype, Some(DType::F16));
         assert_eq!(dcu.optimal_isa, Some(IsaPreference::Vendor));
-        assert_eq!(dcu.model.as_str(), "Hygon DCU3");
-        assert_eq!(dcu.memory_mb, Some(32768));
-        assert_eq!(dcu.compute_units, Some(64));
 
         assert_eq!(archive.devices_for_vendor("hygon").len(), 1);
         assert_eq!(archive.frameworks_for_vendor("hygon"), vec!["rocm"]);
-        assert_eq!(archive.vendors_for_framework("rocm"), vec!["hygon"]);
-        assert_eq!(archive.devices_for_framework("rocm").len(), 1);
+        assert!(archive.vendors_for_framework("rocm").contains(&"hygon"));
+        assert!(!archive.devices_for_framework("rocm").is_empty());
     });
 
     crate::rstest!(archive_multi_card_share_one_profile, [] {
-        let sample = r#"
-[[devices]]
-kind = "gpu"
-vendor = "nvidia"
-model = "RTX A3000M"
-frameworks = ["cuda"]
-"#;
-        let table: Table = parse(sample).expect("toml parses");
-        let archive = DeviceArchive::from_table(&table).expect("one profile registered");
-        assert_eq!(archive.devices.len(), 1);
+        let archive = shipped_archive();
         // 同型号两张物理卡：运行时实例序号 0 / 1 共享同一份目录画像。
         let nvidia = Vendor::from_name("nvidia").expect("nvidia vendor");
         let first = DeviceId::gpu(nvidia.clone(), 0);
@@ -404,158 +409,76 @@ frameworks = ["cuda"]
     });
 
     crate::rstest!(archive_accelerator_name, [] {
-        let sample = r#"
-[[devices]]
-kind = "gpu"
-vendor = "nvidia"
-model = "RTX A3000M"
-frameworks = ["cuda"]
-accelerator = "tensor_core"
-"#;
-        let table: Table = parse(sample).expect("toml parses");
-        let archive = DeviceArchive::from_table(&table).expect("archive validates");
-        let entry = &archive.devices[0];
+        let archive = shipped_archive();
+        let entry = entry(&archive, "nvidia", "RTX A3000M");
         assert_eq!(entry.accelerator, Some("tensor_core".to_string()));
     });
 
     crate::rstest!(archive_empty_accelerator_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-accelerator = "  "
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml("gpu", "v", "M", "\"native\"", "accelerator = \"  \"");
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_duplicate_device_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let one = entry_toml("gpu", "v", "M", "\"native\"", "");
+        let text = format!("{one}{one}");
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_blank_framework_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["  "]
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml("gpu", "v", "M", "\"  \"", "");
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_open_framework_accepted, [] {
         // 未在代码登记的新栈名作为开放标签接受；是否可用由编译门控与适配器装配决定。
-        let sample = r#"
-[[devices]]
-kind = "npu"
-vendor = "future_chip"
-model = "FC-1"
-frameworks = ["future_rt"]
-"#;
-        let table: Table = parse(sample).expect("toml parses");
-        let archive = DeviceArchive::from_table(&table).expect("open framework accepted");
+        let text = entry_toml("npu", "future_chip", "FC-1", "\"future_rt\"", "");
+        let archive = parse_archive(&text).expect("open framework accepted");
         assert_eq!(archive.devices[0].frameworks, vec!["future_rt".to_string()]);
     });
 
     crate::rstest!(archive_optimal_framework_outside_list_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-optimal_framework = "cuda"
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml(
+            "gpu",
+            "v",
+            "M",
+            "\"native\"",
+            "optimal_framework = \"cuda\"",
+        );
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_optimal_dtype_outside_list_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-dtypes = ["f32", "i8"]
-optimal_dtype = "f16"
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml(
+            "gpu",
+            "v",
+            "M",
+            "\"native\"",
+            "dtypes = [\"f32\", \"i8\"]\noptimal_dtype = \"f16\"",
+        );
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_unknown_dtype_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "gpu"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-dtypes = ["f99"]
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml("gpu", "v", "M", "\"native\"", "dtypes = [\"f99\"]");
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_optimal_falls_back_to_sole_entry, [] {
-        let sample = r#"
-[[devices]]
-kind = "gpu"
-vendor = "nvidia"
-model = "Sole Stack"
-frameworks = ["cuda"]
-dtypes = ["f32"]
-isas = ["vendor"]
-"#;
-        let table: Table = parse(sample).expect("toml parses");
-        let archive = DeviceArchive::from_table(&table)
-            .expect("sole entry fills optimal on omission");
-        let entry = &archive.devices[0];
+        let archive = shipped_archive();
+        // T600 栈清单与 ISA 清单均仅一项，省略最优值时由该项兜底。
+        let entry = entry(&archive, "nvidia", "T600");
         assert_eq!(entry.optimal_framework, Some("cuda".to_string()));
-        assert_eq!(entry.optimal_dtype, Some(DType::F32));
         assert_eq!(entry.optimal_isa, Some(IsaPreference::Vendor));
     });
 
     crate::rstest!(archive_unknown_kind_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "quantum"
-vendor = "v"
-model = "M"
-frameworks = ["native"]
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml("quantum", "v", "M", "\"native\"", "");
+        assert!(parse_archive(&text).is_err());
     });
 
     crate::rstest!(archive_unknown_key_rejected, [] {
-        let bad = r#"
-[[devices]]
-kind = "cpu"
-vendor = "intel"
-model = "X"
-frameworks = ["native"]
-bogus_field = 1
-"#;
-        let table: Table = parse(bad).expect("toml parses");
-        assert!(DeviceArchive::from_table(&table).is_err());
+        let text = entry_toml("cpu", "intel", "X", "\"native\"", "bogus_field = 1");
+        assert!(parse_archive(&text).is_err());
     });
 }

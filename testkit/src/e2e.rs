@@ -100,7 +100,7 @@ fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> 
         std::slice::from_ref(&input),
         MemoryLayout::RowMajor,
     )?;
-    if outs.len() != 1 || !outs[0].shape().matches(input.shape()) {
+    if outs.len() != 1 || outs[0].shape() != input.shape() {
         return Err(FrameError::InvalidState(
             "reference fallback output shape mismatch".into(),
         ));

@@ -34,7 +34,7 @@ pub(crate) fn load_table(path: &str) -> Result<Table> {
 // ── 取值导航：Table → Value，不做类型判断 ──────────────────────────────
 
 /// 按键取原始值；缺失返回 `None`。
-pub(crate) fn value<'a>(table: &'a Table, key: &str) -> Option<&'a Value> {
+fn value<'a>(table: &'a Table, key: &str) -> Option<&'a Value> {
     table.get(key)
 }
 

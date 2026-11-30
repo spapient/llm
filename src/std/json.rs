@@ -39,20 +39,14 @@ impl Json {
         }
     }
 
-    pub fn as_num(&self) -> Option<f64> {
-        match self {
-            Json::Num(v) => Some(*v),
-            _ => None,
-        }
-    }
-
     pub fn get(&self, key: &str) -> Option<&Json> {
         self.as_obj()?.get(key)
     }
 
     /// 整数取值；非数值或越界返回 `None`。
     pub fn as_usize(&self) -> Option<usize> {
-        let n = self.as_num()?;
+        let Json::Num(n) = self else { return None };
+        let n = *n;
         if n < 0.0 || n > usize::MAX as f64 || n.fract() != 0.0 {
             return None;
         }
@@ -352,7 +346,6 @@ mod tests {
             .map(Option::unwrap)
             .collect();
         assert_eq!(shape, vec![2, 3]);
-        assert_eq!(value.get("flag").and_then(Json::as_num), None);
         assert!(matches!(value.get("nil"), Some(Json::Null)));
     });
 

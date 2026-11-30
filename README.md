@@ -133,8 +133,10 @@ archive   算子档案 TOML 表装配
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
 | `config` | `src/config/` | 子模块：`operator`（算子画像 / 策略 / 资格谓词）、`profile`（引擎预算 / 精度 / 并行 / 量化运行子配置）、`loader`（算子档案装载）、`meta`（schema 校验）；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`KernelEligibility`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
-| `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；导航 `value`，组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
+| `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
 | `std::json` | `src/std/json.rs` | 无依赖最小 JSON 子集：对象 / 数组 / 字符串 / 数值 / 布尔 / null；序列化键排序保确定性；重复键解析拒绝、字符串转义闭合、未转义控制字符报错；供权重 Manifest 编解码使用，不引入 serde_json |
+| `std::compress` | `src/std/compress.rs` | 无损字节基座（单文件收口）：定宽位打包、rANS 8-lane 熵帧、块级独立流并行聚合（`thread::scope` 并发块编解码、按索引有序回填）、小端游标线序、外层容器帧魔数 / 版本 / 标记 / 可选 CRC 尾；CRC-32 IEEE 802.3 反射多项式 `0xEDB8_8320` 八路查表，一次性 `crc32` 与流式 `Crc32`，表在编译期 const fn 自展开，冻结向量空串 `0`、`"123456789"` = `0xCBF43926`；择优闸门回退原样存储保证压缩不放大；tANS 码位 3 保留、后端未编译，解码显式拒绝；`[compress]`/`[compress.parallel]` 档案段由 config 层装配 |
+| `std::weight` | `src/std/weight.rs` | 权重无损压缩容器 `.u`：记录名 / dtype / 形状 / 原始字节，按标量宽可逆字节分段，每流复用 rANS 帧，记录头 + 帧体 + CRC-32 封装；`compr`/`decompr` 入口逐字节往返，真实权重基准经 `LLM2_WEIGHT_FILE` 注入 `.safetensors` |
 | `config::loader` | `src/config/loader.rs` | 算子档案 TOML 表 → typed struct 装载 |
 | `operator` | `src/prof/operator.rs` | `OpKind`（内置 + `Custom`）、`AttrMap`、`OpDef`、泛型 `KernelOp<B,E>` |
 | `dispatch` | `src/pipeline/dispatch/` | 子模块：`contract`（擦除 `Operator` 契约含可选 `adjoint` 反向钩子、`OpKey`、`Kernel`、`KernelRegistry` 查询/执行抽象）、`registry`（`Dispatcher`：精确键 + 族回退 + 按名注册 + `register_configs` / `from_profile` 批量灌入画像算子清单 + 配置偏好 + 回退链；双轨“候选队列 + 回退”收敛为泛型 `CandidateTable<K,F>`；族路径策略链与按名路径同由算子配置 `policy.strategy_chain()` 派生，未登记退回参考档）；上层（`nn` / `pipeline` / 优化器）只依赖 `KernelRegistry` trait，不碰具体注册表结构；图编译产物改持中立 `ExecutableKernel` 句柄；族路径与按名路径候选解析各收敛到一个共享助手；同算子合格候选入队，按策略档位位次、autotune 代价排序，执行路径失败依次顺延（redispatch），首个成功返回，全失败回末一个错误 |
@@ -150,7 +152,7 @@ archive   算子档案 TOML 表装配
 | `tile::desc` | `src/tile/desc.rs` | `MemLevel`/`TileDim`/`ScheduleAnnot`/`TileBinding` |
 | `tile::dsl` | `src/tile/dsl.rs` | `TileStmt` 数据流 IR、`TileKernel`、`TileLowering`/`CompiledKernel` |
 | `tile::primitives` | `src/tile/primitives.rs` | 路由/分组量化/门控混合原语与配置 |
-| `format` | `src/format/mod.rs` | `FormatKind`/`WeightFormat`/`detect` |
+| `format` | `src/format/mod.rs` | `FormatKind`/`WeightFormat`/`detect`/`read`/`read_as`/`write`，主机字节段连续性 / 主机存储 / 越界共享校验助手 |
 | `format::safe_tensors` | `src/format/safe_tensors.rs` | 规范 dtype 名双向映射、JSON 头 + `__metadata__` 字符串表、偏移边界校验与主机字节段往返；mmap 零拷贝 / 单张量懒加载留适配点 |
 | `format::gguf` | `src/format/gguf.rs` | 魔数/版本/KV/张量表/对齐 |
 | `format::own` | `src/format/own.rs` | L2MF Manifest JSON 往返、FNV-1a32 条目校验和、条目表元信息 / 偏移 / 对齐数据段完整往返，读取侧强制边界与重复名 / 校验和比对 |
@@ -169,7 +171,7 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    271 passed（llm2 210 + testkit 54 + xtask 7）+ 15 ignored（9 bench + 6 iai）/ 0 failed
+$ cargo test --workspace --all-targets    320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored（9 bench + 6 iai）/ 0 failed
 ```
 
 工作区含三个包：`llm2`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm2）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm2 与 testkit）。

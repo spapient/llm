@@ -153,6 +153,6 @@ mod tests {
             )
             .expect("reference fallback selected");
         assert_eq!(outs.len(), 1);
-        assert!(outs[0].shape().matches(input.shape()));
+        assert_eq!(outs[0].shape(), input.shape());
     });
 }

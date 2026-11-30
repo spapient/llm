@@ -55,22 +55,6 @@ impl Shape {
         }
         Ok(total)
     }
-
-    pub fn is_scalar(&self) -> bool {
-        self.dims.is_empty() || (self.dims.len() == 1 && self.dims[0] == 1)
-    }
-
-    /// 沿指定轴替换尺寸；轴越界返回错误。
-    pub fn with_axis_checked(&self, axis: usize, size: usize) -> Result<Shape> {
-        self.dim_checked(axis)?;
-        let mut d = self.dims.clone();
-        d[axis] = size;
-        Ok(Shape::new(&d))
-    }
-
-    pub fn matches(&self, other: &Shape) -> bool {
-        self.dims == other.dims
-    }
 }
 
 #[cfg(test)]
@@ -82,16 +66,16 @@ mod tests {
         assert_eq!(shape.numel_checked().expect("numel"), 24);
         let s = Strides::row_major_checked(&shape).expect("row major strides");
         assert!(s.is_contiguous(&shape, MemoryLayout::RowMajor));
-        assert_eq!(s.get(0), 12);
-        assert_eq!(s.get(2), 1);
+        assert_eq!(s.get_checked(0).expect("stride"), 12);
+        assert_eq!(s.get_checked(2).expect("stride"), 1);
     });
 
     crate::rstest!(col_major_first_dim_continuous, [[3, 4]] {
         let shape = Shape::new(&[3, 4]);
         let s = Strides::col_major_checked(&shape).expect("col major strides");
         assert!(s.is_contiguous(&shape, MemoryLayout::ColMajor));
-        assert_eq!(s.get(0), 1);
-        assert_eq!(s.get(1), 3);
+        assert_eq!(s.get_checked(0).expect("stride"), 1);
+        assert_eq!(s.get_checked(1).expect("stride"), 3);
     });
 
     crate::rstest!(stride_overflow_rejected, [] {
@@ -110,12 +94,6 @@ mod tests {
             .expect("coordinate offset");
         assert_eq!(offset, 12 + 2 * 4 + 3);
     });
-}
-
-impl From<Vec<usize>> for Shape {
-    fn from(dims: Vec<usize>) -> Self {
-        Shape::new(&dims)
-    }
 }
 
 impl fmt::Display for Shape {
@@ -209,12 +187,6 @@ impl Strides {
                 .ok_or_else(|| FrameError::InvalidState("col-major stride overflow".into()))?;
         }
         Ok(Self { strides: s })
-    }
-
-    /// 原始步长访问；调用方必须保证 `axis < rank`。对外入口走
-    /// [`get_checked`](Self::get_checked)。
-    pub fn get(&self, axis: usize) -> usize {
-        self.strides[axis]
     }
 
     /// 步长轴访问越界时返回 [`FrameError::ShapeMismatch`]。

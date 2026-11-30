@@ -56,7 +56,7 @@ pub trait Module: Send + Sync {
             let key = crate::prof::join_path(prefix, p.name());
             if let Some(t) = state.get(&key) {
                 // 骨架：形状校验由后端 Kernel 在真正写入前完成。
-                if t.shape().matches(p.tensor().shape()) {
+                if t.shape() == p.tensor().shape() {
                     p.set_grad(None);
                 }
             }
