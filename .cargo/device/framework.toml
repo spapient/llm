@@ -124,7 +124,7 @@ features = []
 [[frameworks]]
 name = "opencl"
 feature = "opencl"
-status = "placeholder"
+status = "preview"
 platform = ["linux", "windows", "android", "macos"]
 link = "dynamic-loading"
 requires = []

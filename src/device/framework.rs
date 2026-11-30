@@ -276,7 +276,12 @@ fn ports_for(
     if driver.binding == crate::device::registry::DriverBinding::Cudarc {
         return crate::device::vendor::ports(driver, firmware, ownership);
     }
-    let _ = (driver, firmware); // 其余族（libloading）真实 FFI 待落地，骨架期占位
+    #[cfg(feature = "opencl")]
+    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "opencl"
+    {
+        return crate::device::vendor::ports(driver, firmware, ownership);
+    }
+    let _ = (driver, firmware); // 其余族（rocm / vulkan / sycl）真实 FFI 待落地，骨架期占位
     Ports {
         probe: Some(Arc::new(ConfigProbe)),
         driver: Some(Arc::new(ConfigDriver {

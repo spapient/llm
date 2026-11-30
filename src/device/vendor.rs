@@ -1255,6 +1255,358 @@ mod cuda {
     }
 }
 
+// ── Intel / 通用 OpenCL 绑定族（libloading，配置读 Lib + 配置读符号名）─────────────
+//
+// L3 设备层经 OpenCL 运行库真实接通：dlopen driver.toml 声明的 OpenCL.dll / libOpenCL.so，
+// 按配置符号名调 clGetPlatformIDs / clGetDeviceIDs / clGetDeviceInfo 枚举 GPU（含 Intel 核显）。
+// L4 说明：Intel GPU 无 cuBLAS/MPS 那样的厂商预置内核 C ABI 库，零着色器前提下算子由 native
+// 参考兜底（不伪接通）；如需 Intel GPU 算子加速须 OpenCL C 内核（着色器），不在配置驱动范围。
+
+#[cfg(feature = "opencl")]
+mod opencl {
+    use crate::device::driver::NativeDriver;
+    use crate::device::framework::{owned, Capability, NativeHandle, Ownership, Ports};
+    use crate::device::hardware::{DetectedDevice, DeviceProbe};
+    use crate::device::registry::{DriverArchive, DriverEntry, FirmwareEntry};
+    use crate::device::{DeviceId, FirmwareInfo, FirmwareReport, Health, Vendor};
+    use crate::std::error::{FrameError, Result};
+    use std::ffi::c_void;
+    use std::sync::{Arc, OnceLock};
+
+    // OpenCL C ABI（开放标准类型 / 常量，非着色器语言）。
+    type ClPlatformId = *mut c_void;
+    type ClDeviceId = *mut c_void;
+    type ClInt = i32;
+    type ClUint = u32;
+    type ClDeviceType = u64;
+    const CL_SUCCESS: ClInt = 0;
+    const CL_DEVICE_TYPE_GPU: ClDeviceType = 1 << 2;
+    const CL_DEVICE_NAME: u32 = 0x102B;
+    const CL_DEVICE_VENDOR: u32 = 0x102C;
+
+    type FnGetPlatformIDs = unsafe extern "C" fn(ClUint, *mut ClPlatformId, *mut ClUint) -> ClInt;
+    type FnGetDeviceIDs =
+        unsafe extern "C" fn(ClPlatformId, ClDeviceType, ClUint, *mut ClDeviceId, *mut ClUint) -> ClInt;
+    type FnGetDeviceInfo =
+        unsafe extern "C" fn(ClDeviceId, u32, usize, *mut c_void, *mut usize) -> ClInt;
+
+    fn cl_err(e: impl std::fmt::Display) -> FrameError {
+        FrameError::InvalidState(format!("opencl: {e}"))
+    }
+
+    /// 配置事实源：`driver.toml` opencl 条目（library 路径 + probe/driver 符号名）。
+    static ENTRY: OnceLock<Option<DriverEntry>> = OnceLock::new();
+
+    fn entry() -> Option<&'static DriverEntry> {
+        ENTRY
+            .get_or_init(|| {
+                let paths = crate::meta::archive_paths();
+                let table = crate::std::toml::load_table(
+                    paths.driver.to_str().expect("driver archive path utf-8"),
+                )
+                .ok()?;
+                let archive = DriverArchive::from_table(&table).ok()?;
+                archive.get("opencl").cloned()
+            })
+            .as_ref()
+    }
+
+    fn platform_matches(p: &str) -> bool {
+        match p {
+            "macos" => cfg!(target_os = "macos"),
+            "linux" => cfg!(target_os = "linux"),
+            "windows" => cfg!(target_os = "windows"),
+            "android" => cfg!(target_os = "android"),
+            _ => false,
+        }
+    }
+
+    /// 配置读 Lib：运行期 dlopen `driver.toml` 声明的当前平台 OpenCL 运行库。
+    static LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
+
+    fn library() -> Option<&'static libloading::Library> {
+        LIB.get_or_init(|| {
+            let e = entry()?;
+            let branch = e
+                .library
+                .iter()
+                .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
+            // SAFETY: 配置声明的系统 OpenCL 运行库路径，dlopen 装载系统库。
+            unsafe { libloading::Library::new(&branch.path) }.ok()
+        })
+        .as_ref()
+    }
+
+    fn vendor_name(v: &str) -> &'static str {
+        let lv = v.to_ascii_lowercase();
+        if lv.contains("intel") {
+            "intel"
+        } else if lv.contains("nvidia") {
+            "nvidia"
+        } else if lv.contains("amd") || lv.contains("advanced micro") {
+            "amd"
+        } else if lv.contains("apple") {
+            "apple"
+        } else if lv.contains("arm") || lv.contains("mali") {
+            "arm"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// 进程级 OpenCL GPU 设备快照：(设备句柄, 型号, 厂商字符串)。
+    pub(crate) struct OpenclCtx {
+        devices: Vec<(ClDeviceId, String, String)>,
+    }
+    // SAFETY: OpenCL 设备句柄为进程内不透明指针，跨线程只读共享安全。
+    unsafe impl Send for OpenclCtx {}
+    unsafe impl Sync for OpenclCtx {}
+
+    static CONTEXT: OnceLock<Option<Arc<OpenclCtx>>> = OnceLock::new();
+
+    pub(crate) fn context() -> Option<Arc<OpenclCtx>> {
+        CONTEXT
+            .get_or_init(|| enumerate().map(|devices| Arc::new(OpenclCtx { devices })))
+            .clone()
+    }
+
+    /// SAFETY: get_info 为合法 OpenCL 符号，dev 为枚举所得设备句柄；按两段式查询取字符串。
+    unsafe fn device_string(
+        get_info: &libloading::Symbol<FnGetDeviceInfo>,
+        dev: ClDeviceId,
+        param: u32,
+    ) -> String {
+        let mut size: usize = 0;
+        if get_info(dev, param, 0, std::ptr::null_mut(), &mut size) != CL_SUCCESS || size == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; size];
+        if get_info(dev, param, size, buf.as_mut_ptr() as *mut c_void, &mut size) != CL_SUCCESS {
+            return String::new();
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn enumerate() -> Option<Vec<(ClDeviceId, String, String)>> {
+        let lib = library()?;
+        let e = entry()?;
+        let platform_sym = e.driver_symbols.get("platform")?;
+        let ids_sym = e.probe_symbols.get("ids")?;
+        let info_sym = e.probe_symbols.get("info")?;
+        // SAFETY: 符号名取自配置且为 OpenCL 标准 C ABI；缓冲长度由返回计数确定。
+        unsafe {
+            let get_platforms: libloading::Symbol<FnGetPlatformIDs> =
+                lib.get(platform_sym.as_bytes()).ok()?;
+            let get_devices: libloading::Symbol<FnGetDeviceIDs> = lib.get(ids_sym.as_bytes()).ok()?;
+            let get_info: libloading::Symbol<FnGetDeviceInfo> = lib.get(info_sym.as_bytes()).ok()?;
+            let mut np: ClUint = 0;
+            if get_platforms(0, std::ptr::null_mut(), &mut np) != CL_SUCCESS || np == 0 {
+                return None;
+            }
+            let mut platforms: Vec<ClPlatformId> = vec![std::ptr::null_mut(); np as usize];
+            if get_platforms(np, platforms.as_mut_ptr(), &mut np) != CL_SUCCESS {
+                return None;
+            }
+            let mut out = Vec::new();
+            for platform in platforms {
+                let mut nd: ClUint = 0;
+                if get_devices(platform, CL_DEVICE_TYPE_GPU, 0, std::ptr::null_mut(), &mut nd)
+                    != CL_SUCCESS
+                    || nd == 0
+                {
+                    continue;
+                }
+                let mut devices: Vec<ClDeviceId> = vec![std::ptr::null_mut(); nd as usize];
+                if get_devices(platform, CL_DEVICE_TYPE_GPU, nd, devices.as_mut_ptr(), &mut nd)
+                    != CL_SUCCESS
+                {
+                    continue;
+                }
+                for dev in devices {
+                    let name = device_string(&get_info, dev, CL_DEVICE_NAME);
+                    let vendor = device_string(&get_info, dev, CL_DEVICE_VENDOR);
+                    out.push((dev, name, vendor));
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+    }
+
+    /// OpenCL 探测：枚举本机全部 GPU（含 Intel 核显），型号 / 厂商取设备信息。
+    struct OpenclProbe;
+
+    impl DeviceProbe for OpenclProbe {
+        fn probe(&self) -> Result<Vec<DetectedDevice>> {
+            let ctx = context().ok_or_else(|| cl_err("no OpenCL GPU device"))?;
+            let mut out = Vec::new();
+            for (i, (_, name, vendor)) in ctx.devices.iter().enumerate() {
+                out.push(DetectedDevice {
+                    id: DeviceId::gpu(Vendor::new(vendor_name(vendor)), i as u32),
+                    model: Some(name.clone()),
+                });
+            }
+            Ok(out)
+        }
+    }
+
+    /// OpenCL 驱动：归属判定复用档案快照；句柄取真实设备指针（非零）。
+    struct OpenclDriver {
+        ownership: Ownership,
+        ctx: Option<Arc<OpenclCtx>>,
+    }
+
+    impl NativeDriver for OpenclDriver {
+        fn supports(&self, device: &DeviceId) -> bool {
+            owned(&self.ownership, device) && self.ctx.is_some()
+        }
+
+        fn open(&self, device: &DeviceId) -> Result<()> {
+            if self.supports(device) {
+                Ok(())
+            } else {
+                Err(FrameError::UnsupportedDevice(device.to_string()))
+            }
+        }
+
+        fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
+            if !self.supports(device) {
+                return Err(FrameError::UnsupportedDevice(device.to_string()));
+            }
+            let ctx = self.ctx.as_ref().expect("supports ensures ctx");
+            let dev = ctx
+                .devices
+                .first()
+                .map(|(d, _, _)| *d)
+                .unwrap_or(std::ptr::null_mut());
+            if dev.is_null() {
+                return Err(FrameError::UnsupportedDevice(device.to_string()));
+            }
+            Ok(NativeHandle { raw: dev as usize })
+        }
+    }
+
+    /// OpenCL 固件：驱动版本恒为 OpenCL；健康常驻；能力回退档案（不伪报 fp16）。
+    struct OpenclFirmware {
+        ownership: Ownership,
+        ctx: Option<Arc<OpenclCtx>>,
+    }
+
+    impl FirmwareReport for OpenclFirmware {
+        fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
+            if !owned(&self.ownership, device) {
+                return Err(FrameError::UnsupportedDevice(device.to_string()));
+            }
+            Ok(FirmwareInfo {
+                driver_version: Some("OpenCL".into()),
+                firmware_version: None,
+            })
+        }
+
+        fn health(&self, device: &DeviceId) -> Result<Health> {
+            if owned(&self.ownership, device) && self.ctx.is_some() {
+                Ok(Health::Healthy)
+            } else {
+                Err(FrameError::UnsupportedDevice(device.to_string()))
+            }
+        }
+
+        fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
+            if !owned(&self.ownership, device) {
+                return Capability::default();
+            }
+            *fallback
+        }
+    }
+
+    /// 端口工厂入口（`framework::ports_for` 按 `Libloading` 绑定族分派至此）。
+    pub(crate) fn ports(
+        driver: &DriverEntry,
+        firmware: Option<&FirmwareEntry>,
+        ownership: &Ownership,
+    ) -> Ports {
+        let _ = (driver, firmware);
+        let ctx = context();
+        Ports::new(
+            Some(Arc::new(OpenclProbe)),
+            Some(Arc::new(OpenclDriver {
+                ownership: ownership.clone(),
+                ctx: ctx.clone(),
+            })),
+            Some(Arc::new(OpenclFirmware {
+                ownership: ownership.clone(),
+                ctx,
+            })),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::device::DeviceKind;
+
+        fn intel_ownership() -> Ownership {
+            let mut ownership = Ownership::default();
+            ownership
+                .entry(DeviceKind::Gpu)
+                .or_default()
+                .insert(Box::from("intel"), Capability::default());
+            ownership
+        }
+
+        fn intel_gpu() -> DeviceId {
+            DeviceId::gpu(Vendor::new("intel"), 0)
+        }
+
+        // 配置读 Lib：driver.toml 声明的 OpenCL 运行库成功 dlopen。
+        crate::rstest!(opencl_library_loaded_from_config, [] {
+            if library().is_none() {
+                return; // 无 OpenCL 运行库跳过
+            }
+            let e = entry().expect("opencl driver entry");
+            assert_eq!(e.probe_symbols.get("ids").map(String::as_str), Some("clGetDeviceIDs"));
+            assert_eq!(e.probe_symbols.get("info").map(String::as_str), Some("clGetDeviceInfo"));
+            assert_eq!(e.driver_symbols.get("platform").map(String::as_str), Some("clGetPlatformIDs"));
+        });
+
+        crate::rstest!(opencl_probe_enumerates_gpu, [] {
+            let Some(ctx) = context() else { return };
+            assert!(!ctx.devices.is_empty(), "本机应枚举到 OpenCL GPU");
+            let devices = OpenclProbe.probe().expect("probe");
+            assert!(!devices.is_empty());
+            assert!(devices.iter().any(|d| d.id.vendor.as_str() == "intel"), "应含 Intel 核显");
+        });
+
+        crate::rstest!(opencl_driver_real_handle, [] {
+            let Some(ctx) = context() else { return };
+            if !ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
+                return;
+            }
+            let driver = OpenclDriver { ownership: intel_ownership(), ctx: Some(ctx) };
+            assert!(driver.supports(&intel_gpu()));
+            assert_ne!(driver.handle(&intel_gpu()).expect("handle").raw, 0);
+            let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
+            assert!(!driver.supports(&nvidia));
+        });
+
+        crate::rstest!(opencl_firmware_reports_real, [] {
+            let Some(ctx) = context() else { return };
+            if !ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
+                return;
+            }
+            let fw = OpenclFirmware { ownership: intel_ownership(), ctx: Some(ctx) };
+            assert_eq!(fw.info(&intel_gpu()).expect("info").driver_version.as_deref(), Some("OpenCL"));
+            assert_eq!(fw.health(&intel_gpu()).expect("health"), Health::Healthy);
+        });
+    }
+}
+
 // ── 通用端口分派：按 `driver.binding` 分族落到对应后端模块 ─────────────────────────
 
 use crate::device::framework::{Ownership, Ports};
@@ -1273,6 +1625,10 @@ pub(crate) fn ports(
     #[cfg(feature = "cuda")]
     if driver.binding == DriverBinding::Cudarc {
         return cuda::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "opencl")]
+    if driver.binding == DriverBinding::Libloading && driver.name == "opencl" {
+        return opencl::ports(driver, firmware, ownership);
     }
     let _ = (driver, firmware, ownership);
     Ports::new(None, None, None)
