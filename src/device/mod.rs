@@ -12,6 +12,10 @@ pub mod driver;
 pub mod firmware;
 pub mod hardware;
 
+/// 配置驱动的厂商库内核执行器（Apple Metal / MPS 绑定族）：仅 apple target + `metal` feature。
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub mod vendor;
+
 pub use device::{DeviceId, DeviceKind, IsaPreference, Vendor};
 pub use driver::{CpuDriver, NativeDriver};
 pub use firmware::{CpuFirmware, FirmwareInfo, FirmwareReport, Health};

@@ -11,7 +11,7 @@
 //! 范围：当前覆盖线性层 / 逐元素 / 激活 / 归一化 / 查表族的 F32、F64 主机路径；
 //! 窄化精度、量化打包类型与设备侧存储在此边界显式拒绝，不静默降级。
 
-mod host {
+pub(crate) mod host {
     //! 主机边界：标量编解码、物化视图 / 索引与后端无关的纯数学 helper。
     //!
     //! 参考内核在 [`HostScalar`] 边界上单态化；视图解码为连续 [`Slice`]，数学 helper 只吃
@@ -253,6 +253,26 @@ mod host {
             .get(row_major_index(&s.dims, &coord))
             .copied()
             .ok_or_else(|| FrameError::InvalidState("broadcast index out of range".into()))
+    }
+
+    /// 广播对齐：把两输入按尾部维度广播到同一输出形状，物化为等长连续向量（不算算子）。
+    /// GPU 后端复用此对齐做逐元素派发；形状规则与 [`binary`] 完全一致。
+    #[allow(dead_code)] // GPU 后端 marshalling 调用（metal feature 门控）
+    pub(crate) fn broadcast_align<E: HostScalar>(
+        a: &Slice<E>,
+        b: &Slice<E>,
+    ) -> Result<(Vec<usize>, Vec<E>, Vec<E>)> {
+        let out_dims = broadcast_dims(&a.dims, &b.dims)?;
+        let numel = out_dims.iter().product();
+        let mut av = Vec::with_capacity(numel);
+        let mut bv = Vec::with_capacity(numel);
+        let mut coord = vec![0usize; out_dims.len()];
+        for flat in 0..numel {
+            unroll_into(&out_dims, flat, &mut coord);
+            av.push(index_broadcast(a, &coord)?);
+            bv.push(index_broadcast(b, &coord)?);
+        }
+        Ok((out_dims, av, bv))
     }
 
     /// SiLU：`x · sigmoid(x)`。
@@ -1397,7 +1417,7 @@ mod bridge {
     };
     use crate::contract::ExecutionContext;
     use crate::contract::{Kernel, OpKey, Operator};
-    use crate::device::DeviceId;
+    use crate::device::{DeviceId, FrameworkArchive, KernelArchive};
     use crate::dtype::DType;
     use crate::prof::operator::{Adjoint, OpDef};
     use crate::registry::Dispatcher;
@@ -1462,45 +1482,118 @@ mod bridge {
         }
     }
 
-    /// 参考档内核清单：`HostKernel` 装配形态同构，宏按算子类型列表一次性展开，
-    /// 新增参考算子只在清单追加一个类型名。
-    macro_rules! ref_kernel_list {
-        ($device:expr, $dtype:expr, $layout:expr, $($op:ident),+ $(,)?) => {{
-            vec![ $(
-                Arc::new(HostKernel::new($op, $device.clone(), $dtype, $layout)),
-            )+ ]
-        }};
+    /// 参考内核工厂：工厂键（`registry.toml` 的 `name`）→ 单态内核实例。Rust 无运行期反射，
+    /// 名→类型映射是一次性代码原语；宏按 (键, 类型) 清单展开 match，新增参考算子只追加一对。
+    /// 装配选择 / 后端门控 / 兜底轨由 `registry.toml` 配置决定，不在代码写死清单。
+    macro_rules! ref_kernel_factory {
+        ($name:expr, $device:expr, $dtype:expr, $layout:expr, $(($key:literal, $op:ident)),+ $(,)?) => {
+            match $name {
+                $( $key => Some(Arc::new(HostKernel::new($op, $device.clone(), $dtype, $layout)) as Arc<dyn Kernel>), )+
+                _ => None,
+            }
+        };
     }
 
-    /// 把主机参考内核登记为各算子族回退实现。
-    ///
-    /// 参考档在策略链中作为对拍基准：硬件 / 库内核同键命中时优先，未命中精确键回退到本实现。
-    /// 上层 `Dispatcher` 只见 [`Kernel`] 抽象，新增参考算子只需在本清单追加一项装配。
-    pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
-        let layout = MemoryLayout::RowMajor;
-        let dtype = DType::F32;
-        let kernels: Vec<Arc<dyn Kernel>> = ref_kernel_list!(
+    /// 内核工厂函数：按工厂键（`registry.toml` 的 `name`）构造擦除态内核。后端各自提供工厂
+    /// （参考档 / 厂商档），装配层按配置 + 门控选择，只认函数契约不认具体后端。
+    pub type KernelFactoryFn = fn(&str, DeviceId, DType, MemoryLayout) -> Option<Arc<dyn Kernel>>;
+
+    /// 参考档工厂：按工厂键实例化主机参考内核；未登记的键返回 `None`（厂商内核待 P2）。
+    pub fn reference_factory(
+        name: &str,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+    ) -> Option<Arc<dyn Kernel>> {
+        ref_kernel_factory!(
+            name,
             device,
             dtype,
             layout,
-            RefMatmul,
-            RefAdd,
-            RefSub,
-            RefMul,
-            RefScale,
-            RefSqrt,
-            RefRecip,
-            RefMaximum,
-            RefSilu,
-            RefRmsNorm,
-            RefLayerNorm,
-            RefSoftmax,
-            RefGelu,
-            RefEmbedding
-        );
-        for kernel in kernels {
-            dispatcher.register_fallback(kernel.kind(), kernel);
+            ("ref-matmul", RefMatmul),
+            ("ref-add", RefAdd),
+            ("ref-sub", RefSub),
+            ("ref-mul", RefMul),
+            ("ref-scale", RefScale),
+            ("ref-sqrt", RefSqrt),
+            ("ref-recip", RefRecip),
+            ("ref-maximum", RefMaximum),
+            ("ref-silu", RefSilu),
+            ("ref-rms-norm", RefRmsNorm),
+            ("ref-layer-norm", RefLayerNorm),
+            ("ref-softmax", RefSoftmax),
+            ("ref-gelu", RefGelu),
+            ("ref-embedding", RefEmbedding),
+        )
+    }
+
+    /// 配置驱动的内核装配（L4）：按 `registry.toml` 逐条登记，后端门控、注入工厂按名实例化、
+    /// 兜底 / 精确双轨与精度集合均由配置决定。`native` 参考路径常驻；其余后端须本机已编译对应
+    /// feature（`compiled`）。工厂未提供的内核名骨架期跳过，不伪接通。装配遍历 / 门控 / 双轨
+    /// 逻辑与具体后端解耦：新增内核只改档案 + 工厂键，新增后端只注入其工厂，本函数不动。
+    pub fn register_kernels(
+        dispatcher: &mut Dispatcher,
+        archive: &KernelArchive,
+        device: DeviceId,
+        frameworks: &FrameworkArchive,
+        factory: KernelFactoryFn,
+    ) {
+        let layout = MemoryLayout::RowMajor;
+        for entry in &archive.kernels {
+            if entry.backend != "native"
+                && !crate::device::framework::compiled(&entry.backend, frameworks)
+            {
+                continue;
+            }
+            if entry.fallback {
+                // 族兜底按 kind 登记（精度无关）；取首档精度构造实例。
+                let dtype = entry.dtypes.first().copied().unwrap_or(DType::F32);
+                if let Some(kernel) = factory(&entry.name, device.clone(), dtype, layout) {
+                    dispatcher.register_fallback(entry.kind.clone(), kernel);
+                }
+            } else {
+                // 精确键按配置精度集合逐档登记；空表回退 F32。
+                let dtypes = if entry.dtypes.is_empty() {
+                    &[DType::F32][..]
+                } else {
+                    &entry.dtypes[..]
+                };
+                for &dtype in dtypes {
+                    if let Some(kernel) = factory(&entry.name, device.clone(), dtype, layout) {
+                        dispatcher.register(kernel);
+                    }
+                }
+            }
         }
+    }
+
+    /// 把随仓参考内核登记为各算子族回退实现（配置驱动）。
+    ///
+    /// 参考档在策略链中作为对拍基准：硬件 / 库内核同键命中时优先，未命中精确键回退到本实现。
+    /// 登记清单由 `registry.toml` 决定（native 后端常驻），不再硬编码类型清单；
+    /// 上层 `Dispatcher` 只见 [`Kernel`] 抽象。
+    pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
+        let archive = shipped_kernel_archive();
+        register_kernels(
+            dispatcher,
+            &archive,
+            device,
+            &FrameworkArchive::default(),
+            reference_factory,
+        );
+    }
+
+    /// 读随仓内核注册表档案；测试与装配入口共享同一路径事实源。
+    fn shipped_kernel_archive() -> KernelArchive {
+        let paths = crate::meta::archive_paths();
+        let table = crate::std::toml::load_table(
+            paths
+                .registry
+                .to_str()
+                .expect("registry archive path utf-8"),
+        )
+        .expect("registry archive parses");
+        KernelArchive::from_table(&table).expect("registry archive valid")
     }
 }
 
@@ -1774,12 +1867,12 @@ mod compare {
     }
 }
 
-pub use bridge::register_reference;
+pub use bridge::{reference_factory, register_kernels, register_reference, KernelFactoryFn};
 pub use compare::{allclose, compare, CompareReport, Mismatch};
 
 #[cfg(test)]
 mod tests {
-    use super::bridge::{register_reference, HostKernel};
+    use super::bridge::{reference_factory, register_kernels, register_reference, HostKernel};
     use super::host::read_view;
     use super::kernels::ReferenceKernel;
     use super::kernels::{
@@ -1800,6 +1893,98 @@ mod tests {
     use crate::storage::Storage;
     use crate::tensor::TensorView;
     use crate::train::autodiff::{GradEdge, GradGraph};
+
+    // ── L4 配置驱动内核装配：registry.toml 决定清单 / 后端门控 / 兜底精确双轨 ──────
+    use crate::device::{FrameworkArchive, KernelArchive, KernelEntry};
+    use crate::strategy::KernelStrategy;
+
+    fn kernel_entry(name: &str, kind: OpKind, backend: &str, fallback: bool) -> KernelEntry {
+        KernelEntry {
+            name: name.into(),
+            kind,
+            strategy: KernelStrategy::Reference,
+            backend: backend.into(),
+            fallback,
+            dtypes: vec![DType::F32],
+            mps: None,
+        }
+    }
+
+    fn select_add(
+        dispatcher: &Dispatcher,
+    ) -> crate::std::error::Result<std::sync::Arc<dyn crate::contract::Kernel>> {
+        dispatcher.select(
+            OpKind::Add,
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[],
+        )
+    }
+
+    crate::rstest!(register_kernels_native_fallback_from_config, [] {
+        // 清单由档案决定：单条 native 兜底条目装配后，族回退命中。
+        let archive = KernelArchive { kernels: vec![kernel_entry("ref-add", OpKind::Add, "native", true)] };
+        let mut dispatcher = Dispatcher::new();
+        register_kernels(&mut dispatcher, &archive, DeviceId::cpu(), &FrameworkArchive::default(), reference_factory);
+        assert!(select_add(&dispatcher).is_ok());
+    });
+
+    crate::rstest!(register_kernels_exact_track_from_config, [] {
+        // fallback=false 走精确键登记：同键选核命中。
+        let archive = KernelArchive { kernels: vec![kernel_entry("ref-add", OpKind::Add, "native", false)] };
+        let mut dispatcher = Dispatcher::new();
+        register_kernels(&mut dispatcher, &archive, DeviceId::cpu(), &FrameworkArchive::default(), reference_factory);
+        assert!(select_add(&dispatcher).is_ok());
+    });
+
+    crate::rstest!(register_kernels_backend_gated, [] {
+        // 非 native 后端须本机已编译；空栈档案下 cuda 未登记 → 跳过，不伪接通。
+        let archive = KernelArchive { kernels: vec![kernel_entry("ref-add", OpKind::Add, "cuda", true)] };
+        let mut dispatcher = Dispatcher::new();
+        register_kernels(&mut dispatcher, &archive, DeviceId::cpu(), &FrameworkArchive::default(), reference_factory);
+        assert!(select_add(&dispatcher).is_err());
+    });
+
+    crate::rstest!(register_kernels_unknown_factory_skipped, [] {
+        // 工厂未提供的内核名骨架期跳过（厂商内核待 P2），不 panic、不伪登记。
+        let archive = KernelArchive { kernels: vec![kernel_entry("ref-nonexistent", OpKind::Add, "native", true)] };
+        let mut dispatcher = Dispatcher::new();
+        register_kernels(&mut dispatcher, &archive, DeviceId::cpu(), &FrameworkArchive::default(), reference_factory);
+        assert!(select_add(&dispatcher).is_err());
+    });
+
+    crate::rstest!(register_reference_loads_shipped_archive, [] {
+        // register_reference 配置驱动：随仓 registry.toml 的 14 个 native 兜底全部装配。
+        let mut dispatcher = Dispatcher::new();
+        register_reference(&mut dispatcher, DeviceId::cpu());
+        for kind in [OpKind::Matmul, OpKind::Add, OpKind::Softmax, OpKind::Embedding] {
+            assert!(dispatcher.select(kind, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[]).is_ok());
+        }
+    });
+
+    crate::rstest!(register_kernels_pluggable_factory, [] {
+        // 工厂注入：装配循环与具体后端解耦，自定义工厂按名提供内核即可登记，循环不动。
+        fn vendor_factory(name: &str, device: DeviceId, dtype: DType, layout: MemoryLayout) -> Option<std::sync::Arc<dyn crate::contract::Kernel>> {
+            (name == "vendor-add").then(|| std::sync::Arc::new(HostKernel::new(RefAdd, device, dtype, layout)) as std::sync::Arc<dyn crate::contract::Kernel>)
+        }
+        let archive = KernelArchive { kernels: vec![kernel_entry("vendor-add", OpKind::Add, "native", true)] };
+        let mut dispatcher = Dispatcher::new();
+        register_kernels(&mut dispatcher, &archive, DeviceId::cpu(), &FrameworkArchive::default(), vendor_factory);
+        assert!(select_add(&dispatcher).is_ok());
+    });
+
+    crate::rstest!(register_kernels_exact_per_dtype, [] {
+        // 精确键按配置精度集合逐档登记：f32 / f64 两键各自命中。
+        let mut entry = kernel_entry("ref-add", OpKind::Add, "native", false);
+        entry.dtypes = vec![DType::F32, DType::F64];
+        let archive = KernelArchive { kernels: vec![entry] };
+        let mut dispatcher = Dispatcher::new();
+        register_kernels(&mut dispatcher, &archive, DeviceId::cpu(), &FrameworkArchive::default(), reference_factory);
+        for dtype in [DType::F32, DType::F64] {
+            assert!(dispatcher.select(OpKind::Add, DeviceId::cpu(), dtype, MemoryLayout::RowMajor, &[]).is_ok());
+        }
+    });
 
     fn view_f32(dims: &[usize], elems: &[f32]) -> TensorView {
         crate::test::fixture_f32(dims, elems)

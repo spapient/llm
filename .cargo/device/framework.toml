@@ -73,7 +73,7 @@ features = ["nccl"]
 [[frameworks]]
 name = "metal"
 feature = "metal"
-status = "placeholder"
+status = "preview"
 platform = ["apple"]
 link = "system-framework"
 requires = []
@@ -88,23 +88,23 @@ features = ["NSObject", "NSString", "NSArray", "NSError", "NSRange"]
 [[frameworks.deps]]
 crate = "objc2-metal"
 version = "0.3.2"
-features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipeline", "MTLTexture", "MTLLibrary"]
+features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLCommandEncoder", "MTLLibrary", "MTLResource", "MTLAllocation", "MTLTypes"]
 [[frameworks.deps]]
 crate = "block2"
 version = "0.6.2"
 features = ["alloc"]
 
-# MPS BLAS / CNN 原语：从属 metal。
+# MPS 厂商预置 GPU 内核：从属 metal。配置读 Lib（libloading dlopen 框架）+ 配置读类名，零手写着色器。
 [[frameworks]]
 name = "metal-mps"
 feature = "metal-mps"
-status = "placeholder"
+status = "preview"
 platform = ["apple"]
 link = "system-framework"
 requires = ["metal"]
 [[frameworks.deps]]
-crate = "objc2-metal-performance-shaders"
-version = "0.3.2"
+crate = "libloading"
+version = "0.9.1"
 features = []
 
 # MPSGraph 计算图：从属 metal。

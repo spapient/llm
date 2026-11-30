@@ -163,6 +163,20 @@ pub(crate) struct Ports {
 }
 
 impl Ports {
+    /// 三端口聚合构造；真实后端模块（如 metal）经此注入落地端口，未落地轴传 `None`。
+    #[allow(dead_code)] // 真实后端端口工厂调用（metal feature 门控；其余族 P2 落地）
+    pub(crate) fn new(
+        probe: Option<Arc<dyn DeviceProbe>>,
+        driver: Option<Arc<dyn NativeDriver>>,
+        report: Option<Arc<dyn FirmwareReport>>,
+    ) -> Self {
+        Self {
+            probe,
+            driver,
+            report,
+        }
+    }
+
     fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
         self.probe.clone()
     }
@@ -175,7 +189,7 @@ impl Ports {
 }
 
 /// 归属判定：档案快照按键直取（与 [`BundlePlatform`] 同一口径）。
-fn owned(ownership: &Ownership, device: &DeviceId) -> bool {
+pub(crate) fn owned(ownership: &Ownership, device: &DeviceId) -> bool {
     ownership
         .get(&device.kind)
         .and_then(|vendors| vendors.get(device.vendor.as_str()))
@@ -253,7 +267,12 @@ fn ports_for(
     firmware: Option<&FirmwareEntry>,
     ownership: &Ownership,
 ) -> Ports {
-    let _ = (driver, firmware); // P2 按 binding / 原语 / 句柄类别 / 能力映射分族
+    // 真实 FFI 按 binding 分族落地：Apple Metal 走配置驱动厂商库执行器（仅 apple target + feature）。
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    if driver.binding == crate::device::registry::DriverBinding::Objc2Metal {
+        return crate::device::vendor::ports(driver, firmware, ownership);
+    }
+    let _ = (driver, firmware); // 其余族（cudarc / libloading）真实 FFI 待落地，骨架期占位
     Ports {
         probe: Some(Arc::new(ConfigProbe)),
         driver: Some(Arc::new(ConfigDriver {
@@ -318,7 +337,7 @@ impl Platform for ReferencePlatform {
 
 /// 档案归属快照：`kind → vendor → 画像`。运行时身份不带型号，同一 `kind + vendor` 的多个
 /// 型号条目取首个画像；装配期一次派生，查询按键直取，不回扫档案。
-type Ownership = HashMap<DeviceKind, HashMap<Box<str>, Capability>>;
+pub(crate) type Ownership = HashMap<DeviceKind, HashMap<Box<str>, Capability>>;
 
 /// 档案驱动平台：只认声明本栈的设备；三端口待对应栈落地，沿用 [`Platform`] 默认 `None`。
 struct BundlePlatform {
@@ -427,7 +446,7 @@ fn placeholder_handle(device: &DeviceId, owned: bool) -> Result<NativeHandle> {
 /// 某条栈是否随本编译编入：feature 只控制编译 / 链接，档案控制设备归属，两层正交。
 /// 门控关系以栈档案 [`FrameworkArchive`] 为唯一事实源：登记了 feature 名的栈判编译期
 /// feature 且当前 target 命中平台约束；参考路径常驻；未登记栈骨架期不编入占位适配。
-fn compiled(name: &str, frameworks: &FrameworkArchive) -> bool {
+pub(crate) fn compiled(name: &str, frameworks: &FrameworkArchive) -> bool {
     frameworks
         .get(name)
         .is_some_and(|entry| match entry.feature.as_deref() {
@@ -446,6 +465,7 @@ fn compiled(name: &str, frameworks: &FrameworkArchive) -> bool {
 const GATED_FEATURES: &[(&str, bool)] = &[
     ("cuda", cfg!(feature = "cuda")),
     ("metal", cfg!(feature = "metal")),
+    ("metal-mps", cfg!(feature = "metal-mps")),
     ("opencl", cfg!(feature = "opencl")),
     ("sycl", cfg!(feature = "sycl")),
     ("vulkan", cfg!(feature = "vulkan")),
@@ -686,7 +706,7 @@ mod tests {
         let a3000 = archive.device(DeviceKind::Gpu, "nvidia", "RTX A3000M").expect("entry");
         let t600 = archive.device(DeviceKind::Gpu, "nvidia", "T600").expect("entry");
         assert_eq!(Capability::from(a3000), cap(&[Fp16, Bf16, Int8, TensorCore]));
-        assert_eq!(Capability::from(t600), cap(&[Fp16, Int8]));
+        assert_eq!(Capability::from(t600), cap(&[Fp16, Int8, TensorCore]));
         // 全档案无 fp8 设备；资格谓词按标志逐项判定。
         assert!(archive.devices.iter().all(|entry| !Capability::from(entry).supports(Fp8)));
         assert!(Capability::from(a3000).supports(TensorCore));

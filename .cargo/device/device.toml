@@ -92,6 +92,7 @@ model = "T600"
 frameworks = ["cuda"]
 arch = "sm75"
 memory_mb = 4096
+accelerator = "tensor_core"
 dtypes = ["f32", "f16", "i8"]
 isas = ["vendor"]
 optimal_dtype = "f16"

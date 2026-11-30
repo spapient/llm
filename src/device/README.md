@@ -352,6 +352,39 @@ optimal_isa = "vendor"
 
 【提案】沿用现有合并方向：`Default → 档案 overlay → 探测 overlay`，装配期一次性 `resolve` 后进入上下文；运行期配置不可变，热更新不进入本层。现状 `ProfileConfig::merge` 与档案 `merge_by_key` 已提供按键整条覆盖的合并范式【`src/device/registry.rs:228-253`】【`src/config/mod.rs:148-159`】。
 
+### 5.6 跨档案引用完整性契约（已落地）
+
+六档案各管一层事实，`ProfileConfig::resolve` 在逐档案 `validate` 之后再做跨档案对账 `reconcile`，对标 JSON Schema 的 `$ref` 解析 + 外键约束 + `additionalProperties:false`：
+
+| 档案 | 层 | 职责 |
+| --- | --- | --- |
+| `device.toml` | 身份/归属/画像 | 设备目录与静态画像；`frameworks` 为开放标签 |
+| `framework.toml` | L1/L2 | 编译门控 + 绑定依赖 + 链接模式 + 接通阶段 |
+| `driver.toml` | L3 | 探测/驱动原语 + 库名/符号 + 句柄类别 |
+| `firmware.toml` | L3 | 版本/健康/能力实测映射 |
+| `operators.toml` | L4 | 算子签名 + 策略偏好链 + 回退链 |
+| `registry.toml` | L4 | 内核实现 ↔ 算子族/后端/策略绑定 |
+
+强引用约束（`reconcile`，违例装配期报错）：
+
+- 内核 `kind` 必须落在 `operators.toml` 已登记算子族内（`OpKind::from_name` 对未知名字回退 `Custom`，故必须显式对账，拼写漂移不被静默吞掉）；
+- 内核 `backend` 必须是 `native` 或 `framework.toml` 已登记栈；
+- 内核 `dtypes` 必须落在算子精度集合内（空集合随输入精度不限）；`strategy` 必须落在算子偏好链内（空链等价 `[reference]`）；
+- `driver.toml` / `firmware.toml` 条目 `name` 必须是已登记栈；
+- 驱动符号绑定族 ↔ 链接模式一致：`cudarc` / `libloading` ↔ `dynamic-loading`，`objc2-metal` ↔ `system-framework`。
+
+开放标签例外：`device.toml` 的 `frameworks` 声明设备能力，可指向尚未登记的栈（如 `odnn/zdnn/coreml/cann/musa` 等真实后端家族，待后续接入），不参与强引用约束；是否可执行仍由 `compiled()` 门控把关。
+
+档案内结构不变量（`validate`）：名非空唯一；`arch_flags` 同段 `min` 唯一（重复 min 让“最高命中”语义歧义）；库平台分表键必须是已知 `TargetPlatform`（`linx` 等拼写漂移解析期暴露）；libloading 族必须给库名；兜底内核每族至多一个；meta 段 schema 版本核对。
+
+能力代际映射事实准确性（`firmware.toml`，依据 NVIDIA Compute Capability 官方表）：CUDA `sm70→fp16+tensor_core`、`sm75→int8`、`sm80→bf16`、`sm89→fp8`；ROCm gfx 分 CDNA/RDNA 两支非线性序、OpenCL 半精度可选（`CL_DEVICE_HALF_FP_CONFIG`），二者不做错误的线性/无条件兜底，`arch_flags` 留空待运行期实测；Metal fp16 全家族（Apple1+）、bf16 自 Apple9（M3）门控。静态画像（`device.toml`）与运行期实测（`firmware.toml`）两层不混，对标 Vulkan ICD “驱动声明的 API 版本不代表本机硬件能力，须运行期查询” 的设计立场。
+
+L4 内核装配（配置驱动，已落地）：`register_kernels(dispatcher, &KernelArchive, device, &FrameworkArchive, factory)` 按 `registry.toml` 逐条登记——`backend` 门控（native 常驻，其余经 `compiled()` 判本机 feature）、注入工厂按 `name` 实例化、`fallback` 决定族兜底 / 精确键双轨、`dtypes` 精确键逐档登记。工厂以函数契约 `KernelFactoryFn` 注入（参考档 `reference_factory` 由宏按 (键, 类型) 清单展开 match，是一次性代码原语），装配循环与具体后端解耦：新增后端只注入其工厂、新增内核只改档案 + 工厂键，遍历 / 门控 / 双轨逻辑不动。`register_reference` 读随仓档案配置驱动登记（不再硬编码 14 类型清单）；`assemble_dispatcher` 用 `profile.kernels` + `profile.frameworks` 装配。工厂未提供的内核名骨架期跳过，不伪接通。
+
+Metal 后端（P2 已落地，配置读 Lib 动态接通；无 metal 专属代码文件、无手写着色器）：通用厂商库执行器 `src/device/vendor.rs` 按 `Objc2Metal` 绑定族接通 Apple GPU，接通方式完全由配置声明——**配置读 Lib**：`driver.toml` metal 条目 `library` 字段声明 MPS 框架动态库路径（macOS 分支），执行器经 `libloading` 运行期 `dlopen` 装载（`metal-mps` feature 拉 `libloading`，非编译期链接）；**配置读类名**：`registry.toml` 的 `mps` 字段声明每算子调用的厂商预置内核类名（matmul→`MPSMatrixMultiplication`、softmax→`MPSMatrixSoftMax`），执行器经 Objective-C 运行期 `AnyClass::get` 按名查类 + `msg_send` 调用 Apple 已编译优化的内核。主机侧纯 Rust FFI 只做 Shared `MTLBuffer` 上下行 + 命令编码，内核本体是 Apple 二进制，数值与主机 oracle 在 f32 容差内一致。L3：`MetalProbe` 经 `MTLCopyAllDevices` 枚举真实 GPU、`MetalDriver` 句柄取 `registryID`（非零）、`MetalFirmware` 报 Metal / 健康 / 实测 fp16（Apple9 起 bf16）。`registry.toml` 登记 2 条 `backend="metal-mps"` 精确键（matmul=vendor、softmax=vectorized）；`assemble_dispatcher` 双趟——native 参考挂 active 设备、MPS 精确键挂 `gpu:apple:0`，cpu 走参考、gpu 命中厂商内核；未被 MPS 覆盖的算子回退 native 参考（同样零着色器）。`framework.toml` metal / metal-mps 状态均 `preview`，依赖 feature 与 `Cargo.toml` 对账。其余五栈（cuda/rocm/opencl/vulkan/sycl）真实 FFI 仍属 P2。
+
+验证矩阵（业界顶尖基线）：`cargo test --lib`（默认 392 通过；`--features metal` 395 通过，含 3 例 Metal 真机探测 / 驱动 / 固件；`--features metal-mps` 400 通过，另含 5 例配置读 Lib 装载 + MPS 厂商内核数值对拍 + 配置事实源 + 生产装配双设备路由）、`cargo test -p testkit`（56 通过，参考对拍 harness 经配置驱动 `register_reference` 复用）、`cargo clippy --lib --all-targets -- -D warnings`（默认 / `metal-mps` / `backends-all` 代码零告警）、`cargo fmt --check`、`cargo check --features backends-all`（六栈全编译；cudarc 未用依赖告警属其余五栈骨架期预期，P2 填 FFI 后消除）。
+
 ---
 
 ## 6. 泛型与零成本抽象

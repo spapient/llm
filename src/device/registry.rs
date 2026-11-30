@@ -791,6 +791,17 @@ impl DriverArchive {
                     entry.name
                 )));
             }
+            // 平台分表键必须是已知目标平台，拼写漂移（如 linx）在解析期暴露。
+            for library in &entry.library {
+                if let Some(platform) = &library.platform {
+                    if TargetPlatform::from_name(platform).is_none() {
+                        return Err(FrameError::InvalidState(format!(
+                            "driver {} library unknown platform {platform}",
+                            entry.name
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -958,6 +969,18 @@ impl FirmwareArchive {
                     entry.name
                 )));
             }
+            // 代际映射 min 唯一：同一能力段内重复 min 会让“最高命中”语义歧义。
+            if let Some(capability) = &entry.capability {
+                let mut mins = HashSet::new();
+                for flag in &capability.arch_flags {
+                    if !mins.insert(flag.min.clone()) {
+                        return Err(FrameError::InvalidState(format!(
+                            "firmware {} duplicate arch_flags min {}",
+                            entry.name, flag.min
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1049,6 +1072,9 @@ pub struct KernelEntry {
     pub backend: String,
     pub fallback: bool,
     pub dtypes: Vec<DType>,
+    /// 厂商预置内核类名（如 `MPSMatrixMultiplication`）：声明式指定后端库内核，
+    /// 无需手写着色器；仅厂商库后端（metal-mps 等）使用，缺省为 `None`。
+    pub mps: Option<String>,
 }
 
 /// 内核档案：一条内核一条登记条目。
@@ -1074,6 +1100,13 @@ impl KernelArchive {
     /// 按内核名取条目。
     pub fn get(&self, name: &str) -> Option<&KernelEntry> {
         self.kernels.iter().find(|entry| entry.name == name)
+    }
+
+    /// 按名合并 overlay：同名单条整条覆盖，新条目并入。
+    pub fn merge(base: &Self, overlay: &Self) -> Self {
+        Self {
+            kernels: merge_by_key(&base.kernels, &overlay.kernels, |entry| entry.name.clone()),
+        }
     }
 
     /// 名非空唯一；后端名非空；兜底内核每族至多一个。
@@ -1119,6 +1152,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     let backend = toml::required_str(table, "backend", "kernel")?;
     let fallback = extract::<bool>(table, "fallback").unwrap_or(false);
     let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
+    let mps = extract::<String>(table, "mps");
     Ok(KernelEntry {
         name,
         kind,
@@ -1126,6 +1160,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
         backend,
         fallback,
         dtypes,
+        mps,
     })
 }
 
@@ -1160,7 +1195,9 @@ const ARCH_FLAG_KEYS: &[&str] = &["min", "flags"];
 /// 内核档案根表允许的段。
 const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
 /// 内核条目允许的键。
-const KERNEL_ENTRY_KEYS: &[&str] = &["name", "kind", "strategy", "backend", "fallback", "dtypes"];
+const KERNEL_ENTRY_KEYS: &[&str] = &[
+    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps",
+];
 
 #[cfg(test)]
 mod tests {
@@ -1487,33 +1524,57 @@ mod tests {
         assert_eq!(cuda.driver_version, "cuDriverGetVersion");
         assert_eq!(cuda.health, "always-healthy");
         let cap = cuda.capability.as_ref().expect("cuda capability");
-        assert_eq!(cap.arch_flags.len(), 3);
-        assert!(cap.arch_flags.iter().any(|f| f.min == "8000" && f.flags.contains(&CapabilityFlag::TensorCore)));
+        // NVIDIA 官方代际表：sm70 FP16+TensorCore / sm75 INT8 / sm80 BF16 / sm89 FP8。
+        assert_eq!(cap.arch_flags.len(), 4);
+        let has = |min: &str, flag: CapabilityFlag| {
+            cap.arch_flags.iter().any(|f| f.min == min && f.flags.contains(&flag))
+        };
+        assert!(has("7000", CapabilityFlag::TensorCore) && has("7000", CapabilityFlag::Fp16));
+        assert!(has("7500", CapabilityFlag::Int8));
+        assert!(has("8000", CapabilityFlag::Bf16));
+        assert!(has("8900", CapabilityFlag::Fp8));
         assert_eq!(cap.shared_mem.as_ref().and_then(|a| a.attr.as_deref()), Some("SHARED_MEMORY_PER_BLOCK"));
-        // metal 走 objc 属性，无 C 符号。
+        // ROCm / OpenCL 代际非线性或半精度可选：不做错误的线性 / 无条件兜底，留空待运行期实测。
+        let rocm = firmwares.get("rocm").expect("rocm firmware");
+        assert!(rocm.capability.as_ref().expect("rocm capability").arch_flags.is_empty());
+        let opencl = firmwares.get("opencl").expect("opencl firmware");
+        assert!(opencl.capability.as_ref().expect("opencl capability").arch_flags.is_empty());
+        // metal 走 objc 属性，无 C 符号；fp16 全家族、bf16 自 Apple9 门控。
         let metal = firmwares.get("metal").expect("metal firmware");
         assert_eq!(metal.driver_version, "none");
         let mcap = metal.capability.as_ref().expect("metal capability");
         assert_eq!(mcap.shared_mem.as_ref().and_then(|a| a.prop.as_deref()), Some("maxThreadgroupMemoryLength"));
+        assert!(mcap.arch_flags.iter().any(|f| f.min == "apple1" && f.flags.contains(&CapabilityFlag::Fp16)));
+        assert!(mcap.arch_flags.iter().any(|f| f.min == "apple9" && f.flags.contains(&CapabilityFlag::Bf16)));
     });
 
     crate::rstest!(kernel_archive_loads_reference_kernels, [] {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
-        // 14 个参考内核，全部 native 后端 + reference 策略 + 族兜底。
-        assert_eq!(kernels.kernels.len(), 14);
-        for entry in &kernels.kernels {
-            assert_eq!(entry.backend, "native");
+        // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps，厂商预置内核）。
+        assert_eq!(kernels.kernels.len(), 16);
+        let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
+        assert_eq!(native.len(), 14);
+        for entry in &native {
             assert_eq!(entry.strategy, KernelStrategy::Reference);
             assert!(entry.fallback);
             assert!(frameworks.get(&entry.backend).is_some());
         }
+        let metal: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "metal-mps").collect();
+        assert_eq!(metal.len(), 2);
+        for entry in &metal {
+            assert!(!entry.fallback);
+            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert!(frameworks.get(&entry.backend).is_some());
+            // 声明式厂商内核：每条 metal-mps 精确键必须指定 MPS 内核类名。
+            assert!(entry.mps.as_deref().is_some_and(|m| m.starts_with("MPS")));
+        }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);
         assert_eq!(matmul.dtypes, vec![DType::F32]);
-        // 每族至多一个兜底（validate 已保证，此处回查）。
+        // 每族至多一个兜底（仅 fallback 条目；Metal 精确键不参与）。
         let mut kinds = HashSet::new();
-        for entry in &kernels.kernels {
+        for entry in kernels.kernels.iter().filter(|e| e.fallback) {
             assert!(kinds.insert(entry.kind.clone()), "duplicate fallback kind");
         }
     });
@@ -1559,5 +1620,34 @@ mod tests {
         "#;
         let table = parse(text).expect("toml");
         assert!(KernelArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(driver_library_unknown_platform_rejected, [] {
+        let text = r#"
+        [[drivers]]
+        name = "opencl"
+        binding = "libloading"
+        library = { linx = "libOpenCL.so.1" }
+        probe = "enumerate"
+        driver = "opencl-queue"
+        "#;
+        let table = parse(text).expect("toml");
+        assert!(DriverArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(firmware_duplicate_arch_min_rejected, [] {
+        let text = r#"
+        [[firmwares]]
+        name = "cuda"
+        driver_version = "cuDriverGetVersion"
+        health = "always-healthy"
+        [firmwares.capability]
+        arch_flags = [
+            { min = 7000, flags = ["fp16"] },
+            { min = 7000, flags = ["tensor_core"] },
+        ]
+        "#;
+        let table = parse(text).expect("toml");
+        assert!(FirmwareArchive::from_table(&table).is_err());
     });
 }

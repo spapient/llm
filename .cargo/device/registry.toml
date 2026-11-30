@@ -1,9 +1,11 @@
 # 内核注册表（标准 TOML，toml crate 解析）。与 `.cargo/device/operators.toml` 正交：
 # operators.toml 登记算子签名、策略偏好链、回退链与基准档；本表登记内核实现清单与绑定关系。
 #
-# 内核实现是 Rust 代码（实现 `Kernel` trait），由内核工厂按 `name` 实例化；本表只声明
-# “绑哪个算子族、什么策略档位、走哪个后端、是否族兜底、注册哪些精度”。装配层按 `backend`
-# 门控 + `name` 查工厂注册到 Dispatcher，主框架不写死算子→内核映射。
+# 内核实现是 Rust 代码（实现 `Kernel` trait），由注入的内核工厂按 `name` 实例化；本表只声明
+# “绑哪个算子族、什么策略档位、走哪个后端、是否族兜底、注册哪些精度”。装配层 `register_kernels`
+# 按 `backend` 门控（native 常驻，其余须本机已编译 feature）+ 工厂按名实例化 + 兜底/精确双轨
+# + 精度集合逐档登记，主框架不写死算子→内核映射。工厂与装配循环解耦：新增后端只注入其工厂，
+# 新增内核只改本表 + 工厂键，装配遍历 / 门控 / 双轨逻辑不动。
 #
 # 字段：
 # - `name` 内核工厂键（代码唯一标识，同时作为内核名）；
@@ -128,3 +130,27 @@ strategy = "reference"
 backend = "native"
 fallback = true
 dtypes = ["f32"]
+
+# ── Apple Metal GPU 内核：声明式厂商预置内核（MPS），挂 gpu:apple:0 ──
+# 仅 apple target + metal-mps feature 编译期登记。不手写任何着色器语言：
+# `mps` 字段声明 Apple Metal Performance Shaders 的预置内核类名，主机侧纯 Rust FFI
+# 经 objc2-metal-performance-shaders 直接调用 Apple 已编译优化的 GPU 内核。
+# 未被 MPS 覆盖的算子不登记精确键，由 native 参考兜底（同样零着色器）。
+# 策略须落在算子偏好链内：matmul 链含 vendor，softmax 链含 vectorized。
+[[kernels]]
+name = "metal-matmul"
+kind = "matmul"
+strategy = "vendor"
+backend = "metal-mps"
+fallback = false
+dtypes = ["f32"]
+mps = "MPSMatrixMultiplication"
+
+[[kernels]]
+name = "metal-softmax"
+kind = "softmax"
+strategy = "vectorized"
+backend = "metal-mps"
+fallback = false
+dtypes = ["f32"]
+mps = "MPSMatrixSoftMax"

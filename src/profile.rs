@@ -18,8 +18,8 @@
 
 use crate::device::framework::FrameworkRegistry;
 use crate::device::{
-    DeviceArchive, DeviceConfig, DeviceId, DriverArchive, FirmwareArchive, FrameworkAdapter,
-    FrameworkArchive,
+    DeviceArchive, DeviceConfig, DeviceId, DriverArchive, DriverBinding, FirmwareArchive,
+    FrameworkAdapter, FrameworkArchive, KernelArchive, LinkMode,
 };
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
@@ -757,6 +757,8 @@ pub struct ProfileConfig {
     pub drivers: DriverArchive,
     /// L3 固件档案：版本 / 健康 / 能力实测原语，端口装配的事实源。
     pub firmwares: FirmwareArchive,
+    /// L4 内核注册表：内核实现与算子族 / 后端 / 策略的绑定关系。
+    pub kernels: KernelArchive,
     pub compress: CodecConfig,
 }
 
@@ -774,6 +776,7 @@ impl ProfileConfig {
             frameworks: FrameworkArchive::merge(&base.frameworks, &overlay.frameworks),
             drivers: DriverArchive::merge(&base.drivers, &overlay.drivers),
             firmwares: FirmwareArchive::merge(&base.firmwares, &overlay.firmwares),
+            kernels: KernelArchive::merge(&base.kernels, &overlay.kernels),
             compress: overlay.compress,
         }
     }
@@ -796,7 +799,84 @@ impl ProfileConfig {
         self.frameworks.validate()?;
         self.drivers.validate()?;
         self.firmwares.validate()?;
+        self.kernels.validate()?;
+        self.reconcile()?;
         Ok(self)
+    }
+
+    /// 跨档案引用完整性对账（配置契约，对标 JSON Schema `$ref` 解析 + 外键约束）：
+    /// 内核绑定 / 驱动 / 固件条目必须落在已登记的算子 / 栈内，精度 / 策略须与算子画像
+    /// 一致，符号绑定族须与链接模式一致。设备档案 `frameworks` 为开放标签（声明设备能力，
+    /// 可指向尚未登记的栈），不参与强引用约束；其余档案间的引用必须可解析。
+    fn reconcile(&self) -> Result<()> {
+        // 驱动 / 固件条目按栈名引用栈登记档案。
+        for entry in &self.drivers.drivers {
+            let Some(framework) = self.frameworks.get(&entry.name) else {
+                return Err(FrameError::InvalidState(format!(
+                    "driver {} references unregistered framework",
+                    entry.name
+                )));
+            };
+            // 符号来源族 ↔ 链接模式一致性：cudarc/libloading 走运行期装载，objc2-metal 走系统 framework。
+            let expected = match entry.binding {
+                DriverBinding::Cudarc | DriverBinding::Libloading => LinkMode::DynamicLoading,
+                DriverBinding::Objc2Metal => LinkMode::SystemFramework,
+            };
+            if framework.link != expected {
+                return Err(FrameError::InvalidState(format!(
+                    "driver {} binding {:?} inconsistent with framework link {:?}",
+                    entry.name, entry.binding, framework.link
+                )));
+            }
+        }
+        for entry in &self.firmwares.firmwares {
+            if self.frameworks.get(&entry.name).is_none() {
+                return Err(FrameError::InvalidState(format!(
+                    "firmware {} references unregistered framework",
+                    entry.name
+                )));
+            }
+        }
+        // 内核绑定按算子族 / 后端 / 精度 / 策略引用算子画像与栈登记档案。
+        for entry in &self.kernels.kernels {
+            let Some(op) = self.operators.ops.iter().find(|op| op.kind() == entry.kind) else {
+                return Err(FrameError::InvalidState(format!(
+                    "kernel {} binds unregistered operator kind {}",
+                    entry.name,
+                    entry.kind.as_str()
+                )));
+            };
+            if entry.backend != "native" && self.frameworks.get(&entry.backend).is_none() {
+                return Err(FrameError::InvalidState(format!(
+                    "kernel {} targets unregistered backend {}",
+                    entry.name, entry.backend
+                )));
+            }
+            for dtype in &entry.dtypes {
+                if !dtype_in_scope(op, *dtype) {
+                    return Err(FrameError::InvalidState(format!(
+                        "kernel {} dtype {} outside operator {} scope",
+                        entry.name,
+                        dtype.as_str(),
+                        op.name
+                    )));
+                }
+            }
+            // 策略偏好链空表等价 [Reference]；内核档位须落在算子偏好链内。
+            let chain = &op.policy.strategy;
+            let in_chain = if chain.is_empty() {
+                entry.strategy == KernelStrategy::Reference
+            } else {
+                chain.contains(&entry.strategy)
+            };
+            if !in_chain {
+                return Err(FrameError::InvalidState(format!(
+                    "kernel {} strategy {:?} outside operator {} preference chain",
+                    entry.name, entry.strategy, op.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 从档案布局锚点装配：设备表 + 算子画像档案 → 画像基线档案 → 顶层用户覆写，逐层叠加后统一校验。
@@ -835,6 +915,12 @@ impl ProfileConfig {
             .ok_or_else(|| FrameError::Format("firmware archive path is not utf-8".into()))?;
         let firmwares = FirmwareArchive::from_table(&crate::std::toml::load_table(firmware_path)?)?;
 
+        let registry_path = paths
+            .registry
+            .to_str()
+            .ok_or_else(|| FrameError::Format("registry archive path is not utf-8".into()))?;
+        let kernels = KernelArchive::from_table(&crate::std::toml::load_table(registry_path)?)?;
+
         let profile_path = paths
             .profile
             .to_str()
@@ -858,6 +944,7 @@ impl ProfileConfig {
             frameworks,
             drivers,
             firmwares,
+            kernels,
             compress: parse_compress(&device_table)?,
         };
         apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
@@ -1117,6 +1204,68 @@ mod tests {
     use crate::device::IsaPreference;
     use crate::std::shape::MemoryLayout;
     use crate::std::toml::parse;
+
+    // ── 跨档案引用完整性对账（配置契约）：随仓档案正例 + 逐规则负例 ──────────
+
+    fn shipped_profile() -> ProfileConfig {
+        ProfileConfig::load_shipped().expect("shipped archives load")
+    }
+
+    crate::rstest!(shipped_archives_reconcile, [] {
+        // 随仓六档案引用完整性自洽：内核绑定 / 驱动 / 固件全部落在已登记算子 / 栈内。
+        shipped_profile().reconcile().expect("shipped archives reconcile");
+    });
+
+    crate::rstest!(kernel_unknown_kind_rejected, [] {
+        let mut profile = shipped_profile();
+        let mut kernel = profile.kernels.kernels[0].clone();
+        kernel.name = "ref-bogus".into();
+        kernel.kind = OpKind::from_name("totally_unknown_op");
+        kernel.fallback = false;
+        profile.kernels.kernels.push(kernel);
+        assert!(profile.reconcile().is_err());
+    });
+
+    crate::rstest!(kernel_unregistered_backend_rejected, [] {
+        let mut profile = shipped_profile();
+        profile.kernels.kernels[0].backend = "bogus_backend".into();
+        assert!(profile.reconcile().is_err());
+    });
+
+    crate::rstest!(kernel_dtype_out_of_scope_rejected, [] {
+        let mut profile = shipped_profile();
+        // ref-matmul 绑定 matmul（允许 f32/f16/bf16）；f64 越界。
+        profile.kernels.kernels[0].dtypes = vec![DType::F64];
+        assert!(profile.reconcile().is_err());
+    });
+
+    crate::rstest!(kernel_strategy_out_of_chain_rejected, [] {
+        let mut profile = shipped_profile();
+        // ref-add 绑定 add（偏好链 reference/vectorized）；vendor 越界。
+        let idx = profile.kernels.kernels.iter().position(|k| k.name == "ref-add").expect("ref-add");
+        profile.kernels.kernels[idx].strategy = KernelStrategy::Vendor;
+        assert!(profile.reconcile().is_err());
+    });
+
+    crate::rstest!(driver_unregistered_framework_rejected, [] {
+        let mut profile = shipped_profile();
+        profile.drivers.drivers[0].name = "bogus_stack".into();
+        assert!(profile.reconcile().is_err());
+    });
+
+    crate::rstest!(driver_binding_link_mismatch_rejected, [] {
+        let mut profile = shipped_profile();
+        // cuda 链接模式 dynamic-loading；objc2-metal 族要求 system-framework，不一致。
+        let idx = profile.drivers.drivers.iter().position(|d| d.name == "cuda").expect("cuda driver");
+        profile.drivers.drivers[idx].binding = DriverBinding::Objc2Metal;
+        assert!(profile.reconcile().is_err());
+    });
+
+    crate::rstest!(firmware_unregistered_framework_rejected, [] {
+        let mut profile = shipped_profile();
+        profile.firmwares.firmwares[0].name = "bogus_stack".into();
+        assert!(profile.reconcile().is_err());
+    });
 
     fn sample_bench(sample_size: usize, measure_secs: f32) -> BenchSpec {
         BenchSpec {

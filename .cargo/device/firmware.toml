@@ -23,9 +23,12 @@ health = "always-healthy"
 shared_mem = { fn = "cuDeviceGetAttribute", attr = "SHARED_MEMORY_PER_BLOCK" }
 max_threads = { fn = "cuDeviceGetAttribute", attr = "MAX_THREADS_PER_BLOCK" }
 arch = { fn = "cuDeviceGetAttribute", attr = "COMPUTE_CAPABILITY" }
+# 代际映射依据 NVIDIA Compute Capability 官方表（TensorRT Support Matrix / CUDA Programming Guide）：
+# Volta sm70 起 FP16 Tensor Core；Turing sm75 起 INT8 Tensor Core；Ampere sm80 起 BF16；Ada sm89 起 FP8。
 arch_flags = [
-    { min = 7000, flags = ["fp16"] },
-    { min = 8000, flags = ["bf16", "tensor_core"] },
+    { min = 7000, flags = ["fp16", "tensor_core"] },
+    { min = 7500, flags = ["int8"] },
+    { min = 8000, flags = ["bf16"] },
     { min = 8900, flags = ["fp8"] },
 ]
 
@@ -40,10 +43,10 @@ health = "always-healthy"
 shared_mem = { fn = "hipDeviceGetAttribute", attr = "hipDeviceAttributeMaxSharedMemoryPerBlock" }
 max_threads = { fn = "hipDeviceGetAttribute", attr = "hipDeviceAttributeMaxThreadsPerBlock" }
 arch = { fn = "hipDeviceGetName" }
-arch_flags = [
-    { min = "gfx900", flags = ["fp16", "int8"] },
-    { min = "gfx1100", flags = ["bf16"] },
-]
+# gfx 代际分 CDNA（gfx9xx）与 RDNA（gfx11xx）两支，字符串非线性序，线性 min 映射不适用：
+# int8 / bf16 / fp8 按家族（CDNA2+ / RDNA3）由 hipGetDeviceProperties 运行期实测；
+# 静态精度画像见 device.toml，arch_flags 留空，不做错误的线性兜底。
+arch_flags = []
 
 # ── OpenCL：版本 + 设备属性读能力 ─────────────────────────────────────────
 [[firmwares]]
@@ -54,9 +57,9 @@ health = "always-healthy"
 [firmwares.capability]
 shared_mem = { fn = "clGetDeviceInfo", attr = "CL_DEVICE_LOCAL_MEM_SIZE" }
 max_threads = { fn = "clGetDeviceInfo", attr = "CL_DEVICE_MAX_WORK_GROUP_SIZE" }
-arch_flags = [
-    { min = 0, flags = ["fp16"] },
-]
+# OpenCL 半精度为可选能力（CL_DEVICE_HALF_FP_CONFIG），并非全设备支持；
+# 不做无条件 fp16 兜底，运行期按 clGetDeviceInfo 属性实测。
+arch_flags = []
 
 # ── Metal：版本走系统，能力走设备属性（escape hatch，objc2 直写）───────────
 [[firmwares]]
@@ -67,8 +70,12 @@ health = "always-healthy"
 [firmwares.capability]
 shared_mem = { prop = "maxThreadgroupMemoryLength" }
 max_threads = { prop = "maxThreadsPerThreadgroup" }
+arch = { prop = "architecture" }
+# Apple GPU 全家族（Apple1+）支持 fp16；bf16 自 Apple9（M3 / A17 Pro）起，按 GPU 家族门控，
+# 不做全设备 bf16 兜底；家族由 MTLDevice architecture 运行期读取。
 arch_flags = [
-    { min = 0, flags = ["fp16", "bf16"] },
+    { min = "apple1", flags = ["fp16"] },
+    { min = "apple9", flags = ["bf16"] },
 ]
 
 # ── Vulkan / SYCL：占位声明，待对应驱动原语落地后再补 ─────────────────────

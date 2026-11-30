@@ -9,7 +9,7 @@ use crate::contract::{Communicator, ExecutionContext, KernelRegistry};
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
-use crate::reference::register_reference;
+use crate::reference::{reference_factory, register_kernels};
 use crate::registry::Dispatcher;
 use crate::std::error::Result;
 use crate::std::shape::MemoryLayout;
@@ -34,14 +34,33 @@ impl PipelineStage {
     }
 }
 
-/// 装配生产调度器：画像算子配置 + 主机参考档回退内核。
+/// 装配生产调度器：画像算子配置 + `registry.toml` 配置驱动的内核登记。
 ///
 /// 参考档是策略链末位 oracle：后端 / 厂商内核实现同一
 /// [`Kernel`](crate::contract::Kernel) 后经 `register` 精确键登记，优先于
-/// 参考回退；未命中精确键时由参考内核兜底，保证同输入可复算。
+/// 参考回退；未命中精确键时由参考内核兜底，保证同输入可复算。内核清单 / 后端门控 /
+/// 兜底轨均由内核注册表档案决定，按本机已编译 feature 门控登记。
 pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
     let mut dispatcher = Dispatcher::from_profile(profile);
-    register_reference(&mut dispatcher, profile.device.device.clone());
+    // native 参考兜底：reference_factory 只认 ref-* 键，metal-* 条目返回 None 跳过。
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        profile.device.device.clone(),
+        &profile.frameworks,
+        reference_factory,
+    );
+    // Metal MPS GPU 精确键挂 gpu:apple:0：metal_factory 只认 metal-* 键，内核类名由 registry.toml
+    // 的 mps 字段声明、框架库由 driver.toml 的 library 字段 dlopen（配置驱动，零手写着色器）。
+    // cpu 查询无精确命中 → 参考兜底；gpu:apple:0 命中厂商预置内核。仅 apple + metal-mps 编译。
+    #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        crate::device::DeviceId::gpu(crate::device::Vendor::new("apple"), 0),
+        &profile.frameworks,
+        crate::device::vendor::metal_factory,
+    );
     dispatcher
 }
 

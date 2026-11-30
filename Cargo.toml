@@ -19,7 +19,7 @@ libloading = { version = "0.9.1", optional = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { version = "0.6.5", optional = true }
 objc2-foundation = { version = "0.3.2", optional = true, features = ["NSObject", "NSString", "NSArray", "NSError", "NSRange"] }
-objc2-metal = { version = "0.3.2", optional = true, features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipeline", "MTLTexture", "MTLLibrary"] }
+objc2-metal = { version = "0.3.2", optional = true, features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLCommandEncoder", "MTLLibrary", "MTLResource", "MTLAllocation", "MTLTypes"] }
 block2 = { version = "0.6.2", optional = true, features = ["alloc"] }
 objc2-metal-performance-shaders = { version = "0.3.2", optional = true }
 objc2-metal-performance-shaders-graph = { version = "0.3.2", optional = true }
@@ -53,7 +53,7 @@ rocm = ["dep:libloading"]
 # ── 子能力轴：先有主栈再开对应绑定库子能力；从属关系同档案 `requires`。 ──
 cuda-cudnn = ["cuda", "cudarc/cudnn"]
 cuda-nccl = ["cuda", "cudarc/nccl"]
-metal-mps = ["metal", "dep:objc2-metal-performance-shaders"]
+metal-mps = ["metal", "dep:libloading"]
 metal-mpsgraph = ["metal", "dep:objc2-metal-performance-shaders-graph"]
 
 # ── 聚合轴：一次选齐六条原生栈；全量构建 / 对拍用。 ──

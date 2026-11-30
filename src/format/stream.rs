@@ -542,99 +542,67 @@ mod manifest {
     /// 清单长度字段位置（魔数 + 版本之后）。
     pub(super) const MANIFEST_LEN_AT: usize = 8;
 
-    /// 文件级自描述清单。
-    #[derive(Clone, Debug, Default)]
-    struct Manifest {
-        architecture: String,
-        quant_scheme: String,
-        group_size: usize,
-        alignment: usize,
-        shard_dim: Option<usize>,
-        checksum_algo: String,
-        metadata: std::collections::HashMap<String, String>,
-    }
+    /// 文件级自描述清单：字段即 JSON 键值表，写出与读入共用同一份结构，不另立 DTO。
+    struct Manifest(Json);
 
     impl Manifest {
-        /// 由权重包元数据派生清单：架构 / 量化方案 / 组大小 / 对齐 / 分片维度均从元数据取，
-        /// 缺段回退默认；自由元数据原样随清单往返。
+        /// 由权重包元数据派生清单：架构 / 量化方案 / 组大小 / 对齐 / 分片维度取自元数据，
+        /// 缺段回退档案默认；自由元数据原样随清单往返。
         fn from_bag(bag: &WeightBag) -> Self {
-            let metadata = bag.metadata_map().clone();
+            let meta = bag.metadata_map();
             let text = |key: &str, fallback: &str| {
-                metadata
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(|| fallback.into())
+                Json::Str(meta.get(key).cloned().unwrap_or_else(|| fallback.into()))
             };
-            let number = |key: &str| metadata.get(key).and_then(|s| s.parse().ok());
-            Self {
-                architecture: text("arch", "unknown"),
-                quant_scheme: text("quant_scheme", "none"),
-                group_size: number("group_size").unwrap_or(0),
-                alignment: number("alignment").unwrap_or(spec().alignment),
-                shard_dim: number("shard_dim"),
-                checksum_algo: checksum_algo().into(),
-                metadata,
-            }
-        }
-
-        fn to_json(&self) -> Json {
-            Json::Obj(
+            let number = |key: &str, fallback: usize| {
+                Json::Num(meta.get(key).and_then(|v| v.parse().ok()).unwrap_or(fallback) as f64)
+            };
+            Self(Json::Obj(
                 [
-                    (
-                        "architecture".to_string(),
-                        Json::Str(self.architecture.clone()),
-                    ),
-                    (
-                        "quant_scheme".to_string(),
-                        Json::Str(self.quant_scheme.clone()),
-                    ),
-                    ("group_size".to_string(), Json::Num(self.group_size as f64)),
-                    ("alignment".to_string(), Json::Num(self.alignment as f64)),
+                    ("architecture".to_string(), text("arch", "unknown")),
+                    ("quant_scheme".to_string(), text("quant_scheme", "none")),
+                    ("group_size".to_string(), number("group_size", 0)),
+                    ("alignment".to_string(), number("alignment", spec().alignment)),
                     (
                         "shard_dim".to_string(),
-                        self.shard_dim.map_or(Json::Null, |d| Json::Num(d as f64)),
+                        meta.get("shard_dim")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .map_or(Json::Null, |d| Json::Num(d as f64)),
                     ),
                     (
                         "checksum_algo".to_string(),
-                        Json::Str(self.checksum_algo.clone()),
+                        Json::Str(checksum_algo().into()),
                     ),
-                    ("metadata".to_string(), json_str_map(&self.metadata)),
+                    ("metadata".to_string(), json_str_map(meta)),
                 ]
                 .into_iter()
                 .collect(),
-            )
+            ))
         }
 
+        /// 读入清单：校验和算法必须在档案能力清单内，其余字段按需取值。
         fn from_json(value: &Json) -> Result<Self> {
-            let text = |key: &str, fallback: &str| {
-                value
-                    .get(key)
-                    .and_then(Json::as_str)
-                    .unwrap_or(fallback)
-                    .to_string()
-            };
-            let number = |key: &str| value.get(key).and_then(Json::as_usize);
-            let manifest = Self {
-                architecture: text("architecture", "unknown"),
-                quant_scheme: text("quant_scheme", "none"),
-                group_size: number("group_size").unwrap_or(0),
-                alignment: number("alignment").unwrap_or(spec().alignment),
-                shard_dim: number("shard_dim"),
-                checksum_algo: text("checksum_algo", checksum_algo()),
-                metadata: str_map_from_json(value.get("metadata")),
-            };
-            if manifest.checksum_algo != checksum_algo() {
+            let algo = value
+                .get("checksum_algo")
+                .and_then(Json::as_str)
+                .unwrap_or(checksum_algo());
+            if algo != checksum_algo() {
                 return Err(FrameError::Format(format!(
-                    "unsupported: l2mf checksum algo '{}'",
-                    manifest.checksum_algo
+                    "unsupported: l2mf checksum algo '{algo}'"
                 )));
             }
-            Ok(manifest)
+            Ok(Self(value.clone()))
+        }
+
+        fn alignment(&self) -> usize {
+            self.0
+                .get("alignment")
+                .and_then(Json::as_usize)
+                .unwrap_or(spec().alignment)
         }
 
         /// 写出采用的布局：数据段起点按清单对齐；条目间是否同样对齐由档案决定。
         fn layout(&self) -> Layout {
-            Layout::of(self.alignment.max(1), spec().entries_aligned)
+            Layout::of(self.alignment().max(1), spec().entries_aligned)
         }
     }
 
@@ -687,9 +655,9 @@ mod manifest {
                 });
             }
 
-            let data_start = super::data_start(&cur, bytes.len(), manifest.alignment, "l2mf")?;
+            let data_start = super::data_start(&cur, bytes.len(), manifest.alignment(), "l2mf")?;
             let mut metadata = vec![("l2mf.version".to_string(), version.to_string())];
-            metadata.extend(manifest.metadata);
+            metadata.extend(str_map_from_json(manifest.0.get("metadata")));
             Ok(Index {
                 data_start,
                 records,
@@ -715,7 +683,7 @@ mod manifest {
 
         fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>> {
             let manifest = Manifest::from_bag(bag);
-            let text = encode(&manifest.to_json());
+            let text = encode(&manifest.0);
             let mut out = Vec::new();
             {
                 let mut w = Writer::new(&mut out);

@@ -34,6 +34,9 @@ sync = true
 [[drivers]]
 name = "metal"
 binding = "objc2-metal"
+# 厂商预置内核框架（MPS）动态库路径：metal-mps 执行器经 libloading 运行期 dlopen 装载，
+# 再按 registry.toml 的 mps 类名查类调用——“从配置读 Lib”，无需编译期链接、无手写着色器。
+library = { macos = "/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders" }
 probe = "metal-devices"      # MTLCopyAllDevices
 driver = "metal-queue"       # MTLDevice → MTLCommandQueue
 handle = "queue"
@@ -58,7 +61,7 @@ sync = true
 [[drivers]]
 name = "opencl"
 binding = "libloading"
-library = { linux = "libOpenCL.so", windows = "OpenCL.dll", macos = "/System/Library/Frameworks/OpenCL.framework/OpenCL", android = "libOpenCL.so" }
+library = { linux = "libOpenCL.so.1", windows = "OpenCL.dll", macos = "/System/Library/Frameworks/OpenCL.framework/OpenCL", android = "libOpenCL.so.1" }
 probe = "enumerate"          # 一次拉全设备
 probe_symbols = { ids = "clGetDeviceIDs", info = "clGetDeviceInfo" }
 driver = "opencl-queue"      # platform → context → command queue
@@ -70,7 +73,7 @@ sync = true
 [[drivers]]
 name = "vulkan"
 binding = "libloading"
-library = { linux = "libvulkan.so", windows = "vulkan-1.dll", macos = "libvulkan.dylib", android = "libvulkan.so" } # macos 实际走 MoltenVK ICD
+library = { linux = "libvulkan.so.1", windows = "vulkan-1.dll", macos = "libvulkan.1.dylib", android = "libvulkan.so.1" } # macos 实际走 MoltenVK ICD（libMoltenVK.dylib），此处装载 Vulkan loader
 probe = "enumerate"
 probe_symbols = { ids = "vkEnumeratePhysicalDevices", props = "vkGetPhysicalDeviceProperties" }
 driver = "vulkan-chain"
