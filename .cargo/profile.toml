@@ -34,3 +34,4 @@ max_seq_len = 4096
 block_size = 16
 gpu_memory_utilization = 0.9
 token_budget = 8192
+# memory_bytes = 0  # 探测到的设备总显存（字节）；留空用主机占位下限，实测回填留 P2。

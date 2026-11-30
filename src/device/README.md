@@ -64,7 +64,7 @@
 - **闭开二分**：`DeviceKind/IsaPreference/CapabilityFlag` 封闭并由 `name_enum!` 同源生成 `as_str/from_name/Display`【`src/device/device.rs:25,47`】；`Vendor/Framework` 开放字符串，由 `open_label!` 同源生成 `as_str/Display`，解析归一复用 `parse_open_label`【`src/std/name.rs`】【`src/device/device.rs:56`】【`src/device/framework.rs:20`】。
 - **目录层 / 运行时层分离**：`DeviceEntry` 存静态目录画像；`Capability` 留给适配器运行时上报【`src/device/registry.rs:37-40`】【`src/device/framework.rs:171,207-220`】。
 - **依赖倒置**：上游 `Context` 只持 `Option<Arc<dyn FrameworkAdapter>>`，不依赖具体厂商【`src/pipeline/context.rs:102,149-150`】；中立接缝 `ExecutionContext` 只暴露 `device()`【`src/exec.rs:18-21`】。
-- **编译门控与档案归属正交**：`compiled()` 只对六条 feature 映射；档案列哪些栈是归属事实，是否随产物链接是构建事实【`src/device/framework.rs:225-233`】。
+- **编译门控与档案归属正交**：`compiled()` 回查栈档案的 feature 名与平台约束，编译期 `cfg!` 判定收敛在 `feature_enabled()` 一处；档案列哪些栈是归属事实，是否随产物链接是构建事实【`src/device/framework.rs:226-248,272-307`】。
 - **最优栈闭环**：`optimal_framework` 不仅参与校验，还经 `framework_order()` 排到同设备栈清单最前（stable，其余保序）；注册表回退选择即按此优先级，无需为厂商写代码分支【`src/device/registry.rs:81-87`】【`src/device/framework.rs:254-290`】。
 - **装配期校验闭环**：键白名单、身份去重、最优值回表对账、未知精度/大类拒绝【`src/device/registry.rs:108,185-225,256-280`】。
 
@@ -75,7 +75,7 @@
 | 原生句柄未落地，恒返回零值 | `src/device/framework.rs:179-182` |
 | 能力为档案静态派生，无运行时实测 | `src/device/framework.rs:171,207-220` |
 | 无厂商原生适配，仅通用 `Adapter` | `src/device/framework.rs:134-172` |
-| 六个以外的栈未挂 feature，装配时不注册 | `src/device/framework.rs:225-233,254-290` |
+| 档案未登记 feature 的栈不挂门控，装配时不注册 | `src/device/framework.rs:226-248,272-307` |
 | 目录匹配只到 `kind+vendor`，型号段未在运行时接通 | `src/device/registry.rs:140-149` |
 | CPU 平台三端口已捆绑入注册表；加速器平台仅归属适配，probe/driver/report 待对应栈补齐；OS 枚举与 FFI 仍属 P2 | `src/device/framework.rs:190-218,346-360` |
 | 设备下层 `Backend` 关联类型无具体实现 | `src/tensor.rs:175-183`；测试桩见 `src/tensor.rs:260-264` |
@@ -276,10 +276,10 @@ pub trait FirmwareReport: Send + Sync {
 
 ### 4.5 平台捆绑装配（已落地）
 
-`FrameworkRegistry::from_archive` 以 [`Platform`] 为装配单元：一条栈 = 一个 `Platform`，归属适配必填，探测 / 驱动 / 上报端口可选（未落地回 `None`）。常驻 CPU 参考平台捆绑全套参考实现；加速器栈按 `compiled()` 门控去重登记档案平台（仅归属适配，三端口待落地）。
+`FrameworkRegistry::from_archives` 以 [`Platform`] 为装配单元：一条栈 = 一个 `Platform`，归属适配必填，探测 / 驱动 / 上报端口可选（未落地回 `None`）。常驻 CPU 参考平台捆绑全套参考实现；加速器栈按 `compiled()` 门控去重登记档案平台（仅归属适配，三端口待落地）。
 
 ```text
-from_archive(archive)
+from_archives(device, frameworks)
   ├─ 注册 BundlePlatform：native 适配 + CpuProbe + CpuDriver + CpuFirmware（三端口 Some）
   ├─ 按 compiled() 门控注册 BundlePlatform：档案驱动适配，probe/driver/report = None
   └─ 探测结果 overlay 进上下文、实测能力校正 Capability —— P1 接通
@@ -329,7 +329,7 @@ optimal_isa = "vendor"
 | 登记设备支持的栈清单与最优栈 | 是 | `frameworks/optimal_framework`；最优栈经 `framework_order()` 置顶回退序【`registry.rs:49-52,81-87`】 |
 | 登记精度/ISA/容量/算力/加速单元 | 是 | 画像轴字段【`registry.rs:54-71`】 |
 | 切换活动设备与栈 | 是 | `[active]` 段【`registry.rs:111-123`】 |
-| 让一条新栈真正可执行 | 否 | 需 feature 门控 + 驱动/后端实现 + 内核登记；`compiled()` 未命中则不注册【`framework.rs:225-233`】 |
+| 让一条新栈真正可执行 | 否 | 需档案 feature 条目 + 门控表分支 + 驱动/后端实现 + 内核登记；`compiled()` 未命中则不注册【`framework.rs:226-248`】 |
 | 真实句柄 / 队列 / 设备内存 | 否 | `native_handle` 当前零值占位【`framework.rs:179-182`】 |
 | 运行时能力实测 | 否 | 待 firmware 探测落地【`framework.rs:171,207-220`】 |
 | 新算子族行为轴 | 否 | `DeviceKind` 为封闭枚举；超出五类的新大类需改代码并补名表 |
@@ -452,7 +452,7 @@ optimal_isa = "vendor"
 
 | # | 代码面 | 落点 | 说明 |
 | --- | --- | --- | --- |
-| 1 | feature 门控条目 | `Cargo.toml` + `compiled()` 映射 | 未列名栈装配时不注册【`framework.rs:225-233`】 |
+| 1 | feature 门控条目 | `framework.toml` 登记 + `Cargo.toml` feature + `feature_enabled()` 分支 | 未命中门控与平台约束的栈装配时不注册【`framework.rs:226-248`】 |
 | 2 | `Platform` 实现 | 新栈独立子模块 | 捆绑归属 `Adapter` 与可选 `Probe/Driver/Report`，向注册表登记一次 |
 | 3 | `DeviceBackend`/`Backend` 实现 | 设备层 + `tensor.rs` 后端侧 | 关联 `Buffer/Tensor<E>`，单态后端张量 |
 | 4 | 装配桥 + 内核登记 | 仿 `HostKernel` 范式 | 单态内核 → `Arc<dyn Kernel>` 注册进 `Dispatcher` |
@@ -513,7 +513,7 @@ optimal_isa = "vendor"
 | 装配桥范式（参考内核） | `src/pipeline/reference/bridge.rs:18-99` |
 | 上下文适配持有 | `src/pipeline/context.rs:99-157` |
 | 中立执行接缝 | `src/exec.rs:18-21` |
-| 编译门控 feature | `Cargo.toml:25-32`；`src/device/framework.rs:225-233` |
+| 编译门控 feature | `Cargo.toml:30-48`；`src/device/framework.rs:226-248` |
 | 档案 schema 校验 | `src/config/meta.rs:10-33` |
 
 ## 附录 B：接口落地状态

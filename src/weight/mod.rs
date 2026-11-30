@@ -41,6 +41,15 @@ pub enum Tier {
     Reserved,
 }
 
+/// 线协议拓扑分类：单流直编 或 多成员容器；同构族共用装配路径与未来容器级优化点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodecCategory {
+    /// 单条自描述字节流：表头 / 清单 + 连续数据段，无外层归档成员。
+    Flat,
+    /// 多成员归档：条目各自成成员，外层容器装配（ZIP）。
+    Archive,
+}
+
 impl FormatKind {
     pub fn magic(self) -> Option<&'static [u8]> {
         match self {
@@ -85,6 +94,15 @@ impl FormatKind {
             FormatKind::Torch | FormatKind::Numpy => Tier::ImportReady,
         }
     }
+
+    /// 线协议拓扑分类。
+    #[must_use]
+    pub fn category(self) -> CodecCategory {
+        match self {
+            FormatKind::L2m | FormatKind::SafeTensors | FormatKind::Gguf => CodecCategory::Flat,
+            FormatKind::Torch | FormatKind::Numpy => CodecCategory::Archive,
+        }
+    }
 }
 
 /// 格式静态描述符：探测、扩展名兜底与档位共用一张闭集表。
@@ -94,6 +112,7 @@ pub struct FormatDescriptor {
     pub short: &'static str,
     pub extensions: &'static [&'static str],
     pub tier: Tier,
+    pub category: CodecCategory,
 }
 
 /// 已登记格式闭集；新增格式只在此表加一行槽位。
@@ -103,30 +122,35 @@ pub const REGISTRY: &[FormatDescriptor] = &[
         short: "l2mf",
         extensions: &["l2mf", "u"],
         tier: Tier::Native,
+        category: CodecCategory::Flat,
     },
     FormatDescriptor {
         kind: FormatKind::SafeTensors,
         short: "safetensors",
         extensions: &["safetensors", "st"],
         tier: Tier::ImportReady,
+        category: CodecCategory::Flat,
     },
     FormatDescriptor {
         kind: FormatKind::Gguf,
         short: "gguf",
         extensions: &["gguf"],
         tier: Tier::ImportReady,
+        category: CodecCategory::Flat,
     },
     FormatDescriptor {
         kind: FormatKind::Torch,
         short: "torch",
         extensions: &["bin", "pth", "pt"],
         tier: Tier::ImportReady,
+        category: CodecCategory::Archive,
     },
     FormatDescriptor {
         kind: FormatKind::Numpy,
         short: "numpy",
         extensions: &["npy", "npz"],
         tier: Tier::ImportReady,
+        category: CodecCategory::Archive,
     },
 ];
 
@@ -663,6 +687,10 @@ mod tests {
         for descriptor in REGISTRY {
             assert_eq!(descriptor.short, descriptor.kind.short_name());
             assert_eq!(descriptor.extensions, descriptor.kind.extensions());
+            assert_eq!(descriptor.category, descriptor.kind.category());
         }
+        assert_eq!(FormatKind::Torch.category(), CodecCategory::Archive);
+        assert_eq!(FormatKind::Numpy.category(), CodecCategory::Archive);
+        assert_eq!(FormatKind::L2m.category(), CodecCategory::Flat);
     });
 }

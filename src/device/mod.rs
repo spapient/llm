@@ -19,4 +19,7 @@ pub use framework::{
     Capability, Framework, FrameworkAdapter, FrameworkRegistry, NativeHandle, Platform,
 };
 pub use hardware::{CpuProbe, DetectedDevice, DeviceProbe};
-pub use registry::{DeviceArchive, DeviceConfig, DeviceEntry};
+pub use registry::{
+    DeviceArchive, DeviceConfig, DeviceEntry, FrameworkArchive, FrameworkDep, FrameworkEntry,
+    FrameworkStatus, LinkMode, TargetPlatform,
+};

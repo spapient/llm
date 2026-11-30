@@ -42,14 +42,35 @@ impl StreamQueue {
 
 /// 尺寸分级的缓存池：释放的块按大小类挂回空闲链表，复用避免反复分配。
 /// 真实指针 / VA 由 framework 适配托管，这里只做簿籍。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MemoryPool {
     free: BTreeMap<usize, Vec<usize>>,
     allocated_bytes: usize,
     next_slot: usize,
+    /// 池簿籍上限（字节）；实测总量 × 利用率装配后回填，探测缺失时取占位上限。
+    cap: usize,
+}
+
+impl Default for MemoryPool {
+    fn default() -> Self {
+        Self::with_capacity(Self::PLACEHOLDER_CAP)
+    }
 }
 
 impl MemoryPool {
+    /// 骨架占位簿籍上限：真实上限来自探测总显存 × `EngineConfig.gpu_memory_utilization`。
+    pub const PLACEHOLDER_CAP: usize = usize::MAX / 4;
+
+    /// 按显式容量装配池；容量至少 1 字节。
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            free: BTreeMap::new(),
+            allocated_bytes: 0,
+            next_slot: 0,
+            cap: bytes.max(1),
+        }
+    }
+
     pub fn alloc(&mut self, bytes: usize, align: usize) -> Result<usize> {
         if align == 0 {
             return Err(FrameError::InvalidState("align must be > 0".into()));
@@ -62,10 +83,10 @@ impl MemoryPool {
             .allocated_bytes
             .checked_add(bytes)
             .ok_or_else(|| FrameError::InvalidState("pool allocation overflow".into()))?;
-        if next > Self::cap() {
+        if next > self.cap {
             return Err(FrameError::OutOfMemory {
                 requested: bytes,
-                available: Self::cap().saturating_sub(self.allocated_bytes),
+                available: self.cap.saturating_sub(self.allocated_bytes),
             });
         }
         self.allocated_bytes = next;
@@ -84,9 +105,9 @@ impl MemoryPool {
         self.allocated_bytes
     }
 
-    fn cap() -> usize {
-        // 骨架占位：真实上限来自 EngineConfig.gpu_memory_utilization 探测。
-        usize::MAX / 4
+    /// 当前簿籍上限（字节）。
+    pub fn capacity(&self) -> usize {
+        self.cap
     }
 }
 
@@ -119,12 +140,22 @@ impl Context {
         framework: Framework,
         adapter: Option<Arc<dyn FrameworkAdapter>>,
     ) -> Self {
+        Self::with_pool_capacity(device, framework, adapter, MemoryPool::PLACEHOLDER_CAP)
+    }
+
+    /// 显式池容量装配上下文：容量由探测总显存 × 利用率推导后传入；探测缺失走占位上限。
+    pub fn with_pool_capacity(
+        device: DeviceId,
+        framework: Framework,
+        adapter: Option<Arc<dyn FrameworkAdapter>>,
+        pool_capacity: usize,
+    ) -> Self {
         Self {
             device,
             framework,
             adapter,
             streams: Arc::new(RwLock::new(StreamQueue::new(Vec::new()))),
-            pool: Arc::new(RwLock::new(MemoryPool::default())),
+            pool: Arc::new(RwLock::new(MemoryPool::with_capacity(pool_capacity))),
             results: HashMap::new(),
         }
     }
@@ -216,5 +247,12 @@ mod tests {
         let c = pool.alloc(32, 1).expect("reuse slot");
         assert_eq!(pool.allocated_bytes(), 32);
         let _ = c;
+    });
+
+    crate::rstest!(memory_pool_capacity_rejects_over_limit, [] {
+        let mut pool = MemoryPool::with_capacity(64);
+        assert_eq!(pool.capacity(), 64);
+        pool.alloc(48, 1).expect("first alloc within cap");
+        assert!(pool.alloc(48, 1).is_err());
     });
 }

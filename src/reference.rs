@@ -1462,6 +1462,16 @@ mod bridge {
         }
     }
 
+    /// 参考档内核清单：`HostKernel` 装配形态同构，宏按算子类型列表一次性展开，
+    /// 新增参考算子只在清单追加一个类型名。
+    macro_rules! ref_kernel_list {
+        ($device:expr, $dtype:expr, $layout:expr, $($op:ident),+ $(,)?) => {{
+            vec![ $(
+                Arc::new(HostKernel::new($op, $device.clone(), $dtype, $layout)),
+            )+ ]
+        }};
+    }
+
     /// 把主机参考内核登记为各算子族回退实现。
     ///
     /// 参考档在策略链中作为对拍基准：硬件 / 库内核同键命中时优先，未命中精确键回退到本实现。
@@ -1469,22 +1479,25 @@ mod bridge {
     pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
         let layout = MemoryLayout::RowMajor;
         let dtype = DType::F32;
-        let kernels: Vec<Arc<dyn Kernel>> = vec![
-            Arc::new(HostKernel::new(RefMatmul, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefAdd, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefSub, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefMul, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefScale, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefSqrt, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefRecip, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefMaximum, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefSilu, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefRmsNorm, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefLayerNorm, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefSoftmax, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefGelu, device.clone(), dtype, layout)),
-            Arc::new(HostKernel::new(RefEmbedding, device.clone(), dtype, layout)),
-        ];
+        let kernels: Vec<Arc<dyn Kernel>> = ref_kernel_list!(
+            device,
+            dtype,
+            layout,
+            RefMatmul,
+            RefAdd,
+            RefSub,
+            RefMul,
+            RefScale,
+            RefSqrt,
+            RefRecip,
+            RefMaximum,
+            RefSilu,
+            RefRmsNorm,
+            RefLayerNorm,
+            RefSoftmax,
+            RefGelu,
+            RefEmbedding
+        );
         for kernel in kernels {
             dispatcher.register_fallback(kernel.kind(), kernel);
         }

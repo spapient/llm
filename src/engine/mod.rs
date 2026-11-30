@@ -12,7 +12,7 @@ pub mod tokenizer;
 
 use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use crate::engine::request::Request;
-use crate::engine::sampler::{GreedySampler, Sampler, SamplingConfig};
+use crate::engine::sampler::{sampler_for, Sampler, SamplingConfig};
 use crate::engine::scheduler::{Batch, Scheduler, SchedulerConfig};
 use crate::engine::tokenizer::Tokenizer;
 use crate::pipeline::DevicePipeline;
@@ -59,7 +59,7 @@ impl Engine {
             scheduler: Scheduler::new(scheduler_config),
             kv,
             pipeline,
-            sampler: Box::new(GreedySampler),
+            sampler: sampler_for(&SamplingConfig::default()),
             tokenizer,
             weights,
             next_id: 1,
@@ -97,6 +97,9 @@ impl Engine {
         ))
     }
 
+    /// 主机占位总显存：档案未回填 `memory_bytes` 探测值时使用；实测探测留 P2。
+    const HOST_PLACEHOLDER_BYTES: u64 = 1024 * 1024 * 1024;
+
     fn estimate_blocks(
         config: &EngineConfig,
         heads: usize,
@@ -118,9 +121,10 @@ impl Engine {
                 "paged kv block_bytes must be > 0".into(),
             ));
         }
-        // 骨架占位：可用显存 = 总显存 × 利用率 − 权重 − 激活；此处给固定下限。
-        let usable_bytes: u64 = 1024 * 1024 * 1024;
-        Ok((usable_bytes / block_bytes as u64).max(1) as usize)
+        // 可用预算 = 探测总显存 × 利用率；权重 / 激活扣减留 P2 profiling 回填。
+        let total = config.memory_bytes.unwrap_or(Self::HOST_PLACEHOLDER_BYTES);
+        let usable = (total as f64 * config.gpu_memory_utilization as f64) as u64;
+        Ok((usable / block_bytes as u64).max(1) as usize)
     }
 
     /// 接入文本请求，返回请求 id。

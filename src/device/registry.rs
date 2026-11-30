@@ -1,4 +1,4 @@
-//! 设备登记表：一张设备表，身份轴 / 软件轴 / 画像轴正交。
+//! 登记表：设备表与栈表两张目录档案，身份轴 / 软件轴 / 画像轴正交。
 //!
 //! - 身份轴：[`DeviceEntry::kind`]（大类）+ [`DeviceEntry::vendor`]（厂商分类标签）+
 //!   [`DeviceEntry::model`]（型号 SKU）。序号只属于运行时实例 [`crate::device::DeviceId`]：
@@ -6,6 +6,8 @@
 //! - 软件轴：[`DeviceEntry::frameworks`] 支持栈清单 + [`DeviceEntry::optimal_framework`]
 //!   最优栈；栈名开放登记（代码不维护封闭枚举），是否随编译启用由 feature 门控把关。
 //! - 画像轴：架构代号、精度 / 指令集集合与偏好、容量、算力。
+//! - 栈表 [`FrameworkArchive`] 与设备表正交：登记每条栈的编译门控、平台约束、绑定依赖、
+//!   从属关系与接通阶段；设备表只引用栈名，不重复登记绑定元数据。
 //!
 //! 厂商只是设备上的分类标签，不建独立厂商表；厂商→设备、框架→设备等反向关系全部派生，
 //! 不在条目里重复存字段。登记表只承载装配期元数据；真实句柄、运行时能力画像与内核注册
@@ -16,7 +18,7 @@ use crate::device::{DeviceId, DeviceKind, IsaPreference};
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 use crate::std::toml::{self, extract, extract_array, table_array, Table};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// 活动设备绑定：运行时实例 + 选用框架栈。档案 `[active]` 段装配，属于设备目录侧概念。
 #[derive(Clone, Debug)]
@@ -244,6 +246,319 @@ fn merge_by_key<T: Clone, K: PartialEq>(
     }
     merged
 }
+
+// ── 栈登记表：编译门控 / 绑定元数据，与设备表正交 ──────────────────────────
+
+/// 接通阶段：参考路径常驻；原生栈按稳定度分层。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameworkStatus {
+    /// 主机参考回退路径，无第三方库。
+    Reference,
+    /// 已接通并验证。
+    Stable,
+    /// 部分接通，能力受限。
+    Preview,
+    /// 仅登记门控与绑定声明，实体未接通。
+    #[default]
+    Placeholder,
+}
+
+crate::name_enum!(FrameworkStatus {
+    Reference => "reference",
+    Stable => "stable",
+    Preview => "preview",
+    Placeholder => "placeholder",
+});
+
+/// 链接 / 装载模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkMode {
+    /// 无原生依赖（参考路径）。
+    #[default]
+    None,
+    /// 运行期 dlopen 符号：构建机无需装 SDK，缺库运行期回带 `UnsupportedDevice`。
+    DynamicLoading,
+    /// 编译期动态链接驱动库（构建机须装对应库）。
+    DynamicLinking,
+    /// 静态链接原生库。
+    StaticLinking,
+    /// 绑定系统 framework（如 Apple Metal / CoreML / Accelerate）。
+    SystemFramework,
+}
+
+crate::name_enum!(LinkMode {
+    None => "none",
+    DynamicLoading => "dynamic-loading",
+    DynamicLinking => "dynamic-linking",
+    StaticLinking => "static-linking",
+    SystemFramework => "system-framework",
+});
+
+/// 目标平台约束；条目清单为空表示跨平台。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetPlatform {
+    Linux,
+    Windows,
+    Macos,
+    Android,
+    /// Apple 生态族（macOS / iOS / tvOS / visionOS）。
+    Apple,
+}
+
+crate::name_enum!(TargetPlatform {
+    Linux => "linux",
+    Windows => "windows",
+    Macos => "macos",
+    Android => "android",
+    Apple => "apple",
+});
+
+impl TargetPlatform {
+    /// 当前编译 target 是否落在该平台约束内；`Apple` 族覆盖 macOS / iOS / tvOS / visionOS。
+    pub fn matches_current(&self) -> bool {
+        match self {
+            Self::Linux => cfg!(target_os = "linux"),
+            Self::Windows => cfg!(target_os = "windows"),
+            Self::Macos => cfg!(target_os = "macos"),
+            Self::Android => cfg!(target_os = "android"),
+            Self::Apple => cfg!(target_vendor = "apple"),
+        }
+    }
+}
+
+/// 绑定依赖声明：Rust 绑定 crate 及其按需开启的子 feature。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FrameworkDep {
+    /// 绑定 crate 名（可选包名别名见 Cargo target 段）。
+    pub crate_name: String,
+    /// 按需开启的子 feature；空清单不额外取子 feature。
+    pub features: Vec<String>,
+}
+
+/// 栈登记条目：编译门控 + 平台约束 + 绑定依赖 + 从属关系 + 接通阶段。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FrameworkEntry {
+    /// 开放栈名；与设备档案 `frameworks` 清单对应。
+    pub name: String,
+    /// 编译期 Cargo feature 名；`None` 表示参考路径，无 feature 门控。
+    pub feature: Option<String>,
+    /// 接通阶段。
+    pub status: FrameworkStatus,
+    /// 目标平台约束；空清单跨平台。
+    pub platform: Vec<TargetPlatform>,
+    /// 链接 / 装载模式。
+    pub link: LinkMode,
+    /// 从属主栈名清单（子能力位先有主栈）；必须落在本档案已登记条目内。
+    pub requires: Vec<String>,
+    /// 绑定依赖声明。
+    pub deps: Vec<FrameworkDep>,
+}
+
+impl FrameworkEntry {
+    /// 开放栈名回查 [`Framework`]；未归一失败时兜底参考路径。
+    pub fn framework(&self) -> Framework {
+        Framework::from_name(&self.name).unwrap_or_else(Framework::native)
+    }
+
+    /// 是否跨平台（平台清单为空）。
+    pub fn cross_platform(&self) -> bool {
+        self.platform.is_empty()
+    }
+
+    /// 当前编译 target 是否满足平台约束；空清单跨平台，任一命中即通过。
+    pub fn platform_matches_current(&self) -> bool {
+        self.cross_platform() || self.platform.iter().any(TargetPlatform::matches_current)
+    }
+}
+
+/// 栈档案：一条栈一条登记条目。
+#[derive(Clone, Debug, Default)]
+pub struct FrameworkArchive {
+    pub frameworks: Vec<FrameworkEntry>,
+}
+
+impl FrameworkArchive {
+    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        toml::reject_unknown(table, FRAMEWORK_ARCHIVE_KEYS, "framework archive")?;
+        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "framework archive")?;
+        let frameworks = table_array(table, "frameworks")
+            .iter()
+            .map(|entry| parse_framework(entry))
+            .collect::<Result<Vec<_>>>()?;
+        let archive = Self { frameworks };
+        archive.validate()?;
+        Ok(archive)
+    }
+
+    /// 按栈名取条目。
+    pub fn get(&self, name: &str) -> Option<&FrameworkEntry> {
+        self.frameworks.iter().find(|entry| entry.name == name)
+    }
+
+    /// 栈名 → 编译期 feature 名；参考路径或未登记返回 `None`。
+    pub fn feature_of(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(|entry| entry.feature.as_deref())
+    }
+
+    /// 栈名从属主栈清单；未登记返回空切片。
+    pub fn requires(&self, name: &str) -> &[String] {
+        self.get(name)
+            .map(|entry| entry.requires.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 按名合并 overlay：同名单条整条覆盖，新条目并入。
+    pub fn merge(base: &Self, overlay: &Self) -> Self {
+        Self {
+            frameworks: merge_by_key(&base.frameworks, &overlay.frameworks, |entry| {
+                entry.name.clone()
+            }),
+        }
+    }
+
+    /// 不变量对账：名非空唯一；feature 名非空；参考路径不带 feature；依赖 crate 非空；
+    /// 从属指向已登记条目且从属关系无环。
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut names = HashSet::new();
+        for entry in &self.frameworks {
+            if entry.name.trim().is_empty() {
+                return Err(FrameError::InvalidState(
+                    "framework name must not be empty".into(),
+                ));
+            }
+            if !seen.insert(entry.name.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "duplicate framework: {}",
+                    entry.name
+                )));
+            }
+            names.insert(entry.name.as_str());
+            if let Some(feature) = &entry.feature {
+                if feature.trim().is_empty() {
+                    return Err(FrameError::InvalidState(format!(
+                        "framework {} feature name must not be blank",
+                        entry.name
+                    )));
+                }
+            }
+            if entry.status == FrameworkStatus::Reference && entry.feature.is_some() {
+                return Err(FrameError::InvalidState(format!(
+                    "reference framework {} must not carry a feature gate",
+                    entry.name
+                )));
+            }
+            for dep in &entry.deps {
+                if dep.crate_name.trim().is_empty() {
+                    return Err(FrameError::InvalidState(format!(
+                        "framework {} dependency crate must not be empty",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        for entry in &self.frameworks {
+            for requirement in &entry.requires {
+                if !names.contains(requirement.as_str()) {
+                    return Err(FrameError::InvalidState(format!(
+                        "framework {} requires unknown framework {requirement}",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        require_acyclic(&self.frameworks)?;
+        Ok(())
+    }
+}
+
+fn parse_framework(table: &Table) -> Result<FrameworkEntry> {
+    toml::reject_unknown(table, FRAMEWORK_ENTRY_KEYS, "framework")?;
+    let name = toml::required_str(table, "name", "framework")?;
+    let feature = extract::<String>(table, "feature").filter(|feature| !feature.trim().is_empty());
+    let status =
+        toml::enum_opt(table, "status", &name, FrameworkStatus::from_name)?.unwrap_or_default();
+    let platform = toml::enum_list(
+        table,
+        "platform",
+        &name,
+        "platform",
+        TargetPlatform::from_name,
+    )?;
+    let link = toml::enum_opt(table, "link", &name, LinkMode::from_name)?.unwrap_or_default();
+    let requires = extract_array::<String>(table, "requires");
+    let deps = table_array(table, "deps")
+        .iter()
+        .map(|entry| parse_framework_dep(entry))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(FrameworkEntry {
+        name,
+        feature,
+        status,
+        platform,
+        link,
+        requires,
+        deps,
+    })
+}
+
+fn parse_framework_dep(table: &Table) -> Result<FrameworkDep> {
+    toml::reject_unknown(table, FRAMEWORK_DEP_KEYS, "framework dep")?;
+    let crate_name = toml::required_str(table, "crate", "framework dep")?;
+    let features = extract_array::<String>(table, "features");
+    Ok(FrameworkDep {
+        crate_name,
+        features,
+    })
+}
+
+/// 从属关系 DFS 环路检测：子能力 → 主栈不应回环。
+fn require_acyclic(entries: &[FrameworkEntry]) -> Result<()> {
+    let graph: HashMap<&str, &[String]> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.requires.as_slice()))
+        .collect();
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    for start in entries.iter().map(|entry| entry.name.as_str()) {
+        visit_requirement(start, &graph, &mut state)?;
+    }
+    Ok(())
+}
+
+fn visit_requirement<'a>(
+    node: &'a str,
+    graph: &HashMap<&'a str, &'a [String]>,
+    state: &mut HashMap<&'a str, u8>,
+) -> Result<()> {
+    match state.get(node).copied().unwrap_or(0) {
+        2 => Ok(()),
+        1 => Err(FrameError::InvalidState(format!(
+            "framework dependency cycle at {node}"
+        ))),
+        _ => {
+            state.insert(node, 1);
+            if let Some(requirements) = graph.get(node) {
+                for requirement in *requirements {
+                    visit_requirement(requirement.as_str(), graph, state)?;
+                }
+            }
+            state.insert(node, 2);
+            Ok(())
+        }
+    }
+}
+
+/// 栈档案根表允许的段。
+const FRAMEWORK_ARCHIVE_KEYS: &[&str] = &["meta", "frameworks"];
+
+/// 栈条目允许的键。
+const FRAMEWORK_ENTRY_KEYS: &[&str] = &[
+    "name", "feature", "status", "platform", "link", "requires", "deps",
+];
+
+/// 栈依赖条目允许的键。
+const FRAMEWORK_DEP_KEYS: &[&str] = &["crate", "features"];
 
 /// 档案根表允许的段；拼写漂移键名在装配期直接报错，不静默忽略。
 const ARCHIVE_KEYS: &[&str] = &["active", "devices", "meta", "compress"];
@@ -508,5 +823,113 @@ mod tests {
     crate::rstest!(archive_unknown_key_rejected, [] {
         let text = entry_toml("cpu", "intel", "X", "\"native\"", "bogus_field = 1");
         assert!(parse_archive(&text).is_err());
+    });
+
+    // ── 栈档案 ────────────────────────────────────────────────────────────
+
+    fn shipped_framework_archive() -> FrameworkArchive {
+        let path = archive_paths()
+            .framework
+            .to_str()
+            .expect("framework archive path is utf-8");
+        let table = load_table(path).expect("shipped framework archive parses");
+        FrameworkArchive::from_table(&table).expect("shipped framework archive validates")
+    }
+
+    fn parse_framework_archive(text: &str) -> Result<FrameworkArchive> {
+        let table = parse(text)?;
+        FrameworkArchive::from_table(&table)
+    }
+
+    crate::rstest!(shipped_framework_archive_loads, [] {
+        let archive = shipped_framework_archive();
+        let native = archive.get("native").expect("native reference stack present");
+        assert_eq!(native.status, FrameworkStatus::Reference);
+        assert!(native.feature.is_none());
+        assert!(native.cross_platform());
+        assert_eq!(native.link, LinkMode::None);
+
+        let cuda = archive.get("cuda").expect("cuda stack present");
+        assert_eq!(cuda.feature.as_deref(), Some("cuda"));
+        assert_eq!(cuda.link, LinkMode::DynamicLoading);
+        assert!(cuda.deps.iter().any(|dep| dep.crate_name == "cudarc"));
+
+        let metal = archive.get("metal").expect("metal stack present");
+        assert!(metal.platform.contains(&TargetPlatform::Apple));
+        assert_eq!(metal.link, LinkMode::SystemFramework);
+
+        // 子能力位从属主栈。
+        assert_eq!(archive.requires("cuda-cudnn"), &["cuda".to_string()]);
+        assert_eq!(archive.requires("metal-mps"), &["metal".to_string()]);
+    });
+
+    crate::rstest!(framework_reference_stack_carries_no_feature, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "native"
+        status = "reference"
+        feature = "native"
+        "#;
+        assert!(parse_framework_archive(text).is_err());
+    });
+
+    crate::rstest!(framework_unknown_platform_rejected, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "cuda"
+        platform = ["quantum"]
+        "#;
+        assert!(parse_framework_archive(text).is_err());
+    });
+
+    crate::rstest!(framework_unknown_requirement_rejected, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "cuda-cudnn"
+        requires = ["cuda"]
+        "#;
+        assert!(parse_framework_archive(text).is_err());
+    });
+
+    crate::rstest!(framework_dependency_cycle_rejected, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "a"
+        requires = ["b"]
+        [[frameworks]]
+        name = "b"
+        requires = ["a"]
+        "#;
+        assert!(parse_framework_archive(text).is_err());
+    });
+
+    crate::rstest!(framework_duplicate_rejected, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "cuda"
+        [[frameworks]]
+        name = "cuda"
+        "#;
+        assert!(parse_framework_archive(text).is_err());
+    });
+
+    crate::rstest!(framework_unknown_key_rejected, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "cuda"
+        bogus_field = 1
+        "#;
+        assert!(parse_framework_archive(text).is_err());
+    });
+
+    crate::rstest!(framework_feature_blank_normalized_to_none, [] {
+        let text = r#"
+        [[frameworks]]
+        name = "native"
+        status = "reference"
+        feature = "   "
+        "#;
+        let archive = parse_framework_archive(text).expect("blank feature accepted");
+        assert!(archive.get("native").expect("entry").feature.is_none());
     });
 }

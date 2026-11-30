@@ -176,6 +176,27 @@ pub trait Backend: 'static + Send + Sync {
     fn device_id(&self) -> DeviceId;
 }
 
+/// 擦除视图持有壳：统一 `view` / `into_view` 出口；类型秩 / 精度 / 后端标记由外层包装携带，
+/// 不进本壳。
+#[derive(Debug, Clone)]
+struct ViewHolder {
+    view: TensorView,
+}
+
+impl ViewHolder {
+    fn new(view: TensorView) -> Self {
+        Self { view }
+    }
+
+    fn view(&self) -> &TensorView {
+        &self.view
+    }
+
+    fn into_view(self) -> TensorView {
+        self.view
+    }
+}
+
 /// 编译期秩 `R` + 元素类型 `E` 绑定的张量包装。
 ///
 /// - 构造时校验运行时秩等于 `R`、运行时 dtype 与 `E::DTYPE` 对齐，不匹配提前报错；
@@ -183,7 +204,7 @@ pub trait Backend: 'static + Send + Sync {
 ///   engine / format；单态化在装配桥边界完成。
 #[derive(Debug, Clone)]
 pub struct TypedTensor<const R: usize, E: Scalar> {
-    view: TensorView,
+    holder: ViewHolder,
     _elem: PhantomData<E>,
 }
 
@@ -197,17 +218,17 @@ impl<const R: usize, E: Scalar> TypedTensor<R, E> {
             return Err(FrameError::UnsupportedDtype(view.dtype().as_str()));
         }
         Ok(Self {
-            view,
+            holder: ViewHolder::new(view),
             _elem: PhantomData,
         })
     }
 
     pub fn view(&self) -> &TensorView {
-        &self.view
+        self.holder.view()
     }
 
     pub fn into_view(self) -> TensorView {
-        self.view
+        self.holder.into_view()
     }
 
     /// 编译期秩（恒等于 `R`）。
@@ -220,24 +241,24 @@ impl<const R: usize, E: Scalar> TypedTensor<R, E> {
 /// [`TypedTensor`]，此处只携带后端标记。
 #[derive(Debug, Clone)]
 pub struct BackendTensor<B: Backend> {
-    view: TensorView,
+    holder: ViewHolder,
     _backend: PhantomData<B>,
 }
 
 impl<B: Backend> BackendTensor<B> {
     pub fn new(view: TensorView) -> Self {
         Self {
-            view,
+            holder: ViewHolder::new(view),
             _backend: PhantomData,
         }
     }
 
     pub fn view(&self) -> &TensorView {
-        &self.view
+        self.holder.view()
     }
 
     pub fn into_view(self) -> TensorView {
-        self.view
+        self.holder.into_view()
     }
 }
 
@@ -278,17 +299,17 @@ mod generic_stub {
 
     #[derive(Clone)]
     pub(crate) struct CpuTensor<E: Scalar> {
-        view: TensorView,
+        holder: ViewHolder,
         _elem: PhantomData<E>,
     }
 
     impl<E: Scalar> BackendTensorLike<E> for CpuTensor<E> {
         fn view(&self) -> &TensorView {
-            &self.view
+            self.holder.view()
         }
 
         fn into_view(self) -> TensorView {
-            self.view
+            self.holder.into_view()
         }
     }
 

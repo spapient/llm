@@ -2,6 +2,7 @@
 //! 压缩条目与多卷归档显式拒绝。32 位尺寸 / 偏移字段被哨兵截断时回退 ZIP64 EOCD 记录与
 //! 条目 extra 槽位读取宽真值；字段偏移全部走越界判据，不在切片上 `unwrap`。
 
+use crate::format::{le_u16, le_u32, le_u64};
 use crate::std::error::{FrameError, Result};
 
 const EOCD_SIG: u32 = 0x0605_4B50;
@@ -18,14 +19,14 @@ const MAX_ENTRY_PREALLOC: usize = 4096;
 
 /// 一条中央目录条目：条目名、压缩方法、数据区间。
 #[derive(Debug, Clone)]
-pub(crate) struct ZipEntry {
+pub(crate) struct ArchiveEntry {
     name: String,
     method: u16,
     start: usize,
     len: usize,
 }
 
-impl ZipEntry {
+impl ArchiveEntry {
     #[must_use]
     pub(crate) fn name(&self) -> &str {
         &self.name
@@ -34,12 +35,12 @@ impl ZipEntry {
 
 /// 已解析的 ZIP 目录，持有来源字节借用。
 #[derive(Debug)]
-pub(crate) struct Zip<'a> {
+pub(crate) struct Archive<'a> {
     bytes: &'a [u8],
-    entries: Vec<ZipEntry>,
+    entries: Vec<ArchiveEntry>,
 }
 
-impl<'a> Zip<'a> {
+impl<'a> Archive<'a> {
     /// 解析中央目录；条目数谎报超规模先拒绝，不换一次巨额分配。
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self> {
         let (cd_offset, total) = directory(bytes)?;
@@ -58,7 +59,7 @@ impl<'a> Zip<'a> {
 
     /// 条目目录，按中央目录书写顺序。
     #[must_use]
-    pub(crate) fn entries(&self) -> &[ZipEntry] {
+    pub(crate) fn entries(&self) -> &[ArchiveEntry] {
         &self.entries
     }
 
@@ -84,7 +85,7 @@ impl<'a> Zip<'a> {
         self.data(entry)
     }
 
-    fn data(&self, entry: &ZipEntry) -> Result<&'a [u8]> {
+    fn data(&self, entry: &ArchiveEntry) -> Result<&'a [u8]> {
         if entry.method != STORED {
             return Err(FrameError::Format(format!(
                 "unsupported: zip: compressed entry '{}' (method {})",
@@ -100,9 +101,12 @@ impl<'a> Zip<'a> {
 /// 中央目录起点与条目总数：EOCD 偏移或条目数被哨兵截断时走 ZIP64 回退。
 fn directory(bytes: &[u8]) -> Result<(usize, usize)> {
     let eocd = locate_eocd(bytes)?;
-    reject_multi_disk(u16_at(bytes, eocd + 4)?, u16_at(bytes, eocd + 6)?)?;
-    let total = u16_at(bytes, eocd + 10)?;
-    let cd_offset = u32_at(bytes, eocd + 16)?;
+    reject_multi_disk(
+        le_u16(bytes, eocd + 4, "zip u16")?,
+        le_u16(bytes, eocd + 6, "zip u16")?,
+    )?;
+    let total = le_u16(bytes, eocd + 10, "zip u16")?;
+    let cd_offset = le_u32(bytes, eocd + 16, "zip u32")?;
     if cd_offset == WIDE_SENTINEL || total == u16::MAX {
         return zip64_directory(bytes, eocd);
     }
@@ -126,22 +130,22 @@ fn zip64_directory(bytes: &[u8], eocd: usize) -> Result<(usize, usize)> {
     let locator = eocd
         .checked_sub(20)
         .ok_or_else(|| FrameError::Format("zip: zip64 locator short".into()))?;
-    if u32_at(bytes, locator)? != LOCATOR_SIG {
+    if le_u32(bytes, locator, "zip u32")? != LOCATOR_SIG {
         return Err(FrameError::Format(
             "zip: zip64 locator signature mismatch".into(),
         ));
     }
-    let z64 = narrow(u64_at(bytes, locator + 8)?)?;
-    if u32_at(bytes, z64)? != ZIP64_SIG {
+    let z64 = narrow(le_u64(bytes, locator + 8, "zip u64")?)?;
+    if le_u32(bytes, z64, "zip u32")? != ZIP64_SIG {
         return Err(FrameError::Format(
             "zip: zip64 eocd signature mismatch".into(),
         ));
     }
-    let disk = u32_at(bytes, z64 + 16)?;
-    let cd_disk = u32_at(bytes, z64 + 20)?;
+    let disk = le_u32(bytes, z64 + 16, "zip u32")?;
+    let cd_disk = le_u32(bytes, z64 + 20, "zip u32")?;
     reject_multi_disk(disk as u16, cd_disk as u16)?;
-    let total = narrow(u64_at(bytes, z64 + 32)?)?;
-    let at = narrow(u64_at(bytes, z64 + 48)?)?;
+    let total = narrow(le_u64(bytes, z64 + 32, "zip u64")?)?;
+    let at = narrow(le_u64(bytes, z64 + 48, "zip u64")?)?;
     Ok((at, total))
 }
 
@@ -150,17 +154,17 @@ fn narrow(value: u64) -> Result<usize> {
 }
 
 /// 一条中央目录记录：名字、方法、数据区间与下一条记录起点。
-fn entry(bytes: &[u8], at: usize) -> Result<(ZipEntry, usize)> {
+fn entry(bytes: &[u8], at: usize) -> Result<(ArchiveEntry, usize)> {
     let fixed = bytes
         .get(at..at + 46)
         .ok_or_else(|| FrameError::Format("zip: central record truncated".into()))?;
-    if u32_at(fixed, 0)? != CD_SIG {
+    if le_u32(fixed, 0, "zip u32")? != CD_SIG {
         return Err(FrameError::Format("zip: central signature mismatch".into()));
     }
-    let method = u16_at(fixed, 10)?;
-    let name_len = usize::from(u16_at(fixed, 28)?);
-    let extra_len = usize::from(u16_at(fixed, 30)?);
-    let comment_len = usize::from(u16_at(fixed, 32)?);
+    let method = le_u16(fixed, 10, "zip u16")?;
+    let name_len = usize::from(le_u16(fixed, 28, "zip u16")?);
+    let extra_len = usize::from(le_u16(fixed, 30, "zip u16")?);
+    let comment_len = usize::from(le_u16(fixed, 32, "zip u16")?);
 
     let name_start = at + 46;
     let name = String::from_utf8(
@@ -188,7 +192,7 @@ fn entry(bytes: &[u8], at: usize) -> Result<(ZipEntry, usize)> {
         .checked_add(46 + name_len + extra_len + comment_len)
         .ok_or_else(|| FrameError::Format("zip: cd offset overflow".into()))?;
     Ok((
-        ZipEntry {
+        ArchiveEntry {
             name,
             method,
             start,
@@ -203,7 +207,7 @@ fn entry(bytes: &[u8], at: usize) -> Result<(ZipEntry, usize)> {
 fn sizes(bytes: &[u8], at: usize, extra_start: usize, extra_len: usize) -> Result<(u64, u64)> {
     let mut wide = [0u64; 3];
     for (idx, offset) in [(0usize, 24usize), (1, 20), (2, 42)] {
-        let narrow = u32_at(bytes, at + offset)?;
+        let narrow = le_u32(bytes, at + offset, "zip u32")?;
         wide[idx] = if narrow != WIDE_SENTINEL {
             u64::from(narrow)
         } else {
@@ -215,7 +219,7 @@ fn sizes(bytes: &[u8], at: usize, extra_start: usize, extra_len: usize) -> Resul
 
 /// 条目起始盘号（中央目录 @34）：哨兵回退 extra 槽 3；非 0 交多卷拒绝路径。
 fn entry_disk(bytes: &[u8], at: usize, extra_start: usize, extra_len: usize) -> Result<u16> {
-    let narrow = u16_at(bytes, at + 34)?;
+    let narrow = le_u16(bytes, at + 34, "zip u16")?;
     let disk = if narrow != DISK_SENTINEL {
         u64::from(narrow)
     } else {
@@ -229,8 +233,8 @@ fn zip64_extra(bytes: &[u8], extra_start: usize, extra_len: usize, field: usize)
     let stop = extra_start.saturating_add(extra_len);
     let mut at = extra_start;
     while at.checked_add(4).is_some_and(|end| end <= stop) {
-        let id = u16_at(bytes, at)?;
-        let size = usize::from(u16_at(bytes, at + 2)?);
+        let id = le_u16(bytes, at, "zip u16")?;
+        let size = usize::from(le_u16(bytes, at + 2, "zip u16")?);
         let body = at + 4;
         if id == ZIP64_EXTRA_ID {
             return slot_value(bytes, body, size, field);
@@ -251,16 +255,16 @@ fn slot_value(bytes: &[u8], body: usize, size: usize, field: usize) -> Result<u6
             "zip: zip64 slot {field} truncated"
         )));
     }
-    u64_at(bytes, body + end - 8)
+    le_u64(bytes, body + end - 8, "zip u64")
 }
 
 /// 本地头起点：签名对得上，30 字节固定段 + 名字 + extra 之后就是数据。
 fn local_start(bytes: &[u8], local: usize) -> Result<usize> {
-    if u32_at(bytes, local)? != LOCAL_SIG {
+    if le_u32(bytes, local, "zip u32")? != LOCAL_SIG {
         return Err(FrameError::Format("zip: local signature mismatch".into()));
     }
-    let name_len = usize::from(u16_at(bytes, local + 26)?);
-    let extra_len = usize::from(u16_at(bytes, local + 28)?);
+    let name_len = usize::from(le_u16(bytes, local + 26, "zip u16")?);
+    let extra_len = usize::from(le_u16(bytes, local + 28, "zip u16")?);
     local
         .checked_add(30 + name_len + extra_len)
         .ok_or_else(|| FrameError::Format("zip: local offset overflow".into()))
@@ -271,7 +275,7 @@ fn locate_eocd(bytes: &[u8]) -> Result<usize> {
     let from = bytes.len().saturating_sub(22 + 65535);
     let mut at = bytes.len().saturating_sub(4);
     loop {
-        if u32_at(bytes, at)? == EOCD_SIG {
+        if le_u32(bytes, at, "zip u32")? == EOCD_SIG {
             return Ok(at);
         }
         if at == from {
@@ -282,7 +286,7 @@ fn locate_eocd(bytes: &[u8]) -> Result<usize> {
     Err(FrameError::Format("zip: EOCD missing".into()))
 }
 
-/// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Zip`]）。条目计数与尺寸走 32 位窄字段，
+/// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]）。条目计数与尺寸走 32 位窄字段，
 /// 打包权重包规模远在 u16 / u32 范围内；CRC 不在读取校验路径上，置 0。
 #[must_use]
 pub(crate) fn build_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -323,29 +327,6 @@ pub(crate) fn build_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
     eocd[16..20].copy_from_slice(&cd_start.to_le_bytes());
     body.extend_from_slice(&eocd);
     body
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> Result<u16> {
-    let raw = bytes
-        .get(at..at + 2)
-        .ok_or_else(|| FrameError::Format("zip: u16 truncated".into()))?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
-    let raw = bytes
-        .get(at..at + 4)
-        .ok_or_else(|| FrameError::Format("zip: u32 truncated".into()))?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> Result<u64> {
-    let raw = bytes
-        .get(at..at + 8)
-        .ok_or_else(|| FrameError::Format("zip: u64 truncated".into()))?;
-    Ok(u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]))
 }
 
 #[cfg(test)]
@@ -475,8 +456,8 @@ mod tests {
 
     crate::rstest!(zip_stored_entry_roundtrip, [] {
         let archive = archive(&[("data/a.bin", &[9, 8, 7])]);
-        let zip = Zip::parse(&archive).expect("parse");
-        let data = zip.data_suffix("a.bin").expect("entry");
+        let arch = Archive::parse(&archive).expect("parse");
+        let data = arch.data_suffix("a.bin").expect("entry");
         assert_eq!(data, &[9, 8, 7]);
     });
 
@@ -485,16 +466,16 @@ mod tests {
         // 唯一一条本地头长度 30 + 名长 10 + 载荷 3；方法码在中央目录 +10。
         let cd_start = 30 + 10 + 3;
         archive[cd_start + 10] = 8;
-        let zip = Zip::parse(&archive).expect("parse");
-        let result = zip.data_suffix("a.bin");
+        let arch = Archive::parse(&archive).expect("parse");
+        let result = arch.data_suffix("a.bin");
         assert!(matches!(result, Err(FrameError::Format(_))));
     });
 
     crate::rstest!(zip_missing_entry_not_found, [] {
         let archive = archive(&[("data/a.bin", &[9])]);
-        let zip = Zip::parse(&archive).expect("parse");
+        let arch = Archive::parse(&archive).expect("parse");
         assert!(matches!(
-            zip.data_suffix("missing.bin"),
+            arch.data_suffix("missing.bin"),
             Err(FrameError::NotFound(_))
         ));
     });
@@ -503,7 +484,7 @@ mod tests {
         let mut archive = archive(&[("data/a.bin", &[9, 8, 7])]);
         let eocd = archive.len() - 22;
         archive[eocd + 4] = 1; // 起始盘号非 0。
-        assert!(Zip::parse(&archive).is_err());
+        assert!(Archive::parse(&archive).is_err());
     });
 
     crate::rstest!(zip_multi_disk_entry_rejected, [] {
@@ -511,13 +492,13 @@ mod tests {
         let mut archive = archive(&[(name, &[9])]);
         let cd = 30 + name.len() + 1;
         archive[cd + 34] = 1; // 条目起始盘号非 0。
-        assert!(Zip::parse(&archive).is_err());
+        assert!(Archive::parse(&archive).is_err());
     });
 
     crate::rstest!(zip64_wide_fields_resolved, [] {
         let archive = zip64_archive();
-        let zip = Zip::parse(&archive).expect("parse");
-        let data = zip.storage_bytes("0").expect("wide entry");
+        let arch = Archive::parse(&archive).expect("parse");
+        let data = arch.storage_bytes("0").expect("wide entry");
         assert_eq!(data, &[1, 2, 3, 4]);
     });
 }

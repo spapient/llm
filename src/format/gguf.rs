@@ -13,13 +13,15 @@
 //! 不猜参数、不静默降级。KV 标量 / 字符串展平进权重包元数据，数组值跳过。
 
 use crate::dtype::DType;
-use crate::format::{view_from_bytes, view_host_bytes, FormatKind, WeightFormat};
+use crate::format::{
+    align_up, plan, shape_product, view_from_bytes, wire_by_dtype, wire_by_key, FormatKind,
+    WeightFormat, DEFAULT_ALIGNMENT,
+};
 use crate::std::error::{FrameError, Result};
 use crate::weight::{QuantMeta, WeightBag, WeightEntry};
 
-pub const GGUF_MAGIC: u32 = 0x4655_4747;
-pub const VERSION: u32 = 3;
-pub const DEFAULT_ALIGNMENT: usize = 32;
+pub(crate) const GGUF_MAGIC: u32 = 0x4655_4747;
+pub(crate) const VERSION: u32 = 3;
 
 const MAX_RANK: u32 = 8;
 const MAX_PREALLOC: usize = 4096;
@@ -49,58 +51,38 @@ fn scalar_width(kind: u32) -> Option<usize> {
     })
 }
 
-/// GGML 张量类型码 → 仓内已注册 [`DType`]；未注册量化 / 码位返回 `None`。
+/// GGML 张量类型码 ↔ 仓内已注册 [`DType`] 单源表；未注册量化 / 码位两侧反查均为 `None`。
+const GGML_CODES: &[(DType, u32)] = &[
+    (DType::F32, 0),
+    (DType::F16, 1),
+    (DType::Q4_0, 2),
+    (DType::Q4_1, 3),
+    (DType::Q5_0, 6),
+    (DType::Q5_1, 7),
+    (DType::Q8_0, 8),
+    (DType::Q8_1, 9),
+    (DType::Q2_K, 10),
+    (DType::Q3_K, 11),
+    (DType::Q4_K, 12),
+    (DType::Q5_K, 13),
+    (DType::Q6_K, 14),
+    (DType::Q8_K, 15),
+    (DType::I8, 24),
+    (DType::I16, 25),
+    (DType::I32, 26),
+    (DType::I64, 27),
+    (DType::F64, 28),
+    (DType::BF16, 30),
+];
+
+/// GGML 张量类型码 → 仓内已注册 [`DType`]。
 fn tensor_dtype(code: u32) -> Option<DType> {
-    Some(match code {
-        0 => DType::F32,
-        1 => DType::F16,
-        2 => DType::Q4_0,
-        3 => DType::Q4_1,
-        6 => DType::Q5_0,
-        7 => DType::Q5_1,
-        8 => DType::Q8_0,
-        9 => DType::Q8_1,
-        10 => DType::Q2_K,
-        11 => DType::Q3_K,
-        12 => DType::Q4_K,
-        13 => DType::Q5_K,
-        14 => DType::Q6_K,
-        15 => DType::Q8_K,
-        24 => DType::I8,
-        25 => DType::I16,
-        26 => DType::I32,
-        27 => DType::I64,
-        28 => DType::F64,
-        30 => DType::BF16,
-        _ => return None,
-    })
+    wire_by_key(GGML_CODES, &code)
 }
 
-/// 仓内已注册 [`DType`] → GGML 类型码；写出方向反查；未注册量化返回 `None`。
+/// 仓内已注册 [`DType`] → GGML 类型码；写出方向反查。
 fn ggml_code(dtype: DType) -> Option<u32> {
-    Some(match dtype {
-        DType::F32 => 0,
-        DType::F16 => 1,
-        DType::Q4_0 => 2,
-        DType::Q4_1 => 3,
-        DType::Q5_0 => 6,
-        DType::Q5_1 => 7,
-        DType::Q8_0 => 8,
-        DType::Q8_1 => 9,
-        DType::Q2_K => 10,
-        DType::Q3_K => 11,
-        DType::Q4_K => 12,
-        DType::Q5_K => 13,
-        DType::Q6_K => 14,
-        DType::Q8_K => 15,
-        DType::I8 => 24,
-        DType::I16 => 25,
-        DType::I32 => 26,
-        DType::I64 => 27,
-        DType::F64 => 28,
-        DType::BF16 => 30,
-        _ => return None,
-    })
+    wire_by_dtype(GGML_CODES, dtype).copied()
 }
 
 /// 张量表条目：名字、映射精度、形状与数据区相对偏移。
@@ -289,16 +271,6 @@ fn write_string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-fn align_up(value: usize, alignment: usize) -> usize {
-    if alignment <= 1 {
-        return value;
-    }
-    value
-        .checked_add(alignment - 1)
-        .map(|rounded| rounded / alignment * alignment)
-        .unwrap_or(usize::MAX)
-}
-
 fn parse(bytes: &[u8]) -> Result<Parsed> {
     let magic = bytes
         .get(0..4)
@@ -378,7 +350,7 @@ fn value_text(value: &Value) -> Option<String> {
     }
 }
 
-pub struct GgufFormat;
+pub(crate) struct GgufFormat;
 
 impl WeightFormat for GgufFormat {
     fn kind(&self) -> FormatKind {
@@ -396,10 +368,7 @@ impl WeightFormat for GgufFormat {
         }
 
         for tensor in &parsed.tensors {
-            let numel = tensor.shape.iter().try_fold(1usize, |acc, &dim| {
-                acc.checked_mul(dim)
-                    .ok_or_else(|| FrameError::Format("gguf: shape overflow".into()))
-            })?;
+            let numel = shape_product(&tensor.shape)?;
             let len = tensor.dtype.byte_len(numel);
             let start = parsed
                 .data_offset
@@ -424,11 +393,11 @@ impl WeightFormat for GgufFormat {
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
         let meta: Vec<(&String, &String)> = bag.metadata_map().iter().collect();
-        let entries: Vec<(&String, &WeightEntry)> = bag.entries().collect();
+        let planned = plan(bag)?;
 
         out.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
         out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(planned.len() as u64).to_le_bytes());
         out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
 
         for (key, value) in &meta {
@@ -437,18 +406,17 @@ impl WeightFormat for GgufFormat {
             write_string(out, value);
         }
 
-        let mut records: Vec<(String, Vec<usize>, u32)> = Vec::with_capacity(entries.len());
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
-        for (name, entry) in &entries {
-            let code = ggml_code(entry.tensor.dtype()).ok_or_else(|| {
+        let mut records: Vec<(String, Vec<usize>, u32)> = Vec::with_capacity(planned.len());
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(planned.len());
+        for item in &planned {
+            let code = ggml_code(item.dtype).ok_or_else(|| {
                 FrameError::Format(format!(
                     "gguf: write unsupported dtype {}",
-                    entry.tensor.dtype().as_str()
+                    item.dtype.as_str()
                 ))
             })?;
-            let payload = view_host_bytes(&entry.tensor)?.to_vec();
-            records.push(((*name).clone(), entry.tensor.shape().dims().to_vec(), code));
-            payloads.push(payload);
+            records.push((item.name.to_string(), item.shape.clone(), code));
+            payloads.push(item.bytes.clone());
         }
 
         let mut offset = 0u64;

@@ -1,112 +1,41 @@
 //! 权重格式适配层。
 //!
 //! - [`FormatKind`]：支持的格式族（定义在 [`crate::weight`]，本层只做编解码适配）；
-//! - [`WeightFormat`]：读 / 写契约，每种格式一个实现；
+//! - [`WeightFormat`]：读 / 写契约，每种格式一个实现；拓扑分类见 [`FormatKind::category`]；
 //! - [`detect`]：按文件头魔数 / 结构特征自动识别；
 //! - [`read`] / [`read_as`] / [`write`]：按格式族分派到具体实现。
 //!
-//! 主流格式对照（调研结论见 README）：
-//! - **safetensors**：8B 头长 + JSON 头 + 原始字节；无可执行代码、零拷贝 mmap、
-//!   可按需懒加载；短板是缺少量化块元信息与模型结构元数据。
-//! - **gguf**：魔数 + 版本 + 张量/KV 计数；类型化 KV 自描述（架构、上下文、
-//!   词表、量化方案）；张量表登记类型与对齐偏移；短板是解析偏 C 中心化。
-//! - **L2MF**：本仓自有权重格式，取二者之长、避二者之短，见 [`own`]。
+//! 分层：[`primitives`] 承载共享线协议原语与规划 / 装配助手；各线格式适配器一个文件：
+//! - 单流直编：[`safetensors`]（8B 头长 + JSON 头 + 原始字节）、
+//!   [`gguf`]（魔数 + 版本 + 类型化 KV / 张量表）、[`l2mf`]（本仓原生格式）。
+//! - 多成员容器：[`torch`]（ZIP + 受限 pickle 栈机，
+//!   pickle 栈机为 torch 私有，内联在 [`torch`] 内）、[`numpy`]（`.npy` 单数组 / `.npz` 容器）。
+//! - [`archive`]：ZIP STORED 容器读写核心，供 numpy / torch 复用。
 
-pub mod gguf;
-pub mod npy;
-pub mod own;
-pub(crate) mod pickle;
-pub mod safe_tensors;
-pub mod torch;
-pub(crate) mod zip;
+pub(crate) mod archive;
+pub(crate) mod gguf;
+pub(crate) mod l2mf;
+pub(crate) mod numpy;
+mod primitives;
+pub(crate) mod safetensors;
+pub(crate) mod torch;
 
-use crate::dtype::DType;
+pub use crate::weight::FormatKind;
+
+// 共享原语对内直通；小端 u32 / u64 对外开放供 testkit fuzz 层回灌边界字节。
+pub(crate) use primitives::{
+    align_up, host_payload, insert_view, le_u16, plan, shape_product, view_from_bytes,
+    wire_by_dtype, wire_by_key, DEFAULT_ALIGNMENT,
+};
+pub use primitives::{le_u32, le_u64};
+
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::Shape;
-use crate::storage::Storage;
-use crate::tensor::TensorView;
 use crate::weight::WeightBag;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-pub use crate::weight::FormatKind;
-
-/// 取视图在主机存储上的连续字节段；非连续 / 设备侧 / 越界显式报错。
-pub(crate) fn view_host_bytes(view: &TensorView) -> Result<&[u8]> {
-    if !view.is_contiguous() {
-        return Err(FrameError::InvalidState(
-            "format: non-contiguous view cannot serialize".into(),
-        ));
-    }
-    let bytes = view
-        .storage()
-        .host_bytes()
-        .ok_or_else(|| FrameError::InvalidState("format: foreign (device) storage".into()))?;
-    let dtype = view.dtype();
-    let numel = view.numel_checked()?;
-    let width = dtype.scalar_bytes().max(1);
-    // 子字节打包类型没有单元素字节宽，驻留长度按块布局推算；原生精度走元素宽度。
-    let len = match dtype.quant_block() {
-        Some(_) => dtype.byte_len(numel),
-        None => numel
-            .checked_mul(width)
-            .ok_or_else(|| FrameError::InvalidState("format: byte length overflow".into()))?,
-    };
-    let offset = view
-        .elem_offset()
-        .checked_mul(width)
-        .ok_or_else(|| FrameError::InvalidState("format: offset overflow".into()))?;
-    bytes
-        .get(offset..offset + len)
-        .ok_or_else(|| FrameError::Format("format: view bytes truncated".into()))
-}
-
-/// 从主机字节段重建连续视图（CPU 路径；mmap 零拷贝为后续适配点）。
-pub(crate) fn view_from_bytes(dtype: DType, shape: &[usize], bytes: Vec<u8>) -> Result<TensorView> {
-    let storage = Storage::from_host(bytes, dtype, crate::device::DeviceId::cpu());
-    TensorView::contiguous(storage, Shape::new(shape))
-}
-
-/// 读取 `N` 字节小端正整数位；越界返回格式错误，不在切片上 `unwrap`。
-fn le_array<const N: usize>(
-    bytes: &[u8],
-    at: usize,
-    what: &str,
-    truncated: &str,
-) -> Result<[u8; N]> {
-    let end = at
-        .checked_add(N)
-        .ok_or_else(|| FrameError::Format(format!("{what}: offset overflow")))?;
-    if end > bytes.len() {
-        return Err(FrameError::Format(format!("{what}: {truncated}")));
-    }
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(&bytes[at..end]);
-    Ok(arr)
-}
-
-/// 小端 u32 读取，越界返回格式错误，不在切片上 `unwrap`。对外暴露供 testkit fuzz 层回灌边界字节。
-pub fn le_u32(bytes: &[u8], at: usize, what: &str) -> Result<u32> {
-    Ok(u32::from_le_bytes(le_array::<4>(
-        bytes,
-        at,
-        what,
-        "truncated u32",
-    )?))
-}
-
-/// 小端 u64 读取，越界返回格式错误，不在切片上 `unwrap`。对外暴露供 testkit fuzz 层回灌边界字节。
-pub fn le_u64(bytes: &[u8], at: usize, what: &str) -> Result<u64> {
-    Ok(u64::from_le_bytes(le_array::<8>(
-        bytes,
-        at,
-        what,
-        "truncated u64",
-    )?))
-}
-
 /// 格式编解码契约。
-pub trait WeightFormat: Send + Sync {
+pub(crate) trait WeightFormat: Send + Sync {
     fn kind(&self) -> FormatKind;
     fn read(&self, bytes: &[u8]) -> Result<WeightBag>;
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>;
@@ -118,11 +47,11 @@ fn registry() -> &'static HashMap<FormatKind, Arc<dyn WeightFormat>> {
     static REG: OnceLock<HashMap<FormatKind, Arc<dyn WeightFormat>>> = OnceLock::new();
     REG.get_or_init(|| {
         let formats: Vec<Arc<dyn WeightFormat>> = vec![
-            Arc::new(safe_tensors::SafeTensorsFormat),
+            Arc::new(safetensors::SafeTensorsFormat),
             Arc::new(gguf::GgufFormat),
-            Arc::new(own::L2mFormat),
+            Arc::new(l2mf::L2mFormat),
             Arc::new(torch::TorchFormat),
-            Arc::new(npy::NpyFormat),
+            Arc::new(numpy::NumpyFormat),
         ];
         formats.into_iter().map(|f| (f.kind(), f)).collect()
     })

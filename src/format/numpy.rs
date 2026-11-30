@@ -4,18 +4,20 @@
 //! 写出单条目落 `.npy`，多条目落 `.npz`。
 
 use crate::dtype::DType;
-use crate::format::view_from_bytes;
-use crate::format::{view_host_bytes, zip, WeightFormat};
+use crate::format::{
+    archive, insert_view, le_u16, le_u32, plan, shape_product, wire_by_dtype, wire_by_key,
+    FormatKind, WeightFormat,
+};
 use crate::std::error::{FrameError, Result};
-use crate::weight::{FormatKind, WeightBag, WeightEntry};
+use crate::weight::WeightBag;
 
 const MAGIC: &[u8] = b"\x93NUMPY";
 const MAX_RANK: usize = 8;
 const MAX_MEMBERS: usize = 4096;
 
-pub(crate) struct NpyFormat;
+pub(crate) struct NumpyFormat;
 
-impl WeightFormat for NpyFormat {
+impl WeightFormat for NumpyFormat {
     fn kind(&self) -> FormatKind {
         FormatKind::Numpy
     }
@@ -23,21 +25,19 @@ impl WeightFormat for NpyFormat {
     fn read(&self, bytes: &[u8]) -> Result<WeightBag> {
         if bytes.starts_with(MAGIC) {
             let (dtype, shape, data) = parse_array(bytes)?;
-            let view = view_from_bytes(dtype, &shape, data)?;
             let mut bag = WeightBag::new(FormatKind::Numpy);
-            bag.insert("array", WeightEntry::new(view))?;
+            insert_view(&mut bag, "array", dtype, &shape, data)?;
             return Ok(bag);
         }
         read_npz(bytes)
     }
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
+        let planned = plan(bag)?;
         let mut members: Vec<(String, Vec<u8>)> = Vec::new();
-        for (name, entry) in bag.entries() {
-            let view = &entry.tensor;
-            let bytes = view_host_bytes(view)?.to_vec();
-            let array = encode_array(view.dtype(), view.shape().dims(), &bytes)?;
-            members.push((name.clone(), array));
+        for item in &planned {
+            let array = encode_array(item.dtype, &item.shape, &item.bytes)?;
+            members.push((item.name.to_string(), array));
         }
         if members.is_empty() {
             return Err(FrameError::Format("numpy: empty archive".into()));
@@ -54,16 +54,16 @@ impl WeightFormat for NpyFormat {
             .iter()
             .map(|(name, array)| (name.as_str(), array.as_slice()))
             .collect();
-        *out = zip::build_stored(&refs);
+        *out = archive::build_stored(&refs);
         Ok(())
     }
 }
 
 fn read_npz(bytes: &[u8]) -> Result<WeightBag> {
-    let zip = zip::Zip::parse(bytes)?;
+    let archive = archive::Archive::parse(bytes)?;
     let mut bag = WeightBag::new(FormatKind::Numpy);
     let mut members = 0usize;
-    for entry in zip.entries() {
+    for entry in archive.entries() {
         let Some(stem) = entry.name().strip_suffix(".npy") else {
             continue;
         };
@@ -71,11 +71,10 @@ fn read_npz(bytes: &[u8]) -> Result<WeightBag> {
         if members > MAX_MEMBERS {
             return Err(FrameError::Format("numpy: npz member count".into()));
         }
-        let body = zip.data_suffix(entry.name())?;
+        let body = archive.data_suffix(entry.name())?;
         let (dtype, shape, data) = parse_array(body)?;
         let name = stem.replace('/', ".");
-        let view = view_from_bytes(dtype, &shape, data)?;
-        bag.insert(name, WeightEntry::new(view))?;
+        insert_view(&mut bag, &name, dtype, &shape, data)?;
     }
     if members == 0 {
         return Err(FrameError::Format("numpy: npz has no .npy member".into()));
@@ -83,47 +82,38 @@ fn read_npz(bytes: &[u8]) -> Result<WeightBag> {
     Ok(bag)
 }
 
-/// 元素类型 → npy typestring（写出方向反查）；清单外精度显式拒绝。
-fn descr_of(dtype: DType) -> Result<&'static str> {
-    match dtype {
-        DType::I8 => Ok("<i1"),
-        DType::I16 => Ok("<i2"),
-        DType::I32 => Ok("<i4"),
-        DType::I64 => Ok("<i8"),
-        DType::U8 => Ok("<u1"),
-        DType::U16 => Ok("<u2"),
-        DType::U32 => Ok("<u4"),
-        DType::U64 => Ok("<u8"),
-        DType::F16 => Ok("<f2"),
-        DType::F32 => Ok("<f4"),
-        DType::F64 => Ok("<f8"),
-        DType::Bool => Ok("?1"),
-        other => Err(FrameError::Format(format!(
-            "unsupported: npy dtype {}",
-            other.as_str()
-        ))),
-    }
+/// 元素类型 → npy typestring 后缀（端序前缀 `<` 由装配侧补）；清单外精度显式拒绝。
+const NPY_DESCR: &[(DType, &str)] = &[
+    (DType::I8, "i1"),
+    (DType::I16, "i2"),
+    (DType::I32, "i4"),
+    (DType::I64, "i8"),
+    (DType::U8, "u1"),
+    (DType::U16, "u2"),
+    (DType::U32, "u4"),
+    (DType::U64, "u8"),
+    (DType::F16, "f2"),
+    (DType::F32, "f4"),
+    (DType::F64, "f8"),
+    (DType::Bool, "?1"),
+];
+
+fn descr_of(dtype: DType) -> Result<String> {
+    wire_by_dtype(NPY_DESCR, dtype)
+        .map(|suffix| {
+            // 布尔无端序族，typestring 直接为 `?1`；数值 / 浮点补小端前缀 `<`。
+            if suffix.starts_with('?') {
+                suffix.to_string()
+            } else {
+                format!("<{suffix}")
+            }
+        })
+        .ok_or_else(|| FrameError::Format(format!("unsupported: npy dtype {}", dtype.as_str())))
 }
 
-/// 装配单个数组 `.npy` 字节：v1.0 头字典按 64 字节边界空格补齐并以换行收尾；
-/// 数据段长度按块布局 / 元素宽度校验。
-fn encode_array(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> {
-    if shape.len() > MAX_RANK {
-        return Err(FrameError::Format("npy: shape rank".into()));
-    }
-    let descr = descr_of(dtype)?;
-    let numel = shape.iter().try_fold(1usize, |acc, dim| {
-        acc.checked_mul(*dim)
-            .ok_or_else(|| FrameError::Format("npy: shape product overflow".into()))
-    })?;
-    let expected = dtype.byte_len(numel);
-    if data.len() != expected {
-        return Err(FrameError::Format(format!(
-            "npy: data length {} != {expected}",
-            data.len()
-        )));
-    }
-    let shape_text = if shape.is_empty() {
+/// 形状维度渲染为 npy 头元组字面量：空形状 `()`，否则 `(d, d, ...)`。
+fn shape_text(shape: &[usize]) -> String {
+    if shape.is_empty() {
         "()".to_string()
     } else {
         format!(
@@ -134,7 +124,25 @@ fn encode_array(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> {
                 .collect::<Vec<_>>()
                 .join(", ")
         )
-    };
+    }
+}
+
+/// 装配单个数组 `.npy` 字节：v1.0 头字典按 64 字节边界空格补齐并以换行收尾；
+/// 数据段长度按块布局 / 元素宽度校验。
+fn encode_array(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> {
+    if shape.len() > MAX_RANK {
+        return Err(FrameError::Format("npy: shape rank".into()));
+    }
+    let descr = descr_of(dtype)?;
+    let numel = shape_product(shape)?;
+    let expected = dtype.byte_len(numel);
+    if data.len() != expected {
+        return Err(FrameError::Format(format!(
+            "npy: data length {} != {expected}",
+            data.len()
+        )));
+    }
+    let shape_text = shape_text(shape);
     let mut header =
         format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_text}, }}");
     while (10 + header.len() + 1) % 64 != 0 {
@@ -173,10 +181,7 @@ fn parse_array(bytes: &[u8]) -> Result<(DType, Vec<usize>, Vec<u8>)> {
     let descr = quoted_field(header, "descr")?;
     let dtype = dtype_of(descr)?;
 
-    let numel: usize = shape
-        .iter()
-        .try_fold(1usize, |acc, dim| acc.checked_mul(*dim))
-        .ok_or_else(|| FrameError::Format("npy: shape product overflow".into()))?;
+    let numel = shape_product(&shape)?;
     let data = bytes
         .get(header_end..)
         .ok_or_else(|| FrameError::Format("npy: data truncated".into()))?;
@@ -199,8 +204,8 @@ fn header_span(bytes: &[u8]) -> Result<usize> {
         return Err(FrameError::Format("npy: magic mismatch".into()));
     }
     match head[6] {
-        1 => u16_at(bytes, 8).map(usize::from),
-        2 | 3 => u32_at(bytes, 8).and_then(|v| {
+        1 => le_u16(bytes, 8, "npy u16").map(usize::from),
+        2 | 3 => le_u32(bytes, 8, "npy u32").and_then(|v| {
             usize::try_from(v).map_err(|_| FrameError::Format("npy: header length".into()))
         }),
         major => Err(FrameError::Format(format!(
@@ -292,59 +297,20 @@ fn dtype_of(typestring: &str) -> Result<DType> {
         .next()
         .ok_or_else(|| FrameError::Format("npy: descr empty".into()))?;
     let width: String = chars.collect();
-    match (kind, width.as_str()) {
-        ('i', "1") => Ok(DType::I8),
-        ('i', "2") => Ok(DType::I16),
-        ('i', "4") => Ok(DType::I32),
-        ('i', "8") => Ok(DType::I64),
-        ('u', "1") => Ok(DType::U8),
-        ('u', "2") => Ok(DType::U16),
-        ('u', "4") => Ok(DType::U32),
-        ('u', "8") => Ok(DType::U64),
-        ('f', "2") => Ok(DType::F16),
-        ('f', "4") => Ok(DType::F32),
-        ('f', "8") => Ok(DType::F64),
-        ('?', "1") => Ok(DType::Bool),
-        _ => Err(FrameError::Format(format!(
-            "unsupported: npy dtype '{typestring}'"
-        ))),
-    }
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> Result<u16> {
-    let raw = bytes
-        .get(at..at + 2)
-        .ok_or_else(|| FrameError::Format("npy: u16 truncated".into()))?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
-    let raw = bytes
-        .get(at..at + 4)
-        .ok_or_else(|| FrameError::Format("npy: u32 truncated".into()))?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    let suffix = format!("{kind}{width}");
+    wire_by_key(NPY_DESCR, &suffix.as_str())
+        .ok_or_else(|| FrameError::Format(format!("unsupported: npy dtype '{typestring}'")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test::read_f32;
+    use crate::weight::WeightEntry;
 
     fn npy_file(descr: &str, shape: &[usize], data: &[u8]) -> Vec<u8> {
-        let shape_text = if shape.is_empty() {
-            "()".to_string()
-        } else {
-            format!(
-                "({})",
-                shape
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        let header =
-            format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_text}, }}");
+        let text = shape_text(shape);
+        let header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {text}, }}");
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.push(1);
@@ -361,7 +327,7 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let bytes = npy_file("<f4", &[2], &payload);
-        let bag = NpyFormat.read(&bytes).expect("npy read");
+        let bag = NumpyFormat.read(&bytes).expect("npy read");
         assert_eq!(bag.entry_count(), 1);
         assert_eq!(read_f32(&bag.get("array").expect("entry").tensor), vec![1.0, 2.0]);
     });
@@ -374,12 +340,12 @@ mod tests {
         bytes.push(0);
         bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
         bytes.extend_from_slice(header.as_bytes());
-        assert!(NpyFormat.read(&bytes).is_err());
+        assert!(NumpyFormat.read(&bytes).is_err());
     });
 
     crate::rstest!(npy_big_endian_rejected, [] {
         let bytes = npy_file(">f4", &[2], &[0, 0, 0, 1, 0, 0, 0, 2]);
-        assert!(NpyFormat.read(&bytes).is_err());
+        assert!(NumpyFormat.read(&bytes).is_err());
     });
 
     crate::rstest!(npy_single_roundtrip, [] {
@@ -387,8 +353,8 @@ mod tests {
         let mut bag = WeightBag::new(FormatKind::Numpy);
         bag.insert("array", WeightEntry::new(view)).expect("insert");
         let mut out = Vec::new();
-        NpyFormat.write(&bag, &mut out).expect("npy write");
-        let back = NpyFormat.read(&out).expect("npy read");
+        NumpyFormat.write(&bag, &mut out).expect("npy write");
+        let back = NumpyFormat.read(&out).expect("npy read");
         assert_eq!(
             read_f32(&back.get("array").expect("entry").tensor),
             vec![1.0, 2.0]
@@ -409,8 +375,8 @@ mod tests {
         let mut bag = WeightBag::new(FormatKind::Numpy);
         bag.insert("array", WeightEntry::new(view)).expect("insert");
         let mut out = Vec::new();
-        NpyFormat.write(&bag, &mut out).expect("npy write");
-        let back = NpyFormat.read(&out).expect("npy read");
+        NumpyFormat.write(&bag, &mut out).expect("npy write");
+        let back = NumpyFormat.read(&out).expect("npy read");
         let bytes = back
             .get("array")
             .expect("entry")
@@ -419,6 +385,15 @@ mod tests {
             .host_bytes()
             .expect("host bytes");
         assert_eq!(bytes, &[1u8, 0, 1]);
+    });
+
+    crate::rstest!(npy_descr_roundtrip, [] {
+        for (dtype, _suffix) in NPY_DESCR {
+            let descr = descr_of(*dtype).expect("mapped dtype");
+            let back = dtype_of(&descr).expect("descr roundtrip");
+            assert_eq!(back, *dtype);
+        }
+        assert!(dtype_of(">f4").is_err());
     });
 
     crate::rstest!(npz_multi_roundtrip, [] {
@@ -434,8 +409,8 @@ mod tests {
         )
         .expect("insert b");
         let mut out = Vec::new();
-        NpyFormat.write(&bag, &mut out).expect("npz write");
-        let back = NpyFormat.read(&out).expect("npz read");
+        NumpyFormat.write(&bag, &mut out).expect("npz write");
+        let back = NumpyFormat.read(&out).expect("npz read");
         assert_eq!(back.entry_count(), 2);
         assert_eq!(read_f32(&back.get("a").expect("entry").tensor), vec![3.0, 4.0]);
         assert_eq!(read_f32(&back.get("b").expect("entry").tensor), vec![5.0]);

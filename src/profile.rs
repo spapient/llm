@@ -17,7 +17,7 @@
 //! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
 
 use crate::device::framework::FrameworkRegistry;
-use crate::device::{DeviceArchive, DeviceConfig, DeviceId, FrameworkAdapter};
+use crate::device::{DeviceArchive, DeviceConfig, DeviceId, FrameworkAdapter, FrameworkArchive};
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::std::error::{FrameError, Result};
@@ -50,6 +50,8 @@ pub struct EngineConfig {
     pub gpu_memory_utilization: f32,
     /// 单步调度允许进入批的新 token 上限（连续批处理预算）。
     pub token_budget: usize,
+    /// 探测到的设备总显存（字节）；`None` 时用主机占位下限，实测留 P2 探测回填。
+    pub memory_bytes: Option<u64>,
 }
 
 impl Default for EngineConfig {
@@ -60,6 +62,7 @@ impl Default for EngineConfig {
             block_size: 16,
             gpu_memory_utilization: 0.9,
             token_budget: 8192,
+            memory_bytes: None,
         }
     }
 }
@@ -86,6 +89,13 @@ impl Config for EngineConfig {
         }
         if self.token_budget == 0 {
             return Err(FrameError::InvalidState("token_budget must be > 0".into()));
+        }
+        if let Some(memory) = self.memory_bytes {
+            if memory == 0 {
+                return Err(FrameError::InvalidState(
+                    "memory_bytes must be > 0 when set".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -637,6 +647,7 @@ const ENGINE_KEYS: &[&str] = &[
     "block_size",
     "gpu_memory_utilization",
     "token_budget",
+    "memory_bytes",
 ];
 /// 精度段允许的键。
 const PRECISION_KEYS: &[&str] = &["compute", "storage", "kv_cache"];
@@ -665,6 +676,7 @@ fn parse_engine(table: &Table) -> Result<EngineConfig> {
             default.gpu_memory_utilization,
         ),
         token_budget: extract_or(table, "token_budget", default.token_budget),
+        memory_bytes: extract::<u64>(table, "memory_bytes"),
     })
 }
 
@@ -736,6 +748,8 @@ pub struct ProfileConfig {
     pub engine: EngineConfig,
     pub operators: OperatorSetConfig,
     pub archive: DeviceArchive,
+    /// 栈登记档案：编译门控 / 绑定元数据，与设备归属档案正交。
+    pub frameworks: FrameworkArchive,
     pub compress: CodecConfig,
 }
 
@@ -750,6 +764,7 @@ impl ProfileConfig {
             engine: overlay.engine,
             operators: OperatorSetConfig::merge(&base.operators, &overlay.operators),
             archive: DeviceArchive::merge(&base.archive, &overlay.archive),
+            frameworks: FrameworkArchive::merge(&base.frameworks, &overlay.frameworks),
             compress: overlay.compress,
         }
     }
@@ -769,6 +784,7 @@ impl ProfileConfig {
         }
         self.operators.validate()?;
         self.archive.validate()?;
+        self.frameworks.validate()?;
         Ok(self)
     }
 
@@ -788,6 +804,13 @@ impl ProfileConfig {
             .to_str()
             .ok_or_else(|| FrameError::Format("operators archive path is not utf-8".into()))?;
         let operators = load_operators_file(operators_path)?;
+
+        let framework_path = paths
+            .framework
+            .to_str()
+            .ok_or_else(|| FrameError::Format("framework archive path is not utf-8".into()))?;
+        let framework_table = crate::std::toml::load_table(framework_path)?;
+        let frameworks = FrameworkArchive::from_table(&framework_table)?;
 
         let profile_path = paths
             .profile
@@ -809,6 +832,7 @@ impl ProfileConfig {
             engine: EngineConfig::default(),
             operators,
             archive,
+            frameworks,
             compress: parse_compress(&device_table)?,
         };
         apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
@@ -821,9 +845,9 @@ impl ProfileConfig {
         Self::load_device_file(archive_paths())
     }
 
-    /// 由设备档案装配框架注册表：加速器栈仅注册本机已编译对应 feature 的栈。
+    /// 由设备档案装配框架注册表：加速器栈仅注册档案登记、本机已编译对应 feature 且平台命中的栈。
     pub fn registry(&self) -> FrameworkRegistry {
-        FrameworkRegistry::from_archive(&Arc::new(self.archive.clone()))
+        FrameworkRegistry::from_archives(&Arc::new(self.archive.clone()), &self.frameworks)
     }
 
     /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。
@@ -1260,6 +1284,14 @@ mod tests {
     crate::rstest!(engine_rejects_zero_utilization, [] {
         let cfg = EngineConfig {
             gpu_memory_utilization: 0.0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(engine_rejects_zero_memory_bytes, [] {
+        let cfg = EngineConfig {
+            memory_bytes: Some(0),
             ..Default::default()
         };
         assert!(cfg.validate().is_err());

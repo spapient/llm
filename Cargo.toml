@@ -24,16 +24,33 @@ path = "src/cli/main.rs"
 opt-level = 3
 lto = "thin"
 
-# 原生栈编译门控：未启用的栈不编译进注册表；真实库探测 / FFI / 句柄注册留 P2。
-# 各栈将来按需挂 optional 依赖（cuda→cudarc，metal→metal 框架，opencl/sycl/vulkan/rocm→libloading）。
+# 原生栈编译门控（L1）+ 子能力从属聚合（L2）。门控名与
+# `.cargo/device/framework.toml` 各条目 `feature` 对齐，档案为栈→构建关系单一事实源；
+# 未登记栈骨架期不编入。真实库探测 / FFI / 句柄注册留 P2。
 [features]
 default = []
-metal = []
+
+# ── 后端存在轴：一条栈一个 feature；default 零后端，参考路径 native 常驻编译。 ──
 cuda = []
+metal = []
 opencl = []
 sycl = []
 vulkan = []
 rocm = []
+
+# ── 子能力轴：先有主栈再开对应绑定库子能力；从属关系同档案 `requires`。 ──
+cuda-cudnn = ["cuda"]
+cuda-nccl = ["cuda"]
+metal-mps = ["metal"]
+metal-mpsgraph = ["metal"]
+
+# ── 聚合轴：一次选齐六条原生栈；全量构建 / 对拍用。 ──
+backends-all = ["cuda", "metal", "opencl", "sycl", "vulkan", "rocm"]
+
+# P2 接线位：后端 feature 经 `dep:` 聚合 optional 绑定 crate（cuda→cudarc，
+# metal→objc2-* + block2，opencl/sycl/vulkan/rocm→libloading）；Apple 绑定收
+# `[target.'cfg(target_vendor = "apple")'.dependencies]` 段别名；绑定 crate 版本、
+# 子 feature、链接模式与平台约束以 framework.toml 为事实源，不在清单重复登记。
 
 [workspace]
 members = ["xtask", "testkit"]

@@ -14,24 +14,22 @@
 //! - mmap 零拷贝与单张量按需懒加载为后续适配点，当前走主机字节段往返。
 
 use crate::dtype::DType;
-use crate::format::{view_from_bytes, view_host_bytes, FormatKind, WeightFormat};
+use crate::format::{insert_view, plan, wire_by_dtype, wire_by_key, FormatKind, WeightFormat};
 use crate::std::error::{FrameError, Result};
 use crate::std::json::{encode, parse, Json};
-use crate::weight::{WeightBag, WeightEntry};
+use crate::weight::WeightBag;
 
 /// 头中单个张量条目。
 #[derive(Clone, Debug)]
-pub struct SafeEntry {
-    pub dtype: DType,
-    pub shape: Vec<usize>,
-    pub offsets: [usize; 2],
+pub(crate) struct SafeEntry {
+    pub(crate) offsets: [usize; 2],
 }
 
 /// 头大小上限（100MB，对齐 safetensors DOS 保护）。
-pub const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+pub(crate) const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
 const METADATA_KEY: &str = "__metadata__";
 
-pub struct SafeTensorsFormat;
+pub(crate) struct SafeTensorsFormat;
 
 impl SafeTensorsFormat {
     /// 解析头长并返回 `(header_len, data_start)`。
@@ -60,7 +58,7 @@ impl SafeTensorsFormat {
     }
 
     /// 校验条目偏移落在数据段内。
-    pub fn check_bounds(entry: &SafeEntry, body_len: usize) -> Result<()> {
+    pub(crate) fn check_bounds(entry: &SafeEntry, body_len: usize) -> Result<()> {
         let [begin, end] = entry.offsets;
         if begin > end || end > body_len {
             return Err(FrameError::Format(
@@ -71,48 +69,32 @@ impl SafeTensorsFormat {
     }
 }
 
-/// 仓内精度 → safetensors dtype 名；量化块类型不在规范内，返回 `None`。
+/// 仓内精度 ↔ safetensors dtype 名 单源表；量化块类型不在规范内，两侧反查均为 `None`。
+const SAFE_NAMES: &[(DType, &str)] = &[
+    (DType::F64, "F64"),
+    (DType::F32, "F32"),
+    (DType::F16, "F16"),
+    (DType::BF16, "BF16"),
+    (DType::F8E4M3, "F8E4M3"),
+    (DType::F8E5M2, "F8E5M2"),
+    (DType::I64, "I64"),
+    (DType::I32, "I32"),
+    (DType::I16, "I16"),
+    (DType::I8, "I8"),
+    (DType::U64, "U64"),
+    (DType::U32, "U32"),
+    (DType::U16, "U16"),
+    (DType::U8, "U8"),
+    (DType::Bool, "BOOL"),
+];
+
+/// 仓内精度 → safetensors dtype 名；量化块类型返回 `None`。
 fn safe_name(dtype: DType) -> Option<&'static str> {
-    Some(match dtype {
-        DType::F64 => "F64",
-        DType::F32 => "F32",
-        DType::F16 => "F16",
-        DType::BF16 => "BF16",
-        DType::F8E4M3 => "F8E4M3",
-        DType::F8E5M2 => "F8E5M2",
-        DType::I64 => "I64",
-        DType::I32 => "I32",
-        DType::I16 => "I16",
-        DType::I8 => "I8",
-        DType::U64 => "U64",
-        DType::U32 => "U32",
-        DType::U16 => "U16",
-        DType::U8 => "U8",
-        DType::Bool => "BOOL",
-        // 其余均为量化块类型：不在 safetensors 规范内，统一排除。
-        _ => return None,
-    })
+    wire_by_dtype(SAFE_NAMES, dtype).copied()
 }
 
 fn from_safe_name(name: &str) -> Option<DType> {
-    Some(match name {
-        "F64" => DType::F64,
-        "F32" => DType::F32,
-        "F16" => DType::F16,
-        "BF16" => DType::BF16,
-        "F8E4M3" => DType::F8E4M3,
-        "F8E5M2" => DType::F8E5M2,
-        "I64" => DType::I64,
-        "I32" => DType::I32,
-        "I16" => DType::I16,
-        "I8" => DType::I8,
-        "U64" => DType::U64,
-        "U32" => DType::U32,
-        "U16" => DType::U16,
-        "U8" => DType::U8,
-        "BOOL" => DType::Bool,
-        _ => return None,
-    })
+    wire_by_key(SAFE_NAMES, &name)
 }
 
 impl WeightFormat for SafeTensorsFormat {
@@ -179,34 +161,32 @@ impl WeightFormat for SafeTensorsFormat {
                     )))
                 }
             };
-            let entry = SafeEntry {
-                dtype,
-                shape: shape.clone(),
-                offsets,
-            };
+            let entry = SafeEntry { offsets };
             Self::check_bounds(&entry, data.len())?;
             let slice = data[offsets[0]..offsets[1]].to_vec();
-            let view = view_from_bytes(dtype, &shape, slice)?;
-            bag.insert(name.clone(), WeightEntry::new(view))?;
+            insert_view(&mut bag, name, dtype, &shape, slice)?;
         }
         Ok(bag)
     }
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
         // 第一遍：收集字节与偏移，数据段顺序拼接（规范不要求张量间对齐）。
+        let planned_input = plan(bag)?;
         let mut planned: Vec<(String, DType, Vec<usize>, [usize; 2])> = Vec::new();
         let mut data: Vec<u8> = Vec::new();
-        for (name, entry) in bag.entries() {
-            let bytes = view_host_bytes(&entry.tensor)?.to_vec();
-            let dtype = entry.tensor.dtype();
-            if safe_name(dtype).is_none() {
-                return Err(FrameError::UnsupportedDtype(dtype.as_str()));
+        for item in &planned_input {
+            if safe_name(item.dtype).is_none() {
+                return Err(FrameError::UnsupportedDtype(item.dtype.as_str()));
             }
-            let shape = entry.tensor.shape().dims().to_vec();
             let begin = data.len();
-            data.extend_from_slice(&bytes);
+            data.extend_from_slice(&item.bytes);
             let end = data.len();
-            planned.push((name.clone(), dtype, shape, [begin, end]));
+            planned.push((
+                item.name.to_string(),
+                item.dtype,
+                item.shape.clone(),
+                [begin, end],
+            ));
         }
 
         let mut header_map: Vec<(String, Json)> = Vec::new();
@@ -255,6 +235,7 @@ fn hash_map<K: std::hash::Hash + Eq, V>(
 mod tests {
     use super::*;
     use crate::test::{fixture_f32, read_f32};
+    use crate::weight::WeightEntry;
 
     fn bag_pair() -> WeightBag {
         let mut bag = WeightBag::new(FormatKind::SafeTensors);
@@ -335,5 +316,12 @@ mod tests {
         // 视图默认 F32；直接构造未知 dtype 视图走 codec 路径不开放，这里校验映射表本身。
         assert!(safe_name(DType::Q8_0).is_none());
         assert!(from_safe_name("BOGUS").is_none());
+    });
+
+    crate::rstest!(safe_dtype_names_roundtrip, [] {
+        for (dtype, name) in SAFE_NAMES {
+            assert_eq!(safe_name(*dtype), Some(*name));
+            assert_eq!(from_safe_name(name), Some(*dtype));
+        }
     });
 }

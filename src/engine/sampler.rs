@@ -130,6 +130,16 @@ impl Sampler for TopPSampler {
     }
 }
 
+/// 按采样配置选择采样器：存在 top-k / top-p 截断时走 nucleus 采样，否则贪心 argmax。
+/// 新增采样策略在此分支登记，`Engine` 不直接引用具体采样器类型。
+pub fn sampler_for(cfg: &SamplingConfig) -> Box<dyn Sampler> {
+    if cfg.top_k > 0 || cfg.top_p < 1.0 {
+        Box::new(TopPSampler::default())
+    } else {
+        Box::new(GreedySampler)
+    }
+}
+
 /// 解码一维 logits 为主机 f32 序列；设备侧不透明存储与不支持精度在此显式拒绝。
 fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
     if view.rank() != 1 {
@@ -315,5 +325,25 @@ mod tests {
             .sample(&logits, &cfg)
             .expect("sample");
         assert_eq!(first, second);
+    });
+
+    crate::rstest!(sampler_for_picks_greedy_without_cutoff, [] {
+        let sampler = sampler_for(&SamplingConfig::default());
+        let logits = fixture_f32(&[3], &[0.1, 0.9, -0.2]);
+        assert_eq!(
+            sampler.sample(&logits, &SamplingConfig::default()).expect("sample"),
+            1
+        );
+    });
+
+    crate::rstest!(sampler_for_picks_nucleus_with_top_p, [] {
+        let cfg = SamplingConfig {
+            top_p: 0.5,
+            ..Default::default()
+        };
+        let sampler = sampler_for(&cfg);
+        let logits = fixture_f32(&[3], &[2.0, 1.0, -2.0]);
+        let picked = sampler.sample(&logits, &cfg).expect("nucleus samples");
+        assert!(picked <= 2);
     });
 }

@@ -5,7 +5,7 @@ use crate::contract::{ExecutionContext, Kernel, KernelRegistry, OpKey};
 use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::prof::operator::OpKind;
+use crate::prof::operator::{OpKind, OpLabel};
 use crate::profile::{OperatorConfig, OperatorSetConfig};
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
@@ -151,12 +151,13 @@ impl Dispatcher {
         inputs: &[TensorView],
     ) -> Result<Arc<dyn Kernel>> {
         let device_label = device.to_string();
+        let label = OpLabel::kind_only(kind.clone());
         let (exact, fallback) = self.kind_candidates(kind.clone(), device, dtype, layout, inputs);
         if let Some(best) = exact.into_iter().next() {
             return Ok(best);
         }
         fallback.ok_or_else(|| FrameError::Dispatch {
-            op: format!("{kind:?}"),
+            op: label.to_string(),
             device: device_label,
             reason: "no kernel registered".into(),
         })
@@ -242,7 +243,7 @@ impl Dispatcher {
         let cfg = self.op_configs.get(name);
         if cfg.is_some_and(|c| !c.enabled) {
             return Err(FrameError::Dispatch {
-                op: name.to_string(),
+                op: OpLabel::name_only(name).to_string(),
                 device: device.to_string(),
                 reason: "operator disabled by config".into(),
             });
@@ -282,7 +283,7 @@ impl Dispatcher {
             .map(|dim| format!("no eligible kernel: unsupported {dim}"))
             .unwrap_or_else(|| "no kernel registered".into());
         Err(FrameError::Dispatch {
-            op: name.to_string(),
+            op: OpLabel::name_only(name).to_string(),
             device: q.device.to_string(),
             reason,
         })
@@ -333,7 +334,7 @@ impl Dispatcher {
             return Self::run_any(&exact, ctx, inputs);
         }
         let kernel = fallback.ok_or_else(|| FrameError::Dispatch {
-            op: format!("{kind:?}"),
+            op: OpLabel::kind_only(kind).to_string(),
             device: ctx.device().to_string(),
             reason: "no kernel registered".into(),
         })?;
@@ -500,7 +501,7 @@ mod tests {
         ) -> Result<Vec<TensorView>> {
             if self.fail {
                 Err(FrameError::Dispatch {
-                    op: self.def.name.clone(),
+                    op: OpLabel::name_only(self.def.name.as_str()).to_string(),
                     device: DeviceId::cpu().to_string(),
                     reason: "stub failure".into(),
                 })

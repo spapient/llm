@@ -5,12 +5,13 @@
 //!
 //! 栈名为开放字符串：随仓档案已登记 CPU 自研 / 量化栈、CUDA / Metal / ROCm / HIP / OpenCL /
 //! SYCL / Vulkan / CANN / MUSA / CoreML / Neuware / OpenExplorer / MTIA / Ethos 等；新增栈在
-//! 档案 `frameworks` 段登记即可，代码不保留具名栈枚举。编译期仅对六条栈挂 feature 门控。
+//! 档案 `frameworks` 段登记即可，代码不保留具名栈枚举。编译期门控回查栈档案登记的 feature
+//! 名与平台约束，代码不另写栈名表。
 
 use crate::device::driver::{CpuDriver, NativeDriver};
 use crate::device::firmware::{CpuFirmware, FirmwareReport};
 use crate::device::hardware::{CpuProbe, DeviceProbe};
-use crate::device::registry::{DeviceArchive, DeviceEntry};
+use crate::device::registry::{DeviceArchive, DeviceEntry, FrameworkArchive, FrameworkStatus};
 use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
 use crate::std::error::Result;
@@ -219,22 +220,37 @@ fn entry_capability(entry: &DeviceEntry) -> Capability {
     capability
 }
 
-/// 某条栈是否随本编译启用：feature 只控制编译 / 链接，档案控制设备归属，两层正交。
-/// 门控映射是唯一留在代码里的栈→构建关系；未列名的栈（cann / musa / coreml / …）
-/// 真实接入属 P2，骨架期不编译占位适配。
-fn compiled(framework: &Framework) -> bool {
-    let name = framework.as_str();
-    (name == "metal" && cfg!(feature = "metal"))
-        || (name == "cuda" && cfg!(feature = "cuda"))
-        || (name == "opencl" && cfg!(feature = "opencl"))
-        || (name == "sycl" && cfg!(feature = "sycl"))
-        || (name == "vulkan" && cfg!(feature = "vulkan"))
-        || (name == "rocm" && cfg!(feature = "rocm"))
+/// 某条栈是否随本编译编入：feature 只控制编译 / 链接，档案控制设备归属，两层正交。
+/// 门控关系以栈档案 [`FrameworkArchive`] 为唯一事实源：登记了 feature 名的栈判编译期
+/// feature 且当前 target 命中平台约束；参考路径常驻；未登记栈骨架期不编入占位适配。
+fn compiled(framework: &Framework, frameworks: &FrameworkArchive) -> bool {
+    let Some(entry) = frameworks.get(framework.as_str()) else {
+        return false;
+    };
+    match entry.feature.as_deref() {
+        None => entry.status == FrameworkStatus::Reference,
+        Some(feature) => feature_enabled(feature) && entry.platform_matches_current(),
+    }
+}
+
+/// 编译期 feature 门控：`cfg!` 只接受字面量，故启用判定收敛在本函数一处；档案登记的
+/// feature 名与本表的一致性由对账测试把关，其余装配元数据（平台 / 从属 / 依赖）不进代码表。
+fn feature_enabled(feature: &str) -> bool {
+    match feature {
+        "cuda" => cfg!(feature = "cuda"),
+        "metal" => cfg!(feature = "metal"),
+        "opencl" => cfg!(feature = "opencl"),
+        "sycl" => cfg!(feature = "sycl"),
+        "vulkan" => cfg!(feature = "vulkan"),
+        "rocm" => cfg!(feature = "rocm"),
+        _ => false,
+    }
 }
 
 /// 注册表：启动时把各平台装入，运行时按设备解析适配 / 端口。强引用持有全部平台，取用时克隆 `Arc`。
 pub struct FrameworkRegistry {
     platforms: Vec<Arc<dyn Platform>>,
+    frameworks: Arc<FrameworkArchive>,
 }
 
 impl Default for FrameworkRegistry {
@@ -247,12 +263,17 @@ impl FrameworkRegistry {
     pub fn new() -> Self {
         Self {
             platforms: Vec::new(),
+            frameworks: Arc::new(FrameworkArchive::default()),
         }
     }
 
-    /// 从设备档案装配：常驻 CPU 参考平台；遍历档案中出现的加速器栈，仅注册本机已编译对应 feature 的栈。
-    pub fn from_archive(archive: &Arc<DeviceArchive>) -> Self {
-        let mut registry = Self::new();
+    /// 从档案装配：常驻 CPU 参考平台；遍历设备档案中出现的加速器栈，仅注册档案登记、
+    /// 本机已编译对应 feature 且平台约束命中的栈。栈门控与归属分别回查两份档案。
+    pub fn from_archives(device: &Arc<DeviceArchive>, frameworks: &FrameworkArchive) -> Self {
+        let mut registry = Self {
+            platforms: Vec::new(),
+            frameworks: Arc::new(frameworks.clone()),
+        };
         registry.register(Arc::new(BundlePlatform {
             adapter: Arc::new(Adapter {
                 framework: Framework::native(),
@@ -264,7 +285,7 @@ impl FrameworkRegistry {
         }));
 
         let mut seen = HashSet::new();
-        for entry in &archive.devices {
+        for entry in &device.devices {
             if entry.kind == DeviceKind::Cpu {
                 continue;
             }
@@ -272,13 +293,13 @@ impl FrameworkRegistry {
                 let Some(framework) = Framework::from_name(name) else {
                     continue;
                 };
-                if !compiled(&framework) || !seen.insert(framework.clone()) {
+                if !compiled(&framework, &registry.frameworks) || !seen.insert(framework.clone()) {
                     continue;
                 }
                 registry.register(Arc::new(BundlePlatform {
                     adapter: Arc::new(Adapter {
                         framework,
-                        archive: Some(archive.clone()),
+                        archive: Some(device.clone()),
                     }),
                     probe: None,
                     driver: None,
@@ -357,10 +378,16 @@ impl FrameworkRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::registry::TargetPlatform;
     use crate::device::Vendor;
     use crate::dtype::DType;
     use crate::meta::archive_paths;
     use crate::std::toml::load_table;
+    use std::collections::HashSet;
+
+    /// 编译期门控识别的 feature 名；与 `feature_enabled` 的 match 分支一一对应，
+    /// 对账测试据此核对档案主栈条目未漏挂门控。新增后端栈须同时补本表与档案条目。
+    const GATED_FEATURES: &[&str] = &["cuda", "metal", "opencl", "sycl", "vulkan", "rocm"];
 
     /// 直接装载随仓生产设备档案，不在测试内联第二份 TOML；档案条目即配置事实源，
     /// 断言期望一律回查条目自身字段派生，避免测试画像与档案漂移。路径回查项目配置锚点。
@@ -371,6 +398,28 @@ mod tests {
             .ok_or_else(|| crate::std::error::FrameError::Format("device path not utf-8".into()))?;
         let table = load_table(path)?;
         Ok(Arc::new(DeviceArchive::from_table(&table)?))
+    }
+
+    /// 装载随仓栈登记档案：门控 feature 名 / 平台约束 / 从属关系 / 绑定元数据的事实源。
+    fn shipped_frameworks() -> FrameworkArchive {
+        let path = archive_paths()
+            .framework
+            .to_str()
+            .expect("framework archive path is utf-8");
+        let table = load_table(path).expect("shipped framework archive parses");
+        FrameworkArchive::from_table(&table).expect("shipped framework archive validates")
+    }
+
+    /// 读清单 `[features]` 段键名：对账档案登记的 feature 名已在 manifest 声明。
+    fn manifest_features() -> HashSet<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let table = load_table(path.to_str().expect("manifest path is utf-8"))
+            .expect("cargo manifest parses");
+        table
+            .get("features")
+            .and_then(|features| features.as_table())
+            .map(|table| table.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn adapter(archive: &Arc<DeviceArchive>, framework: Framework) -> Adapter {
@@ -400,7 +449,8 @@ mod tests {
 
     crate::rstest!(cpu_adapter_matches_native, [] {
         let archive = archive().expect("shipped archive valid");
-        let registry = FrameworkRegistry::from_archive(&archive);
+        let frameworks = shipped_frameworks();
+        let registry = FrameworkRegistry::from_archives(&archive, &frameworks);
         let selected = registry.select(&DeviceId::cpu()).expect("cpu adapter");
         assert_eq!(selected.framework(), Framework::native());
     });
@@ -484,19 +534,21 @@ mod tests {
 
     crate::rstest!(registry_respects_compile_gate, [] {
         let archive = archive().expect("shipped archive valid");
-        let registry = FrameworkRegistry::from_archive(&archive);
+        let frameworks = shipped_frameworks();
+        let registry = FrameworkRegistry::from_archives(&archive, &frameworks);
         // 注册结果与编译门控一致：启用 cuda 才为 nvidia 设备装 cuda 适配，未启用则回退空。
         let nvidia = archive_id(&archive, "nvidia");
         let available = registry.frameworks_for(&nvidia);
         let cuda = framework("cuda");
-        assert_eq!(available.contains(&cuda), compiled(&cuda));
+        assert_eq!(available.contains(&cuda), compiled(&cuda, &frameworks));
         // CPU 参考路径常驻，不受 feature 影响。
         assert!(registry.select(&DeviceId::cpu()).is_some());
     });
 
     crate::rstest!(resolve_honours_declared_framework_then_fallback, [] {
         let archive = archive().expect("shipped archive valid");
-        let registry = FrameworkRegistry::from_archive(&archive);
+        let frameworks = shipped_frameworks();
+        let registry = FrameworkRegistry::from_archives(&archive, &frameworks);
         // 声明栈与管理适配一致：CPU 命中 Native 参考路径。
         let cpu = registry
             .resolve(&DeviceId::cpu(), Framework::native())
@@ -507,13 +559,14 @@ mod tests {
         let cuda = framework("cuda");
         assert_eq!(
             registry.resolve(&nvidia, cuda).is_some(),
-            compiled(&framework("cuda"))
+            compiled(&framework("cuda"), &frameworks)
         );
     });
 
     crate::rstest!(native_platform_bundles_reference_ports, [] {
         let archive = archive().expect("shipped archive valid");
-        let registry = FrameworkRegistry::from_archive(&archive);
+        let frameworks = shipped_frameworks();
+        let registry = FrameworkRegistry::from_archives(&archive, &frameworks);
         let cpu = DeviceId::cpu();
         // CPU 参考平台捆绑探测 / 驱动 / 上报全套参考实现。
         assert!(registry.probe(&cpu).is_some());
@@ -523,11 +576,61 @@ mod tests {
 
     crate::rstest!(archive_platform_ports_pending_for_accelerator, [] {
         let archive = archive().expect("shipped archive valid");
-        let registry = FrameworkRegistry::from_archive(&archive);
+        let frameworks = shipped_frameworks();
+        let registry = FrameworkRegistry::from_archives(&archive, &frameworks);
         let nvidia = archive_id(&archive, "nvidia");
         // 档案驱动平台只挂归属适配；探测 / 驱动 / 上报待对应栈落地，未实现即返回 None。
         assert!(registry.probe(&nvidia).is_none());
         assert!(registry.driver(&nvidia).is_none());
         assert!(registry.report(&nvidia).is_none());
+    });
+
+    crate::rstest!(framework_manifest_features_align_with_archive, [] {
+        let frameworks = shipped_frameworks();
+        let manifest = manifest_features();
+        // 档案登记的每个 feature 名必须在清单 `[features]` 段声明，避免档案与门控双份手写漂移。
+        for entry in &frameworks.frameworks {
+            if let Some(feature) = &entry.feature {
+                assert!(
+                    manifest.contains(feature),
+                    "archive feature `{feature}` missing from manifest [features]"
+                );
+            }
+        }
+    });
+
+    crate::rstest!(gated_features_match_archive_main_stacks, [] {
+        let frameworks = shipped_frameworks();
+        // 主栈（无从属）feature 必须落在代码门控表；子能力位从属主栈，不进后端注册门控。
+        for entry in &frameworks.frameworks {
+            let Some(feature) = entry.feature.as_deref() else {
+                continue;
+            };
+            if entry.requires.is_empty() {
+                assert!(
+                    GATED_FEATURES.contains(&feature),
+                    "main stack `{}` feature `{feature}` not in gate table",
+                    entry.name
+                );
+            } else {
+                for requirement in &entry.requires {
+                    let main = frameworks
+                        .get(requirement.as_str())
+                        .expect("requirement registered in archive");
+                    let main_feature = main.feature.as_deref().expect("main stack gated");
+                    assert!(GATED_FEATURES.contains(&main_feature));
+                }
+            }
+        }
+    });
+
+    crate::rstest!(platform_gate_follows_archive_constraint, [] {
+        let frameworks = shipped_frameworks();
+        for entry in &frameworks.frameworks {
+            // 平台谓词回查条目字段：跨平台恒通过；约束清单任一命中当前 target 即通过。
+            let expected = entry.cross_platform()
+                || entry.platform.iter().any(TargetPlatform::matches_current);
+            assert_eq!(entry.platform_matches_current(), expected);
+        }
     });
 }

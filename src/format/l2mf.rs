@@ -27,47 +27,48 @@
 //! ```
 
 use crate::dtype::DType;
-use crate::format::{view_from_bytes, view_host_bytes, FormatKind, WeightFormat};
+use crate::format::{
+    align_up, host_payload, view_from_bytes, FormatKind, WeightFormat, DEFAULT_ALIGNMENT,
+};
 use crate::std::error::{FrameError, Result};
 use crate::std::json::{encode, parse, Json};
 use crate::weight::{QuantMeta, WeightBag, WeightEntry};
 use std::collections::HashMap;
 
-pub const L2M_MAGIC: &[u8; 4] = b"L2MF";
-pub const L2M_VERSION: u32 = 1;
-pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-const DEFAULT_ALIGNMENT: usize = 32;
+pub(crate) const L2M_MAGIC: &[u8; 4] = b"L2MF";
+pub(crate) const L2M_VERSION: u32 = 1;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 文件级自描述清单。
 #[derive(Clone, Debug, Default)]
-pub struct L2mManifest {
-    pub architecture: String,
-    pub quant_scheme: String,
-    pub group_size: usize,
-    pub alignment: usize,
-    pub shard_dim: Option<usize>,
-    pub checksum_algo: String,
-    pub metadata: HashMap<String, String>,
+pub(crate) struct L2mManifest {
+    pub(crate) architecture: String,
+    pub(crate) quant_scheme: String,
+    pub(crate) group_size: usize,
+    pub(crate) alignment: usize,
+    pub(crate) shard_dim: Option<usize>,
+    pub(crate) checksum_algo: String,
+    pub(crate) metadata: HashMap<String, String>,
 }
 
 /// 条目元信息（不含字节本体）。
 #[derive(Clone, Debug)]
-pub struct L2mEntry {
-    pub name: String,
-    pub dtype: DType,
-    pub shape: Vec<usize>,
-    pub block_len: usize,
-    pub block_bytes: usize,
-    pub group_size: usize,
-    pub offsets: [usize; 2],
-    pub checksum: u32,
+pub(crate) struct L2mEntry {
+    pub(crate) name: String,
+    pub(crate) dtype: DType,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) block_len: usize,
+    pub(crate) block_bytes: usize,
+    pub(crate) group_size: usize,
+    pub(crate) offsets: [usize; 2],
+    pub(crate) checksum: u32,
 }
 
-pub struct L2mFormat;
+pub(crate) struct L2mFormat;
 
 impl L2mFormat {
     /// 校验魔数与版本，返回 manifest 之后的游标位置。
-    pub fn header(bytes: &[u8]) -> Result<(usize, u32)> {
+    pub(crate) fn header(bytes: &[u8]) -> Result<(usize, u32)> {
         if bytes.len() < 16 {
             return Err(FrameError::Format("l2mf: header too short".into()));
         }
@@ -88,12 +89,7 @@ impl L2mFormat {
 
     /// 按对齐要求计算填充字节数。
     fn padding(offset: usize, alignment: usize) -> usize {
-        let rem = offset % alignment;
-        if rem == 0 {
-            0
-        } else {
-            alignment - rem
-        }
+        align_up(offset, alignment) - offset
     }
 
     /// FNV-1a 32 位校验和；无外部依赖，条目字节损坏可被检出。
@@ -202,7 +198,7 @@ impl WeightFormat for L2mFormat {
         let mut planned: Vec<(L2mEntry, Vec<u8>)> = Vec::new();
         let mut data: Vec<u8> = Vec::new();
         for (name, entry) in bag.entries() {
-            let bytes = view_host_bytes(&entry.tensor)?.to_vec();
+            let (dtype, shape, bytes) = host_payload(entry)?;
             let meta = QuantMeta::from(entry);
             let pad = Self::padding(data.len(), alignment);
             data.extend(std::iter::repeat_n(0u8, pad));
@@ -212,8 +208,8 @@ impl WeightFormat for L2mFormat {
             planned.push((
                 L2mEntry {
                     name: name.clone(),
-                    dtype: entry.tensor.dtype(),
-                    shape: entry.tensor.shape().dims().to_vec(),
+                    dtype,
+                    shape,
                     block_len: meta.block_len,
                     block_bytes: meta.block_bytes,
                     group_size: meta.group_size,

@@ -76,6 +76,50 @@ crate::open_enum!(OpKind, String, Custom;
     Broadcast => "broadcast"
 );
 
+/// 派发错误算子标签：族规范名 + 可选按名实例；统一标签口径，不再混用变体 Debug 名与裸字符串。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpLabel {
+    kind: Option<OpKind>,
+    name: Option<Box<str>>,
+}
+
+impl OpLabel {
+    /// 仅族标签。
+    pub fn kind_only(kind: OpKind) -> Self {
+        Self {
+            kind: Some(kind),
+            name: None,
+        }
+    }
+
+    /// 族 + 按名实例标签。
+    pub fn named(kind: OpKind, name: impl Into<Box<str>>) -> Self {
+        Self {
+            kind: Some(kind),
+            name: Some(name.into()),
+        }
+    }
+
+    /// 仅按名实例标签（配置算子路径无族键时）。
+    pub fn name_only(name: impl Into<Box<str>>) -> Self {
+        Self {
+            kind: None,
+            name: Some(name.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for OpLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.kind, &self.name) {
+            (Some(kind), Some(name)) => write!(f, "{}:{name}", kind.as_str()),
+            (Some(kind), None) => f.write_str(&kind.as_str()),
+            (None, Some(name)) => f.write_str(name),
+            (None, None) => f.write_str("kernel"),
+        }
+    }
+}
+
 /// 标量 / 结构属性值。
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttrValue {

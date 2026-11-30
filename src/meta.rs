@@ -36,6 +36,7 @@ pub fn validate_meta(meta: Option<&Table>, owner: &str) -> Result<()> {
 
 /// 内置约定相对路径（清单缺键兜底）；与随仓档案布局一致。
 const DEFAULT_DEVICE: &str = ".cargo/device/device.toml";
+const DEFAULT_FRAMEWORK: &str = ".cargo/device/framework.toml";
 const DEFAULT_OPERATORS: &str = ".cargo/device/operators.toml";
 /// 随仓运行画像基线（精度 / 并行 / 量化 / 引擎预算）。
 const DEFAULT_PROFILE: &str = ".cargo/profile.toml";
@@ -53,6 +54,8 @@ fn workspace_root() -> &'static Path {
 pub struct ArchivePaths {
     /// 设备档案绝对路径。
     pub device: PathBuf,
+    /// 栈登记档案绝对路径（编译门控 / 绑定元数据）。
+    pub framework: PathBuf,
     /// 算子档案绝对路径。
     pub operators: PathBuf,
     /// 随仓运行画像基线绝对路径。
@@ -70,6 +73,9 @@ impl ArchivePaths {
         let device = paths
             .and_then(|paths| extract::<&str>(paths, "device_archive"))
             .unwrap_or(DEFAULT_DEVICE);
+        let framework = paths
+            .and_then(|paths| extract::<&str>(paths, "framework_archive"))
+            .unwrap_or(DEFAULT_FRAMEWORK);
         let operators = paths
             .and_then(|paths| extract::<&str>(paths, "operators_archive"))
             .unwrap_or(DEFAULT_OPERATORS);
@@ -82,6 +88,7 @@ impl ArchivePaths {
         let root = workspace_root();
         Self {
             device: root.join(device),
+            framework: root.join(framework),
             operators: root.join(operators),
             profile: root.join(profile),
             llm: root.join(llm),
@@ -133,10 +140,12 @@ mod tests {
     crate::rstest!(shipped_config_resolves_under_workspace_root, [] {
         let paths = archive_paths();
         assert!(paths.device.starts_with(workspace_root()));
+        assert!(paths.framework.starts_with(workspace_root()));
         assert!(paths.operators.starts_with(workspace_root()));
         assert!(paths.profile.starts_with(workspace_root()));
         assert!(paths.llm.starts_with(workspace_root()));
         assert!(paths.device.ends_with("device.toml"));
+        assert!(paths.framework.ends_with("framework.toml"));
         assert!(paths.operators.ends_with("operators.toml"));
         assert!(paths.profile.ends_with("profile.toml"));
         assert!(paths.llm.ends_with("llm.toml"));
@@ -145,6 +154,7 @@ mod tests {
     crate::rstest!(empty_table_falls_back_to_default_paths, [] {
         let paths = ArchivePaths::from_table(&Table::new());
         assert_eq!(paths.device, workspace_root().join(DEFAULT_DEVICE));
+        assert_eq!(paths.framework, workspace_root().join(DEFAULT_FRAMEWORK));
         assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
@@ -152,11 +162,12 @@ mod tests {
 
     crate::rstest!(metadata_paths_section_overrides_defaults, [] {
         let table: Table = parse(
-            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\noperators_archive = \"data/custom-ops.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
         )
         .expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
         assert_eq!(paths.device, workspace_root().join("data/custom-device.toml"));
+        assert_eq!(paths.framework, workspace_root().join("data/custom-framework.toml"));
         assert_eq!(paths.operators, workspace_root().join("data/custom-ops.toml"));
         assert_eq!(paths.profile, workspace_root().join("data/custom-profile.toml"));
         assert_eq!(paths.llm, workspace_root().join("data/custom-llm.toml"));
@@ -168,6 +179,7 @@ mod tests {
                 .expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
         assert_eq!(paths.device, PathBuf::from("/var/lib/device.toml"));
+        assert_eq!(paths.framework, workspace_root().join(DEFAULT_FRAMEWORK));
         assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));

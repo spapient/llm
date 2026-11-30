@@ -1,0 +1,157 @@
+# 栈登记表（标准 TOML，toml crate 解析）。与 `device.toml` 正交：
+#
+# - `device.toml` 回答“哪台设备走哪条栈、画像如何”（身份 / 软件归属 / 画像三轴）；
+# - 本档案回答“这条栈怎么编、绑什么依赖、从属谁、处于什么接通阶段”（编译门控 / 绑定元数据）。
+#
+# 编译期 feature 判定仍由代码 `cfg!` 把关；本档案登记 feature 名、平台约束、链接模式、依赖
+# 清单与从属关系，作为装配期对账与后续 Cargo feature 接线的单一事实源。档案不持有后端句柄、
+# 不回灌后端 trait；真实 FFI / 设备探测 / 内核注册属后续阶段。
+#
+# 条目字段：
+# - `name` 开放栈名，与设备档案 `frameworks` 清单对应；
+# - `feature` 编译期 Cargo feature 名；省略（或空白）表示参考路径，无 feature 门控；
+# - `status` 接通阶段：reference（主机参考回退）/ stable / preview / placeholder（仅登记门控与绑定声明）；
+# - `platform` 目标平台约束：linux / windows / macos / android / apple；空清单表示跨平台；
+# - `link` 链接模式：none / dynamic-loading（运行期 dlopen，构建机无需 SDK）/ dynamic-linking
+#   （编译期动态链库）/ static-linking / system-framework（绑定系统 framework）；
+# - `requires` 从属主栈名清单（子能力位先有主栈），必须落在本档案已登记条目内，从属关系不得成环；
+# - `[[deps]]` 绑定依赖声明：`crate` 绑定 crate 名，`features` 按需开启的子 feature。
+#   依赖清单为声明性登记；optional crate 与 `dep:` 绑定在后续阶段挂到 Cargo feature 下。
+
+[meta]
+schema_version = 1
+
+# 主机参考回退路径：无 feature、无原生依赖，常驻 CPU 回退。
+[[frameworks]]
+name = "native"
+status = "reference"
+platform = []
+link = "none"
+requires = []
+deps = []
+
+# ── CUDA：动态装载 cudarc（构建机无需 CUDA SDK，缺库运行期回带 UnsupportedDevice） ──
+[[frameworks]]
+name = "cuda"
+feature = "cuda"
+status = "placeholder"
+platform = ["linux", "windows"]
+link = "dynamic-loading"
+requires = []
+[[frameworks.deps]]
+crate = "cudarc"
+features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16"]
+
+# CUDA 深度学习原语：从属主栈，再开 cudnn 子库。
+[[frameworks]]
+name = "cuda-cudnn"
+feature = "cuda-cudnn"
+status = "placeholder"
+platform = ["linux", "windows"]
+link = "dynamic-loading"
+requires = ["cuda"]
+[[frameworks.deps]]
+crate = "cudarc"
+features = ["cudnn"]
+
+# CUDA 多卡通信：从属主栈，再开 nccl 子库。
+[[frameworks]]
+name = "cuda-nccl"
+feature = "cuda-nccl"
+status = "placeholder"
+platform = ["linux", "windows"]
+link = "dynamic-loading"
+requires = ["cuda"]
+[[frameworks.deps]]
+crate = "cudarc"
+features = ["nccl"]
+
+# ── Metal：绑定 Apple 系统 framework，objc2 系直连 ──
+[[frameworks]]
+name = "metal"
+feature = "metal"
+status = "placeholder"
+platform = ["apple"]
+link = "system-framework"
+requires = []
+[[frameworks.deps]]
+crate = "objc2"
+features = []
+[[frameworks.deps]]
+crate = "objc2-foundation"
+features = ["NSObject", "NSString", "NSArray", "NSError", "NSRange"]
+[[frameworks.deps]]
+crate = "objc2-metal"
+features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputePipelineState", "MTLTexture", "MTLLibrary"]
+[[frameworks.deps]]
+crate = "block2"
+features = ["alloc"]
+
+# MPS BLAS / CNN 原语：从属 metal。
+[[frameworks]]
+name = "metal-mps"
+feature = "metal-mps"
+status = "placeholder"
+platform = ["apple"]
+link = "system-framework"
+requires = ["metal"]
+[[frameworks.deps]]
+crate = "objc2-metal-performance-shaders"
+features = []
+
+# MPSGraph 计算图：从属 metal。
+[[frameworks]]
+name = "metal-mpsgraph"
+feature = "metal-mpsgraph"
+status = "placeholder"
+platform = ["apple"]
+link = "system-framework"
+requires = ["metal"]
+[[frameworks.deps]]
+crate = "objc2-metal-performance-shaders-graph"
+features = []
+
+# ── 动态装载跨栈：共用 libloading，运行期解析厂商驱动符号 ──
+[[frameworks]]
+name = "opencl"
+feature = "opencl"
+status = "placeholder"
+platform = ["linux", "windows", "android", "macos"]
+link = "dynamic-loading"
+requires = []
+[[frameworks.deps]]
+crate = "libloading"
+features = []
+
+[[frameworks]]
+name = "sycl"
+feature = "sycl"
+status = "placeholder"
+platform = ["linux", "windows", "macos"]
+link = "dynamic-loading"
+requires = []
+[[frameworks.deps]]
+crate = "libloading"
+features = []
+
+[[frameworks]]
+name = "vulkan"
+feature = "vulkan"
+status = "placeholder"
+platform = ["linux", "windows", "android", "macos"]
+link = "dynamic-loading"
+requires = []
+[[frameworks.deps]]
+crate = "libloading"
+features = []
+
+[[frameworks]]
+name = "rocm"
+feature = "rocm"
+status = "placeholder"
+platform = ["linux"]
+link = "dynamic-loading"
+requires = []
+[[frameworks.deps]]
+crate = "libloading"
+features = []
