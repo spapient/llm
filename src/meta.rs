@@ -222,11 +222,16 @@ mod tests {
     });
 
     crate::rstest!(absolute_path_is_preserved, [] {
-        let table: Table =
-            parse("[package.metadata.paths]\ndevice_archive = \"/var/lib/device.toml\"\n")
-                .expect("toml parses");
+        // 绝对路径按平台语义取：Windows 需盘符，Unix 用根斜杠；Path::join 对绝对路径整体替换。
+        let abs = if cfg!(windows) {
+            "C:/var/lib/device.toml"
+        } else {
+            "/var/lib/device.toml"
+        };
+        let src = format!("[package.metadata.paths]\ndevice_archive = \"{abs}\"\n");
+        let table: Table = parse(&src).expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
-        assert_eq!(paths.device, PathBuf::from("/var/lib/device.toml"));
+        assert_eq!(paths.device, PathBuf::from(abs));
         assert_eq!(paths.framework, workspace_root().join(DEFAULT_FRAMEWORK));
         assert_eq!(paths.operators, workspace_root().join(DEFAULT_OPERATORS));
         assert_eq!(paths.registry, workspace_root().join(DEFAULT_REGISTRY));
