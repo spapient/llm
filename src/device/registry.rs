@@ -88,6 +88,11 @@ impl DeviceEntry {
         ordered.sort_by_key(|framework| *framework != optimal);
         ordered
     }
+
+    /// 是否声明可走某框架栈（开放栈名精匹配）。
+    pub fn has_framework(&self, framework: &str) -> bool {
+        self.frameworks.iter().any(|name| name == framework)
+    }
 }
 
 /// 设备档案：激活设备绑定 + 设备登记表。
@@ -154,7 +159,7 @@ impl DeviceArchive {
     pub fn devices_for_framework(&self, framework: &str) -> Vec<&DeviceEntry> {
         self.devices
             .iter()
-            .filter(|d| d.frameworks.iter().any(|f| f == framework))
+            .filter(|d| d.has_framework(framework))
             .collect()
     }
 
@@ -662,18 +667,13 @@ fn unique_refs<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
 mod tests {
     use super::*;
     use crate::device::Vendor;
-    use crate::meta::archive_paths;
-    use crate::std::toml::{load_table, parse};
+    use crate::std::toml::parse;
+    use crate::test::fixture_archives;
 
-    /// 装载随仓生产设备档案；测试不内联第二份设备画像，档案条目即配置事实源，
+    /// 装载随仓设备档案；测试不内联第二份设备画像，档案条目即配置事实源，
     /// 断言一律回查条目自身字段与派生关系，避免测试画像与档案漂移。
     fn shipped_archive() -> DeviceArchive {
-        let path = archive_paths()
-            .device
-            .to_str()
-            .expect("device archive path is utf-8");
-        let table = load_table(path).expect("shipped device archive parses");
-        DeviceArchive::from_table(&table).expect("shipped archive validates")
+        fixture_archives().expect("shipped archives valid").0
     }
 
     /// 按厂商 + 型号从档案取条目。
@@ -828,12 +828,7 @@ mod tests {
     // ── 栈档案 ────────────────────────────────────────────────────────────
 
     fn shipped_framework_archive() -> FrameworkArchive {
-        let path = archive_paths()
-            .framework
-            .to_str()
-            .expect("framework archive path is utf-8");
-        let table = load_table(path).expect("shipped framework archive parses");
-        FrameworkArchive::from_table(&table).expect("shipped framework archive validates")
+        fixture_archives().expect("shipped archives valid").1
     }
 
     fn parse_framework_archive(text: &str) -> Result<FrameworkArchive> {
@@ -931,5 +926,15 @@ mod tests {
         "#;
         let archive = parse_framework_archive(text).expect("blank feature accepted");
         assert!(archive.get("native").expect("entry").feature.is_none());
+    });
+
+    crate::rstest!(platform_gate_follows_archive_constraint, [] {
+        let archive = shipped_framework_archive();
+        for entry in &archive.frameworks {
+            // 跨平台恒通过；约束清单任一命中当前 target 即通过。
+            let expected =
+                entry.cross_platform() || entry.platform.iter().any(TargetPlatform::matches_current);
+            assert_eq!(entry.platform_matches_current(), expected);
+        }
     });
 }

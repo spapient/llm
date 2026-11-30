@@ -29,7 +29,7 @@
 | --- | --- | --- | --- |
 | `mod.rs` | 22 | 模块声明 + 公共再导出 | `src/device/mod.rs:1-22` |
 | `device.rs` | 220 | 身份值对象 + `require_cpu` 守卫（含测试） | `src/device/device.rs:1-220` |
-| `framework.rs` | 533 | 适配 trait、`Platform` 捆绑、能力画像、平台注册表（含测试） | `src/device/framework.rs:1-533` |
+| `framework.rs` | 563 | 适配 trait、`Platform`、两种内置平台、能力画像、平台注册表（含测试） | `src/device/framework.rs:1-563`；决策记录见 `docs/device-framework-architecture.md` |
 | `registry.rs` | 512 | 档案条目结构、解析、校验、派生反查、栈优先级序、键白名单分组，已落地（含测试） | `src/device/registry.rs:1-512` |
 | `hardware.rs` | 58 | 探测端口 `DeviceProbe` + CPU 参考实现 `CpuProbe`（含测试） | `src/device/hardware.rs:1-58` |
 | `driver.rs` | 61 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`（含测试） | `src/device/driver.rs:1-61` |
@@ -46,13 +46,14 @@
 | `Vendor` | 开放字符串值对象 | `src/device/device.rs:56-72` | 厂商分类标签；`open_label!` 生成 `as_str/Display`，小写归一，空值/大类名拒绝 |
 | `DeviceId` | 值对象（可作缓存键） | `src/device/device.rs:79-84` | `kind + vendor + index`；序号区分物理实例 |
 | `Framework` | 开放字符串值对象 | `src/device/framework.rs:20-43` | 原生栈标识；`open_label!` 生成 `as_str/Display`，`native` 为主机参考路径 |
-| `Capability` | 能力画像结构 | `src/device/framework.rs:46-55` | 精度标志、tensor core、共享内存、线程数 |
+| `Capability` | 能力画像结构 | `src/device/framework.rs:60-66` | 能力位掩码（`CapabilityFlag::mask` 合成）+ 共享内存、线程数 |
 | `CapabilityFlag` | 封闭枚举 | `src/device/framework.rs:71-82` | 资格谓词可判定的硬件能力标志 |
 | `NativeHandle` | 占位句柄 | `src/device/framework.rs:89-92` | 当前为 `usize` 零值占位 |
-| `FrameworkAdapter` | 适配 trait | `src/device/framework.rs:94-104` | 栈归属、句柄、能力查询四方法 |
-| `Adapter` | 通用档案适配实现 | `src/device/framework.rs:134-172` | `archive: None` 为 CPU 参考路径；`Some` 按档案归属，私有 `entry()` 收口条目查找 |
-| `FrameworkRegistry` | 平台注册表 | `src/device/framework.rs:236-357` | 启动时装入平台捆绑，运行时按设备解析适配 / 端口 |
-| `Platform` | 平台捆绑 trait | `src/device/framework.rs:110-131` | 一条栈的适配 + 可选探测 / 驱动 / 上报，单次登记收口 |
+| `FrameworkAdapter` | 适配 trait | `src/device/framework.rs` | 栈归属、句柄、能力查询四方法 |
+| `ReferencePlatform` | CPU 参考平台（私有） | `src/device/framework.rs` | 常驻；`supports = is_cpu`，捆绑主机探测 / 驱动 / 固件三端口，不受档案门控影响 |
+| `BundlePlatform` | 档案驱动平台（私有） | `src/device/framework.rs` | 只认声明本栈的设备；归属快照 `kind → vendor → Capability`，三端口待对应栈落地（trait 默认 `None`） |
+| `FrameworkRegistry` | 平台注册表 | `src/device/framework.rs` | 启动时装入平台，运行时按设备解析适配 / 端口；归属查询走装配期快照 |
+| `Platform` | 平台 trait | `src/device/framework.rs` | 以 `FrameworkAdapter` 为超 trait，追加可选探测 / 驱动 / 上报，单次登记收口 |
 | `DeviceConfig` | 活动绑定 | `src/device/registry.rs:23-35` | 运行时实例 + 选用栈 |
 | `DeviceEntry` | 目录条目 | `src/device/registry.rs:42-72` | 身份轴 + 软件轴 + 画像轴字段 |
 | `framework_order` | 条目派生方法 | `src/device/registry.rs:81-87` | 最优栈居首、其余保序的登记优先级，供注册表回退选择排序 |
@@ -74,7 +75,7 @@
 | --- | --- |
 | 原生句柄未落地，恒返回零值 | `src/device/framework.rs:179-182` |
 | 能力为档案静态派生，无运行时实测 | `src/device/framework.rs:171,207-220` |
-| 无厂商原生适配，仅通用 `Adapter` | `src/device/framework.rs:134-172` |
+| 无厂商原生适配，仅内置 `ReferencePlatform` / `BundlePlatform` | `src/device/framework.rs` |
 | 档案未登记 feature 的栈不挂门控，装配时不注册 | `src/device/framework.rs:226-248,272-307` |
 | 目录匹配只到 `kind+vendor`，型号段未在运行时接通 | `src/device/registry.rs:140-149` |
 | CPU 平台三端口已捆绑入注册表；加速器平台仅归属适配，probe/driver/report 待对应栈补齐；OS 枚举与 FFI 仍属 P2 | `src/device/framework.rs:190-218,346-360` |
@@ -133,7 +134,7 @@ hardware::probe() 枚举本机设备 → 型号回填 → 匹配 DeviceEntry
 FrameworkRegistry 按 compiled() 门控装入 Platform 捆绑（adapter + 可选 probe/driver/report）；条目内栈按 framework_order() 以最优栈优先序登记
    │  resolve(device, declared_framework)：声明栈优先，回退按档案最优栈优先序
    ▼
-Context 绑定 Adapter；Capability 由 firmware 实测校正
+Context 绑定平台暴露的 FrameworkAdapter；Capability 由 firmware 实测校正
    ▼
 OpKey{ kind, device: DeviceId, dtype, layout } 进入 dispatch 选核
    ▼
@@ -195,7 +196,7 @@ pub trait DeviceBackend: 'static + Send + Sync {
 ```rust
 pub trait FrameworkAdapter: Send + Sync {
     // —— 现状保留 ——
-    fn framework(&self) -> Framework;
+    fn framework(&self) -> &Framework;
     fn supports(&self, device: &DeviceId) -> bool;
     fn native_handle(&self, device: &DeviceId) -> Result<NativeHandle>;
     fn capability(&self, device: &DeviceId) -> Capability;
@@ -206,7 +207,7 @@ pub trait FrameworkAdapter: Send + Sync {
 }
 ```
 
-`Health` 为新增小值对象（`Healthy / Degraded { reason } / Offline`），错误仍走 `FrameError` 通道。默认实现保证既有 `Adapter` 不加方法也能编译。
+`Health` 为新增小值对象（`Healthy / Degraded { reason } / Offline`），错误仍走 `FrameError` 通道。默认实现保证既有平台实现不加方法也能编译。
 
 ### 4.4 三个空模块的职责与接口【提案】
 
@@ -272,20 +273,20 @@ pub trait FirmwareReport: Send + Sync {
 }
 ```
 
-衔接点：`Capability` 结构已预留 `shared_mem_bytes/max_threads` 字段【`src/device/framework.rs:65-66`】，当前由档案派生的 `entry_capability()` 填充精度标志【`src/device/framework.rs:220-233`】；实测层只覆盖可测得字段，不新增画像轴。
+衔接点：`Capability` 结构已预留 `shared_mem_bytes/max_threads` 字段，当前由 `Capability::from(&DeviceEntry)` 填充精度标志；实测层只覆盖可测得字段，不新增画像轴。
 
 ### 4.5 平台捆绑装配（已落地）
 
-`FrameworkRegistry::from_archives` 以 [`Platform`] 为装配单元：一条栈 = 一个 `Platform`，归属适配必填，探测 / 驱动 / 上报端口可选（未落地回 `None`）。常驻 CPU 参考平台捆绑全套参考实现；加速器栈按 `compiled()` 门控去重登记档案平台（仅归属适配，三端口待落地）。
+`FrameworkRegistry::from_archives(&DeviceArchive, &FrameworkArchive)` 以 [`Platform`] 为装配单元：一条栈 = 一个 `Platform`（自身实现 `FrameworkAdapter`），探测 / 驱动 / 上报端口可选（未落地回 `None`）。两种内置平台按不变量分型：`ReferencePlatform` 常驻 CPU 参考路径并捆绑全套参考实现；`BundlePlatform` 按 `compiled()` 门控登记，归属与能力在装配期收敛为 `kind → vendor → 画像` 快照（`HashMap` 按键直取，不回扫档案）。
 
 ```text
-from_archives(device, frameworks)
-  ├─ 注册 BundlePlatform：native 适配 + CpuProbe + CpuDriver + CpuFirmware（三端口 Some）
-  ├─ 按 compiled() 门控注册 BundlePlatform：档案驱动适配，probe/driver/report = None
+from_archives(&device, &frameworks)
+  ├─ 注册 ReferencePlatform：native 适配 + CpuProbe + CpuDriver + CpuFirmware，supports = is_cpu
+  ├─ BundlePlatform::all() 一趟扫描按栈分桶 → 按 compiled() 门控登记（桶序 = 最优栈优先序，三端口默认 None）
   └─ 探测结果 overlay 进上下文、实测能力校正 Capability —— P1 接通
 ```
 
-新增栈只实现一个 `Platform` 并调一次 `register`，不改注册表遍历与解析逻辑；适配 / 端口查询均经 `platform_for(device)` 收口。
+新增栈只实现一个 `Platform` 并调一次 `register`，不改注册表遍历与解析逻辑；适配 / 端口查询均经 `platform_for(device, Option<&Framework>)` 收口，`resolve` = 声明栈命中 → 回退 `select`。
 
 ---
 
@@ -388,7 +389,7 @@ optimal_isa = "vendor"
 | 视图零拷贝 | `TensorView` 共享 `Arc<Storage>`，视图不复制字节【`src/tensor.rs:17`】 | 设备缓冲跨边界也经视图出口，不做序列化拷贝 |
 | 资源池化 | `MemoryPool` 按尺寸类挂空闲槽位复用【`src/pipeline/context.rs:52-79`】 | 驱动分配对接同一簿籍；真实 VA 由驱动托管 |
 | 命令流轮转 | `StreamQueue` 多流轮转【`src/pipeline/context.rs:21-41`】 | 驱动 `make_stream` 产出的流接入该队列 |
-| 适配解析缓存 | 注册表遍历选适配【`src/device/framework.rs:310-318`】 | 【提案】活动设备的适配/能力解析结果在 `Context` 内缓存一次，避免每步线性扫描 |
+| 适配解析缓存 | 归属快照按 `kind + vendor` 命中，查询不回扫设备档案【`src/device/framework.rs`】 | 活动设备适配在 `Context` 内缓存一次 |
 | 选核索引 | 现状 `config_by_kind` 为线性 `values().find`【`src/pipeline/dispatch/registry.rs:191-193`】 | 【提案】族→配置名、设备→条目建 `HashMap`，查询 O(1) |
 | 代价模型 | `autotune_cost` 默认 0，策略位次排序【`src/pipeline/dispatch/contract.rs:66-68`】 | 【提案】固件/基准实测代价回填，多栈并存时按代价选核 |
 | 编译期优化 | release `opt-level=3` + thin LTO【`Cargo.toml:19-21`】 | 单态核心保持可内联；擦除边界不污染热点路径 |
@@ -413,7 +414,7 @@ optimal_isa = "vendor"
 ### 9.1 开闭落地规则
 
 - 新增设备 / 栈：实现一个 [`Platform`] 捆绑并调一次 `register`，**不修改** `device.rs` 枚举、`registry.rs` 解析、`framework.rs` 端口定义。
-- 新增能力标志：先判断是否参与行为判定；是则在 `CapabilityFlag` 封闭枚举追加（同步名表与资格谓词），否则作为开放画像标签进档案。
+- 新增能力标志：先判断是否参与行为判定；是则只在 `CapabilityFlag` 封闭枚举追加变体与名表（位掩码 `mask()` 与资格谓词 `Capability::supports` 自动生效，不再同步 `Capability` 字段与 match 臂），否则作为开放画像标签进档案。
 
 ### 9.2 禁止腐化的反模式
 
@@ -443,7 +444,7 @@ optimal_isa = "vendor"
 ### 10.2 场景 B：已有内核栈适配新厂商设备
 
 **动作：档案条目 + 归属核对**。
-- 在条目 `frameworks` 列出该栈；通用 `Adapter` 按档案清单判定 `supports`【`framework.rs:164-177`】。
+- 在条目 `frameworks` 列出该栈；通用 `BundlePlatform` 按档案归属快照判定 `supports`。
 - 若栈驱动支持多厂商，无需新代码；仅当驱动按厂商分叉时补一个适配实现。
 
 ### 10.3 场景 C：全新硬件栈
@@ -453,7 +454,7 @@ optimal_isa = "vendor"
 | # | 代码面 | 落点 | 说明 |
 | --- | --- | --- | --- |
 | 1 | feature 门控条目 | `framework.toml` 登记 + `Cargo.toml` feature + `feature_enabled()` 分支 | 未命中门控与平台约束的栈装配时不注册【`framework.rs:226-248`】 |
-| 2 | `Platform` 实现 | 新栈独立子模块 | 捆绑归属 `Adapter` 与可选 `Probe/Driver/Report`，向注册表登记一次 |
+| 2 | `Platform` 实现 | 新栈独立子模块 | 实现 `FrameworkAdapter` 四方法 + 可选 `Probe/Driver/Report`，向注册表登记一次 |
 | 3 | `DeviceBackend`/`Backend` 实现 | 设备层 + `tensor.rs` 后端侧 | 关联 `Buffer/Tensor<E>`，单态后端张量 |
 | 4 | 装配桥 + 内核登记 | 仿 `HostKernel` 范式 | 单态内核 → `Arc<dyn Kernel>` 注册进 `Dispatcher` |
 | 5 | 档案条目 | `device.toml` | 身份/软件/画像三轴 |
@@ -523,5 +524,5 @@ optimal_isa = "vendor"
 | `hardware.rs` | `DeviceProbe`、`DetectedDevice`、`CpuProbe` | 已落地端口 + CPU 参考实现；OS 设备枚举属 P2 |
 | `driver.rs` | `NativeDriver`、`CpuDriver` | 已落地端口 + CPU 参考实现；FFI 上下文 / 队列属 P2 |
 | `firmware.rs` | `FirmwareReport`、`FirmwareInfo`、`Health`、`CpuFirmware` | 已落地端口 + CPU 参考实现；版本读取 / 能力实测属 P2 |
-| `framework.rs` | `Platform` 捆绑（adapter 必填 + probe/driver/report 可选）、`BundlePlatform` | 已落地；加速器平台三端口待对应栈补齐 |
+| `framework.rs` | `Platform`（`FrameworkAdapter` 超 trait + 可选 probe/driver/report）、`ReferencePlatform` / `BundlePlatform` | 已落地；加速器平台三端口待对应栈补齐 |
 | 设备后端 | `DeviceBackend`（与 `Backend` 成对） | 提案，未实现 |

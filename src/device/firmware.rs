@@ -82,10 +82,7 @@ mod tests {
         assert!(info.driver_version.is_none());
         assert!(info.firmware_version.is_none());
 
-        let fallback = Capability {
-            fp16: true,
-            ..Default::default()
-        };
+        let fallback = Capability::default().with(crate::device::framework::CapabilityFlag::Fp16);
         assert_eq!(report.measure_capability(&id, &fallback), fallback);
 
         let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);

@@ -17,7 +17,7 @@ name = "llm2"
 path = "src/lib.rs"
 
 [[bin]]
-name = "llm2"
+name = "llm"
 path = "src/cli/main.rs"
 
 [profile.release]

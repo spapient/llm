@@ -847,13 +847,13 @@ impl ProfileConfig {
 
     /// 由设备档案装配框架注册表：加速器栈仅注册档案登记、本机已编译对应 feature 且平台命中的栈。
     pub fn registry(&self) -> FrameworkRegistry {
-        FrameworkRegistry::from_archives(&Arc::new(self.archive.clone()), &self.frameworks)
+        FrameworkRegistry::from_archives(&self.archive, &self.frameworks)
     }
 
     /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。
     pub fn active_adapter(&self) -> Option<Arc<dyn FrameworkAdapter>> {
         self.registry()
-            .resolve(&self.device.device, self.device.framework.clone())
+            .resolve(&self.device.device, &self.device.framework)
     }
 }
 
@@ -1186,7 +1186,7 @@ mod tests {
             .unwrap();
         assert_eq!(ane.accelerator, Some("ane".to_string()));
         let adapter = profile.active_adapter().expect("active device resolves an adapter");
-        assert_eq!(adapter.framework(), Framework::native());
+        assert_eq!(adapter.framework().as_str(), Framework::NATIVE);
     });
 
     crate::rstest!(shipped_operator_loader_loads, [] {
@@ -1430,10 +1430,8 @@ mod tests {
             capability: vec![CapabilityFlag::TensorCore],
             ..Default::default()
         };
-        let with_tc = crate::device::framework::Capability {
-            tensor_core: true,
-            ..Default::default()
-        };
+        let with_tc = crate::device::framework::Capability::default()
+            .with(CapabilityFlag::TensorCore);
         let bare = crate::device::framework::Capability::default();
         assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&with_tc)));
         assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&bare)));

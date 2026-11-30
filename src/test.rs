@@ -28,23 +28,46 @@ macro_rules! rstest {
 }
 
 #[cfg(test)]
+use crate::device::registry::{DeviceArchive, FrameworkArchive};
+#[cfg(test)]
 use crate::device::DeviceId;
 #[cfg(test)]
 use crate::dtype::DType;
+#[cfg(test)]
+use crate::meta::archive_paths;
 #[cfg(test)]
 use crate::reference::register_reference;
 #[cfg(test)]
 use crate::registry::Dispatcher;
 #[cfg(test)]
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 #[cfg(test)]
 use crate::std::shape::Shape;
+#[cfg(test)]
+use crate::std::toml::load_table;
 #[cfg(test)]
 use crate::storage::Storage;
 #[cfg(test)]
 use crate::tensor::TensorView;
 #[cfg(test)]
 use std::sync::Arc;
+
+/// 随仓设备 / 栈档案夹具：测试与装配入口共享同一路径事实源，断言回查条目自身字段，
+/// 不在测试里内联第二份设备画像。
+#[cfg(test)]
+pub(crate) fn fixture_archives() -> Result<(DeviceArchive, FrameworkArchive)> {
+    fn load(path: &std::path::Path) -> Result<crate::std::toml::Table> {
+        let text = path.to_str().ok_or_else(|| {
+            FrameError::Format(format!("{}: archive path not utf-8", path.display()))
+        })?;
+        load_table(text)
+    }
+    let paths = archive_paths();
+    Ok((
+        DeviceArchive::from_table(&load(&paths.device)?)?,
+        FrameworkArchive::from_table(&load(&paths.framework)?)?,
+    ))
+}
 
 /// 主机 CPU 存储：按元素数 × 单元素字节申请；量化类型按 1B 下限估算。
 #[cfg(test)]

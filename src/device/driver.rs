@@ -37,7 +37,7 @@ impl NativeDriver for CpuDriver {
 
     fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
         device.require_cpu()?;
-        Ok(NativeHandle { raw: 0 })
+        Ok(NativeHandle::NULL)
     }
 }
 
@@ -51,7 +51,7 @@ mod tests {
         assert!(driver.supports(&DeviceId::cpu()));
         assert!(driver.open(&DeviceId::cpu()).is_ok());
         let handle = driver.handle(&DeviceId::cpu()).expect("cpu handle");
-        assert_eq!(handle, NativeHandle { raw: 0 });
+        assert_eq!(handle, NativeHandle::NULL);
 
         let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
         assert!(!driver.supports(&gpu));

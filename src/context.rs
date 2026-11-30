@@ -229,9 +229,9 @@ mod tests {
         let ctx = Context::from_profile(&profile);
         assert_eq!(ctx.framework(), Framework::native());
         let adapter = ctx.adapter().expect("active adapter bound to context");
-        assert_eq!(adapter.framework(), Framework::native());
+        assert_eq!(adapter.framework().as_str(), Framework::NATIVE);
         let capability = ctx.capability().expect("host capability profile");
-        assert!(!capability.tensor_core);
+        assert_eq!(capability, Capability::default());
     });
 
     crate::rstest!(memory_pool_release_replenishes_allocated_bytes, [] {
