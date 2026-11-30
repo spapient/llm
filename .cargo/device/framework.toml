@@ -34,14 +34,14 @@ deps = []
 [[frameworks]]
 name = "cuda"
 feature = "cuda"
-status = "placeholder"
+status = "preview"
 platform = ["linux", "windows"]
 link = "dynamic-loading"
 requires = []
 [[frameworks.deps]]
 crate = "cudarc"
 version = "0.19.10"
-features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-12080"]
+features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-13000"]
 
 # CUDA 深度学习原语：从属主栈，再开 cudnn 子库。
 [[frameworks]]

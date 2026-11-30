@@ -1907,6 +1907,7 @@ mod tests {
             fallback,
             dtypes: vec![DType::F32],
             mps: None,
+            cublas: None,
         }
     }
 

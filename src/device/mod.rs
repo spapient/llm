@@ -12,8 +12,9 @@ pub mod driver;
 pub mod firmware;
 pub mod hardware;
 
-/// 配置驱动的厂商库内核执行器（Apple Metal / MPS 绑定族）：仅 apple target + `metal` feature。
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
+/// 配置驱动的厂商库内核执行器（多后端通用：Metal/MPS、CUDA/cuBLAS …）：按 binding 分族，
+/// 各后端模块仅在对应 feature（+target）下编译；无新增后端专属文件。
+#[cfg(any(feature = "metal", feature = "cuda"))]
 pub mod vendor;
 
 pub use device::{DeviceId, DeviceKind, IsaPreference, Vendor};

@@ -61,6 +61,16 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         &profile.frameworks,
         crate::device::vendor::metal_factory,
     );
+    // CUDA cuBLAS GPU 精确键挂 gpu:nvidia:0：cuda_factory 只认 cuda-* 键，内核函数名由
+    // registry.toml 的 cublas 字段声明（配置驱动，零手写 CUDA C++/PTX）。cpu 查询走参考兜底。
+    #[cfg(feature = "cuda")]
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        crate::device::DeviceId::gpu(crate::device::Vendor::new("nvidia"), 0),
+        &profile.frameworks,
+        crate::device::vendor::cuda_factory,
+    );
     dispatcher
 }
 

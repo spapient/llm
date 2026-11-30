@@ -1075,6 +1075,9 @@ pub struct KernelEntry {
     /// 厂商预置内核类名（如 `MPSMatrixMultiplication`）：声明式指定后端库内核，
     /// 无需手写着色器；仅厂商库后端（metal-mps 等）使用，缺省为 `None`。
     pub mps: Option<String>,
+    /// 厂商预置内核函数名（如 `cublasSgemm`）：声明式指定 CUDA 厂商库内核，
+    /// 无需手写 CUDA C++/PTX；仅 cudarc 绑定族（cuda 等）使用，缺省为 `None`。
+    pub cublas: Option<String>,
 }
 
 /// 内核档案：一条内核一条登记条目。
@@ -1153,6 +1156,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     let fallback = extract::<bool>(table, "fallback").unwrap_or(false);
     let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
     let mps = extract::<String>(table, "mps");
+    let cublas = extract::<String>(table, "cublas");
     Ok(KernelEntry {
         name,
         kind,
@@ -1161,6 +1165,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
         fallback,
         dtypes,
         mps,
+        cublas,
     })
 }
 
@@ -1196,7 +1201,7 @@ const ARCH_FLAG_KEYS: &[&str] = &["min", "flags"];
 const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
 /// 内核条目允许的键。
 const KERNEL_ENTRY_KEYS: &[&str] = &[
-    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps",
+    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas",
 ];
 
 #[cfg(test)]
@@ -1551,8 +1556,8 @@ mod tests {
     crate::rstest!(kernel_archive_loads_reference_kernels, [] {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
-        // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps，厂商预置内核）。
-        assert_eq!(kernels.kernels.len(), 16);
+        // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）。
+        assert_eq!(kernels.kernels.len(), 17);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
         assert_eq!(native.len(), 14);
         for entry in &native {
@@ -1568,6 +1573,15 @@ mod tests {
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：每条 metal-mps 精确键必须指定 MPS 内核类名。
             assert!(entry.mps.as_deref().is_some_and(|m| m.starts_with("MPS")));
+        }
+        let cuda: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "cuda").collect();
+        assert_eq!(cuda.len(), 1);
+        for entry in &cuda {
+            assert!(!entry.fallback);
+            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert!(frameworks.get(&entry.backend).is_some());
+            // 声明式厂商内核：每条 cuda 精确键必须指定 cuBLAS 内核函数名。
+            assert!(entry.cublas.as_deref().is_some_and(|c| c.starts_with("cublas")));
         }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);

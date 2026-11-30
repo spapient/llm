@@ -267,12 +267,16 @@ fn ports_for(
     firmware: Option<&FirmwareEntry>,
     ownership: &Ownership,
 ) -> Ports {
-    // 真实 FFI 按 binding 分族落地：Apple Metal 走配置驱动厂商库执行器（仅 apple target + feature）。
+    // 真实 FFI 按 binding 分族落地：通用厂商库执行器（配置驱动，零手写着色器）。
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     if driver.binding == crate::device::registry::DriverBinding::Objc2Metal {
         return crate::device::vendor::ports(driver, firmware, ownership);
     }
-    let _ = (driver, firmware); // 其余族（cudarc / libloading）真实 FFI 待落地，骨架期占位
+    #[cfg(feature = "cuda")]
+    if driver.binding == crate::device::registry::DriverBinding::Cudarc {
+        return crate::device::vendor::ports(driver, firmware, ownership);
+    }
+    let _ = (driver, firmware); // 其余族（libloading）真实 FFI 待落地，骨架期占位
     Ports {
         probe: Some(Arc::new(ConfigProbe)),
         driver: Some(Arc::new(ConfigDriver {
@@ -756,17 +760,18 @@ mod tests {
     });
 
     crate::rstest!(config_ports_skeleton_semantics, [] {
-        // 配置驱动骨架端口：探测不枚举、驱动归属内占位 / 归属外拒绝、固件能力回退档案。
+        // 配置驱动骨架端口（仍占位的 libloading 族，以 rocm 为例）：探测不枚举、驱动归属内
+        // 占位 / 归属外拒绝、固件能力回退档案。cuda / metal 已真实落地，不再用于骨架语义。
         let (_, _, drivers, firmwares) = shipped();
-        let driver = drivers.get("cuda").expect("cuda driver entry");
+        let driver = drivers.get("rocm").expect("rocm driver entry");
         let mut ownership = Ownership::new();
         ownership
             .entry(DeviceKind::Gpu)
             .or_default()
-            .insert("nvidia".into(), Capability::default());
-        let ports = ports_for(driver, firmwares.get("cuda"), &ownership);
-        let nvidia = DeviceId::gpu(vendor("nvidia"), 0);
-        let amd = DeviceId::gpu(vendor("amd"), 0);
+            .insert("amd".into(), Capability::default());
+        let ports = ports_for(driver, firmwares.get("rocm"), &ownership);
+        let nvidia = DeviceId::gpu(vendor("amd"), 0);
+        let amd = DeviceId::gpu(vendor("nvidia"), 0);
         assert!(ports.probe().expect("probe port").probe().expect("probe ok").is_empty());
         let drv = ports.driver().expect("driver port");
         assert!(drv.supports(&nvidia) && !drv.supports(&amd));

@@ -154,3 +154,16 @@ backend = "metal-mps"
 fallback = false
 dtypes = ["f32"]
 mps = "MPSMatrixSoftMax"
+
+# ── CUDA cuBLAS 精确键（cudarc 绑定族，配置驱动厂商库内核）─────────────────────
+# 仅 cuda feature 编译期登记。不手写任何 CUDA C++/PTX：cublas 字段声明 cuBLAS 预置
+# 内核函数名，执行器经 cudarc 调用 NVIDIA 已编译优化的 GPU 内核（类比 Metal MPS）。
+# 未被 cuBLAS 覆盖的算子不登记精确键，由 native 参考兜底（同样零着色器）。
+[[kernels]]
+name = "cuda-matmul"
+kind = "matmul"
+strategy = "vendor"
+backend = "cuda"
+fallback = false
+dtypes = ["f32"]
+cublas = "cublasSgemm"

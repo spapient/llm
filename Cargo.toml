@@ -12,7 +12,7 @@ license = "MIT"
 # feature 开启时才参与编译；版本 / 子 feature 以 `.cargo/device/framework.toml` 为事实源。
 [dependencies]
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
-cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-12080"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-13000"] }
 libloading = { version = "0.9.1", optional = true }
 
 # Apple 系绑定只在 Apple target 编译；feature 引用这些 optional 依赖时，非 Apple target 直接跳过。
