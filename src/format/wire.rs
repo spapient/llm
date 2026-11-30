@@ -1,16 +1,20 @@
 //! 线原语：介于「字节」与 [`WeightBag`] 之间、所有线格式共用的东西。
 //!
-//! | 段落 | 职责 | 模式 |
-//! |---|---|---|
-//! | 字节 | [`Cursor`]（LE / BE 顺序游标）、[`Writer`]（小端链式写出）、定位读 `le_*`、对齐、校验和 | Serializer primitives |
-//! | 码位 | [`DTypeTable`]：精度 ↔ 线码位一张表两方向 | Table-Driven |
-//! | 记录 | [`Planned`] / [`Record`]：权重条目 ↔ 线记录，[`plan`] / [`materialize`] 两个方向 | DTO |
-//! | 布局 | [`Layout`]（数据段 / 条目对齐）、[`check_ranges`]（切片前校验）、[`payload`] | Strategy |
+//! | 段落 | 职责 | 模式 | |---|---|---| | 字节 | [`Cursor`]（LE / BE 顺序游标）、[`Writer`]（小端链式写出）、定位读
+//! `le_*`、对齐、校验和 | Serializer primitives | | 码位 | [`DTypeTable`]：精度 ↔ 线码位一张表两方向 | Table-Driven | |
+//! 记录 | [`Planned`] / [`Record`]：权重条目 ↔ 线记录，[`plan`] / [`materialize`] 两个方向 | DTO | | 布局 |
+//! [`Layout`]（数据段 / 条目对齐）、[`check_ranges`]（切片前校验）、[`payload`] | Strategy |
 //!
-//! 所有适配器经本模块读写字节，不在各自文件内手写偏移算术与 `to_le_bytes` 拼装；
-//! 读取一律带越界判据，归 [`FrameError::Format`]，不在切片上 `unwrap`。
+//! 所有适配器经本模块读写字节，不在各自文件内手写偏移算术与 `to_le_bytes` 拼装； 读取一律带越界判据，归 [`FrameError::Format`]，不在切片上
+//! `unwrap`。
 
 use crate::dtype::DType;
+/// 格式错误统一构造入口：全层只经它产生 `FrameError::Format`，文案语法收敛到一处。
+macro_rules! bad {
+    ($($arg:tt)*) => { $crate::std::error::FrameError::Format(format!($($arg)*)) };
+}
+pub(crate) use bad;
+
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
 use crate::std::shape::Shape;
@@ -31,9 +35,9 @@ pub(crate) enum Endian {
 fn at_array<const N: usize>(bytes: &[u8], at: usize, what: &str) -> Result<[u8; N]> {
     let end = at
         .checked_add(N)
-        .ok_or_else(|| FrameError::Format(format!("{what}: offset overflow")))?;
+        .ok_or_else(|| bad!("{what}: offset overflow"))?;
     if end > bytes.len() {
-        return Err(FrameError::Format(format!("{what}: truncated u{}", N * 8)));
+        return Err(bad!("{what}: truncated u{}", N * 8));
     }
     let mut arr = [0u8; N];
     arr.copy_from_slice(&bytes[at..end]);
@@ -74,8 +78,8 @@ pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
     })
 }
 
-/// `u64` 长度前缀的 UTF-8 文本段（JSON 头 / Manifest 共用线序）：长度超上限、越过正文、
-/// 非 UTF-8 均归 `what` 标签的格式错误；返回 `(文本, 文本段结束位置)`。
+/// `u64` 长度前缀的 UTF-8 文本段（JSON 头 / Manifest 共用线序）：长度超上限、越过正文、 非 UTF-8 均归 `what` 标签的格式错误；返回 `(文本,
+/// 文本段结束位置)`。
 pub(crate) fn prefixed_text<'a>(
     bytes: &'a [u8],
     at: usize,
@@ -84,17 +88,15 @@ pub(crate) fn prefixed_text<'a>(
 ) -> Result<(&'a str, usize)> {
     let len = le_u64(bytes, at, what)?;
     if len > cap {
-        return Err(FrameError::Format(format!(
-            "{what}: section exceeds size cap"
-        )));
+        return Err(bad!("{what}: section exceeds size cap"));
     }
     let start = at + 8;
     let end = start
         .checked_add(len as usize)
         .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| FrameError::Format(format!("{what}: section overruns body")))?;
-    let text = std::str::from_utf8(&bytes[start..end])
-        .map_err(|_| FrameError::Format(format!("{what}: section not utf-8")))?;
+        .ok_or_else(|| bad!("{what}: section overruns body"))?;
+    let text =
+        std::str::from_utf8(&bytes[start..end]).map_err(|_| bad!("{what}: section not utf-8"))?;
     Ok((text, end))
 }
 
@@ -166,9 +168,7 @@ impl<'a> Cursor<'a> {
     }
 
     cursor_prims! {
-        u16 -> u16, u32 -> u32, u64 -> u64,
-        i8 -> i8, i16 -> i16, i32 -> i32, i64 -> i64,
-        f32 -> f32, f64 -> f64
+        u32 -> u32, u64 -> u64, f32 -> f32, f64 -> f64
     }
 
     fn decode<const N: usize, T>(
@@ -186,15 +186,19 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    /// 任意宽度（1..=8 字节）小端整数：`signed` 时按符号位向高位扩展（pickle 变长整数用）。
+    /// 任意宽度（0..=8 字节）整数：按当前字节序解码，`signed` 时按符号位向高位扩展。
     pub(crate) fn int(&mut self, width: usize, signed: bool) -> Result<i64> {
         if width > 8 {
             return Err(self.fail("integer width"));
         }
-        let raw = self.take(width)?;
-        let negative = signed && raw.last().is_some_and(|&last| last & 0x80 != 0);
-        let mut buf = [if negative { 0xFF } else { 0 }; 8];
-        buf[..width].copy_from_slice(raw);
+        let mut buf = [0u8; 8];
+        buf[..width].copy_from_slice(self.take(width)?);
+        if self.endian == Endian::Be {
+            buf[..width].reverse();
+        }
+        if signed && width > 0 && buf[width - 1] & 0x80 != 0 {
+            buf[width..].fill(0xFF);
+        }
         Ok(i64::from_le_bytes(buf))
     }
 
@@ -239,8 +243,18 @@ impl<'a> Cursor<'a> {
     }
 
     fn fail(&self, reason: &str) -> FrameError {
-        FrameError::Format(format!("{}: {reason}", self.what))
+        bad!("{}: {reason}", self.what)
     }
+}
+
+/// 定宽小端写出：与 [`Cursor`] 的定宽读取对称。
+macro_rules! writer_prims {
+    ($($name:ident -> $t:ty),* $(,)?) => {
+        $(pub(crate) fn $name(&mut self, value: $t) -> &mut Self {
+            self.out.extend_from_slice(&value.to_le_bytes());
+            self
+        })*
+    };
 }
 
 /// 小端写出器：把整数 / 字节段 / 文本按线序追加进目标缓冲，支持链式调用与对齐填充。
@@ -258,15 +272,7 @@ impl<'a> Writer<'a> {
         self
     }
 
-    pub(crate) fn u32(&mut self, value: u32) -> &mut Self {
-        self.out.extend_from_slice(&value.to_le_bytes());
-        self
-    }
-
-    pub(crate) fn u64(&mut self, value: u64) -> &mut Self {
-        self.out.extend_from_slice(&value.to_le_bytes());
-        self
-    }
+    writer_prims! { u32 -> u32, u64 -> u64 }
 
     pub(crate) fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
         self.out.extend_from_slice(bytes);
@@ -295,8 +301,7 @@ impl<'a> Writer<'a> {
 // ── 码位 ────────────────────────────────────────────────────────────────────────
 
 /// 精度 ↔ 线码位单源表，条目来自 `.cargo/format.toml` 的 `[formats.dtypes]`：
-/// 键为仓内精度规范名，值为线码位（字符串名或整数码，整数统一按十进制文本登记）。
-/// 一张表同时服务写出（精度 → 码位）与读入（码位 → 精度），增删精度只改档案。
+/// 键为仓内精度规范名，值为线码位（字符串名或整数码，整数统一按十进制文本登记）。 一张表同时服务写出（精度 → 码位）与读入（码位 → 精度），增删精度只改档案。
 #[derive(Default)]
 pub(crate) struct DTypeTable {
     format: &'static str,
@@ -308,7 +313,7 @@ impl DTypeTable {
     pub(crate) fn load(format: &'static str, table: &crate::std::toml::Table) -> Result<Self> {
         let mut entries = Vec::with_capacity(table.len());
         for (name, value) in table {
-            let bad = |what: &str| FrameError::Format(format!("{format}: dtype '{name}' {what}"));
+            let bad = |what: &str| bad!("{format}: dtype '{name}' {what}");
             let dtype = DType::from_name(name).ok_or_else(|| bad("unknown"))?;
             let code = value
                 .as_str()
@@ -344,19 +349,14 @@ impl DTypeTable {
 
     /// 写出方向：精度 → 码位；清单外显式拒绝，不静默降级。
     pub(crate) fn encode(&self, dtype: DType) -> Result<&str> {
-        self.code(dtype).ok_or_else(|| {
-            FrameError::Format(format!(
-                "{}: unsupported dtype {}",
-                self.format,
-                dtype.as_str()
-            ))
-        })
+        self.code(dtype)
+            .ok_or_else(|| bad!("{}: unsupported dtype {}", self.format, dtype.as_str()))
     }
 
     /// 读入方向：码位 → 精度；清单外显式拒绝，不猜精度。
     pub(crate) fn decode(&self, code: &str) -> Result<DType> {
         self.dtype(code)
-            .ok_or_else(|| FrameError::Format(format!("{}: unknown dtype {code}", self.format)))
+            .ok_or_else(|| bad!("{}: unknown dtype {code}", self.format))
     }
 }
 
@@ -417,7 +417,7 @@ pub(crate) fn view_host_bytes(view: &TensorView) -> Result<&[u8]> {
         .ok_or_else(|| FrameError::InvalidState("format: offset overflow".into()))?;
     bytes
         .get(offset..offset + len)
-        .ok_or_else(|| FrameError::Format("format: view bytes truncated".into()))
+        .ok_or_else(|| bad!("format: view bytes truncated"))
 }
 
 /// 从主机字节段重建连续视图（CPU 路径；mmap 零拷贝为后续适配点）。
@@ -437,8 +437,7 @@ pub(crate) struct Planned<'a> {
 }
 
 impl Planned<'_> {
-    /// 需随条目持久化的量化元信息：条目自带优先，否则按精度从 codec 注册表派生；
-    /// 非量化精度归全零块字段。
+    /// 需随条目持久化的量化元信息：条目自带优先，否则按精度从 codec 注册表派生； 非量化精度归全零块字段。
     pub(crate) fn quant_meta(&self) -> QuantMeta {
         self.quant
             .clone()
@@ -467,8 +466,7 @@ pub(crate) fn plan(bag: &WeightBag) -> Result<Vec<Planned<'_>>> {
         .collect()
 }
 
-/// 索引中的一条线记录：名字、精度、形状、数据段内区间 `[begin, end)`，以及随记录携带的
-/// 量化块字段与校验和（无此概念的格式为 `None`）。读写两方向共用同一形状。
+/// 索引中的一条线记录：名字、精度、形状、数据段内区间 `[begin, end)`，以及随记录携带的 量化块字段与校验和（无此概念的格式为 `None`）。读写两方向共用同一形状。
 #[derive(Clone, Debug)]
 pub(crate) struct Record {
     pub(crate) name: String,
@@ -506,7 +504,7 @@ impl Record {
     ) -> Result<Self> {
         let end = begin
             .checked_add(byte_extent(dtype, &shape)?)
-            .ok_or_else(|| FrameError::Format("format: tensor range overflow".into()))?;
+            .ok_or_else(|| bad!("format: tensor range overflow"))?;
         Ok(Self::new(name, dtype, shape, [begin, end]))
     }
 
@@ -530,7 +528,7 @@ impl Record {
 pub(crate) fn shape_product(shape: &[usize]) -> Result<usize> {
     shape.iter().try_fold(1usize, |acc, dim| {
         acc.checked_mul(*dim)
-            .ok_or_else(|| FrameError::Format("format: shape product overflow".into()))
+            .ok_or_else(|| bad!("format: shape product overflow"))
     })
 }
 
@@ -539,8 +537,7 @@ pub(crate) fn byte_extent(dtype: DType, shape: &[usize]) -> Result<usize> {
     Ok(dtype.byte_len(shape_product(shape)?))
 }
 
-/// 读侧装配：载荷字节重建连续视图、回写量化元信息并入包。载荷长度与形状的匹配由
-/// [`TensorView::contiguous`] 兜底校验。
+/// 读侧装配：载荷字节重建连续视图、回写量化元信息并入包。载荷长度与形状的匹配由 [`TensorView::contiguous`] 兜底校验。
 pub(crate) fn materialize(bag: &mut WeightBag, record: Record, payload: &[u8]) -> Result<()> {
     let view = view_from_bytes(record.dtype, &record.shape, payload.to_vec())?;
     let mut entry = WeightEntry::new(view);
@@ -601,15 +598,17 @@ pub(crate) fn check_ranges(what: &str, records: &[Record], data_len: usize) -> R
         })
         .collect();
     crate::weight::validate_intervals(&intervals, 0).map_err(|err| match err {
-        FrameError::Format(message) => FrameError::Format(format!("{what}: {message}")),
+        FrameError::Format(message) => bad!("{what}: {message}"),
         other => other,
     })?;
     for record in records {
         if record.range[1] > data_len {
-            return Err(FrameError::Format(format!(
+            return Err(bad!(
                 "{what}: payload range {}..{} of '{}' exceeds data segment",
-                record.range[0], record.range[1], record.name
-            )));
+                record.range[0],
+                record.range[1],
+                record.name
+            ));
         }
     }
     Ok(())
@@ -619,10 +618,10 @@ pub(crate) fn check_ranges(what: &str, records: &[Record], data_len: usize) -> R
 pub(crate) fn payload<'a>(data: &'a [u8], record: &Record) -> Result<&'a [u8]> {
     let [begin, end] = record.range;
     data.get(begin..end).ok_or_else(|| {
-        FrameError::Format(format!(
+        bad!(
             "payload range {begin}..{end} of '{}' exceeds data segment",
             record.name
-        ))
+        )
     })
 }
 
@@ -635,9 +634,9 @@ mod tests {
     crate::rstest!(cursor_reads_le_then_switches_to_be, [] {
         let bytes = [0x01u8, 0x02, 0x03, 0x04, 0x01, 0x02];
         let mut cur = Cursor::le(&bytes, "test");
-        assert_eq!(cur.u16().expect("le u16"), 0x0201);
+        assert_eq!(cur.int(2, false).expect("le u16"), 0x0201);
         cur.set_endian(Endian::Be);
-        assert_eq!(cur.u16().expect("be u16"), 0x0304);
+        assert_eq!(cur.int(2, false).expect("be u16"), 0x0304);
         assert_eq!(cur.rest(), &[0x01, 0x02]);
     });
 

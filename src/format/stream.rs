@@ -1,18 +1,17 @@
 //! 单流直编格式族：Template Method 骨架 + 三个索引适配器。
 //!
-//! 一条自描述字节流的拓扑固定为 `[头][索引][对齐][数据段]`，本文件顶部固定两条主干——
-//! - 读入：`decode_index` → [`check_ranges`] 一次性校验 → 校验和 → [`payload`] 切片 → [`materialize`]；
-//! - 写出：[`plan`] 规划 → [`Layout::segment`] 布局 → 组记录 → `encode_index` → [`Layout::pad`] → 载荷。
+//! 一条自描述字节流的拓扑固定为 `[头][索引][对齐][数据段]`，本文件顶部固定两条主干—— - 读入：`decode_index` → [`check_ranges`] 一次性校验 →
+//! 校验和 → [`payload`] 切片 → [`materialize`]； - 写出：[`plan`] 规划 → [`Layout::segment`] 布局 → 组记录 →
+//! `encode_index` → [`Layout::pad`] → 载荷。
 //!
-//! 适配器只实现 [`StreamIndex`]（头与索引怎么编解码），任何 `StreamIndex` 经 blanket `impl`
-//! 自动成为 [`WeightCodec`]，不能再绕开主干自写一遍读 / 写流程。三种线格式的差异全部落在索引：
+//! 适配器只实现 [`StreamIndex`]（头与索引怎么编解码），任何 `StreamIndex` 经 blanket `impl` 自动成为
+//! [`WeightCodec`]，不能再绕开主干自写一遍读 / 写流程。三种线格式的差异全部落在索引：
 //!
-//! | 适配器 | 索引编码 | 线格式 | 额外钩子 |
-//! |---|---|---|---|
-//! | [`JsonIndex`] | JSON 头表：`name → {dtype, shape, data_offsets}` | safetensors | — |
-//! | [`KvIndex`] | 类型化 KV 自描述 + 张量表（只登记偏移，长度由精度 / 形状推出） | GGUF v3 | 段起点对齐 |
-//! | [`ManifestIndex`] | 文件级 Manifest JSON + 条目表（校验和、量化块字段） | L2MF（自有） | 按清单对齐、校验和 |
+//! | 适配器 | 索引编码 | 线格式 | 额外钩子 | |---|---|---|---| | [`JsonIndex`] | JSON 头表：`name → {dtype, shape,
+//! data_offsets}` | safetensors | — | | [`KvIndex`] | 类型化 KV 自描述 + 张量表（只登记偏移，长度由精度 / 形状推出） | GGUF
+//! v3 | 段起点对齐 | | [`ManifestIndex`] | 文件级 Manifest JSON + 条目表（校验和、量化块字段） | L2MF（自有） | 按清单对齐、校验和 |
 
+use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
     align_up, check_ranges, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
@@ -47,14 +46,12 @@ pub(super) trait StreamIndex: Send + Sync {
     /// 编码头与索引（不含数据段）；`records[].range` 已由布局算出，元数据取自 `bag`。
     fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>>;
 
-    /// 本次写出采用的数据段布局：默认取档案规格；需要按文件级参数（如清单声明的对齐）
-    /// 决定时覆盖本钩子。
+    /// 本次写出采用的数据段布局：默认取档案规格；需要按文件级参数（如清单声明的对齐） 决定时覆盖本钩子。
     fn layout(_bag: &WeightBag) -> Layout {
         spec(Self::KIND).layout()
     }
 
-    /// 由计划项与已算出的区间生成写出记录；默认只搬名字 / 精度 / 形状 / 区间，
-    /// 需要随记录携带校验和或量化字段的格式在此追加。
+    /// 由计划项与已算出的区间生成写出记录；默认只搬名字 / 精度 / 形状 / 区间， 需要随记录携带校验和或量化字段的格式在此追加。
     fn records(planned: &[Planned<'_>], ranges: &[[usize; 2]]) -> Vec<Record> {
         planned
             .iter()
@@ -70,7 +67,7 @@ fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
     let index = I::decode_index(bytes)?;
     let data = bytes
         .get(index.data_start..)
-        .ok_or_else(|| FrameError::Format(format!("{what}: data segment overruns body")))?;
+        .ok_or_else(|| bad!("{what}: data segment overruns body"))?;
     check_ranges(what, &index.records, data.len())?;
 
     let mut bag = WeightBag::new(I::KIND);
@@ -81,10 +78,7 @@ fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
         let body = payload(data, &record)?;
         if let Some(expected) = record.checksum {
             if fnv1a32(body) != expected {
-                return Err(FrameError::Format(format!(
-                    "{what}: checksum mismatch for '{}'",
-                    record.name
-                )));
+                return Err(bad!("{what}: checksum mismatch for '{}'", record.name));
             }
         }
         materialize(&mut bag, record, body)?;
@@ -92,8 +86,7 @@ fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
     Ok(bag)
 }
 
-/// 写出主干：规划 → 布局 → 记录 → 索引 → 对齐 → 载荷。数据段起点按档案自身起点计算，
-/// 因此先在独立缓冲装配整份档案，再追加进 `out`（写出契约为追加语义）。
+/// 写出主干：规划 → 布局 → 记录 → 索引 → 对齐 → 载荷。数据段起点按档案自身起点计算， 因此先在独立缓冲装配整份档案，再追加进 `out`（写出契约为追加语义）。
 fn write<I: StreamIndex>(bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
     let planned = plan(bag)?;
     let layout = I::layout(bag);
@@ -125,9 +118,7 @@ impl<T: StreamIndex> WeightCodec for T {
 fn data_start(cur: &Cursor<'_>, bytes_len: usize, alignment: usize, what: &str) -> Result<usize> {
     let start = align_up(cur.pos(), alignment.max(1));
     if start > bytes_len {
-        return Err(FrameError::Format(format!(
-            "{what}: data segment overruns body"
-        )));
+        return Err(bad!("{what}: data segment overruns body"));
     }
     Ok(start)
 }
@@ -135,12 +126,11 @@ fn data_start(cur: &Cursor<'_>, bytes_len: usize, alignment: usize, what: &str) 
 // ── JSON 头表索引 ───────────────────────────────────────────────────────────────
 
 mod json {
-    //! 磁盘布局：`[8B u64 LE: 头字节长度][N B UTF-8 JSON 头][紧凑数据段]`。
-    //! 头：`{ name: { "dtype": "F32", "shape": [...], "data_offsets": [begin, end] }, ... }`，
-    //! 偏移相对数据段起点；`__metadata__` 的值必须全部为字符串。
+    //! 磁盘布局：`[8B u64 LE: 头字节长度][N B UTF-8 JSON 头][紧凑数据段]`。 头：`{ name: { "dtype": "F32", "shape":
+    //! [...], "data_offsets": [begin, end] }, ... }`， 偏移相对数据段起点；`__metadata__` 的值必须全部为字符串。
     //!
-    //! 安全属性：头中不含可执行代码 / callable，反序列化无 RCE 面；头大小上限 100MB 防 DoS；
-    //! 区间重名 / 越界 / 重叠由 [`super`] 主干在切片前统一拒绝。
+    //! 安全属性：头中不含可执行代码 / callable，反序列化无 RCE 面；头大小上限 100MB 防 DoS； 区间重名 / 越界 / 重叠由 [`super`]
+    //! 主干在切片前统一拒绝。
 
     use super::*;
 
@@ -158,12 +148,12 @@ mod json {
     fn field<'a>(name: &str, value: &'a Json, key: &str) -> Result<&'a Json> {
         value
             .get(key)
-            .ok_or_else(|| FrameError::Format(format!("safetensors: '{name}' missing {key}")))
+            .ok_or_else(|| bad!("safetensors: '{name}' missing {key}"))
     }
 
     /// 头中一条张量条目 → 记录。
     fn record(name: &str, value: &Json) -> Result<Record> {
-        let bad = |what: &str| FrameError::Format(format!("safetensors: '{name}' {what}"));
+        let bad = |what: &str| bad!("safetensors: '{name}' {what}");
         let dtype_name = field(name, value, "dtype")?
             .as_str()
             .ok_or_else(|| bad("bad dtype"))?;
@@ -226,7 +216,7 @@ mod json {
             let (header, data_start) = header(bytes)?;
             let header_map = header
                 .as_obj()
-                .ok_or_else(|| FrameError::Format("safetensors: header must be object".into()))?;
+                .ok_or_else(|| bad!("safetensors: header must be object"))?;
 
             let mut metadata = Vec::new();
             if let Some(meta) = header_map.get(METADATA_KEY) {
@@ -303,38 +293,26 @@ mod kv {
         Arr(Vec<Value>),
     }
 
-    /// 标量类型码 → `(宽度字节, 归类)`；码位外归 `Format` 拒绝。
-    fn scalar_width(kind: u32) -> Option<usize> {
-        Some(match kind {
-            0..=1 => 1,
-            2..=3 => 2,
+    /// 标量类型码 → 值：偶数码无符号 / 奇数码有符号（6 / 12 为 f32 / f64），宽度按码位段取。
+    fn read_scalar(cur: &mut Cursor<'_>, kind: u32) -> Result<Value> {
+        let width = match kind {
+            0 | 1 => 1,
+            2 | 3 => 2,
             4..=6 => 4,
             10..=12 => 8,
-            _ => return None,
-        })
-    }
-
-    fn read_scalar(cur: &mut Cursor<'_>, kind: u32) -> Result<Value> {
-        scalar_width(kind)
-            .ok_or_else(|| FrameError::Format(format!("gguf: unknown value type {kind}")))?;
+            _ => return Err(bad!("gguf: unknown value type {kind}")),
+        };
         Ok(match kind {
-            0 => Value::Uint(u64::from(cur.u8()?)),
-            2 => Value::Uint(u64::from(cur.u16()?)),
-            4 => Value::Uint(u64::from(cur.u32()?)),
-            10 => Value::Uint(cur.u64()?),
-            1 => Value::Int(i64::from(cur.i8()?)),
-            3 => Value::Int(i64::from(cur.i16()?)),
-            5 => Value::Int(i64::from(cur.i32()?)),
-            11 => Value::Int(cur.i64()?),
             6 => Value::Float(f64::from(cur.f32()?)),
             12 => Value::Float(cur.f64()?),
-            _ => unreachable!("宽度分支已覆盖已知标量码"),
+            _ if kind % 2 == 1 => Value::Int(cur.int(width, true)?),
+            _ => Value::Uint(cur.int(width, false)? as u64),
         })
     }
 
     fn read_array(cur: &mut Cursor<'_>, depth: usize) -> Result<Value> {
         if depth >= MAX_ARRAY_DEPTH {
-            return Err(FrameError::Format("gguf: array nested too deep".into()));
+            return Err(bad!("gguf: array nested too deep"));
         }
         let element_kind = cur.u32()?;
         let count = cur.usize()?;
@@ -360,16 +338,14 @@ mod kv {
         let rank = cur.u32()?;
         let max_rank = limits().max_rank as u32;
         if rank > max_rank {
-            return Err(FrameError::Format(format!(
-                "gguf: rank {rank} exceeds {max_rank}"
-            )));
+            return Err(bad!("gguf: rank {rank} exceeds {max_rank}"));
         }
         let shape = cur.dims(rank as usize)?;
         let code = cur.u32()?;
         let dtype = spec()
             .dtypes
             .decode(&code.to_string())
-            .map_err(|_| FrameError::Format(format!("gguf: unsupported tensor code {code}")))?;
+            .map_err(|_| bad!("gguf: unsupported tensor code {code}"))?;
         Record::at(name, dtype, shape, cur.usize()?)
     }
 
@@ -397,7 +373,7 @@ mod kv {
         let expected = spec().version;
         let version = bytes
             .get(4..8)
-            .ok_or_else(|| FrameError::Format("gguf: version truncated".into()))?;
+            .ok_or_else(|| bad!("gguf: version truncated"))?;
         let le = u32::from_le_bytes(version.try_into().unwrap_or_default());
         let be = u32::from_be_bytes(version.try_into().unwrap_or_default());
         if le == expected {
@@ -405,9 +381,7 @@ mod kv {
         } else if be == expected {
             Ok(Endian::Be)
         } else {
-            Err(FrameError::Format(format!(
-                "gguf: unsupported version {le}"
-            )))
+            Err(bad!("gguf: unsupported version {le}"))
         }
     }
 
@@ -419,7 +393,7 @@ mod kv {
 
         fn decode_index(bytes: &[u8]) -> Result<Index> {
             if !bytes.starts_with(&spec().magic) {
-                return Err(FrameError::Format("gguf: bad magic".into()));
+                return Err(bad!("gguf: bad magic"));
             }
             let mut cur = Cursor::le(bytes, "gguf");
             cur.set_endian(sniff_endian(bytes)?);
@@ -485,7 +459,7 @@ mod kv {
                     let code = spec().dtypes.encode(record.dtype)?;
                     let code = code
                         .parse::<u32>()
-                        .map_err(|_| FrameError::Format(format!("gguf: bad code '{code}'")))?;
+                        .map_err(|_| bad!("gguf: bad code '{code}'"))?;
                     w.text_len_u64(&record.name)
                         .u32(record.shape.len() as u32)
                         .dims(&record.shape)
@@ -546,22 +520,28 @@ mod manifest {
     struct Manifest(Json);
 
     impl Manifest {
-        /// 由权重包元数据派生清单：架构 / 量化方案 / 组大小 / 对齐 / 分片维度取自元数据，
-        /// 缺段回退档案默认；自由元数据原样随清单往返。
+        /// 由权重包元数据派生清单：架构 / 量化方案 / 组大小 / 对齐 / 分片维度取自元数据， 缺段回退档案默认；自由元数据原样随清单往返。
         fn from_bag(bag: &WeightBag) -> Self {
             let meta = bag.metadata_map();
             let text = |key: &str, fallback: &str| {
                 Json::Str(meta.get(key).cloned().unwrap_or_else(|| fallback.into()))
             };
             let number = |key: &str, fallback: usize| {
-                Json::Num(meta.get(key).and_then(|v| v.parse().ok()).unwrap_or(fallback) as f64)
+                Json::Num(
+                    meta.get(key)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(fallback) as f64,
+                )
             };
             Self(Json::Obj(
                 [
                     ("architecture".to_string(), text("arch", "unknown")),
                     ("quant_scheme".to_string(), text("quant_scheme", "none")),
                     ("group_size".to_string(), number("group_size", 0)),
-                    ("alignment".to_string(), number("alignment", spec().alignment)),
+                    (
+                        "alignment".to_string(),
+                        number("alignment", spec().alignment),
+                    ),
                     (
                         "shard_dim".to_string(),
                         meta.get("shard_dim")
@@ -586,9 +566,7 @@ mod manifest {
                 .and_then(Json::as_str)
                 .unwrap_or(checksum_algo());
             if algo != checksum_algo() {
-                return Err(FrameError::Format(format!(
-                    "unsupported: l2mf checksum algo '{algo}'"
-                )));
+                return Err(bad!("unsupported: l2mf checksum algo '{algo}'"));
             }
             Ok(Self(value.clone()))
         }
@@ -612,7 +590,7 @@ mod manifest {
     /// 校验魔数、版本与清单上限，返回 `(清单, 清单之后的游标位置, 版本)`。
     fn header(bytes: &[u8]) -> Result<(Manifest, usize, u32)> {
         if !bytes.starts_with(&spec().magic) {
-            return Err(FrameError::Format("l2mf: bad magic".into()));
+            return Err(bad!("l2mf: bad magic"));
         }
         let version = crate::format::le_u32(bytes, 4, "l2mf version")?;
         let (text, after) =
@@ -631,8 +609,8 @@ mod manifest {
             let mut records = Vec::with_capacity(tensor_count.min(limits().max_prealloc));
             for _ in 0..tensor_count {
                 let name = cur.text_len_u64()?;
-                let dtype = DType::from_repr(cur.u8()?)
-                    .ok_or_else(|| FrameError::Format("l2mf: unknown dtype tag".into()))?;
+                let dtype =
+                    DType::from_repr(cur.u8()?).ok_or_else(|| bad!("l2mf: unknown dtype tag"))?;
                 let rank = cur.u8()? as usize;
                 let shape = cur.dims(rank)?;
                 let mut block = [0usize; 3];

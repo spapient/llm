@@ -1,19 +1,20 @@
 //! 多成员容器格式族：ZIP STORED 核心 + 两个成员适配器。
 //!
-//! | 段落 | 职责 | 线格式 |
-//! |---|---|---|
-//! | ZIP 核心 | [`Archive`]（中央目录 / ZIP64 / STORED 校验、成员定位）、[`build_stored`]（装配） | zip |
-//! | [`PickleContainer`] | 索引成员（经内联栈机重建张量描述）引用存储成员：每个张量独占一个 `data/<key>` | torch 检查点 |
-//! | [`ArrayContainer`] | 自描述数组成员：每个 `.npy` 成员即一条权重；单条目退化为裸 `.npy`，多条目落 `.npz` | numpy |
+//! | 段落 | 职责 | 线格式 | |---|---|---| | ZIP 核心 | [`Archive`]（中央目录 / ZIP64 / STORED
+//! 校验、成员定位）、[`build_stored`]（装配） | zip | | [`PickleContainer`] | 索引成员（经内联栈机重建张量描述）引用存储成员：每个张量独占一个
+//! `data/<key>` | torch 检查点 | | [`ArrayContainer`] | 自描述数组成员：每个 `.npy` 成员即一条权重；单条目退化为裸 `.npy`，多条目落
+//! `.npz` | numpy |
 //!
 //! 核心只懂容器几何（条目名 / 区间 / 装配），成员如何描述张量由两个适配器各自承担。
 
+use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
     byte_extent, le_u16, le_u32, le_u64, materialize, payload, plan, DTypeTable, Record,
 };
 use crate::format::{limits, spec, WeightCodec};
 use crate::std::error::{FrameError, Result};
+use crate::std::json::{parse, Json};
 use crate::weight::{FormatKind, WeightBag};
 
 // ── ZIP STORED 核心 ─────────────────────────────────────────────────────────────
@@ -57,7 +58,7 @@ impl<'a> Archive<'a> {
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self> {
         let (cd_offset, total) = directory(bytes)?;
         if total > bytes.len() / 47 {
-            return Err(FrameError::Format("zip: entry count exceeds body".into()));
+            return Err(bad!("zip: entry count exceeds body"));
         }
         let mut entries = Vec::with_capacity(total.min(limits().max_prealloc));
         let mut at = cd_offset;
@@ -92,14 +93,15 @@ impl<'a> Archive<'a> {
     /// 按目录条目取数据区间；压缩条目归 `unsupported`，区间越界归 `Format`。
     pub(crate) fn data(&self, entry: &ArchiveEntry) -> Result<&'a [u8]> {
         if entry.method != STORED {
-            return Err(FrameError::Format(format!(
+            return Err(bad!(
                 "unsupported: zip: compressed entry '{}' (method {})",
-                entry.name, entry.method
-            )));
+                entry.name,
+                entry.method
+            ));
         }
         self.bytes
             .get(entry.start..entry.start + entry.len)
-            .ok_or_else(|| FrameError::Format(format!("zip: range '{}' truncated", entry.name)))
+            .ok_or_else(|| bad!("zip: range '{}' truncated", entry.name))
     }
 }
 
@@ -129,12 +131,11 @@ fn reject_multi_disk(disk: u16, cd_disk: u16) -> Result<()> {
     }
 }
 
-/// ZIP64 回退：定位器在 EOCD 前 20 字节，定位器 +8 指向 64 位 EOCD 记录；
-/// 条目数在记录 +32，中央目录偏移在 +48。
+/// ZIP64 回退：定位器在 EOCD 前 20 字节，定位器 +8 指向 64 位 EOCD 记录； 条目数在记录 +32，中央目录偏移在 +48。
 fn zip64_directory(bytes: &[u8], eocd: usize) -> Result<(usize, usize)> {
     let locator = eocd
         .checked_sub(20)
-        .ok_or_else(|| FrameError::Format("zip: zip64 locator short".into()))?;
+        .ok_or_else(|| bad!("zip: zip64 locator short"))?;
     if le_u32(bytes, locator, "zip u32")? != LOCATOR_SIG {
         return Err(FrameError::Format(
             "zip: zip64 locator signature mismatch".into(),
@@ -157,16 +158,16 @@ fn zip64_directory(bytes: &[u8], eocd: usize) -> Result<(usize, usize)> {
 }
 
 fn narrow(value: u64) -> Result<usize> {
-    usize::try_from(value).map_err(|_| FrameError::Format("zip: wide value overflow".into()))
+    usize::try_from(value).map_err(|_| bad!("zip: wide value overflow"))
 }
 
 /// 一条中央目录记录：名字、方法、数据区间与下一条记录起点。
 fn entry(bytes: &[u8], at: usize) -> Result<(ArchiveEntry, usize)> {
     let fixed = bytes
         .get(at..at + 46)
-        .ok_or_else(|| FrameError::Format("zip: central record truncated".into()))?;
+        .ok_or_else(|| bad!("zip: central record truncated"))?;
     if le_u32(fixed, 0, "zip u32")? != CD_SIG {
-        return Err(FrameError::Format("zip: central signature mismatch".into()));
+        return Err(bad!("zip: central signature mismatch"));
     }
     let method = le_u16(fixed, 10, "zip u16")?;
     let name_len = usize::from(le_u16(fixed, 28, "zip u16")?);
@@ -177,28 +178,24 @@ fn entry(bytes: &[u8], at: usize) -> Result<(ArchiveEntry, usize)> {
     let name = String::from_utf8(
         bytes
             .get(name_start..name_start + name_len)
-            .ok_or_else(|| FrameError::Format("zip: name truncated".into()))?
+            .ok_or_else(|| bad!("zip: name truncated"))?
             .to_vec(),
     )
-    .map_err(|_| FrameError::Format("zip: name not utf-8".into()))?;
+    .map_err(|_| bad!("zip: name not utf-8"))?;
 
     let extra_start = name_start + name_len;
     let extra = (extra_start, extra_len);
-    let (csize, local) = sizes(bytes, at, extra)?;
-    let disk = entry_disk(bytes, at, extra)?;
+    let (csize, local, disk) = wide_fields(bytes, at, extra)?;
     reject_multi_disk(disk, disk)?;
     let local = narrow(local)?;
     let start = local_start(bytes, local)?;
     let len = narrow(csize)?;
     if start.checked_add(len).is_none_or(|stop| stop > bytes.len()) {
-        return Err(FrameError::Format(format!(
-            "zip: range '{}' out of bounds",
-            name
-        )));
+        return Err(bad!("zip: range '{}' out of bounds", name));
     }
     let next = at
         .checked_add(46 + name_len + extra_len + comment_len)
-        .ok_or_else(|| FrameError::Format("zip: cd offset overflow".into()))?;
+        .ok_or_else(|| bad!("zip: cd offset overflow"))?;
     Ok((
         ArchiveEntry {
             name,
@@ -210,10 +207,10 @@ fn entry(bytes: &[u8], at: usize) -> Result<(ArchiveEntry, usize)> {
     ))
 }
 
-/// 数据区间（压缩长、本地头偏移）：32 位真值；哨兵字段按 APPNOTE 固定顺序（原长槽 0、
-/// 压缩长槽 1、本地偏移槽 2）回退到 ZIP64 extra 槽位。
-fn sizes(bytes: &[u8], at: usize, extra: (usize, usize)) -> Result<(u64, u64)> {
-    let mut wide = [0u64; 3];
+/// 数据区间（压缩长、本地头偏移）：32 位真值；哨兵字段按 APPNOTE 固定顺序（原长槽 0、 压缩长槽 1、本地偏移槽 2）回退到 ZIP64 extra 槽位。
+/// 目录槽位 → `(未压缩, 压缩, 起始盘)`：0xFFFFFFFF / 0xFFFF 哨兵转 ZIP64 槽位。
+fn wide_fields(bytes: &[u8], at: usize, extra: (usize, usize)) -> Result<(u64, u64, u16)> {
+    let mut wide = [0u64; 4];
     for (idx, offset) in [(0usize, 24usize), (1, 20), (2, 42)] {
         let narrow = le_u32(bytes, at + offset, "zip u32")?;
         wide[idx] = if narrow != WIDE_SENTINEL {
@@ -222,26 +219,18 @@ fn sizes(bytes: &[u8], at: usize, extra: (usize, usize)) -> Result<(u64, u64)> {
             zip64_extra(bytes, extra, idx)?
         };
     }
-    Ok((wide[1], wide[2]))
-}
-
-/// 条目起始盘号（中央目录 @34）：哨兵回退 extra 槽 3；非 0 交多卷拒绝路径。
-fn entry_disk(bytes: &[u8], at: usize, extra: (usize, usize)) -> Result<u16> {
-    let narrow = le_u16(bytes, at + 34, "zip u16")?;
-    let disk = if narrow != DISK_SENTINEL {
-        u64::from(narrow)
+    let disk = le_u16(bytes, at + 34, "zip u16")?;
+    wide[3] = if disk != DISK_SENTINEL {
+        u64::from(disk)
     } else {
         zip64_extra(bytes, extra, 3)?
     };
-    u16::try_from(disk).map_err(|_| FrameError::Format("zip: disk number overflow".into()))
+    let disk = u16::try_from(wide[3]).map_err(|_| bad!("zip: disk number overflow"))?;
+    Ok((wide[1], wide[2], disk))
 }
 
-/// 逐个 extra 块（id u16 + 长度 u16）查找 id `0x0001`，按槽位取第 `field` 个 8 字节真值。
-fn zip64_extra(
-    bytes: &[u8],
-    (extra_start, extra_len): (usize, usize),
-    field: usize,
-) -> Result<u64> {
+fn zip64_extra(bytes: &[u8], extra: (usize, usize), field: usize) -> Result<u64> {
+    let (extra_start, extra_len) = extra;
     let stop = extra_start.saturating_add(extra_len);
     let mut at = extra_start;
     while at.checked_add(4).is_some_and(|end| end <= stop) {
@@ -253,7 +242,7 @@ fn zip64_extra(
         }
         at = body.saturating_add(size);
     }
-    Err(FrameError::Format("zip: zip64 extra missing".into()))
+    Err(bad!("zip: zip64 extra missing"))
 }
 
 /// 第 `field` 个 8 字节真值：声明长度装不下该槽位显式失败，截断不许读成 0。
@@ -261,11 +250,9 @@ fn slot_value(bytes: &[u8], body: usize, size: usize, field: usize) -> Result<u6
     let end = field
         .checked_add(1)
         .and_then(|slots| slots.checked_mul(8))
-        .ok_or_else(|| FrameError::Format("zip: zip64 slot overflow".into()))?;
+        .ok_or_else(|| bad!("zip: zip64 slot overflow"))?;
     if end > size {
-        return Err(FrameError::Format(format!(
-            "zip: zip64 slot {field} truncated"
-        )));
+        return Err(bad!("zip: zip64 slot {field} truncated"));
     }
     le_u64(bytes, body + end - 8, "zip u64")
 }
@@ -273,13 +260,13 @@ fn slot_value(bytes: &[u8], body: usize, size: usize, field: usize) -> Result<u6
 /// 本地头起点：签名对得上，30 字节固定段 + 名字 + extra 之后就是数据。
 fn local_start(bytes: &[u8], local: usize) -> Result<usize> {
     if le_u32(bytes, local, "zip u32")? != LOCAL_SIG {
-        return Err(FrameError::Format("zip: local signature mismatch".into()));
+        return Err(bad!("zip: local signature mismatch"));
     }
     let name_len = usize::from(le_u16(bytes, local + 26, "zip u16")?);
     let extra_len = usize::from(le_u16(bytes, local + 28, "zip u16")?);
     local
         .checked_add(30 + name_len + extra_len)
-        .ok_or_else(|| FrameError::Format("zip: local offset overflow".into()))
+        .ok_or_else(|| bad!("zip: local offset overflow"))
 }
 
 /// EOCD 在文件尾部 22 + 65535 字节窗口内反向查找；窗口外一律拒。
@@ -295,11 +282,11 @@ fn locate_eocd(bytes: &[u8]) -> Result<usize> {
         }
         at -= 1;
     }
-    Err(FrameError::Format("zip: EOCD missing".into()))
+    Err(bad!("zip: EOCD missing"))
 }
 
-/// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]）。条目计数与尺寸走 32 位窄字段，
-/// 打包权重包规模远在 u16 / u32 范围内；CRC 不在读取校验路径上，置 0。
+/// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]）。条目计数与尺寸走 32 位窄字段， 打包权重包规模远在 u16 / u32 范围内；CRC
+/// 不在读取校验路径上，置 0。
 #[must_use]
 pub(crate) fn build_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut body = Vec::new();
@@ -356,7 +343,7 @@ impl WeightCodec for PickleContainer {
         let tensors =
             stackvm::rebuild(archive.data_where(index_name, |e| e.name.ends_with(index_name))?)?;
         if tensors.is_empty() {
-            return Err(FrameError::Format("torch: no rebuilt tensor".into()));
+            return Err(bad!("torch: no rebuilt tensor"));
         }
         let mut bag = WeightBag::new(FormatKind::Torch);
         for tensor in tensors {
@@ -374,7 +361,7 @@ impl WeightCodec for PickleContainer {
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
         let planned = plan(bag)?;
         if planned.is_empty() {
-            return Err(FrameError::Format("torch: empty checkpoint".into()));
+            return Err(bad!("torch: empty checkpoint"));
         }
         let keys: Vec<String> = (0..planned.len()).map(|idx| idx.to_string()).collect();
         let entries: Vec<stackvm::PickleEntry<'_>> = planned
@@ -440,14 +427,14 @@ impl WeightCodec for ArrayContainer {
             };
             members += 1;
             if members > limits().max_prealloc {
-                return Err(FrameError::Format("numpy: npz member count".into()));
+                return Err(bad!("numpy: npz member count"));
             }
             let (record, body) = parse_member(archive.data(entry)?)?;
             // 成员名去后缀、`/` 转 `.`。
             materialize(&mut bag, record.with_name(stem.replace('/', ".")), body)?;
         }
         if members == 0 {
-            return Err(FrameError::Format("numpy: npz has no .npy member".into()));
+            return Err(bad!("numpy: npz has no .npy member"));
         }
         Ok(bag)
     }
@@ -455,7 +442,7 @@ impl WeightCodec for ArrayContainer {
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
         let planned = plan(bag)?;
         if planned.is_empty() {
-            return Err(FrameError::Format("numpy: empty archive".into()));
+            return Err(bad!("numpy: empty archive"));
         }
         let members: Vec<Vec<u8>> = planned
             .iter()
@@ -494,13 +481,11 @@ fn descr_of(dtype: DType) -> Result<String> {
 fn dtype_of(typestring: &str) -> Result<DType> {
     let rest = match typestring.bytes().next() {
         Some(b'>') => {
-            return Err(FrameError::Format(format!(
-                "unsupported: npy big-endian '{typestring}'"
-            )));
+            return Err(bad!("unsupported: npy big-endian '{typestring}'"));
         }
         Some(b'<' | b'|') => &typestring[1..],
         Some(_) => typestring,
-        None => return Err(FrameError::Format("npy: empty descr".into())),
+        None => return Err(bad!("npy: empty descr")),
     };
     typestrings().decode(rest)
 }
@@ -508,14 +493,11 @@ fn dtype_of(typestring: &str) -> Result<DType> {
 /// 装配单个 `.npy` 成员：v1.0 头字典按 64 字节边界空格补齐并以换行收尾。
 fn encode_member(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> {
     if shape.len() > limits().max_rank {
-        return Err(FrameError::Format("npy: shape rank".into()));
+        return Err(bad!("npy: shape rank"));
     }
     let expected = byte_extent(dtype, shape)?;
     if data.len() != expected {
-        return Err(FrameError::Format(format!(
-            "npy: data length {} != {expected}",
-            data.len()
-        )));
+        return Err(bad!("npy: data length {} != {expected}", data.len()));
     }
     let dims = shape
         .iter()
@@ -545,126 +527,101 @@ fn encode_member(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> 
 fn parse_member(bytes: &[u8]) -> Result<(Record, &[u8])> {
     let head = bytes
         .get(0..8)
-        .ok_or_else(|| FrameError::Format("npy: magic truncated".into()))?;
+        .ok_or_else(|| bad!("npy: magic truncated"))?;
     if !head.starts_with(array_magic()) {
-        return Err(FrameError::Format("npy: magic mismatch".into()));
+        return Err(bad!("npy: magic mismatch"));
     }
     let (header_start, header_len) = match head[6] {
         1 => (10usize, usize::from(le_u16(bytes, 8, "npy u16")?)),
         2 | 3 => (
             12usize,
             usize::try_from(le_u32(bytes, 8, "npy u32")?)
-                .map_err(|_| FrameError::Format("npy: header length".into()))?,
+                .map_err(|_| bad!("npy: header length"))?,
         ),
         major => {
-            return Err(FrameError::Format(format!(
-                "unsupported: npy version {major}"
-            )));
+            return Err(bad!("unsupported: npy version {major}"));
         }
     };
     let header_end = header_start
         .checked_add(header_len)
-        .ok_or_else(|| FrameError::Format("npy: header overflow".into()))?;
+        .ok_or_else(|| bad!("npy: header overflow"))?;
     let header = std::str::from_utf8(
         bytes
             .get(header_start..header_end)
-            .ok_or_else(|| FrameError::Format("npy: header truncated".into()))?,
+            .ok_or_else(|| bad!("npy: header truncated"))?,
     )
-    .map_err(|_| FrameError::Format("npy: header not utf-8".into()))?;
+    .map_err(|_| bad!("npy: header not utf-8"))?;
 
-    if bool_field(header, "fortran_order")? {
-        return Err(FrameError::Format("unsupported: npy Fortran order".into()));
-    }
-    let shape = shape_field(header)?;
-    let dtype = dtype_of(quoted_field(header, "descr")?)?;
+    let (dtype, shape) = header_fields(header)?;
     let record = Record::at("", dtype, shape, header_end)?;
     let body = bytes.get(record.range[0]..record.range[1]).ok_or_else(|| {
-        FrameError::Format(format!(
+        bad!(
             "npy: data length {} != {}",
             bytes.len() - header_end,
             record.range[1] - header_end
-        ))
+        )
     })?;
     Ok((record, body))
 }
 
-/// `'key': value` 字面量的值侧；单 / 双引号键均接受。
-fn field_body<'a>(body: &'a str, key: &str) -> Result<&'a str> {
-    for quote in ['\'', '"'] {
-        let needle = format!("{quote}{key}{quote}");
-        if let Some(at) = body.find(needle.as_str()) {
-            return body[at + needle.len()..]
-                .split_once(':')
-                .map(|(_, value)| value)
-                .ok_or_else(|| FrameError::Format(format!("npy: field '{key}' missing")));
+/// npy 头字典 → JSON：Python 字面量（单引号 / 元组 / 尾逗号 / True / False）规范化后 复用仓内 JSON 解析器，不再自写字段扫描与引号配对。
+fn header_json(header: &str) -> Result<Json> {
+    let mut text = String::with_capacity(header.len());
+    let mut chars = header.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => text.push('"'),
+            '(' => text.push('['),
+            ')' => text.push(']'),
+            ',' if matches!(chars.clone().find(|c| !c.is_whitespace()), Some('}' | ']')) => {}
+            _ => text.push(ch),
         }
     }
-    Err(FrameError::Format(format!("npy: field '{key}' missing")))
+    let text = text.replace("True", "true").replace("False", "false");
+    parse(&text).map_err(|_| bad!("npy: header dict malformed"))
 }
 
-fn quoted_field<'a>(body: &'a str, key: &str) -> Result<&'a str> {
-    let missing = || FrameError::Format(format!("npy: field '{key}' missing"));
-    let value = field_body(body, key)?.trim_start();
-    let quote = value
-        .chars()
-        .next()
-        .filter(|c| *c == '\'' || *c == '"')
-        .ok_or_else(missing)?;
-    let inner = &value[1..];
-    inner
-        .find(quote)
-        .map(|end| &inner[..end])
-        .ok_or_else(missing)
-}
-
-fn bool_field(body: &str, key: &str) -> Result<bool> {
-    let token = field_body(body, key)?
-        .trim()
-        .split(',')
-        .next()
-        .unwrap_or_default()
-        .trim();
-    match token {
-        "True" => Ok(true),
-        "False" => Ok(false),
-        _ => Err(FrameError::Format(format!("npy: field '{key}' invalid"))),
-    }
-}
-
-fn shape_field(body: &str) -> Result<Vec<usize>> {
-    let inner = field_body(body, "shape")?
-        .split_once('(')
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .map(|(inner, _)| inner)
-        .ok_or_else(|| FrameError::Format("npy: shape missing".into()))?;
-    let mut shape = Vec::new();
-    for axis in inner
-        .split(',')
-        .map(str::trim)
-        .filter(|axis| !axis.is_empty())
-    {
-        if shape.len() >= limits().max_rank {
-            return Err(FrameError::Format("npy: shape rank".into()));
+/// 头字典 → `(精度, 形状)`：字段缺失 / 类型不符 / 秩超限均归格式错误。
+fn header_fields(header: &str) -> Result<(DType, Vec<usize>)> {
+    let dict = header_json(header)?;
+    let missing = |key: &str| bad!("npy: field '{key}' missing");
+    match dict.get("fortran_order") {
+        Some(Json::Bool(false)) => {}
+        Some(Json::Bool(true)) => {
+            return Err(bad!("unsupported: npy Fortran order"));
         }
-        shape.push(
-            axis.parse()
-                .map_err(|_| FrameError::Format(format!("npy: axis '{axis}'")))?,
-        );
+        _ => return Err(missing("fortran_order")),
     }
-    Ok(shape)
+    let shape: Vec<usize> = dict
+        .get("shape")
+        .and_then(Json::as_arr)
+        .ok_or_else(|| missing("shape"))?
+        .iter()
+        .map(Json::as_usize)
+        .collect::<Option<_>>()
+        .ok_or_else(|| missing("shape"))?;
+    if shape.len() > limits().max_rank {
+        return Err(bad!("npy: shape rank"));
+    }
+    let dtype = dtype_of(
+        dict.get("descr")
+            .and_then(Json::as_str)
+            .ok_or_else(|| missing("descr"))?,
+    )?;
+    Ok((dtype, shape))
 }
 
 // ── 受限 pickle 栈机（索引成员解释 / 装配）────────────────────────────────────
 
 mod stackvm {
-    //! 受限 pickle 栈机：解释 torch 检查点的 `data.pkl` 索引成员，只重建 `_rebuild_tensor_v2`
-    //! 张量与 `OrderedDict` 容器；opcode 表即能力清单，未知 opcode / 可调用对象 / 存储类显式拒绝，
-    //! 不执行任意代码、不猜结果。写出按同一受限线序装配索引成员。
+    //! 受限 pickle 栈机：解释 torch 检查点的 `data.pkl` 索引成员，只重建 `_rebuild_tensor_v2` 张量与 `OrderedDict`
+    //! 容器；opcode 表即能力清单，未知 opcode / 可调用对象 / 存储类显式拒绝， 不执行任意代码、不猜结果。写出按同一受限线序装配索引成员。
     //!
-    //! 结构损坏 / 越界 / 栈下溢归 [`FrameError::Format`]；能力清单外的 opcode 与全局归
-    //! `unsupported:` 前缀的 [`FrameError::Format`]，存储类经精度对照表归格式标签错误。
-    //! 本模块只懂 pickle 流，不懂容器几何：成员定位由 [`crate::format::container`] 承担。
+    //! 结构损坏 / 越界 / 栈下溢归 [`FrameError::Format`]；能力清单外的 opcode 与全局归 `unsupported:` 前缀的
+    //! [`FrameError::Format`]，存储类经精度对照表归格式标签错误。 本模块只懂 pickle 流，不懂容器几何：成员定位由
+    //! [`crate::format::container`] 承担。
 
+    use super::bad;
     use crate::dtype::DType;
     use crate::format::wire::{shape_product, Cursor, DTypeTable};
     use crate::std::error::{FrameError, Result};
@@ -722,8 +679,8 @@ mod stackvm {
 
     type Handler = fn(&mut Vm<'_>, u8) -> Result<()>;
 
-    /// opcode → 处理器；未列出的码位即能力清单外，分派时归 `unsupported`。
-    /// `N`（None）与容器空壳只入栈占位；`POP` / `POP_MARK` 按语义丢弃栈顶。
+    /// opcode → 处理器；未列出的码位即能力清单外，分派时归 `unsupported`。 `N`（None）与容器空壳只入栈占位；`POP` / `POP_MARK`
+    /// 按语义丢弃栈顶。
     fn handler(op: u8) -> Option<Handler> {
         Some(match op {
             b'\x80' | b'\x95' | b'G' => opaque,
@@ -768,9 +725,8 @@ mod stackvm {
         }
 
         fn dispatch(&mut self, op: u8) -> Result<()> {
-            let handler = handler(op).ok_or_else(|| {
-                FrameError::Format(format!("unsupported: pickle opcode 0x{op:02X}"))
-            })?;
+            let handler =
+                handler(op).ok_or_else(|| bad!("unsupported: pickle opcode 0x{op:02X}"))?;
             handler(self, op)
         }
 
@@ -779,14 +735,14 @@ mod stackvm {
                 .stack
                 .len()
                 .checked_sub(n)
-                .ok_or_else(|| FrameError::Format("pickle: stack underflow".into()))?;
+                .ok_or_else(|| bad!("pickle: stack underflow"))?;
             Ok(self.stack.split_off(at))
         }
 
         fn pop(&mut self) -> Result<Value> {
             self.stack
                 .pop()
-                .ok_or_else(|| FrameError::Format("pickle: stack underflow".into()))
+                .ok_or_else(|| bad!("pickle: stack underflow"))
         }
 
         fn pop_until_marker(&mut self) -> Result<Vec<Value>> {
@@ -813,10 +769,10 @@ mod stackvm {
             let value = self
                 .stack
                 .last()
-                .ok_or_else(|| FrameError::Format("pickle: memo empty".into()))?
+                .ok_or_else(|| bad!("pickle: memo empty"))?
                 .clone();
             if idx > self.cursor.len() {
-                return Err(FrameError::Format(format!("pickle: memo index {idx}")));
+                return Err(bad!("pickle: memo index {idx}"));
             }
             if idx >= self.memo.len() {
                 self.memo.resize(idx + 1, Value::Scalar);
@@ -829,7 +785,7 @@ mod stackvm {
             let value = self
                 .memo
                 .get(idx)
-                .ok_or_else(|| FrameError::Format("pickle: memo missing".into()))?
+                .ok_or_else(|| bad!("pickle: memo missing"))?
                 .clone();
             self.stack.push(value);
             Ok(())
@@ -886,7 +842,7 @@ mod stackvm {
 
     fn string(vm: &mut Vm<'_>, op: u8) -> Result<()> {
         let len = usize::try_from(vm.cursor.int(if op == b'X' { 4 } else { 1 }, false)?)
-            .map_err(|_| FrameError::Format("pickle: string length overflow".into()))?;
+            .map_err(|_| bad!("pickle: string length overflow"))?;
         let text = vm.cursor.text(len)?;
         vm.stack.push(Value::Str(text));
         Ok(())
@@ -918,7 +874,7 @@ mod stackvm {
             b'\x8a' | b'\x8b' => {
                 let size = if op == b'\x8b' { 4 } else { 1 };
                 let width = usize::try_from(vm.cursor.int(size, false)?)
-                    .map_err(|_| FrameError::Format("pickle: integer length".into()))?;
+                    .map_err(|_| bad!("pickle: integer length"))?;
                 (width, true)
             }
             _ => (1, false),
@@ -945,13 +901,14 @@ mod stackvm {
     }
 
     fn memo_op(vm: &mut Vm<'_>, op: u8) -> Result<()> {
-        let idx = match op {
-            b'q' | b'h' => usize::try_from(vm.cursor.int(1, false)?)
-                .map_err(|_| FrameError::Format("pickle: memo index".into()))?,
-            b'r' | b'j' => usize::try_from(vm.cursor.int(4, false)?)
-                .map_err(|_| FrameError::Format("pickle: memo index".into()))?,
-            _ => vm.memo.len(),
-        };
+        let idx =
+            match op {
+                b'q' | b'h' => usize::try_from(vm.cursor.int(1, false)?)
+                    .map_err(|_| bad!("pickle: memo index"))?,
+                b'r' | b'j' => usize::try_from(vm.cursor.int(4, false)?)
+                    .map_err(|_| bad!("pickle: memo index"))?,
+                _ => vm.memo.len(),
+            };
         if matches!(op, b'h' | b'j') {
             vm.recall_memo(idx)
         } else {
@@ -969,7 +926,7 @@ mod stackvm {
     fn reduce(vm: &mut Vm<'_>, _op: u8) -> Result<()> {
         let args = vm.pop()?;
         let Value::Global { module, name } = vm.pop()? else {
-            return Err(FrameError::Format("pickle: reduce not a global".into()));
+            return Err(bad!("pickle: reduce not a global"));
         };
         match (module.as_str(), name.as_str()) {
             ("torch._utils", "_rebuild_tensor_v2") => vm.rebuild_tensor(args),
@@ -977,9 +934,7 @@ mod stackvm {
                 vm.stack.push(Value::Dict(Vec::new()));
                 Ok(())
             }
-            (module, name) => Err(FrameError::Format(format!(
-                "unsupported: pickle global {module}.{name}"
-            ))),
+            (module, name) => Err(bad!("unsupported: pickle global {module}.{name}")),
         }
     }
 
@@ -990,7 +945,7 @@ mod stackvm {
         } else {
             let items = vm.pop_until_marker()?;
             if !items.len().is_multiple_of(2) {
-                return Err(FrameError::Format("pickle: setitems odd count".into()));
+                return Err(bad!("pickle: setitems odd count"));
             }
             items
                 .chunks(2)
@@ -1007,7 +962,7 @@ mod stackvm {
                 entries.extend(pairs);
                 Ok(())
             }
-            _ => Err(FrameError::Format("pickle: setitem on non-dict".into())),
+            _ => Err(bad!("pickle: setitem on non-dict")),
         }
     }
 
@@ -1022,39 +977,37 @@ mod stackvm {
                 list.extend(items);
                 Ok(())
             }
-            _ => Err(FrameError::Format("pickle: append on non-list".into())),
+            _ => Err(bad!("pickle: append on non-list")),
         }
     }
 
     fn as_tuple(value: Value) -> Result<Vec<Value>> {
         match value {
             Value::Tuple(items) => Ok(items),
-            _ => Err(FrameError::Format("pickle: tuple expected".into())),
+            _ => Err(bad!("pickle: tuple expected")),
         }
     }
 
     fn into_str(value: &Value) -> Result<String> {
         match value {
             Value::Str(text) => Ok(text.clone()),
-            _ => Err(FrameError::Format("pickle: string expected".into())),
+            _ => Err(bad!("pickle: string expected")),
         }
     }
 
     fn storage_handle(items: &[Value]) -> Result<(String, DType)> {
         let Some(Value::Str(tag)) = items.first() else {
-            return Err(FrameError::Format("pickle: persistent id empty".into()));
+            return Err(bad!("pickle: persistent id empty"));
         };
         if tag != "storage" {
-            return Err(FrameError::Format(format!(
-                "unsupported: pickle persistent tag {tag}"
-            )));
+            return Err(bad!("unsupported: pickle persistent tag {tag}"));
         }
         let Some(Value::Global { name: class, .. }) = items.get(1) else {
-            return Err(FrameError::Format("pickle: storage class missing".into()));
+            return Err(bad!("pickle: storage class missing"));
         };
-        let dtype = storage_classes().dtype(class.as_str()).ok_or_else(|| {
-            FrameError::Format(format!("unsupported: pickle storage dtype {class}"))
-        })?;
+        let dtype = storage_classes()
+            .dtype(class.as_str())
+            .ok_or_else(|| bad!("unsupported: pickle storage dtype {class}"))?;
         let key = into_str(field(items, 2, "persistent key")?)?;
         Ok((key, dtype))
     }
@@ -1064,7 +1017,7 @@ mod stackvm {
         let offset = usize::try_from(wide)
             .ok()
             .and_then(|n| n.checked_mul(dtype.scalar_bytes().max(1)))
-            .ok_or_else(|| FrameError::Format("pickle: offset overflow".into()))?;
+            .ok_or_else(|| bad!("pickle: offset overflow"))?;
         Ok(Rebuilt {
             name: String::new(),
             dtype,
@@ -1076,10 +1029,10 @@ mod stackvm {
 
     fn head(items: &[Value]) -> Result<(&String, DType, i64)> {
         let Some(Value::Storage { key, dtype }) = items.first() else {
-            return Err(FrameError::Format("pickle: rebuild storage missing".into()));
+            return Err(bad!("pickle: rebuild storage missing"));
         };
         let Some(Value::Int(wide)) = items.get(1) else {
-            return Err(FrameError::Format("pickle: rebuild offset missing".into()));
+            return Err(bad!("pickle: rebuild offset missing"));
         };
         Ok((key, *dtype, *wide))
     }
@@ -1104,28 +1057,26 @@ mod stackvm {
     fn field<'v>(items: &'v [Value], idx: usize, missing: &str) -> Result<&'v Value> {
         items
             .get(idx)
-            .ok_or_else(|| FrameError::Format(format!("pickle: {missing} missing")))
+            .ok_or_else(|| bad!("pickle: {missing} missing"))
     }
 
     fn tuple_at<'v>(items: &'v [Value], idx: usize, what: &str) -> Result<&'v [Value]> {
         match field(items, idx, what)? {
             Value::Tuple(fields) => Ok(fields),
-            _ => Err(FrameError::Format(format!("pickle: {what} not tuple"))),
+            _ => Err(bad!("pickle: {what} not tuple")),
         }
     }
 
     fn dim(value: &Value) -> Result<usize> {
         match value {
-            Value::Int(wide) => usize::try_from(*wide)
-                .map_err(|_| FrameError::Format("pickle: dim negative".into())),
-            _ => Err(FrameError::Format("pickle: dim not integer".into())),
+            Value::Int(wide) => usize::try_from(*wide).map_err(|_| bad!("pickle: dim negative")),
+            _ => Err(bad!("pickle: dim not integer")),
         }
     }
 
     // ── 写出 ──────────────────────────────────────────────────────────────────
 
-    /// 序列化协议 2 pickle：`OrderedDict` 条目经 `_rebuild_tensor_v2` 重建；线序与读取栈机
-    /// 能力清单对齐，不发出清单外 opcode / 全局。
+    /// 序列化协议 2 pickle：`OrderedDict` 条目经 `_rebuild_tensor_v2` 重建；线序与读取栈机 能力清单对齐，不发出清单外 opcode / 全局。
     pub(crate) fn write(entries: &[PickleEntry<'_>]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.push(0x80);
@@ -1171,7 +1122,7 @@ mod stackvm {
             strides[slot] = acc;
             acc = acc
                 .checked_mul(*dim)
-                .ok_or_else(|| FrameError::Format("pickle: shape product overflow".into()))?;
+                .ok_or_else(|| bad!("pickle: shape product overflow"))?;
         }
         Ok(strides)
     }
@@ -1410,8 +1361,8 @@ mod tests {
         assert!(PickleContainer.read(&archive).is_err(), "存储成员截断");
     });
 
-    /// 手构协议 2 pickle（与写出线序不同：带 memo 操作），验证读取侧能力清单：
-    /// OrderedDict { key: rebuild_tensor_v2(storage(id, FloatStorage), 0, shape, strides) }。
+    /// 手构协议 2 pickle（与写出线序不同：带 memo 操作），验证读取侧能力清单： OrderedDict { key: rebuild_tensor_v2(storage(id,
+    /// FloatStorage), 0, shape, strides) }。
     fn torch_pkl(key: &str, storage: u32, shape: &[usize]) -> Vec<u8> {
         fn global(out: &mut Vec<u8>, module: &[u8], name: &[u8]) {
             out.push(b'c');

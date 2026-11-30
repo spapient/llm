@@ -15,7 +15,8 @@
 | `cargo fmt --check` | 通过 | 通过 |
 | `cargo test --workspace` | lib 392 / bin 12 / testkit 56(15 ignored) / xtask 19 | lib 403 / bin 12 / testkit 56(15 ignored) / xtask 19，0 failed |
 | format 源文件 | 8 个（初版重构 12 个） | **5 个**（扁平） |
-| format 生产代码 | 2758 行 | 2738 行（初版 12 文件版再减约 100 行） |
+| format 生产代码 | 2759 行 | 2789 行（去重复省下的行被档案装载器 218 行与更强校验抵掉） |
+| format 总行数（含测试） | 3640 行 | 3770 行（测试 41 → 52 条，新增档案 / 越界 / 重叠用例） |
 | format 测试 | 41 条 | 52 条（同主题合并，断言不减；新增 `prefixed_text` / `Cursor::int` / `Record::at` / 非字符串元数据拒绝用例） |
 
 ## 2. 诊断：五个适配器在重复同一套东西
@@ -91,9 +92,15 @@
 
 - 源文件 8 → **5**（初版 12）：`mod / wire / stream / container / format`。栈机并入 `container.rs`，
   `format.rs` 承接档案装载，文件数不增。
-- 行数口径（诚实）：合并复用阶段生产代码相对初版减约 100 行；本轮外置线参数新增 `format.rs` 约 260 行，
-  适配器侧删掉的常量与新增的取参数调用大致相抵。净增的行数买到的是「改线参数不改代码」，
-  主线收益仍是**一份判据只写一处**。
+- 行数口径（诚实，实测）：生产代码 2759 → 2789 行，总行数 3640 → 3770 行，**没有净下降**。
+  拆开看：容器族 1376 → 1153（−223）、单流族 1111 → 696（−415）、原语 178 → 627（+449，
+  吸收了原先散在各适配器里的记录 / 布局 / 计划机制）、新增档案装载器 218 行。
+  即「去重复省下的 ≈ 共享层显式化 + 档案装载器 + 更强校验」的成本。
+  买到的是**一份判据只写一处**与「改线参数不改代码」，不是行数。
+- 本轮进一步减码动作：四张精度码位表（约 200 行常量）迁入档案；`Spec::builtin` 删除，
+  内置层与覆盖层改为**表合并后单路解析**；Manifest 七字段 DTO 收成 `Manifest(Json)`；
+  GGUF 标量读取表驱动；npy 头字典改用仓内 JSON 解析器（删四个自写扫描器）；
+  ZIP `sizes` + `entry_disk` 合并为一次 `wide_fields`；错误构造收敛到 `bad!` 宏。
 - 四套游标 → 一套 `Cursor`（含任意宽度整数）；~40 处 `to_le_bytes` 拼装 → `Writer` 链式调用；4 份码位查找 + 错误文案 → `DTypeTable`。
 - 三处「长度前缀文本段」判据 → `prefixed_text`；三处「按精度 / 形状推长度」→ `Record::at`；三个写循环 → `Layout::segment`；三条读主干 → `stream::read` 一条。
 - ZIP 成员查找三方法 → `data_where`；两份手搓 ZIP 测试构造器 → 复用生产 `build_stored`；pickle 两份步长逻辑 → `strides`。
@@ -109,7 +116,10 @@
 - 键白名单 `reject_unknown` + `[meta] schema_version` 校验，未知键 / 未知格式名装载期报错；
 - `category` 与 `FormatKind::category()` 交叉校验，档案不能把单流格式声明成容器；
 - `alignment = 0`、未知校验和算法、魔数码位超一字节显式拒绝；魔数按码位书写（`\u0093` 即字节 `0x93`）；
-- 档案缺失 / 缺键回退 `Spec::builtin`，行为与重构前逐字节一致（用例 `format_archive_absent_falls_back_to_builtin`）。
+- 随仓档案 `include_str!` 编译期嵌入为内置层，运行期档案按键**浅合并**覆盖后只走一条解析 / 校验路径；
+  档案缺失即随仓行为（用例 `format_archive_absent_falls_back_to_builtin`）。
+- 四张精度 ↔ 线码位表（safetensors 名表 / GGUF ggml 码 / npy typestr / pickle storage 类）同样登记在
+  `[formats.dtypes]`，代码侧只留 `DTypeTable` 一个查找结构。
 
 消费者：`prefixed_text` 的上限、三个单流适配器的魔数 / 版本校验与写出、`StreamIndex::layout` 默认布局、
 L2MF 校验和算法、GGUF 对齐键、容器索引成员名 / 存储前缀 / 成员后缀、预分配与秩上限。
