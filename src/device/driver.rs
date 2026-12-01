@@ -5,8 +5,22 @@
 //! 骨架期只提供端口契约与主机 CPU 参考实现，句柄沿用零值占位，不解引用。
 
 use crate::device::framework::NativeHandle;
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use crate::device::framework::{owned, Capability};
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use crate::device::framework::{Ownership, Ports};
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use crate::device::hardware::{DetectedDevice, DeviceProbe};
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use crate::device::registry::{DriverEntry, FirmwareEntry};
 use crate::device::DeviceId;
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use crate::device::{FirmwareInfo, FirmwareReport, Health};
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use crate::std::error::FrameError;
 use crate::std::error::Result;
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+use std::sync::Arc;
 
 /// 原生驱动契约：一条栈实现一份，运行时以 `dyn NativeDriver` 注册。
 ///
@@ -55,20 +69,130 @@ impl NativeDriver for CpuDriver {
 //
 // 主机侧只做缓冲上下行 + 命令编码，内核本体是厂商二进制。L3 探测 / 驱动 / 固件取真实设备属性。
 
+// ── 通用 L3 套件：Probe / Driver / Firmware / ports 只写一次，六端复用 ─────────
+// 各后端仅注入「上下文 + 枚举 / 句柄 / 能力实测 / 版本串」四个差异点。
+
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+pub(crate) struct VendorProbe<C> {
+    pub(crate) context: fn() -> Option<Arc<C>>,
+    pub(crate) enumerate: fn(&C) -> Vec<DetectedDevice>,
+}
+
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
+    fn probe(&self) -> Result<Vec<DetectedDevice>> {
+        let ctx = (self.context)().ok_or_else(|| FrameError::InvalidState("no device".into()))?;
+        Ok((self.enumerate)(&ctx))
+    }
+}
+
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+pub(crate) struct VendorDriver<C> {
+    pub(crate) ownership: Ownership,
+    pub(crate) ctx: Option<Arc<C>>,
+    pub(crate) handle: fn(&C) -> usize,
+}
+
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
+    fn supports(&self, device: &DeviceId) -> bool {
+        owned(&self.ownership, device) && self.ctx.is_some()
+    }
+
+    fn open(&self, device: &DeviceId) -> Result<()> {
+        if self.supports(device) {
+            Ok(())
+        } else {
+            Err(FrameError::UnsupportedDevice(device.to_string()))
+        }
+    }
+
+    fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
+        if !self.supports(device) {
+            return Err(FrameError::UnsupportedDevice(device.to_string()));
+        }
+        let ctx = self.ctx.as_ref().expect("supports ensures ctx");
+        Ok(NativeHandle {
+            raw: (self.handle)(ctx),
+        })
+    }
+}
+
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+pub(crate) struct VendorFirmware<C> {
+    pub(crate) ownership: Ownership,
+    pub(crate) ctx: Option<Arc<C>>,
+    pub(crate) version: &'static str,
+    pub(crate) measure: fn(&C, &Capability) -> Capability,
+}
+
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
+    fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
+        if !owned(&self.ownership, device) {
+            return Err(FrameError::UnsupportedDevice(device.to_string()));
+        }
+        Ok(FirmwareInfo {
+            driver_version: Some(self.version.into()),
+            firmware_version: None,
+        })
+    }
+
+    fn health(&self, device: &DeviceId) -> Result<Health> {
+        if owned(&self.ownership, device) && self.ctx.is_some() {
+            Ok(Health::Healthy)
+        } else {
+            Err(FrameError::UnsupportedDevice(device.to_string()))
+        }
+    }
+
+    fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
+        if !owned(&self.ownership, device) {
+            return Capability::default();
+        }
+        match &self.ctx {
+            Some(ctx) => (self.measure)(ctx, fallback),
+            None => Capability::default(),
+        }
+    }
+}
+
+/// 端口装配：一处组装 Probe / Driver / Firmware。
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
+    ownership: &Ownership,
+    ctx: Option<Arc<C>>,
+    context: fn() -> Option<Arc<C>>,
+    enumerate: fn(&C) -> Vec<DetectedDevice>,
+    handle: fn(&C) -> usize,
+    version: &'static str,
+    measure: fn(&C, &Capability) -> Capability,
+) -> Ports {
+    Ports::new(
+        Some(Arc::new(VendorProbe { context, enumerate })),
+        Some(Arc::new(VendorDriver {
+            ownership: ownership.clone(),
+            ctx: ctx.clone(),
+            handle,
+        })),
+        Some(Arc::new(VendorFirmware {
+            ownership: ownership.clone(),
+            ctx,
+            version,
+            measure,
+        })),
+    )
+}
+
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 mod metal {
-    use crate::device::driver::NativeDriver;
-    use crate::device::framework::{
-        owned, Capability, CapabilityFlag, NativeHandle, Ownership, Ports,
-    };
-    use crate::device::hardware::{DetectedDevice, DeviceProbe};
-    use crate::device::registry::{DriverEntry, FirmwareEntry};
-    use crate::device::{DeviceId, FirmwareInfo, FirmwareReport, Health, Vendor};
-    use crate::std::error::{FrameError, Result};
+    use super::*;
+    use crate::device::framework::CapabilityFlag;
+    use crate::device::Vendor;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{MTLCommandQueue, MTLCopyAllDevices, MTLDevice, MTLGPUFamily};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
 
     // ── 共享上下文（设备 + 命令队列）────────────────────────────────────────────
 
@@ -103,91 +227,32 @@ mod metal {
 
     // ── L3 端口：探测 / 驱动 / 固件 ─────────────────────────────────────────────
 
-    /// Metal 探测：`MTLCopyAllDevices` 枚举本机全部 GPU，型号取设备名。
-    struct MetalProbe;
-
-    impl DeviceProbe for MetalProbe {
-        fn probe(&self) -> Result<Vec<DetectedDevice>> {
-            let devices = MTLCopyAllDevices();
-            let mut out = Vec::new();
-            for i in 0..devices.count() {
+    /// 探测枚举：`MTLCopyAllDevices` 列本机全部 GPU，型号取设备名。
+    fn enumerate(_ctx: &MetalContext) -> Vec<DetectedDevice> {
+        let devices = MTLCopyAllDevices();
+        (0..devices.count())
+            .map(|i| {
                 let dev = devices.objectAtIndex(i);
-                out.push(DetectedDevice {
+                DetectedDevice {
                     id: DeviceId::gpu(Vendor::new("apple"), i as u32),
                     model: Some(dev.name().to_string()),
-                });
-            }
-            Ok(out)
-        }
-    }
-
-    /// Metal 驱动：归属判定复用档案快照；句柄取设备 `registryID`（真实非零）。
-    struct MetalDriver {
-        ownership: Ownership,
-        ctx: Option<Arc<MetalContext>>,
-    }
-
-    impl NativeDriver for MetalDriver {
-        fn supports(&self, device: &DeviceId) -> bool {
-            owned(&self.ownership, device) && self.ctx.is_some()
-        }
-
-        fn open(&self, device: &DeviceId) -> Result<()> {
-            if self.supports(device) {
-                Ok(())
-            } else {
-                Err(FrameError::UnsupportedDevice(device.to_string()))
-            }
-        }
-
-        fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
-            if !self.supports(device) {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            let ctx = self.ctx.as_ref().expect("supports ensures ctx");
-            Ok(NativeHandle {
-                raw: ctx.device.registryID() as usize,
-            })
-        }
-    }
-
-    /// Metal 固件：驱动版本恒为 Metal；健康常驻；实测 fp16（Apple GPU 全系支持），余量回退档案。
-    struct MetalFirmware {
-        ownership: Ownership,
-        ctx: Option<Arc<MetalContext>>,
-    }
-
-    impl FirmwareReport for MetalFirmware {
-        fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
-            if !owned(&self.ownership, device) {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            Ok(FirmwareInfo {
-                driver_version: Some("Metal".into()),
-                firmware_version: None,
-            })
-        }
-
-        fn health(&self, device: &DeviceId) -> Result<Health> {
-            if owned(&self.ownership, device) && self.ctx.is_some() {
-                Ok(Health::Healthy)
-            } else {
-                Err(FrameError::UnsupportedDevice(device.to_string()))
-            }
-        }
-
-        fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
-            if !owned(&self.ownership, device) {
-                return Capability::default();
-            }
-            let mut cap = fallback.with(CapabilityFlag::Fp16);
-            if let Some(ctx) = &self.ctx {
-                if ctx.device.supportsFamily(MTLGPUFamily::Apple9) {
-                    cap = cap.with(CapabilityFlag::Bf16);
                 }
-            }
-            cap
+            })
+            .collect()
+    }
+
+    /// 句柄取设备 `registryID`（真实非零）。
+    fn handle(ctx: &MetalContext) -> usize {
+        ctx.device.registryID() as usize
+    }
+
+    /// 实测 fp16（Apple GPU 全系支持），Apple9 起 bf16，余量回退档案。
+    fn measure(ctx: &MetalContext, fallback: &Capability) -> Capability {
+        let mut cap = fallback.with(CapabilityFlag::Fp16);
+        if ctx.device.supportsFamily(MTLGPUFamily::Apple9) {
+            cap = cap.with(CapabilityFlag::Bf16);
         }
+        cap
     }
 
     /// 端口工厂入口（`framework::ports_for` 按 `Objc2Metal` 绑定族分派至此）。
@@ -198,17 +263,7 @@ mod metal {
     ) -> Ports {
         let _ = (driver, firmware);
         let ctx = context();
-        Ports::new(
-            Some(Arc::new(MetalProbe)),
-            Some(Arc::new(MetalDriver {
-                ownership: ownership.clone(),
-                ctx: ctx.clone(),
-            })),
-            Some(Arc::new(MetalFirmware {
-                ownership: ownership.clone(),
-                ctx,
-            })),
-        )
+        vendor_ports(ownership, ctx, context, enumerate, handle, "Metal", measure)
     }
 
     // ── L4 厂商预置内核：配置读 Lib（dlopen）+ 配置读类名（AnyClass）─────────────────
@@ -806,16 +861,17 @@ mod metal {
         }
 
         crate::rstest!(metal_probe_enumerates_real_device, [] {
-            let devices = MetalProbe.probe().expect("probe");
+            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
             assert!(!devices.is_empty(), "本机应枚举到 Metal 设备");
             assert_eq!(devices[0].id.vendor.as_str(), "apple");
             assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
         });
 
         crate::rstest!(metal_driver_real_handle, [] {
-            let driver = MetalDriver {
+            let driver = VendorDriver {
                 ownership: apple_ownership(),
                 ctx: Some(ctx_or_skip()),
+                handle,
             };
             assert!(driver.supports(&gpu()));
             let handle = driver.handle(&gpu()).expect("handle");
@@ -826,9 +882,11 @@ mod metal {
         });
 
         crate::rstest!(metal_firmware_reports_real, [] {
-            let fw = MetalFirmware {
+            let fw = VendorFirmware {
                 ownership: apple_ownership(),
                 ctx: Some(ctx_or_skip()),
+                version: "Metal",
+                measure,
             };
             let info = fw.info(&gpu()).expect("info");
             assert_eq!(info.driver_version.as_deref(), Some("Metal"));
@@ -843,24 +901,20 @@ mod metal {
 
 #[cfg(feature = "cuda")]
 mod cuda {
+    use super::*;
     use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
-    use crate::device::driver::NativeDriver;
-    use crate::device::framework::{
-        owned, Capability, CapabilityFlag, NativeHandle, Ownership, Ports,
-    };
-    use crate::device::hardware::{DetectedDevice, DeviceProbe};
-    use crate::device::registry::{DriverEntry, FirmwareEntry, KernelArchive};
-    use crate::device::{DeviceId, FirmwareInfo, FirmwareReport, Health, Vendor};
+    use crate::device::framework::CapabilityFlag;
+    use crate::device::registry::KernelArchive;
+    use crate::device::Vendor;
     use crate::dtype::DType;
     use crate::prof::operator::{OpDef, OpKind};
     use crate::reference::host::{read_view, write_view};
-    use crate::std::error::{FrameError, Result};
     use crate::std::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use crate::tensor::TensorView;
     use cudarc::driver::{CudaContext, CudaStream};
     use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
 
     fn cuda_err(e: impl std::fmt::Display) -> FrameError {
         FrameError::InvalidState(format!("cuda: {e}"))
@@ -889,86 +943,28 @@ mod cuda {
             .clone()
     }
 
-    /// CUDA 探测：`cuDeviceGetCount` 枚举本机全部 NVIDIA GPU，型号取设备名。
-    struct CudaProbe;
-
-    impl DeviceProbe for CudaProbe {
-        fn probe(&self) -> Result<Vec<DetectedDevice>> {
-            let count = CudaContext::device_count().map_err(cuda_err)?;
-            let mut out = Vec::new();
-            for ordinal in 0..count.max(0) as usize {
-                let dev = CudaContext::new(ordinal).map_err(cuda_err)?;
-                out.push(DetectedDevice {
+    /// 探测枚举：`cuDeviceGetCount` 列本机全部 NVIDIA GPU，型号取设备名。
+    fn enumerate(_ctx: &CudaCtx) -> Vec<DetectedDevice> {
+        let count = CudaContext::device_count().unwrap_or(0).max(0) as usize;
+        (0..count)
+            .filter_map(|ordinal| {
+                let dev = CudaContext::new(ordinal).ok()?;
+                Some(DetectedDevice {
                     id: DeviceId::gpu(Vendor::new("nvidia"), ordinal as u32),
-                    model: Some(dev.name().map_err(cuda_err)?),
-                });
-            }
-            Ok(out)
-        }
-    }
-
-    /// CUDA 驱动：归属判定复用档案快照；句柄取设备序号 +1（真实非零）。
-    struct CudaDriver {
-        ownership: Ownership,
-        ctx: Option<Arc<CudaCtx>>,
-    }
-
-    impl NativeDriver for CudaDriver {
-        fn supports(&self, device: &DeviceId) -> bool {
-            owned(&self.ownership, device) && self.ctx.is_some()
-        }
-
-        fn open(&self, device: &DeviceId) -> Result<()> {
-            if self.supports(device) {
-                Ok(())
-            } else {
-                Err(FrameError::UnsupportedDevice(device.to_string()))
-            }
-        }
-
-        fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
-            if !self.supports(device) {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            let ctx = self.ctx.as_ref().expect("supports ensures ctx");
-            Ok(NativeHandle {
-                raw: ctx.device.ordinal() + 1,
+                    model: Some(dev.name().ok()?),
+                })
             })
-        }
+            .collect()
     }
 
-    /// CUDA 固件：驱动版本恒为 CUDA；健康常驻；实测 fp16（NVIDIA GPU 全系支持），余量回退档案。
-    struct CudaFirmware {
-        ownership: Ownership,
-        ctx: Option<Arc<CudaCtx>>,
+    /// 句柄取设备序号 +1（真实非零）。
+    fn handle(ctx: &CudaCtx) -> usize {
+        ctx.device.ordinal() + 1
     }
 
-    impl FirmwareReport for CudaFirmware {
-        fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
-            if !owned(&self.ownership, device) {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            Ok(FirmwareInfo {
-                driver_version: Some("CUDA".into()),
-                firmware_version: None,
-            })
-        }
-
-        fn health(&self, device: &DeviceId) -> Result<Health> {
-            if owned(&self.ownership, device) && self.ctx.is_some() {
-                Ok(Health::Healthy)
-            } else {
-                Err(FrameError::UnsupportedDevice(device.to_string()))
-            }
-        }
-
-        fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
-            if !owned(&self.ownership, device) {
-                return Capability::default();
-            }
-            let _ = &self.ctx;
-            fallback.with(CapabilityFlag::Fp16)
-        }
+    /// 实测 fp16（NVIDIA GPU 全系支持），余量回退档案。
+    fn measure(_ctx: &CudaCtx, fallback: &Capability) -> Capability {
+        fallback.with(CapabilityFlag::Fp16)
     }
 
     /// 端口工厂入口（`framework::ports_for` 按 `Cudarc` 绑定族分派至此）。
@@ -979,17 +975,7 @@ mod cuda {
     ) -> Ports {
         let _ = (driver, firmware);
         let ctx = context();
-        Ports::new(
-            Some(Arc::new(CudaProbe)),
-            Some(Arc::new(CudaDriver {
-                ownership: ownership.clone(),
-                ctx: ctx.clone(),
-            })),
-            Some(Arc::new(CudaFirmware {
-                ownership: ownership.clone(),
-                ctx,
-            })),
-        )
+        vendor_ports(ownership, ctx, context, enumerate, handle, "CUDA", measure)
     }
 
     // ── L4 厂商预置内核：配置读函数名（registry.cublas）→ cudarc 调 cuBLAS ──────────
@@ -1234,7 +1220,7 @@ mod cuda {
             if CudaContext::device_count().unwrap_or(0) <= 0 {
                 return; // 无 NVIDIA 设备跳过
             }
-            let devices = CudaProbe.probe().expect("probe");
+            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
             assert!(!devices.is_empty(), "本机应枚举到 CUDA 设备");
             assert_eq!(devices[0].id.vendor.as_str(), "nvidia");
             assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
@@ -1247,9 +1233,10 @@ mod cuda {
                 .entry(crate::device::DeviceKind::Gpu)
                 .or_default()
                 .insert(Box::from("nvidia"), Capability::default());
-            let driver = CudaDriver {
+            let driver = VendorDriver {
                 ownership,
                 ctx: Some(ctx),
+                handle,
             };
             assert!(driver.supports(&gpu()));
             assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
@@ -1264,9 +1251,11 @@ mod cuda {
                 .entry(crate::device::DeviceKind::Gpu)
                 .or_default()
                 .insert(Box::from("nvidia"), Capability::default());
-            let fw = CudaFirmware {
+            let fw = VendorFirmware {
                 ownership,
                 ctx: Some(ctx),
+                version: "CUDA",
+                measure,
             };
             assert_eq!(fw.info(&gpu()).expect("info").driver_version.as_deref(), Some("CUDA"));
             assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
@@ -1325,14 +1314,11 @@ mod cuda {
 
 #[cfg(feature = "opencl")]
 mod opencl {
-    use crate::device::driver::NativeDriver;
-    use crate::device::framework::{owned, Capability, NativeHandle, Ownership, Ports};
-    use crate::device::hardware::{DetectedDevice, DeviceProbe};
-    use crate::device::registry::{DriverArchive, DriverEntry, FirmwareEntry};
-    use crate::device::{DeviceId, FirmwareInfo, FirmwareReport, Health, Vendor};
-    use crate::std::error::{FrameError, Result};
+    use super::*;
+    use crate::device::registry::DriverArchive;
+    use crate::device::Vendor;
     use std::ffi::c_void;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
 
     // OpenCL C ABI（开放标准类型 / 常量，非着色器语言）。
     type ClPlatformId = *mut c_void;
@@ -1355,10 +1341,6 @@ mod opencl {
     ) -> ClInt;
     type FnGetDeviceInfo =
         unsafe extern "C" fn(ClDeviceId, u32, usize, *mut c_void, *mut usize) -> ClInt;
-
-    fn cl_err(e: impl std::fmt::Display) -> FrameError {
-        FrameError::InvalidState(format!("opencl: {e}"))
-    }
 
     /// 配置事实源：`driver.toml` opencl 条目（library 路径 + probe/driver 符号名）。
     static ENTRY: OnceLock<Option<DriverEntry>> = OnceLock::new();
@@ -1517,90 +1499,29 @@ mod opencl {
         }
     }
 
-    /// OpenCL 探测：枚举本机全部 GPU（含 Intel 核显），型号 / 厂商取设备信息。
-    struct OpenclProbe;
-
-    impl DeviceProbe for OpenclProbe {
-        fn probe(&self) -> Result<Vec<DetectedDevice>> {
-            let ctx = context().ok_or_else(|| cl_err("no OpenCL GPU device"))?;
-            let mut out = Vec::new();
-            for (i, (_, name, vendor)) in ctx.devices.iter().enumerate() {
-                out.push(DetectedDevice {
-                    id: DeviceId::gpu(Vendor::new(vendor_name(vendor)), i as u32),
-                    model: Some(name.clone()),
-                });
-            }
-            Ok(out)
-        }
-    }
-
-    /// OpenCL 驱动：归属判定复用档案快照；句柄取真实设备指针（非零）。
-    struct OpenclDriver {
-        ownership: Ownership,
-        ctx: Option<Arc<OpenclCtx>>,
-    }
-
-    impl NativeDriver for OpenclDriver {
-        fn supports(&self, device: &DeviceId) -> bool {
-            owned(&self.ownership, device) && self.ctx.is_some()
-        }
-
-        fn open(&self, device: &DeviceId) -> Result<()> {
-            if self.supports(device) {
-                Ok(())
-            } else {
-                Err(FrameError::UnsupportedDevice(device.to_string()))
-            }
-        }
-
-        fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
-            if !self.supports(device) {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            let ctx = self.ctx.as_ref().expect("supports ensures ctx");
-            let dev = ctx
-                .devices
-                .first()
-                .map(|(d, _, _)| *d)
-                .unwrap_or(std::ptr::null_mut());
-            if dev.is_null() {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            Ok(NativeHandle { raw: dev as usize })
-        }
-    }
-
-    /// OpenCL 固件：驱动版本恒为 OpenCL；健康常驻；能力回退档案（不伪报 fp16）。
-    struct OpenclFirmware {
-        ownership: Ownership,
-        ctx: Option<Arc<OpenclCtx>>,
-    }
-
-    impl FirmwareReport for OpenclFirmware {
-        fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
-            if !owned(&self.ownership, device) {
-                return Err(FrameError::UnsupportedDevice(device.to_string()));
-            }
-            Ok(FirmwareInfo {
-                driver_version: Some("OpenCL".into()),
-                firmware_version: None,
+    /// 探测枚举：列出本机全部 GPU（含 Intel 核显），型号 / 厂商取设备信息。
+    fn list_devices(ctx: &OpenclCtx) -> Vec<DetectedDevice> {
+        ctx.devices
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name, vendor))| DetectedDevice {
+                id: DeviceId::gpu(Vendor::new(vendor_name(vendor)), i as u32),
+                model: Some(name.clone()),
             })
-        }
+            .collect()
+    }
 
-        fn health(&self, device: &DeviceId) -> Result<Health> {
-            if owned(&self.ownership, device) && self.ctx.is_some() {
-                Ok(Health::Healthy)
-            } else {
-                Err(FrameError::UnsupportedDevice(device.to_string()))
-            }
-        }
+    /// 句柄取真实设备指针（非零）。
+    fn handle(ctx: &OpenclCtx) -> usize {
+        ctx.devices
+            .first()
+            .map(|(d, _, _)| *d as usize)
+            .unwrap_or(0)
+    }
 
-        fn measure_capability(&self, device: &DeviceId, fallback: &Capability) -> Capability {
-            if !owned(&self.ownership, device) {
-                return Capability::default();
-            }
-            *fallback
-        }
+    /// 能力回退档案（不伪报 fp16）。
+    fn measure(_ctx: &OpenclCtx, fallback: &Capability) -> Capability {
+        *fallback
     }
 
     /// 端口工厂入口（`framework::ports_for` 按 `Libloading` 绑定族分派至此）。
@@ -1611,16 +1532,14 @@ mod opencl {
     ) -> Ports {
         let _ = (driver, firmware);
         let ctx = context();
-        Ports::new(
-            Some(Arc::new(OpenclProbe)),
-            Some(Arc::new(OpenclDriver {
-                ownership: ownership.clone(),
-                ctx: ctx.clone(),
-            })),
-            Some(Arc::new(OpenclFirmware {
-                ownership: ownership.clone(),
-                ctx,
-            })),
+        vendor_ports(
+            ownership,
+            ctx,
+            context,
+            list_devices,
+            handle,
+            "OpenCL",
+            measure,
         )
     }
 
@@ -1656,7 +1575,7 @@ mod opencl {
         crate::rstest!(opencl_probe_enumerates_gpu, [] {
             let Some(ctx) = context() else { return };
             assert!(!ctx.devices.is_empty(), "本机应枚举到 OpenCL GPU");
-            let devices = OpenclProbe.probe().expect("probe");
+            let devices = VendorProbe { context, enumerate: list_devices }.probe().expect("probe");
             assert!(!devices.is_empty());
             assert!(devices.iter().any(|d| d.id.vendor.as_str() == "intel"), "应含 Intel 核显");
         });
@@ -1666,7 +1585,7 @@ mod opencl {
             if !ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
                 return;
             }
-            let driver = OpenclDriver { ownership: intel_ownership(), ctx: Some(ctx) };
+            let driver = VendorDriver { ownership: intel_ownership(), ctx: Some(ctx), handle };
             assert!(driver.supports(&intel_gpu()));
             assert_ne!(driver.handle(&intel_gpu()).expect("handle").raw, 0);
             let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
@@ -1678,7 +1597,12 @@ mod opencl {
             if !ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
                 return;
             }
-            let fw = OpenclFirmware { ownership: intel_ownership(), ctx: Some(ctx) };
+            let fw = VendorFirmware {
+                ownership: intel_ownership(),
+                ctx: Some(ctx),
+                version: "OpenCL",
+                measure,
+            };
             assert_eq!(fw.info(&intel_gpu()).expect("info").driver_version.as_deref(), Some("OpenCL"));
             assert_eq!(fw.health(&intel_gpu()).expect("health"), Health::Healthy);
         });
@@ -1687,16 +1611,15 @@ mod opencl {
 
 // ── 通用端口分派：按 `driver.binding` 分族落到对应后端模块 ─────────────────────────
 
-use crate::device::framework::{Ownership, Ports};
 #[cfg(any(
     all(feature = "metal", target_vendor = "apple"),
     feature = "cuda",
     feature = "opencl"
 ))]
 use crate::device::registry::DriverBinding;
-use crate::device::registry::{DriverEntry, FirmwareEntry};
 
 /// 端口工厂总入口（`framework::ports_for` 对真实绑定族分派至此）；未落地族回退空端口。
+#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
 pub(crate) fn ports(
     driver: &DriverEntry,
     firmware: Option<&FirmwareEntry>,
