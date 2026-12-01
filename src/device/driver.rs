@@ -1285,13 +1285,7 @@ mod metal {
             }
 
             fn assert_close(actual: &[f32], expected: &[f32]) {
-                assert_eq!(actual.len(), expected.len(), "length mismatch");
-                for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                    assert!(
-                        (a - e).abs() <= 1e-4 + 1e-4 * e.abs(),
-                        "index {i}: metal {a} vs reference {e}"
-                    );
-                }
+                crate::test::assert_close(actual, expected, 1e-4, "metal");
             }
 
             // native 桥：metal.toml 内嵌 MPS 桥编译装载成功，契约函数齐备。
@@ -1556,13 +1550,7 @@ mod cuda {
         }
 
         fn assert_close(actual: &[f32], expected: &[f32]) {
-            assert_eq!(actual.len(), expected.len(), "length mismatch");
-            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
-                    "index {i}: cuda {a} vs reference {e}"
-                );
-            }
+            crate::test::assert_close(actual, expected, 1e-3, "cuda");
         }
 
         crate::rstest!(cuda_probe_enumerates_real_device, [] {
@@ -1744,13 +1732,7 @@ mod musa {
         }
 
         fn assert_close(actual: &[f32], expected: &[f32]) {
-            assert_eq!(actual.len(), expected.len(), "length mismatch");
-            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
-                    "index {i}: musa {a} vs reference {e}"
-                );
-            }
+            crate::test::assert_close(actual, expected, 1e-3, "musa");
         }
 
         // 配置事实源：mublas 映射取自 registry.toml（真机 MUSA SDK 5.2 为 mublas 前缀）。
@@ -2165,13 +2147,7 @@ mod opencl {
         }
 
         fn assert_close(actual: &[f32], expected: &[f32]) {
-            assert_eq!(actual.len(), expected.len(), "length mismatch");
-            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
-                    "index {i}: opencl {a} vs reference {e}"
-                );
-            }
+            crate::test::assert_close(actual, expected, 1e-3, "opencl");
         }
 
         // 配置事实源：opencl 标签取自 registry.toml（内嵌桥 sgemm_xe 内核族）。
@@ -2713,13 +2689,7 @@ mod sycl {
         }
 
         fn assert_close(actual: &[f32], expected: &[f32]) {
-            assert_eq!(actual.len(), expected.len(), "length mismatch");
-            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
-                    "index {i}: sycl {a} vs reference {e}"
-                );
-            }
+            crate::test::assert_close(actual, expected, 1e-3, "sycl");
         }
 
         // 配置事实源：mkl 映射取自 registry.toml（oneMKL SYCL GEMM 预置内核）。

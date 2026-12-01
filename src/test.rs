@@ -146,6 +146,18 @@ pub(crate) fn read_f32(view: &TensorView) -> Vec<f32> {
         .collect()
 }
 
+/// 数值对拍：长度逐元素一致后按绝对 + 相对容差断言；`label` 标识后端便于定位失配索引。
+#[cfg(test)]
+pub(crate) fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "length mismatch");
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (a - e).abs() <= tol + tol * e.abs(),
+            "index {i}: {label} {a} vs reference {e}"
+        );
+    }
+}
+
 /// splitmix64 伪随机字节源：固定种子，失败 witness 可回查（测试夹具）。
 #[cfg(test)]
 pub(crate) fn splitmix_bytes(seed: u64) -> impl FnMut() -> u8 {
