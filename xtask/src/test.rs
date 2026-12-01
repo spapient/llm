@@ -2,7 +2,8 @@
 
 use llm::rstest;
 
-use crate::stage::{self, Unknown};
+use crate::runner::command_line;
+use crate::stage::{self, Stage, Unknown};
 
 rstest!(default_selection_tracks_default_flag, [] {
     let selection = stage::parse(vec![]).expect("default selection");
@@ -135,4 +136,25 @@ rstest!(every_stage_category_is_registered, [] {
 
 rstest!(health_passes_on_table, [] {
     stage::health().expect("stage table healthy");
+});
+
+rstest!(package_extra_stays_before_double_dash, [] {
+    let stage = Stage::cargo(
+        "bench",
+        "bench",
+        "criterion",
+        &["test", "--release", "--", "--ignored", "--nocapture", "bench"],
+        false,
+    );
+    let (_program, args) = command_line(&stage, &["-p".into(), "testkit".into(), "--lib".into()]);
+    let dash = args.iter().position(|arg| arg == "--").expect("separator present");
+    assert!(args[..dash].contains(&"-p".to_string()));
+    assert!(args[..dash].contains(&"--lib".to_string()));
+    assert!(args[dash + 1..].contains(&"bench".to_string()));
+});
+
+rstest!(package_extra_appends_without_separator, [] {
+    let stage = Stage::cargo("lint", "lint", "clippy", &["clippy", "--workspace"], false);
+    let (_program, args) = command_line(&stage, &["-p".into(), "llm".into()]);
+    assert_eq!(args, &["clippy", "--workspace", "-p", "llm"]);
 });

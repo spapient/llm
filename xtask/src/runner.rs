@@ -250,14 +250,29 @@ pub(crate) fn package_extra(member: &Member) -> Vec<String> {
     extra
 }
 
-/// 构造单阶段命令：入口程序与参数序列（阶段原参在前，追加包参数在后）；spawn 交由 [`launch_one`]。
+/// 构造单阶段命令：cargo 选项（含追加的 `-p <pkg>` / `--lib`）收在 `--` 之前，测试过滤器收在其后；
+/// 无 `--` 的阶段追加参数直接落末尾。spawn 交由 [`launch_one`]。
 pub(crate) fn command_line(stage: &Stage, extra: &[String]) -> (String, Vec<String>) {
-    let mut args = stage
-        .args
-        .iter()
-        .map(|&arg| arg.to_owned())
-        .collect::<Vec<_>>();
-    args.extend(extra.iter().cloned());
+    let mut before: Vec<String> = Vec::new();
+    let mut after: Vec<String> = Vec::new();
+    let mut split = false;
+    for &arg in stage.args.iter() {
+        if arg == "--" {
+            split = true;
+            continue;
+        }
+        if split {
+            after.push(arg.to_owned());
+        } else {
+            before.push(arg.to_owned());
+        }
+    }
+    before.extend(extra.iter().cloned());
+    let mut args = before;
+    if split {
+        args.push("--".to_owned());
+        args.extend(after);
+    }
     (stage.program.to_owned(), args)
 }
 
