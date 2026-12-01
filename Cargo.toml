@@ -44,7 +44,7 @@ default = []
 
 # ── 后端存在轴：一条栈一个 feature；default 零后端，参考路径 native 常驻编译。 ──
 cuda = ["dep:cudarc", "dep:libloading"]
-metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2", "dep:libloading"]
 opencl = ["dep:libloading"]
 sycl = ["dep:libloading"]
 vulkan = ["dep:libloading"]
@@ -54,7 +54,7 @@ musa = ["dep:libloading"]
 # ── 子能力轴：先有主栈再开对应绑定库子能力；从属关系同档案 `requires`。 ──
 cuda-cudnn = ["cuda", "cudarc/cudnn"]
 cuda-nccl = ["cuda", "cudarc/nccl"]
-metal-mps = ["metal", "dep:libloading"]
+metal-mps = ["metal"]
 metal-mpsgraph = ["metal", "dep:objc2-metal-performance-shaders-graph"]
 
 # ── 聚合轴：一次选齐七条原生栈；全量构建 / 对拍用。 ──
@@ -88,3 +88,7 @@ test_archive = ".cargo/testkit/test.toml"
 # 真实 FFI 属 P2。machete 据此不把它们当未用依赖误删。
 [package.metadata.cargo-machete]
 ignored = ["cudarc", "objc2-metal"]
+
+# 同口径抑制 cargo 自带未用依赖 lint：预留绑定在 Rust 侧暂无 `use`，真实 FFI 接线属 P2。
+[lints.cargo]
+unused_dependencies = "allow"

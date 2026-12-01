@@ -185,6 +185,24 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置 / 否决**：① staging 回程路径分段实测反慢 ~10×，否决——初版曾依未拆段的裸探针均值误判为最优，分段计时后推翻，桥 C++ 回退到 HEAD 行为。② 输出 C 去注册改 paged 直拷：中小 f32 矩阵稳定回归（2048³ 6.2→3.0–4.4T，paged D2H 带宽低、小矩阵拷贝占比高），4096³ 持平；故保留旧桥 pin a/b/c + 直拷，不为小矩阵牺牲 pinned 输出。③ 桥逻辑相对 HEAD 无净改动，仅保留 F19 的 flags 修正。
 - **验证**：门禁十阶段全绿，529 passed / 8 skipped；新桥候选 sgemm/hgemm 对拍均 MATCH。
 
+#### F21 muBLASLt A/B 否决；端到端开销构成量化（H2D 为主瓶颈）
+
+- **现象**：F20 定位到拷贝开销后，本轮在 S4000 真机验证两条剩余路径：① muBLASLt 启发式算法 + 工作区能否逼近内核峰值；② 把端到端拆成 full（H2D A/B + GEMM + D2H C）/ noH2D（A/B 常驻设备，仅 GEMM + D2H C）/ kernel（仅 GEMM）三场景，量化各段占比。
+- **muBLASLt vs 基础 muBLAS**（纯内核、列主序、`AlgoGetHeuristic` 取 `algo[0]`、workspace 上限 64MB，两轮中位数）：
+
+  | 精度 | 尺寸 | base | Lt | Lt/base |
+  |---|---|---|---|---|
+  | f32 | 2048³ | 12.8T | 11.6T | 0.90 |
+  | f32 | 4096³ | 14.9T | 14.6T | 0.97 |
+  | f16 | 2048³ | 41.2T | 33.2T | 0.81 |
+  | f16 | 4096³ | 74.3T | 60.0T | 0.81 |
+
+  默认 heuristic 选中的算法不优于基础 muBLAS，f16 反慢约 19%；**否决 Lt 接入**（至少当前默认 heuristic + 64MB workspace 配置）。基础 hgemm 74.3T 与官方博客基础库同档（78.5T 中位数，差值在 DVFS ±3% 浮动内）。
+- **分段构成**（探针主机缓冲为 paged）：f32 4096³ full 42.8ms → noH2D 11.7ms → kernel 9.84ms，即 H2D A+B ≈31.1ms、D2H C ≈1.9ms、kernel ≈9.8ms；f16 4096³ full 52.8ms → noH2D 3.31ms → kernel 1.85ms，即 H2D ≈49.5ms、D2H ≈1.46ms、kernel ≈1.85ms。**每轮 H2D A/B 是绝对主瓶颈**，D2H 回程开销很小，印证 F20「输出去注册回归」结论。
+- **处置**：桥维持基础 `mublasSgemm`/`mublasHgemm`，不预埋 Lt。再提吞吐须让权重/激活设备常驻（Storage / 接线层 P2），桥内持久 pin 已把 H2D 拉到 pinned 带宽上限；本探针 full 走 paged 主机缓冲偏悲观，旧桥 pinned 端到端（F20 perf2）f32 4096³ 10.0T / f16 38.9T 介于 paged full 与 noH2D 之间。
+- **代码质量**：`native` mod 内 4 处与父 mod 同集（metal/cuda/musa/sycl/opencl）的重复 `cfg(any(...))` 删除，父 mod 门控已覆盖；校正两处过时「metal/cuda 共享」注释；`libloading` 依赖从 `metal-mps` 子能力上提到 `metal` 主栈（依赖归属修正）。
+- **验证**：门禁十阶段全绿，529 passed / 8 skipped；default / musa / backends-all 三配置 check 与 clippy 干净；单开 musa 的 dead_code 警告为既有骨架占位（基线同 12 行，非本轮引入）。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -197,7 +215,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`MemoryPool` 容量上限 / 释放记账**：`cap()` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`；真实指针 / VA 由 framework 适配托管，待设备侧存储落地再补。
 - **`Context::stream()` 锁中毒口径**：当前 `read().ok()?` 把 poison 静默降级为 `None`；与 `graph.rs` 显式报错口径不一致，但该访问器暂无生产调用方，待多流并发落地时一并改 `Result`。
 - **`config_by_kind` 索引化**：族选核反查配置当前线性扫描；骨架配置数极少，待算子清单增长后再建 kind→config 索引。
-- **MUSA 剩余真机与接线候选**：F19/F20 已在 S4000 真机完成桥符号核对、`.so` 编译、sgemm/hgemm 对拍与性能路径分段定位。远端 Rust 1.100.0 与 `llm-verify`/`llm-vk` 副本在位但落后本机（#112 前），同步当前仓后再走 Rust 侧 libloading 装载链 + 端到端对拍/基准。计算/拷贝异步重叠（pinned async 带宽与 sync 持平，旧否决基于 paged async，可在 pinned 路径再评估）、muBLASLt 算法/workspace 选择逼近内核峰值尚未接入；bf16 GEMM 走 `mublasGemmEx` 泛型入口；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
+- **MUSA 剩余真机与接线候选**：F19/F20/F21 已在 S4000 真机完成桥符号核对、`.so` 编译、sgemm/hgemm 对拍、性能分段定位与 muBLASLt A/B 否决。远端 Rust 1.100.0 与 `llm-verify`/`llm-vk` 副本在位但落后本机（#112 前），同步当前仓后再走 Rust 侧 libloading 装载链 + 端到端对拍/基准。端到端剩余开销主因是每轮 H2D A/B，设备常驻（权重/激活免重复上行）属 Storage/接线层 P2；计算/拷贝异步重叠（pinned async 带宽与 sync 持平，旧否决基于 paged async，可在 pinned 路径再评估）。muBLASLt 默认 heuristic 已实测不优于基础库（F21），否决接入；epilogue 融合（bias/激活）、非对齐/小尺寸布局待确有需求再评估。bf16 GEMM 走 `mublasGemmEx` 泛型入口；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
 - **OpenCL Xe f16 内核网格待真机复核**：`opencl.toml` 的 `sgemm_xe_f16` 常量 `XE_BN=32`，但 host 对齐判定 `n%64`、列组数 `ceil(n/64)`；内核 `nt` 取 `get_num_groups(1)`（一维压缩 grid 下恒为 1），与已真机验证的 f32 `sgemm_xe` 内核在内部按 `N/XE_BN` 自算 `nt` 的模式分歧，列维 SLM / 线程映射亦待核对。本机 macOS 无 Intel iGPU 与 OpenCL 编译器，未编译对拍；非整块对齐形状回退到主机侧 fp32 路径保证正确性。待 Win UHD750 真机编译并与 f32 结果对拍后再定块宽 / 网格。
 
 ### P2 — 本轮评估后搁置的 engine 候选（附取舍，不在骨架期预埋）

@@ -112,6 +112,10 @@ features = ["MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MT
 crate = "block2"
 version = "0.6.2"
 features = ["alloc"]
+[[frameworks.deps]]
+crate = "libloading"
+version = "0.9.1"
+features = []
 
 # MPS 厂商预置 GPU 内核：从属 metal。配置读 Lib（libloading dlopen 框架）+ 配置读类名，零手写着色器。
 [[frameworks]]
@@ -121,10 +125,6 @@ status = "preview"
 platform = ["apple"]
 link = "system-framework"
 requires = ["metal"]
-[[frameworks.deps]]
-crate = "libloading"
-version = "0.9.1"
-features = []
 
 # MPSGraph 计算图：从属 metal。
 [[frameworks]]

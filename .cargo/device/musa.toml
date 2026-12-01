@@ -70,7 +70,8 @@ static mublasHandle_t blas() {
 // 阈值 256KB：微型矩阵（64³ 档）paged 直拷更快，其余全走稳定 pin 路径。
 // 实测否决：TF32 math mode（纯 kernel 略慢、无收益）；staging 中转 + CPU memcpy 到新 paged
 // 输出（回程 64MB ~59ms/~1.1GB/s，分段对照反慢 ~10×，普通 warmed memcpy 12.7GB/s 排除代码生成）；
-//           非默认 stream 异步流水（paged async 劣化，注册与 GEMM 重叠引发驱动竞争）。
+//           非默认 stream 异步流水（paged async 劣化，注册与 GEMM 重叠引发驱动竞争）；
+//           muBLASLt heuristic + 64MB ws（f16 反慢 ~19%、f32 持平或略慢，默认算法不优于基础库）。
 static const size_t REGISTER_MIN_BYTES = 256 * 1024;
 
 struct Pin { void* p; size_t n; };

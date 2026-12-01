@@ -676,44 +676,17 @@ mod native {
             .collect()
     }
 
-    // ── 通用 L3 适配：metal / cuda 共享（上下文 + 句柄 + 能力实测）────────────────
+    // ── 通用 L3 适配：native 桥五端（metal / cuda / musa / sycl / opencl）共享上下文；
+    //    句柄 / 能力实测为 metal / cuda / musa 子集 ────────────────────────────────
 
-    /// 通用 native 后端上下文：持桥句柄。metal / cuda 共用，替代各自的 XxxContext。
-    #[cfg(any(
-        feature = "metal",
-        feature = "cuda",
-        feature = "musa",
-        feature = "sycl",
-        feature = "opencl"
-    ))]
+    /// 通用 native 后端上下文：持桥句柄，五端共享。
     pub(crate) struct Ctx {
         pub bridge: Arc<Bridge>,
     }
-    #[cfg(any(
-        feature = "metal",
-        feature = "cuda",
-        feature = "musa",
-        feature = "sycl",
-        feature = "opencl"
-    ))]
     unsafe impl Send for Ctx {}
-    #[cfg(any(
-        feature = "metal",
-        feature = "cuda",
-        feature = "musa",
-        feature = "sycl",
-        feature = "opencl"
-    ))]
     unsafe impl Sync for Ctx {}
 
     /// 进程级后端上下文（按名缓存）：桥装载成功且有设备才接通，否则 `None` 降级。
-    #[cfg(any(
-        feature = "metal",
-        feature = "cuda",
-        feature = "musa",
-        feature = "sycl",
-        feature = "opencl"
-    ))]
     pub(crate) fn ctx(name: &'static str) -> Option<Arc<Ctx>> {
         type CtxCache = OnceLock<Mutex<HashMap<&'static str, Option<Arc<Ctx>>>>>;
         static CTXS: CtxCache = OnceLock::new();
@@ -752,7 +725,7 @@ mod native {
         cap
     }
 
-    // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/softmax），metal/cuda 共享 ──
+    // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/softmax），五端共享 ──
 
     #[cfg(any(
         feature = "metal-mps",
