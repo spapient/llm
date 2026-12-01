@@ -101,7 +101,7 @@ fn close(&self, _device: &DeviceId) -> Result<()> { Ok(()) }
 ## 7. 落码顺序（对齐 §6.3：三段同属 A1 真机批，不单独预埋）
 
 1. **S1（已 ship A5 `692d422`）**：`NativeDriver::close` 默认幂等空实现契约端口；Config/Cpu/Vendor 继承默认。**未扩 Bridge 字段**——无消费方的可选槽会触 dead_code，留到对应消费方同批落地。
-2. **S2（并入 S3a）**：`VendorDriver<C>` 的 `ctx: Arc<C>` 是各栈上下文泛型，不保证含 `bridge` 字段；destroy 转发贯通 端口工厂 `vendor_ports` → `native_l3!` 宏 → 各栈 `ports` 注入链（仿 `handle` 加 `destroy: Option<fn(&C)->i32>`，裁决 6.5）。与 S3a alloc/free 缓冲生命周期一次成型。
+2. **S2（已 ship A6 `c442668`，并入 S3a）**：`VendorDriver<C>` 的 `ctx: Arc<C>` 是各栈上下文泛型，不保证含 `bridge` 字段；destroy 转发贯通 端口工厂 `vendor_ports` → `native_l3!` 宏 → 各栈 `ports` 注入链（仿 `handle` 加 `destroy: Option<fn(&C)->i32>`，裁决 6.5）。native 族注入 `native::destroy` 经 `Ctx.bridge.destroy`，libloading 族 `None` 降级；`close` 覆写回调，rc!=0 回 `InvalidState`。桥端 `llm_destroy` 符号仍待 S3a 登记表同批补。
 3. **S3a**：`llm_alloc`/`llm_free` + 登记表；`Storage::alloc` 设备侧接 alloc，Foreign 登记真实索引；同期落地 destroy 函数指针注入与 `VendorDriver::close` 覆写。
 4. **S3b**：`llm_upload`/`llm_download`；为 S4 设备张量链路备好上下行原语。
 5. **S4**：VendorKernel 走 Foreign 入、download 出；e2e 回路补 gpu 设备张量 oracle 容差对账（testkit 独立条目）。
