@@ -114,10 +114,18 @@ pub struct Summary {
     pub mean: Duration,
     /// `(档位比例, 分位时长)`，对齐调用方传入的档位顺序。
     pub quantiles: Vec<(f64, Duration)>,
+    /// Tukey IQR 异常值分类（见 [`Outliers`]）；样本不足 4 个时各项为 0。
+    pub outliers: Outliers,
+    /// 剔除异常值后的中位数：比原始 P50 更抗噪，是 A/B 比较推荐口径。
+    pub robust_median: Duration,
 }
 
 impl Summary {
     /// 按调用方给定档位汇总；拷贝一份排序，不改动调用方样本顺序。空样本返回 `None`。
+    ///
+    /// 异常值按 Tukey 的 `1.5 × IQR`（mild）/ `3 × IQR`（severe） fence 分类并计数，
+    /// **只标记、不剔除**原始统计量（`min`/`max`/`mean`/`quantiles` 保持全样本口径），
+    /// 额外提供 [`Self::robust_median`] 作抗噪对照。
     pub fn summarize(samples: &[Duration], ratios: &[f64]) -> Option<Self> {
         let mut sorted = samples.to_vec();
         sorted.sort_unstable();
@@ -128,11 +136,24 @@ impl Summary {
         let mean = Duration::from_nanos((total_nanos / count).max(0.0) as u64);
         let values = percentiles(&sorted, ratios);
         let quantiles = ratios.iter().copied().zip(values).collect();
+        let outliers = Outliers::classify(&sorted);
+        let kept: Vec<Duration> = sorted
+            .iter()
+            .copied()
+            .filter(|d| !outliers.is_outlier(*d))
+            .collect();
+        let robust_median = if kept.is_empty() {
+            percentile(&sorted, P50)
+        } else {
+            percentile(&kept, P50)
+        };
         Some(Self {
             min,
             max,
             mean,
             quantiles,
+            outliers,
+            robust_median,
         })
     }
 
@@ -149,6 +170,144 @@ impl Summary {
             .map(|(_, d)| *d)
             .unwrap_or(self.mean)
     }
+
+    /// 异常值占比（`0..=1`）：全样本中落在 fence 之外的样本比例。
+    pub fn outlier_ratio(&self) -> f64 {
+        self.outliers.ratio()
+    }
+}
+
+/// Tukey IQR 异常值分类结果：按 fence 位置分低/高侧，按越过 `1.5×`/`3×` IQR 分 mild/severe。
+///
+/// 对齐 criterion 的 `outliers` 报告：`low_severe`/`low_mild`/`high_mild`/`high_severe`
+/// 四格计数加 fence 位置。设计目的不是删样本（删样本会掩盖噪声），而是**把噪声可见化**：
+/// 报告行透出 `out=±m/±s` 后，一次 p999 抖动立刻能区分「真实尾延迟」与「两次调度抖动」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outliers {
+    /// 下 fence（`Q1 − 1.5×IQR`，纳秒，夹到 0）。
+    pub low_fence_ns: u64,
+    /// 上 fence（`Q3 + 1.5×IQR`，纳秒）。
+    pub high_fence_ns: u64,
+    /// 严重下界（`Q1 − 3×IQR`，纳秒，夹到 0）。
+    pub low_severe_fence_ns: u64,
+    /// 严重上界（`Q3 + 3×IQR`，纳秒）。
+    pub high_severe_fence_ns: u64,
+    /// 低于 `low_severe_fence` 的样本数。
+    pub low_severe: usize,
+    /// 低于 `low_fence` 但未到 severe 的样本数。
+    pub low_mild: usize,
+    /// 高于 `high_fence` 但未到 severe 的样本数。
+    pub high_mild: usize,
+    /// 高于 `high_severe_fence` 的样本数。
+    pub high_severe: usize,
+    /// 参与分类的样本总数。
+    pub total: usize,
+}
+
+impl Outliers {
+    /// Tukey fence 倍数：mild 用 `1.5×IQR`。
+    pub const MILD_FACTOR: f64 = 1.5;
+    /// Tukey fence 倍数：severe 用 `3×IQR`。
+    pub const SEVERE_FACTOR: f64 = 3.0;
+
+    /// 对**已升序**样本做 Tukey IQR 分类；样本不足 4 个时四分位无意义，返回全零（无异常值）。
+    pub fn classify(sorted: &[Duration]) -> Self {
+        let total = sorted.len();
+        if total < 4 {
+            return Self {
+                total,
+                ..Self::default()
+            };
+        }
+        let q1 = percentile(sorted, 0.25).as_nanos() as f64;
+        let q3 = percentile(sorted, 0.75).as_nanos() as f64;
+        let iqr = q3 - q1;
+        let fence = |factor: f64, upper: bool| -> u64 {
+            let v = if upper {
+                q3 + factor * iqr
+            } else {
+                q1 - factor * iqr
+            };
+            v.max(0.0).round() as u64
+        };
+        let low_fence_ns = fence(Self::MILD_FACTOR, false);
+        let high_fence_ns = fence(Self::MILD_FACTOR, true);
+        let low_severe_fence_ns = fence(Self::SEVERE_FACTOR, false);
+        let high_severe_fence_ns = fence(Self::SEVERE_FACTOR, true);
+        let mut out = Self {
+            low_fence_ns,
+            high_fence_ns,
+            low_severe_fence_ns,
+            high_severe_fence_ns,
+            low_severe: 0,
+            low_mild: 0,
+            high_mild: 0,
+            high_severe: 0,
+            total,
+        };
+        for d in sorted {
+            let ns = d.as_nanos() as u64;
+            if ns < low_severe_fence_ns {
+                out.low_severe += 1;
+            } else if ns < low_fence_ns {
+                out.low_mild += 1;
+            } else if ns > high_severe_fence_ns {
+                out.high_severe += 1;
+            } else if ns > high_fence_ns {
+                out.high_mild += 1;
+            }
+        }
+        out
+    }
+
+    /// 是否为异常值（任一侧、任一级）；fence 为 0 的退化情形下只按 severe 上界判。
+    pub fn is_outlier(&self, d: Duration) -> bool {
+        if self.total < 4 {
+            return false;
+        }
+        let ns = d.as_nanos() as u64;
+        ns < self.low_fence_ns || ns > self.high_fence_ns
+    }
+
+    /// 异常值总数（mild + severe，两侧）。
+    pub fn count(&self) -> usize {
+        self.low_severe + self.low_mild + self.high_mild + self.high_severe
+    }
+
+    /// 异常值占比 `count / total`；`total` 为 0 时返回 0。
+    pub fn ratio(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.count() as f64 / self.total as f64
+        }
+    }
+
+    /// 严重异常值（两侧）数：调度抖动 / 页错误 / 频率骤降的强信号。
+    pub fn severe(&self) -> usize {
+        self.low_severe + self.high_severe
+    }
+
+    /// 报告行片段：`out=low:mild/severe high:mild/severe`，例如 `out=0:1/0 1:0/0`；
+    /// 无异常值时返回 `out=0`，避免报告行被零值撑长。
+    pub fn tail(&self) -> String {
+        if self.count() == 0 {
+            return "out=0".to_string();
+        }
+        format!(
+            "out=-{}/{} +{}/{}",
+            self.low_mild, self.low_severe, self.high_mild, self.high_severe
+        )
+    }
+}
+
+/// 低延迟/抖动判定：异常值占比超过 `threshold`（默认 10%）时，认为本轮样本噪声过大，
+/// 均值与 p999 不可信，报告行应标记而非静默采纳。
+pub const NOISY_OUTLIER_RATIO: f64 = 0.10;
+
+/// 判断汇总是否「噪声样本」（异常值占比超阈值或 severe 异常值 ≥ 2）。
+pub fn is_noisy(summary: &Summary) -> bool {
+    summary.outlier_ratio() > NOISY_OUTLIER_RATIO || summary.outliers.severe() >= 2
 }
 
 /// 单次 routine 调用的工作量口径：操作数与缓冲字节；thr 速率换算的分子来源。
@@ -230,16 +389,22 @@ pub fn quantile_label(ratio: f64) -> String {
     }
 }
 
-/// 把汇总分位拼成报告行尾串：`p50=.. p95=.. p99=.. p999=..`，档位顺序沿用汇总清单。
+/// 把汇总分位拼成报告行尾串：`p50=.. p95=.. p99=.. p999=.. out=..`，档位顺序沿用汇总清单。
 ///
 /// bench 与 iai 报告行共用同一套分位标签 / 单位口径，避免两层各抄一遍拼接映射。
+/// 末尾追加 Tukey 异常值片段（见 [`Outliers::tail`]）；噪声样本再追加 `NOISY` 标记，
+/// 让「p999 抖动」与「真实尾延迟」在报告行上一眼可分。
 pub fn quantiles_tail(summary: &Summary) -> String {
-    summary
+    let mut tail: Vec<String> = summary
         .quantiles
         .iter()
         .map(|&(ratio, duration)| format!("{}={}", quantile_label(ratio), fmt_duration(duration)))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    tail.push(summary.outliers.tail());
+    if is_noisy(summary) {
+        tail.push("NOISY".to_string());
+    }
+    tail.join(" ")
 }
 
 // ── 区间统计：确定性 bootstrap 重采样与 A/B 门槛裁决 ──────────────────────────
@@ -609,5 +774,98 @@ mod tests {
     rstest!(compare_empty_group_returns_none, [] {
         let one = durations(&[10]);
         assert!(compare_latency(&one, &[], median_stat, 8, 1, 0.95, Duration::ZERO).is_none());
+    });
+
+    // ── Tukey IQR 异常值分类 ──────────────────────────────────────────────
+
+    rstest!(outliers_clean_sample_has_none, [] {
+        let sorted = durations(&[100, 102, 104, 106, 108, 110, 112]);
+        let out = Outliers::classify(&sorted);
+        assert_eq!(out.count(), 0, "clean sample: {out:?}");
+        assert_eq!(out.tail(), "out=0");
+        assert!(!out.is_outlier(Duration::from_nanos(105)));
+    });
+
+    rstest!(outliers_flags_high_spike_as_severe, [] {
+        // 7 个 100ns + 两个 10_000ns 尖峰：Q1=Q3=100 → IQR=0 → 任何偏离都是 severe。
+        let sorted = durations(&[100, 100, 100, 100, 100, 100, 100, 10_000, 10_000]);
+        let out = Outliers::classify(&sorted);
+        assert_eq!(out.high_severe, 2, "{out:?}");
+        assert_eq!(out.high_mild, 0);
+        assert_eq!(out.count(), 2);
+        assert!(out.is_outlier(Duration::from_nanos(10_000)));
+        assert!(!out.is_outlier(Duration::from_nanos(100)));
+        assert_eq!(out.tail(), "out=-0/0 +0/2");
+    });
+
+    rstest!(outliers_low_side_is_classified, [] {
+        // 低位侧离群：大部分 1000，一个 10。
+        let sorted = durations(&[10, 1000, 1000, 1000, 1000, 1000, 1000]);
+        let out = Outliers::classify(&sorted);
+        assert_eq!(out.low_severe + out.low_mild, 1, "{out:?}");
+        assert_eq!(out.high_severe + out.high_mild, 0);
+    });
+
+    rstest!(outliers_mild_vs_severe_fence, [] {
+        // 12 样本线性插值：P25=100, P75=205 (200 与 220 按 0.25 插值), IQR=105
+        // → mild 上界 205+1.5×105=362.5→363, severe 上界 205+3×105=520。
+        let sorted = durations(&[80, 100, 100, 100, 100, 200, 200, 200, 200, 220, 400, 600]);
+        let out = Outliers::classify(&sorted);
+        assert_eq!(out.high_fence_ns, 363);
+        assert_eq!(out.high_severe_fence_ns, 520);
+        assert_eq!(out.high_mild, 1, "400 is mild: {out:?}");
+        assert_eq!(out.high_severe, 1, "600 is severe: {out:?}");
+    });
+
+    rstest!(outliers_small_sample_degenerates, [] {
+        for n in 0..4 {
+            let sorted = durations(&vec![100; n]);
+            let out = Outliers::classify(&sorted);
+            assert_eq!(out.count(), 0, "n={n}");
+            assert_eq!(out.total, n);
+            assert!(!out.is_outlier(Duration::from_nanos(100)));
+        }
+    });
+
+    rstest!(outliers_ratio_and_severe_counts, [] {
+        let sorted = durations(&[100, 100, 100, 100, 100, 100, 100, 10_000]);
+        let out = Outliers::classify(&sorted);
+        assert_eq!(out.total, 8);
+        assert_eq!(out.severe(), 1);
+        assert!((out.ratio() - 0.125).abs() < 1e-9);
+        assert_eq!(Outliers::default().ratio(), 0.0);
+    });
+
+    rstest!(summary_carries_outliers_and_robust_median, [] {
+        let samples = durations(&[100, 102, 104, 106, 108, 110, 112, 50_000]);
+        let s = Summary::summarize_standard(&samples).expect("非空");
+        assert_eq!(s.outliers.high_severe, 1);
+        assert_eq!(s.max, Duration::from_nanos(50_000), "原始 max 保留全样本口径");
+        assert_eq!(s.median(), Duration::from_nanos(107), "原始 P50 不受剔除影响");
+        // robust_median 剔除尖峰后重算：7 个干净样本 [100..112] 的 P50 是第 4 个 = 106。
+        assert_eq!(s.robust_median, Duration::from_nanos(106));
+        // 与全样本 P50 对照：尖峰把原始中位拉到 107，robust 口径不受影响。
+        assert_ne!(s.robust_median, s.median());
+        assert!(s.outlier_ratio() > 0.0);
+    });
+
+    rstest!(noisy_flagged_when_outliers_dominate, [] {
+        // 10 个样本中 2 个 severe → is_noisy。
+        let samples = durations(&[100, 100, 100, 100, 100, 100, 100, 100, 9_000, 9_000]);
+        let s = Summary::summarize_standard(&samples).expect("非空");
+        assert!(is_noisy(&s), "severe=2 should flag noisy");
+        assert!(quantiles_tail(&s).contains("NOISY"));
+
+        let clean = durations(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        let s2 = Summary::summarize_standard(&clean).expect("非空");
+        assert!(!is_noisy(&s2));
+        assert!(!quantiles_tail(&s2).contains("NOISY"));
+    });
+
+    rstest!(quantiles_tail_includes_outliers_segment, [] {
+        let report = Summary::summarize_standard(&durations(&[10, 20, 30])).expect("非空");
+        let tail = quantiles_tail(&report);
+        assert!(tail.contains("out=0"), "tail={tail}");
+        assert!(tail.ends_with("out=0"), "no NOISY suffix on clean sample");
     });
 }

@@ -249,6 +249,17 @@ mod tests {
         assert!(parse_line("[x] mean=abc").is_none());
     });
 
+    rstest!(parse_tolerates_outlier_and_noisy_tail, [] {
+        // bench/iai 报告行末尾新增 Tukey 片段 `out=-0/0 +0/2` 与 `NOISY` 标记，
+        // 解析只按名取 `p999`/`mean`，不得被新片段干扰或误读。
+        let row = "[matmul] n=20 warmup=3 min=1.0ms mean=1.2ms p50=1.1ms p95=1.4ms p99=1.9ms p999=2.5ms out=-0/0 +1/2 NOISY";
+        let record = parse_line(row).expect("latency row with outlier tail");
+        assert_eq!(record.id, "matmul");
+        assert_eq!(record.primary, 2_500_000.0);
+        // 只有 out= 片段、无分位：不能把 `out=-0/0` 误当时长。
+        assert!(parse_line("[x] n=3 out=0").is_none());
+    });
+
     rstest!(compare_slower_latency_is_regressed, [] {
         let baseline = vec![Record {
             id: "a".into(),
