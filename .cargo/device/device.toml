@@ -212,11 +212,14 @@ optimal_dtype = "f16"
 
 [[devices]]
 kind = "gpu"
-vendor = "moore_threads"
+vendor = "mthreads"
 model = "MTT S4000"
 frameworks = ["musa"]
 arch = "mu2"
-dtypes = ["f32", "f16", "i8"]
+memory_mb = 49152
+compute_units = 56
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "bf16", "i8"]
 isas = ["vendor"]
 optimal_dtype = "f16"
 

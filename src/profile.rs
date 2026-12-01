@@ -1378,6 +1378,17 @@ mod tests {
         assert_eq!(v100.memory_mb, Some(32768));
         assert_eq!(v100.compute_units, Some(80));
         assert!(!v100.dtypes.contains(&DType::BF16));
+        let s4000 = profile
+            .archive
+            .devices
+            .iter()
+            .find(|d| d.model == "MTT S4000")
+            .unwrap();
+        assert_eq!(s4000.vendor, "mthreads");
+        assert_eq!(s4000.arch.as_deref(), Some("mu2"));
+        assert_eq!(s4000.memory_mb, Some(49152));
+        assert_eq!(s4000.compute_units, Some(56));
+        assert!(s4000.dtypes.contains(&DType::BF16));
         let ane = profile
             .archive
             .devices
