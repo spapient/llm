@@ -43,13 +43,7 @@ impl CompressParallelConfig {
     }
 
     pub fn new(block_size: usize, min_parallel: usize, max_workers: usize) -> Result<Self> {
-        Self::validate(block_size, min_parallel, max_workers)?;
-        Ok(Self {
-            enabled: true,
-            block_size,
-            min_parallel,
-            max_workers,
-        })
+        Self::from_fields(true, block_size, min_parallel, max_workers)
     }
 
     pub(crate) fn from_fields(
