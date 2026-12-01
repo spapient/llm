@@ -207,3 +207,4 @@ D4 热路径去重复用 ─────┘
 - 生产改动须逐批独立 ship、可回滚；wire / perf 任务 `net_lines = 0`，clean / sink 须净减。
 - 禁止：加新依赖、裸 `#[test]`、`#[allow]` 压告警、改测试断言、改 `reference.rs` 数值语义。
 - 计数归档当前无优化动作消费，YAGNI；是否补对称计数归档模块待 D1 / D4 动工前再裁决。
+- 五条待办的环境复测项、接线前提与验收打勾项见 [`phase2-unblock-checklist.md`](phase2-unblock-checklist.md)。
