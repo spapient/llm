@@ -9,11 +9,11 @@
 
 | 项 | 实测 | 取证命令 |
 | --- | --- | --- |
-| NCLOC / 文件数 | 24980 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
+| NCLOC / 文件数 | 24982 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
 | 测试 | 633 passed / 8 skipped / 0 failed | `cargo nextest run --workspace` |
 | `cargo fmt --all --check` | 通过（无差异输出） | — |
 | `cargo clippy --workspace --all-targets` | 0 warning / 0 error | — |
-| 台账已记账批次 | B1 B2 B3 C1 C2 C3 C4 C5 M1 M3 M4 | `ledger.tsv` 完成行 |
+| 台账已记账批次 | B1 B2 B3 B4 C1 C2 C3 C4 C5 M1 M3 M4 | `ledger.tsv` 完成行 |
 | 开放待办 | A1 A3 E1 D1 D4（无完成行） | `ledger.tsv` grep 命中为空 |
 
 > 注：覆盖率 74.99% 行 / 74.75% 指令 / 77.88% 分支、audit 53 crate 无漏洞、machete 无未用依赖、orphans 无孤儿模块，为上一轮四轮审计口径，本轮未重跑。
@@ -51,6 +51,7 @@
 - **抽象泛型减量评估**：多态已用 trait 对象注册表收敛——`QuantCodec`（`dtype/codec.rs:119`）、`FormatCodec`（`format/container.rs`）、`LayerFactory`、`FrameworkAdapter`、`Kernel`；B1 已把栈分支收为查表。剩余大文件为不可压缩面：`reference.rs` 数值内核（冻结）、`profile.rs` 档案文本、`codec/container` 格式协议语义分支、`driver.rs` FFI 桩。nn 工厂闭包各层参数提取不同（weight/bias/eps/children 数），强抽表驱动会引入反射式匹配样板，Net 不减反增；当前闭包式工厂即策略模式落点。**骨架期无可净减的纯结构重复样板。**
 - **计数基线 schema 裁决（维持 YAGNI）**：`testkit/baseline.rs` 仅 lat/thr 两类归档 + 容差回归裁决，纯函数测试锁定；计数 bin 输出 `[id] rounds=.. allocs=.. frees=.. bytes=..`，xtask 门禁（`.cargo/testkit/gate.toml` `[bench]`）无计数档位，D1/D4 阻塞 P2 无消费方，本轮不建对称计数归档模块。未来 D1 动工改造点留档：`BenchKind` 增 Allocs/Bytes、`parse_line` 认 `allocs=`/`bytes=`、gate 加 count 段、归档列扩展。
 - **B3 门控断裂修复（已 ship `87f50e8`）**：feature 矩阵逐个 `cargo check` 暴露 `vulkan`/`rocm` 下单 feature 编译 E0425——`Storage::Drop`（`storage.rs:134-142`）门控覆盖七栈，而顶层 `driver::host_unregister`（`device/driver.rs:399`）门控仅五栈，Drop 在这两栈找不到符号。修法：顶层门控对齐 Drop 七栈；`native::host_unregister` 转发门控保留六栈（metal/sycl/cuda/musa/opencl/vulkan），`rocm` 未接 native 桥注册表，体内为空操作。修复后 12 条 feature（7 主栈 + 4 子能力 + backends-all）check 全 0 error，default 门禁 fmt/clippy/test 绿，参考数值与测试断言未动。
+- **B4 rocm 空桩未用参数收尾（已 ship `074b7e3`）**：B3 把 rocm 提进外层七栈门控后，rocm 单 feature 下 native 转发段被 cfg 编译掉，`host_unregister(ptr, len)` 入参悬空，clippy 报 unused variable `ptr`/`len`（lib 2 + test 2 重复；default / 六栈 / all-features 下参数被 native 调用使用，不触发）。修法：rocm 路径 `#[cfg(feature = "rocm")] let _ = (ptr, len)` 显式占用入参（沿用仓内既有 `let _ = (...)` 惯例），六栈仍走 `native::host_unregister`；函数签名与 rocm no-op 语义不变，不加 `#[allow]`。修复后 rocm / 六栈 / default clippy 0 告警，all-features 仅余既有 matches! 观察项；fmt 干净，nextest 633 passed/8 skipped/0 failed；NCLOC 24980→24982（wire 持平承诺，净增 2 行）。
 - **既有 lint 观察项（非本轮引入，不阻断门禁）**：`device/framework.rs:546` `feature_enabled` 的 match 在手动 `--all-features` clippy 下触发 `match_like_matches_macro`；stash 复现确认先于本批存在。实测 clippy 建议的 `matches!` 形式把十一臂合并为单一 `"name" | …` 模式列表，**不含各臂 `cfg!(feature=…)` 守卫**，语义由「名匹配且对应 cfg 开启」退化为「仅名匹配」，feature 未启用也会命中，不可采用；`matches!` 守卫（`pat if cfg!(…)`）能否既消 lint 又留守卫，待 all-features clippy 纳入阻塞门禁时再议。阻塞门禁 `clippy --workspace --all-targets` 跑 default feature 不触发（default 下各 `cfg!` 恒 false，臂体非常量，lint 不建议），`check-all` 仅非阻塞编译。维持现状，不加 `#[allow]` 压告警。
 - **编译组合取证（本轮补验，无生产改动）**：除 lib `check` 外，逐 feature 补编测试目标——11 个独立 feature（7 主栈 cuda/metal/opencl/sycl/vulkan/rocm/musa + 4 子能力 cuda-cudnn/cuda-nccl/metal-mps/metal-mpsgraph）各自 `cargo test -p llm --features <f> --no-run`，以及 `cargo test --workspace --all-features --no-run`，全 0 error，无 `cfg(test)` 块单 feature 断裂。
 - **逐 feature 矩阵门禁缺口（留档 P2，骨架期不预埋）**：`check-all` 阶段只跑 `--all-features` 聚合编译，聚合下各栈符号互相补齐，挡不住「引用门控宽于符号定义门控」的单 feature 窄化断裂——B3 即此类，聚合编译未暴露、逐 feature check 才现形。名称漂移层已有静态对账测试覆盖（`archive_features_align_with_manifest_and_gate_table`，`framework.rs:886`：档案 feature ↔ manifest `[features]` ↔ 门控表 + 从属主栈 + optional 依赖三向一致）；单 feature 编译断裂只能逐 feature 真 check 暴露。是否把逐 feature 矩阵固化为 xtask 非默认观测阶段（含 CI `continue-on-error` job），留 P2 后端接线时随批次裁决；骨架期源码自洽、无待修断裂，按 YAGNI 不预埋。届时一并定案：feature 清单事实源（manifest `[features]` vs `framework.toml`）、聚合位 `backends-all` 排除口径、xtask 阶段 touches 预算（stage/runner/test/ci.yml 四处，超 `max_files=3`，需拆批）。
