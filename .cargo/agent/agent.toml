@@ -252,3 +252,21 @@ accept = [
 ]
 touches = ["testkit/Cargo.toml", "testkit/src/main.rs", "testkit/src/cases.rs"]
 gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "M4"
+phase = 3
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 3
+risk = 1
+title = "xtask bench/iai 回路收口：补 --workspace，包参数固定在 -- 前"
+accept = [
+  "bench/iai 阶段命令补 --workspace：裸 cargo test 此前只测根包，testkit ignored bench/iai 用例不被收集、measure.tsv 仅表头",
+  "command_line 把 cargo 选项（-p <pkg> / --lib）固定在 -- 分隔符之前，测试过滤器留其后；补两条拼装 rstest 复核归属",
+  "xtask bench 实测归档 lat/thr 记录落盘；不改生产代码与测试断言、不新增依赖",
+]
+touches = ["xtask/src/runner.rs", "xtask/src/stage.rs", "xtask/src/test.rs"]
+gate = ["fmt", "clippy", "test"]
