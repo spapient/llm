@@ -735,6 +735,28 @@ mod native {
         }
 
         impl VendorKernel {
+            /// 行主序连续 f32 主机视图 → 零拷贝 `&[f32]` + 形状；不可借用时返回 `None`，
+            /// 调用方回退到 `read_view` 的通用解码路径（逐元素坐标展开 + 物化）。
+            fn f32_slice(view: &crate::tensor::TensorView) -> Option<(&[f32], Vec<usize>)> {
+                if view.dtype() != DType::F32
+                    || view.layout() != crate::std::shape::MemoryLayout::RowMajor
+                    || !view.is_contiguous()
+                {
+                    return None;
+                }
+                let bytes = view.storage().host_bytes()?;
+                let off = view.elem_offset().checked_mul(4)?;
+                let numel = view.numel_checked().ok()?;
+                let end = off.checked_add(numel.checked_mul(4)?)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                // SAFETY: f32 主机存储 4 字节无 padding；偏移按元素对齐；范围已按字节校验。
+                let ptr = unsafe { bytes.as_ptr().add(off) } as *const f32;
+                let slice = unsafe { std::slice::from_raw_parts(ptr, numel) };
+                Some((slice, view.shape().dims().to_vec()))
+            }
+
             fn sgemm(
                 &self,
                 a: &[f32],
@@ -809,21 +831,43 @@ mod native {
                                 inputs.len()
                             )));
                         };
-                        let a = read_view::<f32>(a)?;
-                        let b = read_view::<f32>(b)?;
-                        if a.dims.len() != 2 || b.dims.len() != 2 {
-                            return Err(FrameError::shape_mismatch(
-                                &[2, 2],
-                                &[a.dims.len(), b.dims.len()],
-                            ));
-                        }
-                        let (m, k) = (a.dims[0], a.dims[1]);
-                        let (k2, n) = (b.dims[0], b.dims[1]);
-                        if k != k2 {
-                            return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                        }
-                        let out = self.sgemm(&a.elems, &b.elems, m, k, n)?;
-                        Ok(vec![write_view(&[m, n], &out, dev)?])
+                        // 行主序连续 f32 输入：零拷贝借用直接进桥，免 read_view 物化 memcpy。
+                        let (m, n, out) =
+                            if let (Some((sa, da)), Some((sb, db))) = (Self::f32_slice(a), Self::f32_slice(b))
+                            {
+                                if da.len() != 2 || db.len() != 2 {
+                                    return Err(FrameError::shape_mismatch(
+                                        &[2, 2],
+                                        &[da.len(), db.len()],
+                                    ));
+                                }
+                                let (m, k) = (da[0], da[1]);
+                                let (k2, n) = (db[0], db[1]);
+                                if k != k2 {
+                                    return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                                }
+                                (m, n, self.sgemm(sa, sb, m, k, n)?)
+                            } else {
+                                let a = read_view::<f32>(a)?;
+                                let b = read_view::<f32>(b)?;
+                                if a.dims.len() != 2 || b.dims.len() != 2 {
+                                    return Err(FrameError::shape_mismatch(
+                                        &[2, 2],
+                                        &[a.dims.len(), b.dims.len()],
+                                    ));
+                                }
+                                let (m, k) = (a.dims[0], a.dims[1]);
+                                let (k2, n) = (b.dims[0], b.dims[1]);
+                                if k != k2 {
+                                    return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                                }
+                                (m, n, self.sgemm(&a.elems, &b.elems, m, k, n)?)
+                            };
+                        // 输出零拷贝入存储：f32 向量重解释为字节，免 encode_run 全量拷贝。
+                        Ok(vec![crate::tensor::TensorView::contiguous(
+                            crate::storage::Storage::from_host_f32(out, dev),
+                            crate::std::shape::Shape::new(&[m, n]),
+                        )?])
                     }
                     Op::SoftMax => {
                         let [x] = inputs else {

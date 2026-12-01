@@ -196,6 +196,20 @@ impl Storage {
         })
     }
 
+    /// 由 f32 元素向量零拷贝装配（重解释为字节，免一次全量 memcpy）。
+    /// 仅 f32：其 4 字节布局无 padding，元素数 ×4 恰为字节长度。
+    pub fn from_host_f32(elems: Vec<f32>, device: DeviceId) -> Arc<Self> {
+        let byte_len = elems.len() * 4;
+        let bytes = vec_f32_into_bytes(elems);
+        Arc::new(Self {
+            kind: StorageKind::Owned { bytes },
+            dtype: DType::F32,
+            device,
+            align: 1,
+            byte_len,
+        })
+    }
+
     pub fn from_block(
         base: Arc<dyn MemoryBlock>,
         byte_offset: usize,
@@ -271,6 +285,16 @@ impl Storage {
             StorageKind::Foreign { .. } => None,
         }
     }
+}
+
+/// `Vec<f32>` 重解释为 `Vec<u8>`（元素 4 字节、无 padding），免一次全量 memcpy。
+/// 长度 / 容量按 ×4 换算后仍满足 `Vec` 不变量；f32 与 u8 均无对齐敏感布局。
+fn vec_f32_into_bytes(v: Vec<f32>) -> Vec<u8> {
+    assert!(v.len() <= isize::MAX as usize / 4, "f32 vec byte length overflow");
+    let mut v = std::mem::ManuallyDrop::new(v);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×4 换算。
+    unsafe { Vec::from_raw_parts(ptr as *mut u8, len * 4, cap * 4) }
 }
 
 #[cfg(test)]

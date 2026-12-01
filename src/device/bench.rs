@@ -69,6 +69,8 @@ fn run(vendor: &str) {
     bench_matmul(vendor, 256, 256, 256, 100);
     bench_matmul(vendor, 512, 512, 512, 50);
     bench_matmul(vendor, 1024, 1024, 1024, 20);
+    bench_matmul(vendor, 2048, 2048, 2048, 10);
+    bench_matmul(vendor, 4096, 4096, 4096, 5);
 }
 
 #[test]
