@@ -25,3 +25,5 @@ B4	1796157494	rocm 单 feature clippy unused variable ptr/len 经 cfg(feature=ro
 A2	1796157861	e2e run_reference_fallback 改确定性 f32 输入（from_host_f32 [2,3]）；装配链 dispatcher.run(Silu) 输出与独立 reference_dispatcher oracle 经 compare_outputs/all_matched 容差对账，不匹配回带 InvalidState；复用 verify 设施未造比对逻辑；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24982 持平（testkit 不计入 src 度量） · bcb02d0
 #measure	1796158129	ncloc=24988 files=82
 A4	1796158129	BundlePlatform/ReferencePlatform native_handle 优先委托 ports.driver().handle，端口缺失回退原 placeholder 口径；骨架 ConfigDriver 与 CpuDriver 路径等价，:794 归属外 is_err、:796 骨架归属内 NULL 断言不破；本批未补 close/Foreign/Context 句柄；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24982→24988（match 转发分支 +6，wire 不查净减） · b237b41
+#measure	1796158517	ncloc=24993 files=82
+A5	1796158517	NativeDriver trait 补 close(device) 默认幂等 Ok(())；CpuDriver/ConfigDriver/VendorDriver 继承默认，本批不接桥 destroy；close 重复调用不报错，既有 open/handle 归属语义不变；未扩 Bridge 无消费方字段（留 S2 同批避 dead_code）；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24988→24993（close 端口 + 幂等测试 +5，wire 不查净减） · 692d422
