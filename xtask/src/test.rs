@@ -7,7 +7,7 @@ use crate::stage::{self, Unknown};
 rstest!(default_selection_tracks_default_flag, [] {
     let selection = stage::parse(vec![]).expect("default selection");
     assert!(!selection.stages.is_empty());
-    assert!(selection.stages.iter().all(|stage| stage.default));
+    assert!(selection.stages.iter().all(|stage| stage.is_default));
 });
 
 rstest!(all_expands_full_table, [] {
@@ -81,4 +81,58 @@ rstest!(exclude_without_value_is_unknown, [] {
         stage::parse(vec!["--exclude".to_owned()]),
         Err(Unknown(_))
     ));
+});
+
+rstest!(dry_run_flag_sets_view, [] {
+    let selection = stage::parse(vec!["--dry-run".to_owned()]).expect("dry-run");
+    assert!(selection.dry_run);
+});
+
+rstest!(list_flag_sets_view, [] {
+    let selection = stage::parse(vec!["--list".to_owned()]).expect("list");
+    assert!(selection.list);
+});
+
+rstest!(duplicate_pick_is_deduped, [] {
+    let selection = stage::parse(vec!["check".to_owned(), "check".to_owned()]).expect("dup");
+    assert_eq!(selection.stages.len(), 1);
+});
+
+rstest!(category_and_id_pick_deduped, [] {
+    let selection = stage::parse(vec!["lint".to_owned(), "clippy".to_owned()]).expect("mix");
+    let clippy = selection
+        .stages
+        .iter()
+        .filter(|stage| stage.id == "clippy")
+        .count();
+    assert_eq!(clippy, 1);
+    assert!(selection.stages.iter().all(|stage| stage.category == "lint"));
+});
+
+rstest!(cargo_constructor_fixes_program_and_scope, [] {
+    let stage = stage::Stage::cargo("x", "lint", "tool", &["a"], false);
+    assert_eq!(stage.program, "cargo");
+    assert!(!stage.per_package);
+});
+
+rstest!(external_constructor_keeps_program, [] {
+    let stage = stage::Stage::external("typos", "t", "lint", "typos", &[], true);
+    assert_eq!(stage.program, "typos");
+    assert!(stage.is_default);
+});
+
+rstest!(package_constructor_marks_per_package, [] {
+    let stage = stage::Stage::cargo_package("o", "arch", "modules", &["x"]);
+    assert!(stage.per_package);
+    assert!(stage.is_default);
+});
+
+rstest!(every_stage_category_is_registered, [] {
+    for stage in stage::STAGES {
+        assert!(stage::CATEGORIES.contains(&stage.category));
+    }
+});
+
+rstest!(health_passes_on_table, [] {
+    stage::health().expect("stage table healthy");
 });

@@ -63,9 +63,7 @@ macro_rules! iai {
 
 /// 跑一条档案用例：按执行体名构造夹具，套用档案轮次与工作量口径（确定性层不暖身）。
 pub fn run_case(spec: &CaseSpec, defaults: &Defaults) -> IaiReport {
-    let inner = fixtures::boundary(&spec.executor, spec)
-        .unwrap_or_else(|| panic!("unknown iai executor {:?}", spec.executor));
-    let mut case = fixtures::Metered::new(inner, spec);
+    let mut case = fixtures::metered_boundary(spec);
     run_named(&spec.name, &mut case, spec.rounds(defaults))
 }
 

@@ -477,6 +477,13 @@ pub fn boundary(name: &str, spec: &CaseSpec) -> Option<Box<dyn BoundaryOp>> {
     Some(case)
 }
 
+/// 按档案用例构造执行体并套用档案工作量口径；未知执行体名 panic（解析期白名单已拦截错配）。
+pub fn metered_boundary(spec: &CaseSpec) -> Metered {
+    let inner = boundary(&spec.executor, spec)
+        .unwrap_or_else(|| panic!("unknown boundary executor {:?}", spec.executor));
+    Metered::new(inner, spec)
+}
+
 /// 工作量口径覆写：档案显式声明 `ops` / `bytes` 时压过执行体自报值。
 pub struct Metered {
     inner: Box<dyn BoundaryOp>,

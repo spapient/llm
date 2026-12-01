@@ -80,7 +80,7 @@
 
 **【事实】** bin 入口 `src/cli/` 四文件：`main.rs`（进程边界）、`cmd.rs`（目录表 + 解析 + 健康自检）、`app.rs`（处理器）、`cli.rs`（编排根）【src/cli/main.rs:1-9】【src/cli/cmd.rs:9-121】【src/cli/app.rs:10-91】【src/cli/cli.rs:12】。
 
-**【事实】** workspace 成员：`testkit`（baseline/bench/cases/cov/e2e/fuzz/gate/iai/measure/prop/rng/unit/verify 十三层 harness）【testkit/src/lib.rs:25-37】；`xtask`（stage 阶段表 + runner 执行 + 入口）【xtask/main.rs:7-19】【xtask/stage.rs:27-252】。
+**【事实】** workspace 成员：`testkit`（baseline/bench/cases/corpus/cov/e2e/fuzz/gate/iai/measure/mutate/prop/rng/shrink/unit/verify 十六层 harness）【testkit/src/lib.rs:30-45】；`xtask`（stage 阶段表 + runner 执行 + 入口）【xtask/src/main.rs:7-19】【xtask/src/stage.rs:27-252】。
 
 ### 1.4 核心符号索引
 
@@ -116,7 +116,7 @@
 | 分块 | `TileDim`、`ScheduleAnnot`、`TileBinding`、`TileConfig`、`ReduceKind`、`TileStmt`、`TileKernel`、`CompiledKernel`、`TileLowering`、`TilePrimitiveKernel` | src/tile/config.rs:13,26,40,66；src/tile/desc.rs:20,38,62；src/tile/dsl.rs:15,23,71,83,91；src/tile/primitives.rs:32 |
 | 对拍 | `register_reference`、`Mismatch`、`CompareReport`、`compare`、`allclose` | src/reference.rs:1469,1510,1523,1559,1569 |
 | CLI | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health`、`Ctx`、`Action`、`run` | src/cli/cmd.rs:9,22,34,63,77,86,121；src/cli/app.rs:10,24；src/cli/cli.rs:12 |
-| 门禁 | `Stage`、`STAGES`、`Selection`、`Unknown`、`parse`（xtask） | xtask/stage.rs:9,27,204,217,220 |
+| 门禁 | `Stage`、`STAGES`、`Selection`、`Unknown`、`parse`（xtask） | xtask/src/stage.rs:9,27,216,229,232 |
 
 ---
 
@@ -562,7 +562,7 @@
 | --- | --- | --- |
 | 可维护性 | **8.5** | 单向分层与模块注释清晰【src/lib.rs:3-28】；配置 typed、名表单事实源【src/profile.rs:3-12】【src/std/name.rs:19-44】；测试经 `rstest!` 集中登记【src/test.rs:19-28】。扣分：跨多文件的骨架面较大，部分 P2 占位与真实实现混排，文档存在旧路径漂移（见 8.3）。 |
 | 可扩展性 | **8.7** | 端口 + 四处注册表支撑后端/内核/层/格式扩展【src/contract.rs:154-195】【src/device/framework.rs:293】【src/nn/contract.rs:85-87】【src/weight/mod.rs:100-131】。扣分：稳定轴枚举（`OpKind`/`LayerKind`/`DType`/`DeviceKind`）新增变体必须改代码与名表。 |
-| 可测试性 | **7.5** | 主机参考 oracle + 对拍报告 `compare`/`allclose`【src/reference.rs:1559-1569】；testkit 十三层 harness【testkit/src/lib.rs:25-37】。扣分：内置后端为 `#[cfg(test)]` 桩【src/tensor.rs:252-328】，e2e 链路薄，真实内核/设备路径尚无测试覆盖。 |
+| 可测试性 | **7.5** | 主机参考 oracle + 对拍报告 `compare`/`allclose`【src/reference.rs:1559-1569】；testkit 十六层 harness【testkit/src/lib.rs:30-45】。扣分：内置后端为 `#[cfg(test)]` 桩【src/tensor.rs:252-328】，e2e 链路薄，真实内核/设备路径尚无测试覆盖。 |
 | 性能 | **6.0** | 泛型单态轨 + `PhantomData` 零尺寸标记预留零成本抽象【src/tensor.rs:185-225】；`Arc<Storage>` 视图共享避免拷贝【src/tensor.rs:17-26】。扣分：设备句柄/内存池/执行器多为占位【src/storage.rs:129-130】【src/context.rs:87-90】；当前唯一执行内核是 CPU 参考档，无真实后端性能数据。 |
 | **总得分** | **7.7** | 骨架契约质量高于可运行成熟度；性能分受阶段所限，不等同后端接入后的终局水平。 |
 

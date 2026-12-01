@@ -169,7 +169,7 @@
 - feature 门控：`default = []`，可选 `metal / cuda / opencl / sycl / vulkan / rocm`（`Cargo.toml:30-36`）；未启用栈不编译进注册表。
 - 工作区：`members = ["xtask", "testkit"]`，`resolver = "2"`（`Cargo.toml:39-40`）。
 
-**【事实】** 测试体系：lib 测试树只用自研 `rstest!` 宏登记（`src/test.rs:20-28`），跨层 harness（基准 / 属性 / 模糊 / 回路 / 覆盖率）外置到 `testkit`，单向依赖主 crate（`testkit/src/lib.rs:1-9`）；`xtask` 为任务运行器（`xtask/main.rs`）。
+**【事实】** 测试体系：lib 测试树只用自研 `rstest!` 宏登记（`src/test.rs:20-28`），跨层 harness（基准 / 属性 / 模糊 / 回路 / 覆盖率）外置到 `testkit`，单向依赖主 crate（`testkit/src/lib.rs:1-9`）；`xtask` 为任务运行器（`../xtask/src/main.rs`）。
 
 ### 3. 文件结构与模块划分
 

@@ -98,7 +98,7 @@
   属文案目录职责。
 - **修复**：剥离为独立模块 `std/i18n.rs`（103 行），复用 `toml` 装载原语
   （`load_table / extract / Table / Value`），依赖方向 `i18n → toml → error`。
-- 消费点路径：`xtask/main.rs`、`xtask/runner.rs` 的 `std::toml::render` →
+- 消费点路径：`../xtask/src/main.rs`、`xtask/runner.rs` 的 `std::toml::render` →
   `std::i18n::render`；6 例 i18n 测试随迁。
 
 ### C1 中性契约 `convert.rs` 过独立（第二轮，已并入 `toml.rs`）

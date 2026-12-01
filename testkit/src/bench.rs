@@ -66,9 +66,7 @@ pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64, warmup: u
 
 /// 跑一条档案用例：按执行体名构造夹具，套用档案的轮次 / 暖身与工作量口径。
 pub fn run_case(spec: &CaseSpec, defaults: &Defaults) -> BenchReport {
-    let inner = fixtures::boundary(&spec.executor, spec)
-        .unwrap_or_else(|| panic!("unknown bench executor {:?}", spec.executor));
-    let mut case = fixtures::Metered::new(inner, spec);
+    let mut case = fixtures::metered_boundary(spec);
     run_named(
         &spec.name,
         &mut case,

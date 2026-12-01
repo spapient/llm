@@ -30,17 +30,20 @@ fn library_packages() -> Vec<Member> {
     let mut seen: Vec<String> = Vec::new();
 
     let mut add = |dir: Option<&std::path::Path>, manifest: &std::path::Path| {
-        let Some(name) = manifest_package_name(manifest) else {
+        let Some(meta) = read_manifest(manifest) else {
             return;
         };
         let src = dir
             .map(|d| d.join("src"))
             .unwrap_or_else(|| std::path::PathBuf::from("src"));
-        let has_bin = src.join("main.rs").exists() || has_bin_target(manifest);
+        let has_bin = src.join("main.rs").exists() || meta.has_bin;
         let both_targets = src.join("lib.rs").exists() && has_bin;
-        if !seen.contains(&name) {
-            seen.push(name.clone());
-            members.push(Member { name, both_targets });
+        if !seen.contains(&meta.name) {
+            seen.push(meta.name.clone());
+            members.push(Member {
+                name: meta.name,
+                both_targets,
+            });
         }
     };
 
@@ -56,36 +59,42 @@ fn library_packages() -> Vec<Member> {
     members
 }
 
-/// 读某 manifest 的 `[package]` 段 `name`；缺失返回 `None`。
-fn manifest_package_name(manifest: &std::path::Path) -> Option<String> {
+/// manifest 读出的包元数据：`[package]` 的 `name` 与是否声明 `[[bin]]`。
+struct ManifestMeta {
+    name: String,
+    has_bin: bool,
+}
+
+/// 一次扫描读出包名与 bin 目标标记；manifest 缺失或无包名返回 `None`。
+fn read_manifest(manifest: &std::path::Path) -> Option<ManifestMeta> {
     let text = std::fs::read_to_string(manifest).ok()?;
     let mut in_package = false;
+    let mut name: Option<String> = None;
+    let mut has_bin = false;
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed == "[[bin]]" {
+            has_bin = true;
+        }
         match trimmed {
             "[package]" => in_package = true,
             head if head.starts_with('[') => in_package = false,
-            _ if in_package => {
-                if let Some(value) = trimmed.strip_prefix("name").and_then(|rest| {
-                    rest.trim_start()
-                        .strip_prefix('=')
-                        .map(|v| v.trim().trim_matches('"'))
-                }) {
-                    return Some(value.to_owned());
-                }
+            _ if in_package && name.is_none() => {
+                name = key_value(trimmed, "name").map(str::to_owned);
             }
             _ => {}
         }
     }
-    None
+    Some(ManifestMeta {
+        name: name?,
+        has_bin,
+    })
 }
 
-/// manifest 是否声明 `[[bin]]` 目标（路径可自定义，未必落在 `src/main.rs`）。
-fn has_bin_target(manifest: &std::path::Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(manifest) else {
-        return false;
-    };
-    text.lines().any(|line| line.trim() == "[[bin]]")
+/// `key = value` 行取裸值；键名精确匹配（避免前缀误命中），值剥去引号；非等值行返回 `None`。
+fn key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let (k, v) = line.split_once('=')?;
+    (k.trim() == key).then_some(v.trim().trim_matches('"'))
 }
 
 /// 解析根 manifest `[workspace] members` 内联目录条目；含通配符的条目跳过留 P2。
@@ -104,16 +113,14 @@ fn workspace_member_dirs() -> Vec<std::path::PathBuf> {
         if !in_workspace {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("members") else {
+        let Some(entries) = key_value(trimmed, "members") else {
             continue;
         };
-        let inner = rest
-            .trim_start()
-            .trim_start_matches('=')
+        let inner = entries
             .trim()
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(rest.trim());
+            .unwrap_or(entries.trim());
         dirs.extend(
             inner
                 .split(',')
@@ -131,6 +138,22 @@ pub(crate) struct Outcome {
     pub(crate) passed: bool,
 }
 
+/// 阶段启动策略：标准流式 spawn、基准输出捕获归档、变异测试 kill-rate 裁决。
+enum Launch {
+    Standard,
+    Benchmark,
+    Mutants,
+}
+
+/// 阶段专属执行路径单点分派；新增专属阶段只在此映射，不改启动主流程。
+fn launch_strategy(stage: &Stage) -> Launch {
+    match stage.id {
+        "bench" => Launch::Benchmark,
+        "mutants" => Launch::Mutants,
+        _ => Launch::Standard,
+    }
+}
+
 /// 门禁执行器；持有 dry-run 开关与装载一次的门禁配置，阶段命令本身不持状态。
 pub struct Runner {
     dry_run: bool,
@@ -146,18 +169,9 @@ impl Runner {
         }
     }
 
-    /// 阶段表自洽校验：id 唯一，且分类 / 工具 / 入口字段非空。外部注册表接入留 P2。
+    /// 阶段表自洽校验：委托 [`stage::health`]（id 唯一、分类白名单、工具 / 入口非空）。
     pub fn registry_health() -> Result<(), &'static str> {
-        let mut seen = std::collections::HashSet::new();
-        for stage in crate::stage::STAGES {
-            if stage.program.is_empty() || stage.category.is_empty() || stage.tool.is_empty() {
-                return Err("empty-stage-field");
-            }
-            if !seen.insert(stage.id) {
-                return Err("duplicate-stage-id");
-            }
-        }
-        Ok(())
+        crate::stage::health()
     }
 
     /// 执行所选阶段；`list` / `help` 打印阶段表后退出。返回进程退出码。
@@ -264,26 +278,33 @@ fn launch_per_package(stage: &Stage, gate: &GateConfig) -> bool {
     })
 }
 
-/// 单条命令执行：计时并按退出状态归类成败；入口缺失与非零退出分别记录。
-/// 基准阶段捕获输出以归档对比，变异测试阶段加 kill rate 裁决，其余阶段输出继承终端流式回显。
+/// 单条命令执行：计时并按启动策略归类成败；标准路径区分退出码与入口缺失，基准捕获归档，变异走 kill-rate 裁决。
 fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
     let started = Instant::now();
     let (program, mut args) = command_line(stage, extra);
     args = apply_gate_threshold(args, stage, gate);
-    if stage.id == "mutants" {
-        return launch_mutants(program, args, gate, started);
-    }
-    let status = if stage.id == "bench" {
-        run_bench(program, args, gate)
-    } else {
-        Command::new(program).args(args).status()
+    let strategy = launch_strategy(stage);
+    let passed = match strategy {
+        Launch::Standard => spawn_standard(&program, &args, stage),
+        Launch::Benchmark => run_bench(&program, &args, gate),
+        Launch::Mutants => launch_mutants(&program, &args, gate),
     };
     let elapsed = format_elapsed(started);
-    match status {
-        Ok(status) if status.success() => {
-            println!("    {}", render("en", "xtask.ok", &[("elapsed", &elapsed)]));
-            true
-        }
+    if passed {
+        println!("    {}", render("en", "xtask.ok", &[("elapsed", &elapsed)]));
+    } else if !matches!(strategy, Launch::Standard) {
+        eprintln!(
+            "    {}",
+            render("en", "xtask.exit_failed", &[("code", "?")])
+        );
+    }
+    passed
+}
+
+/// 标准流式 spawn：非零退出报退出码，入口缺失报 spawn 失败；终端输出继承回显。
+fn spawn_standard(program: &str, args: &[String], stage: &Stage) -> bool {
+    match Command::new(program).args(args).status() {
+        Ok(status) if status.success() => true,
         Ok(status) => {
             let code = status
                 .code()
@@ -322,7 +343,7 @@ fn apply_gate_threshold(mut args: Vec<String>, stage: &Stage, gate: &GateConfig)
 /// `cargo mutants` 退出码 2 表示存在漏网变异体；随后由 [`mutate::Summary`] 读 `mutants.out`
 /// 四清单复核 `[mutants].kill_floor_pct`。任一不过即阶段失败，便于把「0 漏网」设为长期门槛
 /// 的同时用当前实测基线渐进逼近。
-fn launch_mutants(program: String, args: Vec<String>, gate: &GateConfig, started: Instant) -> bool {
+fn launch_mutants(program: &str, args: &[String], gate: &GateConfig) -> bool {
     let tool_ok = matches!(Command::new(program).args(args).status(), Ok(s) if s.success());
     let summary = mutate::Summary::from_dir("mutants.out");
     let rate = summary.kill_rate().unwrap_or(0.0);
@@ -335,33 +356,20 @@ fn launch_mutants(program: String, args: Vec<String>, gate: &GateConfig, started
         rate * 100.0,
         gate.mutants.kill_floor_pct
     );
-    let passed = tool_ok && summary.pass(gate.mutants.kill_floor_pct);
-    let elapsed = format_elapsed(started);
-    if passed {
-        println!("    {}", render("en", "xtask.ok", &[("elapsed", &elapsed)]));
-    } else {
-        eprintln!(
-            "    {}",
-            render("en", "xtask.exit_failed", &[("code", "kill-rate")])
-        );
-    }
-    passed
+    tool_ok && summary.pass(gate.mutants.kill_floor_pct)
 }
 
 /// 基准阶段：捕获 stdout/stderr 并原样透传，成功后归档自研报告行并比对基线；回归只告警不阻断。
-fn run_bench(
-    program: String,
-    args: Vec<String>,
-    gate: &GateConfig,
-) -> std::io::Result<std::process::ExitStatus> {
-    let output = Command::new(program).args(args).output()?;
+fn run_bench(program: &str, args: &[String], gate: &GateConfig) -> bool {
+    let Ok(output) = Command::new(program).args(args).output() else {
+        return false;
+    };
     let _ = std::io::stdout().write_all(&output.stdout);
     let _ = std::io::stderr().write_all(&output.stderr);
     if output.status.success() {
-        let text = capture_text(&output.stdout, &output.stderr);
-        report_regressions(&text, gate);
+        report_regressions(&capture_text(&output.stdout, &output.stderr), gate);
     }
-    Ok(output.status)
+    output.status.success()
 }
 
 /// 合并捕获的标准输出与错误输出为解析文本；非 UTF-8 字节按替换字符无损降级。
@@ -419,7 +427,11 @@ pub(crate) fn summarize(outcomes: &[Outcome]) -> i32 {
 /// 打印阶段表：id、分类、默认标记与命令。
 fn print_table(stages: &[&Stage]) {
     for stage in stages {
-        let default = if stage.default { "default" } else { "ondemand" };
+        let default = if stage.is_default {
+            "default"
+        } else {
+            "ondemand"
+        };
         let args = stage.args.join(" ");
         println!(
             "{}",
@@ -456,7 +468,7 @@ mod tests {
             tool: "test",
             program,
             args,
-            default: false,
+            is_default: false,
             per_package: false,
         }
     }
@@ -532,5 +544,47 @@ mod tests {
         assert_eq!(capture_text(b"out", b"err"), "outerr");
         let broken = capture_text(&[0xFF, 0xFE], b"");
         assert!(broken.contains('\u{FFFD}'));
+    });
+
+    rstest!(launch_strategy_maps_specialized_stages, [] {
+        assert!(matches!(
+            launch_strategy(static_stage("bench")),
+            Launch::Benchmark
+        ));
+        assert!(matches!(
+            launch_strategy(static_stage("mutants")),
+            Launch::Mutants
+        ));
+        assert!(matches!(
+            launch_strategy(static_stage("check")),
+            Launch::Standard
+        ));
+    });
+
+    rstest!(key_value_matches_exact_key_only, [] {
+        assert_eq!(key_value("name = \"llm\"", "name"), Some("llm"));
+        assert_eq!(key_value("named = \"x\"", "name"), None);
+        assert_eq!(key_value("version = \"1.0\"", "name"), None);
+    });
+
+    rstest!(registry_health_table_is_consistent, [] {
+        Runner::registry_health().expect("stage table healthy");
+    });
+
+    rstest!(manifest_name_read_from_package_section, [] {
+        let dir = std::env::temp_dir().join(format!("llm-xtask-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+        assert_eq!(
+            read_manifest(&manifest).map(|meta| meta.name),
+            Some("demo".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }
