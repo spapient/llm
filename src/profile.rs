@@ -1353,10 +1353,11 @@ mod tests {
         assert!(models.contains(&"Apple M5 Pro CPU"));
         assert!(models.contains(&"Apple Neural Engine"));
         assert!(models.contains(&"RTX A3000M"));
+        assert!(models.contains(&"Tesla V100-SXM2-32GB"));
         assert!(models.contains(&"Ascend 910B"));
         assert!(models.contains(&"Dimensity 9300 APU"));
         assert!(models.contains(&"Hygon DCU3"));
-        assert_eq!(profile.archive.devices.len(), 23);
+        assert_eq!(profile.archive.devices.len(), 24);
         let t600 = profile.archive.devices.iter().find(|d| d.model == "T600").unwrap();
         assert_eq!(t600.optimal_framework, Some("cuda".to_string()));
         assert_eq!(t600.optimal_isa, Some(IsaPreference::Vendor));
@@ -1367,6 +1368,16 @@ mod tests {
             .find(|d| d.model == "RTX A3000M")
             .unwrap();
         assert_eq!(a3000m.accelerator, Some("tensor_core".to_string()));
+        let v100 = profile
+            .archive
+            .devices
+            .iter()
+            .find(|d| d.model == "Tesla V100-SXM2-32GB")
+            .unwrap();
+        assert_eq!(v100.arch.as_deref(), Some("sm70"));
+        assert_eq!(v100.memory_mb, Some(32768));
+        assert_eq!(v100.compute_units, Some(80));
+        assert!(!v100.dtypes.contains(&DType::BF16));
         let ane = profile
             .archive
             .devices

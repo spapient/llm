@@ -358,6 +358,30 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **状态变迁（推翻 F34 范围边界）**：F34「rocm / vulkan 本轮未触及（仍无 L4 工厂 / 内核桥）」→ vulkan f32 L4 桥本轮真机编译链接成功、compute GEMM 四形状对拍 MATCH、生产装配 Vendor 档命中。
 - **范围边界（不回浸，仅登记）**：当前为朴素 16×16 每线程单元素累加 shader，tile 分块、向量化、`SPV_KHR_cooperative_matrix` / coopmat2 张量核路径、f16 / bf16 / i8 精度、softmax / 其余算子族、独显 A3000 的 staging buffer（当前 host-visible coherent 直通两台设备均 MATCH）均属 P2；rocm 本轮未动工——rocBLAS 有 C99 ABI（`rocblas_sgemm / hgemm`，`librocblas.so`），可照搬 cuda / musa 同构 native 桥调厂商 BLAS，模式近 sycl 而非 vulkan 手写 shader。
 
+#### F37 region41 V100 + sha1 MTT S4000 双站真机回归：V100 画像补录，CUDA / MUSA 对拍 MATCH
+
+- **目标**：在 `device.toml` 补录 NVIDIA V100 画像条目，并在 `region41`、`sha1` 两台云真机把 CUDA / MUSA 栈跑通「档案解析 → 桥现场编译装载 → L3 设备探测 → L4 厂商 GEMM 与主机 oracle 对拍」全链路非 skip 回归。
+- **画像补录（`device.toml`）**：既有 NVIDIA 条目仅 T600（sm75/4GB）与 RTX A3000M（sm86/12GB），缺 V100。在 A3000M 后插入 `Tesla V100-SXM2-32GB`：`vendor=nvidia`、`frameworks=["cuda"]`、`arch="sm70"`、`memory_mb=32768`、`compute_units=80`、`accelerator="tensor_core"`、`dtypes=["f32","f16","i8"]`、`isas=["vendor"]`、`optimal_dtype="f16"`。V100 硬件无 BF16 张量路径，`dtypes` 不含 `BF16`。`profile.rs` 归档断言设备总数 23→24，补 V100 型号包含与画像字段断言（arch sm70 / memory 32768 / 80 SM / 不含 BF16）。
+- **环境事实更正（相对旧归档与初判）**：
+  1. **region41**：Tesla V100-SXM2-32GB，compute cap 7.0（sm70），驱动 580.105.08，32768 MiB；CUDA 经 `/etc/alternatives/cuda` 指向 **12.6**（nvcc V12.6.85，libcublas.so.12.6.4.1），符合 sm70 必须 12.6 库的硬约束（13.x cuBLAS 在 sm70 `cublasCreate` 返 status=8 NOT_SUPPORTED，见 F22）；rustc/cargo 1.100.0 在 `~/.cargo`。非交互 ssh 的 `PATH` 不含 `/usr/local/cuda/bin`、`LD_LIBRARY_PATH` 为空，测试外层显式 `export PATH=/usr/local/cuda/bin:$PATH`、`LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH` 注入；`cuda.toml` linux 段本身无 `env` / `-L`，nvcc 内置头/库搜索，运行期桥 .so 依赖 cuBLAS/cudart 库目录经 `LD_LIBRARY_PATH` 解析。
+  2. **sha1**：初判「无 NVIDIA / CUDA、Vulkan ICD 空」，实测实为**摩尔线程 MUSA 真机**——`lspci` 8 个 `1ed5:0327`（4 卡 + 音频），`musaGetDeviceCount=1`，设备名 **MTT S4000，cc 2.2，49049 MiB**；MUSA SDK 5.2.0 在位（`/usr/local/musa`，mcc 5.2.0 封装 clang-14，`libmusart.so.5.2.0` / `libmublas.so.1.13.0` 在 `lib/` 非 `lib64/`，头 `musa_runtime.h`/`mublas.h`/`musa_fp16.h` 齐全）。该机走 `--features musa`；Vulkan 侧 `musaicdconf.json` 为 0 字节空文件，无可用 Vulkan ICD 枚举设备，vulkan 站在该机不可及（不跑）。
+- **真机对账（独立 native 探针回读，与画像字段逐项核对）**：
+
+  | 站 | 探针回读 | 画像条目 | 结论 |
+  | --- | --- | --- | --- |
+  | region41 | `name=Tesla V100-SXM2-32GB`，`multiProcessorCount=80`，`cc=7.0`，`totalGlobalMem=32494 MiB`（驱动预留后；`nvidia-smi memory.total=32768 MiB` 标称），80×64=5120 CUDA cores | model 一致 / `compute_units=80` / `arch=sm70` / `memory_mb=32768` / 不含 BF16 | 全字段对账一致 |
+  | sha1 | `name=MTT S4000`，`cc=2.2`，`mem=49049 MiB` | `model="MTT S4000"` / `arch="mu2"` / `frameworks=["musa"]` | vendor/model/framework/arch 一致；条目未填 `memory_mb` / `compute_units`（留空，P2 补标称值） |
+
+- **真机实测**：
+
+  | 栈 | 主机 | 命令 | 全量 lib | 过滤用例 | 真机对拍 |
+  | --- | --- | --- | --- | --- | --- |
+  | cuda | region41 V100 sm70 | `cargo test --features cuda --lib` | 455 passed / 0 failed / 6 ignored | cuda 过滤 6 passed / 1 ignored（`bench_cuda` release 基准） | `cuda_matmul_matches_reference` 2×3×2 f32 sgemm 对拍 MATCH；探测枚举 / real handle / 固件健康 / gpu Vendor + cpu Reference 装配 / cublas 映射配置驱动均非 early-return skip |
+  | musa | sha1 MTT S4000 cc2.2 | `cargo test --features musa --lib` | 452 passed / 0 failed / 6 ignored | musa 过滤 3 passed / 1 ignored（`bench_musa` release 基准） | `musa_matmul_matches_reference` f32 sgemm 对拍 MATCH；配置驱动映射 / gpu Vendor + cpu Reference 装配命中，非 skip |
+
+- **本机门禁**：默认 `cargo test --lib` 449 passed / 0 failed / 6 ignored；画像解析测试随 V100 条目在本机与两台远端均通过。
+- **范围边界（不回浸，仅登记）**：cuda 桥当前仅导出 f32 `llm_sgemm`，无 hgemm / softmax，fp16 / 其余算子走 native reference 兜底；sha1 S4000 画像 `memory_mb` / `compute_units` 标称值留空待 P2；两台远端源码副本分别置于 `~/llm`（region41 / sha1），为对拍工作副本，不代表远端 git 状态。
+
 #### F36 `src/std` 基座六维评审：分层 / 可测试性收口，定向补契约与数值内核单测
 
 - **范围**：`src/std` 16 个文件（error / scalar / shape / toml / json / name / i18n / wire / zip / sha2 + `compress/{mod,wire,crc,rans,frame,parallel}`），叶子中立基座。生产路径零上层反向依赖：唯一跨层引用 `scalar.rs:187` 在 `cfg(test)` 守卫内做名字一致性核对。
