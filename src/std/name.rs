@@ -100,7 +100,7 @@ macro_rules! open_enum {
                 }
             }
 
-            /// 从规范名解析；未命中内置族即回退 [`Self::$Custom`]，不在此拒绝拼写漂移
+            /// 从规范名解析；未命中内置族即回退自定义臂 `Self::$Custom`，不在此拒绝拼写漂移
             /// （档案校验在装配层按白名单拦截）。
             pub fn from_name(name: &str) -> Self {
                 let trimmed = name.trim();

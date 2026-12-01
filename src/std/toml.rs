@@ -96,13 +96,7 @@ macro_rules! int_source {
     )*};
 }
 
-int_source!(u32, u64, usize);
-
-impl FromSource<'_, Value> for i64 {
-    fn from_source(source: &Value) -> Option<Self> {
-        Value::as_integer(source)
-    }
-}
+int_source!(u32, u64, usize, i64);
 
 impl FromSource<'_, Value> for bool {
     fn from_source(source: &Value) -> Option<Self> {

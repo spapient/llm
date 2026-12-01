@@ -36,25 +36,26 @@ pub(super) fn read_u8(cur: &mut &[u8]) -> Result<u8> {
     Ok(*head)
 }
 
-pub(super) fn read_u16_le(cur: &mut &[u8]) -> Result<u16> {
-    Ok(u16::from_le_bytes(take(cur)?))
+/// 定宽小端读取：从游标取定长字节并按小端解码。
+macro_rules! le_read {
+    ($($name:ident -> $t:ty),* $(,)?) => {$(
+        pub(super) fn $name(cur: &mut &[u8]) -> Result<$t> {
+            Ok(<$t>::from_le_bytes(take(cur)?))
+        }
+    )*};
 }
 
-pub(super) fn read_u32_le(cur: &mut &[u8]) -> Result<u32> {
-    Ok(u32::from_le_bytes(take(cur)?))
+/// 定宽小端写出：值转小端字节追加进目标缓冲。
+macro_rules! le_put {
+    ($($name:ident -> $t:ty),* $(,)?) => {$(
+        pub(super) fn $name(out: &mut Vec<u8>, value: $t) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    )*};
 }
 
-pub(super) fn put_u8(out: &mut Vec<u8>, value: u8) {
-    out.push(value);
-}
-
-pub(super) fn put_u16_le(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-pub(super) fn put_u32_le(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
+le_read! { read_u16_le -> u16, read_u32_le -> u32 }
+le_put! { put_u8 -> u8, put_u16_le -> u16, put_u32_le -> u32 }
 
 // ── 定宽位打包（LSB-first，位宽 1..=32） ─────────────────────────────────
 
