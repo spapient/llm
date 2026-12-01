@@ -426,6 +426,11 @@ pub(crate) mod host {
             .collect()
     }
 
+    /// 归一化缺省 ε：层结构可在属性表配 eps，但擦除态内核接缝尚未透传属性（P2 类型化缓冲
+    /// / 属性通道）；在此收口单一缺省值，删除散落的 `1e-5` 字面量。配置 eps 落地后改从算子
+    /// 属性取本值作回退。
+    pub(crate) const DEFAULT_NORM_EPS: f64 = 1e-5;
+
     /// RMS 归一化：`y = x / sqrt(mean(x²) + ε) · w`，按最后一维归约。
     pub(crate) fn rms_norm<E: HostScalar>(
         x: &Slice<E>,
@@ -815,7 +820,7 @@ mod kernels {
         arity, binary, embedding, embedding_grad, gelu, gelu_grad, layer_norm, layer_norm_grad,
         matmul, matmul_grad_a, matmul_grad_b, read_ids, read_view, reduce_to, rms_norm,
         rms_norm_grad, silu, silu_grad, softmax, softmax_grad, unary, write_view, HostScalar,
-        Slice,
+        Slice, DEFAULT_NORM_EPS,
     };
     use crate::contract::ExecutionContext;
     use crate::dtype::DType;
@@ -1174,7 +1179,7 @@ mod kernels {
             };
             let a = read_view::<E>(x)?;
             let w = read_view::<E>(weight)?;
-            let eps = E::from_f64(1e-5);
+            let eps = E::from_f64(DEFAULT_NORM_EPS);
             let out = rms_norm(&a, &w, eps)?;
             Ok(vec![write_view(&a.dims, &out, ctx.device())?])
         }
@@ -1217,7 +1222,7 @@ mod kernels {
         let g = read_view::<E>(gout)?;
         let xv = read_view::<E>(x)?;
         let wv = read_view::<E>(w)?;
-        let eps = E::from_f64(1e-5);
+        let eps = E::from_f64(DEFAULT_NORM_EPS);
         let (gx, gw) = f(&xv, &wv, &g, eps)?;
         Ok((
             write_view(&xv.dims, &gx, gout.device())?,
@@ -1312,7 +1317,7 @@ mod kernels {
             };
             let a = read_view::<E>(x)?;
             let w = read_view::<E>(weight)?;
-            let eps = E::from_f64(1e-5);
+            let eps = E::from_f64(DEFAULT_NORM_EPS);
             let out = layer_norm(&a, &w, eps)?;
             Ok(vec![write_view(&a.dims, &out, ctx.device())?])
         }
@@ -1631,7 +1636,7 @@ mod bridge {
     }
 
     /// 读随仓内核注册表档案；测试与装配入口共享同一路径事实源。
-    fn shipped_kernel_archive() -> KernelArchive {
+    pub(crate) fn shipped_kernel_archive() -> KernelArchive {
         let paths = crate::meta::archive_paths();
         let table = crate::std::toml::load_table(
             paths
@@ -2384,5 +2389,32 @@ mod tests {
             .expect("embedding adjoint applies");
         assert_eq!(read_f32(&grads[0]), &[0.0, 0.0]);
         assert_eq!(read_f32(&grads[1]), &[1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
+    });
+
+    crate::rstest!(archive_ref_entries_resolve_to_factory, [] {
+        // 档案 ↔ 参考工厂闭包：native 条目名必须被工厂认出，族名必须命中已知固定变体；
+        // 拼写漂移 / 缺工厂在此硬失败，不靠 Custom 臂或工厂返回 None 静默跳过。
+        let archive = super::bridge::shipped_kernel_archive();
+        for entry in &archive.kernels {
+            if entry.backend != "native" {
+                continue;
+            }
+            assert!(
+                !matches!(entry.kind, OpKind::Custom(_)),
+                "archive entry `{}` resolves to unknown custom kind",
+                entry.name
+            );
+            let kernel = reference_factory(
+                &entry.name,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            );
+            assert!(
+                kernel.is_some(),
+                "reference factory has no kernel for archive entry `{}`",
+                entry.name
+            );
+        }
     });
 }

@@ -11,7 +11,7 @@ use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
 use crate::reference::{reference_factory, register_kernels};
 use crate::registry::Dispatcher;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
 
@@ -181,17 +181,25 @@ impl DevicePipeline {
         let mut current = inputs.to_vec();
         let stage_count = self.stages.len();
         for stage in &mut self.stages {
-            // 编译产物缓存：骨架阶段每次构造执行器；真实实现复用 Executable。
+            // 阶段必须已编译：缺编译产物时显式报错，不克隆空 Executable 静默返回空输出。
+            let Some(exec) = stage.executable.clone() else {
+                return Err(FrameError::InvalidState(format!(
+                    "pipeline stage {} has no compiled executable",
+                    stage.index
+                )));
+            };
             let mut executor = VMExecutor::new(stage.context.clone());
-            let exec = stage.executable.clone().unwrap_or_default();
             current = executor.run(&exec, &current)?;
 
-            // 流水并行：非最后阶段把输出发给下一 stage rank。
+            // 流水并行：非最后阶段把输出发给下一 stage rank；声明并行却未给通信组即报错。
             if self.parallel.is_pipeline_parallel() && (stage.index as usize) + 1 < stage_count {
-                if let Some(c) = comm {
-                    for t in &current {
-                        c.send(t, stage.index + 1)?;
-                    }
+                let Some(communicator) = comm else {
+                    return Err(FrameError::InvalidState(
+                        "pipeline parallel stage requires a communicator".into(),
+                    ));
+                };
+                for t in &current {
+                    communicator.send(t, stage.index + 1)?;
                 }
             }
         }

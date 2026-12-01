@@ -52,6 +52,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo run -p xtask -- check
 
+  check-all:
+    name: Compile all features (observational)
+    # 全特性矩阵先观测不阻塞：后端 cfg 门控腐化由本作业暴露，稳定绿后去掉 continue-on-error 转阻塞。
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- check-all
+
   clippy:
     name: Lint (clippy)
     runs-on: ubuntu-latest

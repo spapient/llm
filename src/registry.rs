@@ -373,24 +373,51 @@ impl Dispatcher {
         (eligible, chain)
     }
 
-    /// 依次尝试候选内核：首个成功即返回；全部执行失败时返回末一个错误。
+    /// 依次尝试候选内核：首个成功即返回；全部失败时把前序候选原因串成错误链，
+    /// 根因不被末一个错误覆盖。
     fn run_any(
         kernels: &[Arc<dyn Kernel>],
         ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
     ) -> Result<Vec<TensorView>> {
-        let mut last: Option<FrameError> = None;
+        let mut failures: Vec<FrameError> = Vec::new();
         for kernel in kernels {
             match kernel.forward(ctx, inputs) {
                 Ok(outs) => return Ok(outs),
-                Err(err) => last = Some(err),
+                Err(err) => failures.push(err),
             }
         }
-        Err(last.unwrap_or_else(|| FrameError::Dispatch {
+        let dispatch = FrameError::Dispatch {
             op: "kernel".into(),
             device: ctx.device().to_string(),
             reason: "all candidates failed".into(),
-        }))
+        };
+        Err(Self::chain_failures(dispatch, failures))
+    }
+
+    /// 把候选失败列表收敛为一条链：末失败为顶层，最早失败挂为 `source`；
+    /// 中间候选的上下文折叠进顶层文案，避免 N−1 个原因被末错误覆盖。
+    fn chain_failures(context: FrameError, mut failures: Vec<FrameError>) -> FrameError {
+        let Some(last) = failures.pop() else {
+            return context;
+        };
+        match failures.pop() {
+            Some(first) => {
+                let skipped = failures.len();
+                let context_msg = context.to_string();
+                let inner = FrameError::chained(context_msg, last);
+                let outer_msg = if skipped == 0 {
+                    "first candidate failed".to_string()
+                } else {
+                    format!("{skipped} earlier candidates failed; root cause")
+                };
+                FrameError::Chained {
+                    context: outer_msg,
+                    source: Box::new(FrameError::chained(inner.to_string(), first)),
+                }
+            }
+            None => last,
+        }
     }
 }
 
@@ -479,7 +506,9 @@ mod tests {
     use super::*;
     use crate::contract::ExecutionContext;
     use crate::contract::Operator;
-    use crate::device::framework::CapabilityFlag;
+    use crate::device::framework::{
+        Capability, CapabilityFlag, Framework, FrameworkAdapter, NativeHandle,
+    };
     use crate::prof::operator::OpDef;
 
     /// 测试桩内核：`fail` 为真时 forward 返回派发错误，模拟候选顺延场景。
@@ -513,6 +542,27 @@ mod tests {
     impl Kernel for StubKernel {
         fn key(&self) -> OpKey {
             self.key.clone()
+        }
+    }
+
+    /// 测试桩适配：回挂固定能力画像，验证上下文经中立接缝把能力透传到资格谓词。
+    struct CapAdapter {
+        framework: Framework,
+        capability: Capability,
+    }
+
+    impl FrameworkAdapter for CapAdapter {
+        fn framework(&self) -> &Framework {
+            &self.framework
+        }
+        fn supports(&self, _device: &DeviceId) -> bool {
+            true
+        }
+        fn native_handle(&self, _device: &DeviceId) -> Result<NativeHandle> {
+            Ok(NativeHandle::NULL)
+        }
+        fn capability(&self, _device: &DeviceId) -> Capability {
+            self.capability
         }
     }
 
@@ -660,13 +710,20 @@ mod tests {
 
         let ctx = crate::test::fixture_cpu_ctx();
         let result = dispatcher.run_named("always_fail", &ctx, &[], MemoryLayout::RowMajor);
-        match result {
-            Err(FrameError::Dispatch { reason, .. }) => {
-                assert!(reason.contains("stub failure"), "reason: {reason}");
-            }
-            Ok(_) => panic!("expected dispatch error when all candidates fail"),
-            other => panic!("expected dispatch error, got {other:?}"),
+        let Err(err) = result else {
+            panic!("expected dispatch error when all candidates fail");
+        };
+        // 错误链保留根因：沿 `source()` 回溯，任一候选的 “stub failure” 不得被覆盖。
+        let mut chain: Vec<String> = Vec::new();
+        let mut current: Option<&dyn std::error::Error> = Some(&err);
+        while let Some(item) = current {
+            chain.push(item.to_string());
+            current = item.source();
         }
+        assert!(
+            chain.iter().any(|m| m.contains("stub failure")),
+            "error chain: {chain:?}"
+        );
     });
 
     crate::rstest!(run_named_filters_missing_capability, [] {
@@ -687,5 +744,28 @@ mod tests {
             Ok(_) => panic!("expected dispatch error without tensor_core capability"),
             other => panic!("expected dispatch error, got {other:?}"),
         }
+    });
+
+    crate::rstest!(run_named_hits_capability_matched_candidate, [] {
+        let mut cfg = stub_config("tc_matmul", Vec::new(), true);
+        cfg.requires = vec![CapabilityFlag::TensorCore];
+        let mut dispatcher = Dispatcher::new();
+        dispatcher.register_config(cfg);
+        dispatcher.bind_named("tc_matmul".into(), stub_kernel("tc_matmul", false));
+
+        // 适配画像带 TensorCore：能力经 Context → ExecutionContext 透传到资格谓词，候选命中。
+        let cap = Capability::default().with(CapabilityFlag::TensorCore);
+        let ctx = crate::context::Context::with_adapter(
+            DeviceId::cpu(),
+            Framework::native(),
+            Some(Arc::new(CapAdapter {
+                framework: Framework::native(),
+                capability: cap,
+            })),
+        );
+        let outs = dispatcher
+            .run_named("tc_matmul", &ctx, &[], MemoryLayout::RowMajor)
+            .expect("capability-matched candidate selected");
+        assert!(outs.is_empty());
     });
 }

@@ -61,7 +61,7 @@ metal-mpsgraph = ["metal", "dep:objc2-metal-performance-shaders-graph"]
 backends-all = ["cuda", "metal", "opencl", "sycl", "vulkan", "rocm", "musa"]
 
 [workspace]
-members = ["xtask", "testkit"]
+members = ["xtask", "testkit", "agent"]
 resolver = "2"
 
 # 档案布局锚点：相对仓根定位；源码只从 `[package.metadata.paths]` 取相对路径，不在代码拼目录段。

@@ -10,7 +10,8 @@
 use crate::std::error::{FrameError, Result};
 
 /// 档案表 / 值节点类型：由本边界模块对外再导出，上层只依赖 `std::toml`，不直连外部解析 crate。
-pub(crate) use toml::{Table, Value};
+/// 工作区工具（`xtask` / `agent`）与库内上层共用同一份类型与解析入口，不各带一套 TOML 依赖。
+pub use toml::{Table, Value};
 
 // ── 中性转换契约：源值 S → 目标 T；源类型由实现侧绑定 ────────────────────
 
@@ -32,12 +33,12 @@ pub(crate) fn from_many<'a, T: FromSource<'a, S>, S>(entries: &'a [S]) -> Vec<T>
 }
 
 /// 解析档案文本；非法 TOML 报 [`FrameError::Format`]。
-pub(crate) fn parse(text: &str) -> Result<Table> {
+pub fn parse(text: &str) -> Result<Table> {
     toml::from_str::<Table>(text).map_err(|cause| FrameError::Format(format!("toml: {cause}")))
 }
 
 /// 读入并解析 TOML 文件；文件缺失返回空表（档案可选），非法 TOML 报 [`FrameError::Format`]。
-pub(crate) fn load_table(path: &str) -> Result<Table> {
+pub fn load_table(path: &str) -> Result<Table> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Ok(Table::new());
     };

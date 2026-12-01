@@ -261,9 +261,10 @@ impl AdamW {
     }
 }
 
-/// 偏差校正系数 `1 − β^t`。
+/// 偏差校正系数 `1 − β^t`；步数饱和到 `i32` 上界，避免 `as i32` 溢出回绕。
 fn bias_correction(beta: f32, step: u64) -> f32 {
-    1.0 - beta.powi(step as i32)
+    let step = step.min(i32::MAX as u64) as i32;
+    1.0 - beta.powi(step)
 }
 
 impl Optimizer for AdamW {

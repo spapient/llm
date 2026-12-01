@@ -1,5 +1,6 @@
 //! 底层内存块。`TensorView` 只是它的视图：共享 `Arc<Storage>`，
-//! 视图之间不复制字节；存储的分配、复用与释放由 `context::MemoryPool` 管理。
+//! 视图之间不复制字节；块归属（Owned / Slice / Foreign）与字节长度在构造期固定，
+//! 复用池与跨块分配属 P2 接线边界，骨架期不经池中转。
 
 use crate::device::DeviceId;
 use crate::dtype::DType;
@@ -135,7 +136,9 @@ pub enum StorageKind {
     feature = "sycl",
     feature = "cuda",
     feature = "musa",
-    feature = "opencl"
+    feature = "opencl",
+    feature = "vulkan",
+    feature = "rocm"
 ))]
 impl Drop for Storage {
     fn drop(&mut self) {

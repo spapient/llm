@@ -349,7 +349,19 @@ impl VMExecutor {
                                 "missing call input register".into(),
                             )
                         })?;
-                    let results = exec.kernels[*kernel].forward(self.context.as_ref(), &args)?;
+                    let kernel = exec.kernels.get(*kernel).ok_or_else(|| {
+                        crate::std::error::FrameError::InvalidState(
+                            "call kernel index out of bounds".into(),
+                        )
+                    })?;
+                    let results = kernel.forward(self.context.as_ref(), &args)?;
+                    if results.len() != out_slots.len() {
+                        return Err(crate::std::error::FrameError::InvalidState(format!(
+                            "call output slot mismatch: {} slots, {} results",
+                            out_slots.len(),
+                            results.len()
+                        )));
+                    }
                     for (slot, value) in out_slots.iter().zip(results) {
                         ensure_slot(&mut self.frame, *slot);
                         self.frame[*slot] = Some(value);
@@ -369,12 +381,14 @@ impl VMExecutor {
                     break;
                 }
                 VMInstruction::Goto(label) => {
+                    check_label(exec.code(), *label)?;
                     pc = *label;
                     continue;
                 }
                 VMInstruction::If { cond, label } => {
                     let take = self.frame.get(*cond).is_some_and(|v| v.is_some());
                     if take {
+                        check_label(exec.code(), *label)?;
                         pc = *label;
                         continue;
                     }
@@ -390,6 +404,14 @@ fn ensure_slot(frame: &mut Vec<Option<TensorView>>, slot: usize) {
     if frame.len() <= slot {
         frame.resize_with(slot + 1, || None);
     }
+}
+
+/// 跳转标签越界预检：越界返回不变量错误，不靠下一轮取指令静默结束。
+fn check_label(code: &[VMInstruction], label: usize) -> Result<()> {
+    code.get(label).ok_or_else(|| {
+        crate::std::error::FrameError::InvalidState(format!("goto label {label} out of bounds"))
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

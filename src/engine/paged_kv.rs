@@ -2,8 +2,8 @@
 //!
 //! 对照 vLLM：KV 池切成固定大小的物理块；每请求维护逻辑块 → 物理块的块表，
 //! 物理块不必连续；块按需分配，最后一块的未填充部分是唯一内部碎片。
-//! 块带引用计数：前缀共享 / 并行采样 / fork 时多表指向同一物理块，
-//! 写时复制；引用计数归零才归还空闲池。
+//! 块带引用计数：前缀共享 / 并行采样 / fork 时多表指向同一物理块，纯共享引用语义；
+//! 写时复制（CoW）属 P2 接线边界，骨架期 fork 即共享同一物理块表。引用计数归零才归还空闲池。
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
@@ -91,8 +91,19 @@ impl PagedKvManager {
         Ok(allocated)
     }
 
-    /// fork：源请求块表共享（引用计数 +1），目标随后写时复制。
+    /// fork：源请求块表共享（引用计数 +1）。目标必须不存在，且不得与源同键；
+    /// 覆盖既有目标会漏减旧块引用，自拷贝会虚增计数永不归还。CoW 写时复制留 P2。
     pub fn fork(&mut self, src: u64, dst: u64) -> Result<()> {
+        if src == dst {
+            return Err(FrameError::InvalidState(format!(
+                "fork source {src} equals destination"
+            )));
+        }
+        if self.entries.contains_key(&dst) {
+            return Err(FrameError::InvalidState(format!(
+                "fork destination {dst} already exists"
+            )));
+        }
         let source = self
             .entries
             .get(&src)
@@ -186,5 +197,22 @@ mod tests {
     crate::rstest!(alloc_oom_when_pool_exhausted, [] {
         let mut manager = PagedKvManager::new(config(1));
         assert!(manager.alloc(1, 8).is_err());
+    });
+
+    crate::rstest!(fork_rejects_self_copy_and_existing_dst, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        manager.alloc(1, 4).expect("alloc src");
+        // 自拷贝：引用计数虚增，块永不归还，直接拒绝。
+        assert!(manager.fork(1, 1).is_err());
+        // 目标已存在：覆盖会漏减旧块引用，先释放旧表再 fork。
+        manager.alloc(2, 4).expect("alloc dst");
+        assert!(manager.fork(1, 2).is_err());
+        manager.free(2);
+        assert!(manager.fork(1, 2).is_ok());
+    });
+
+    crate::rstest!(fork_unknown_source_rejected, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        assert!(manager.fork(99, 2).is_err());
     });
 }

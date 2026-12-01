@@ -82,6 +82,20 @@ fn check_sizes(what: &str, want: (usize, usize), got: (usize, usize)) -> Result<
     Ok(())
 }
 
+/// 打包前有限性预检：NaN / Inf 不允许经饱和 `as i32/u8` 静默归 0，直接返回不变量错误。
+fn ensure_finite(values: &[f32], dtype: DType) -> Result<()> {
+    values
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(())
+        .ok_or_else(|| {
+            FrameError::InvalidState(format!(
+                "non-finite value in {} quant block",
+                dtype.as_str()
+            ))
+        })
+}
+
 /// 块内绝对值最大者（对称尺度基数）。
 fn max_abs(values: &[f32]) -> f32 {
     values.iter().copied().fold(0.0, |m, v| m.max(v.abs()))
@@ -460,6 +474,7 @@ impl QuantCodec for Codec {
             (self.meta.block_len, self.meta.block_bytes),
             (values.len(), out.len()),
         )?;
+        ensure_finite(values, self.meta.dtype)?;
         match self.scheme {
             Scheme::Legacy(layout) => qu_legacy(layout, values, out),
             Scheme::Custom { qu, .. } => match qu {

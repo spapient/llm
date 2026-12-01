@@ -92,6 +92,14 @@ pub const CATEGORIES: &[&str] = &[
 pub const STAGES: &[Stage] = &[
     Stage::cargo("fmt", "lint", "rustfmt", &["fmt", "--check"], true),
     Stage::cargo("check", "compile", "check", &["check", "--workspace"], true),
+    // 全特性编译矩阵：防后端 cfg 门控未来腐化；非默认集，先观测后转阻塞（见 CI check-all 作业）。
+    Stage::cargo(
+        "check-all",
+        "compile",
+        "check-all",
+        &["check", "--workspace", "--all-features"],
+        false,
+    ),
     Stage::cargo(
         "clippy",
         "lint",

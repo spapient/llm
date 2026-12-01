@@ -36,6 +36,11 @@ pub enum FrameError {
     /// 内核未实现（骨架占位，P2 落地）。
     NotImplemented(&'static str),
     Internal(String),
+    /// 链上包装错误：上层上下文 + 根因；`source()` 沿链回溯到首个原始错误。
+    Chained {
+        context: String,
+        source: Box<FrameError>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, FrameError>;
@@ -52,6 +57,14 @@ impl FrameError {
         FrameError::ShapeMismatch {
             expected: expected.to_vec(),
             actual: actual.to_vec(),
+        }
+    }
+
+    /// 链上包装：附加上下文并保留根因，错误链可经 [`std::error::Error::source`] 回溯。
+    pub fn chained(context: impl Into<String>, source: FrameError) -> Self {
+        FrameError::Chained {
+            context: context.into(),
+            source: Box::new(source),
         }
     }
 }
@@ -91,11 +104,21 @@ impl fmt::Display for FrameError {
             FrameError::InvalidState(m) => write!(f, "invalid state: {m}"),
             FrameError::NotImplemented(m) => write!(f, "not implemented: {m}"),
             FrameError::Internal(m) => write!(f, "internal: {m}"),
+            FrameError::Chained { context, source } => {
+                write!(f, "{context}: {source}")
+            }
         }
     }
 }
 
-impl std::error::Error for FrameError {}
+impl std::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FrameError::Chained { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for FrameError {
     fn from(e: std::io::Error) -> Self {
