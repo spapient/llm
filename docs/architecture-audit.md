@@ -309,6 +309,31 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **数据**：`driver.rs` 35 删 / `test.rs` +12，净减 18 行；exact 重复行 `1841 → 1811`；本机 530 passed / 8 skipped / 0 failed，clippy 0 warning、fmt 干净；远端 musa lib 409 passed / 6 ignored、bin 12 passed / 0 failed，真机对拍 ok。
 - **搁置**：各后端 `f32_view` 包装设备侧 `write_view(gpu())`，与基座 CPU `fixture_f32` 设备归属不同，不上收；五处档案 `get` 为不同类型 `Vec` 线性查找委托，Rust 无共享基类，泛型化需闭包键且可读性下降，保留手写。
 
+#### F34 SYCL / OpenCL 两站真机闭环：桥编译装载 → 设备探测 → 厂商内核对拍 MATCH
+
+- **目标**：解冻 F32 盘点遗留的两站真机接线项——`opencl`（f32 + f16）与 `sycl`（f32 oneMKL）在可及真机上把桥编译装载、L3 设备探测、L4 厂商内核与主机 oracle 对拍跑到非 skip 的 MATCH。本机 macOS aarch64 无 Intel iGPU / oneAPI / OpenCL 编译器，两站真机测试在本机必 skip，仅过编译闸；真机能对拍机为 Win 对拍机（`ssh win`，192.168.0.65，副本 `D:\llm-ocl`）。
+- **环境事实更正（相对旧归档记录）**：
+  1. **oneMKL 实际已装**：旧偏好记录称 oneMKL / oneDNN 未装；实测 oneAPI 2026.0 base kit 含 mkl / tbb / dpl / umf / compiler（icx-cl / icpx / sycl-ls / intelocl64.dll / ocloc），`mkl_sycl_blas` 系列在位。
+  2. **SYCL runtime 仅 OpenCL 后端暴露 UHD750**：`sycl-ls` 枚举 Level-Zero UHD750 + OpenCL 后端；本机可见设备走 OpenCL 后端，无独立 Level-Zero 设备路径。
+  3. **mkl 库目录**：实际在 `C:\Program Files (x86)\Intel\oneAPI\mkl\2026.0\lib\`（非 `lib/intel64` 子目录）；`setvars.bat` 已把 mkl / tbb 库目录注入 `LIB` 环境变量，裸 `.lib` 名即可链接。
+  4. **icx-cl 库目录参数**：clang-cl 驱动既忽略 `/LIBPATH:` 也忽略 `-L<dir>`（均报 `unknown argument ignored in clang-cl`）；库目录依赖 setvars `LIB`，故 `sycl.toml` windows flags 内两条路径移除并注释说明。
+  5. **桥编译缓存陷阱**：native 桥编译缓存键仅按 source 字符串 `fnv1a(source)` 哈希，**不含 build cfg（flags / libs / env）**；改编译配置后必须手动清 `%TEMP%\llm-native\<name>\` 强制重编，否则旧产物命中缓存、新配置不生效。
+- **OpenCL 处置**：`opencl.toml` 归档 `KernelEntry` dtypes 由仅 F32 扩为 `[F32, F16]`；新增 `opencl_hgemm_matches_reference` rstest 用例——对齐形状 128×32×16 走 `sgemm_xe_f16` 内核，非对齐 3×5×7 由桥内转 fp32 回退 sgemm；u16 视图经 `Storage::from_host_u16`，输出 2 字节 chunk 转 f32，相对容差 5e-2。桥日志 `dev=Intel(R) UHD Graphics 750 intel=1 fp16=1`。
+- **SYCL 处置**：`sycl.toml` 桥头 `#include <CL/sycl.hpp>` 改 `<sycl/sycl.hpp>`（消 deprecated）；`_WIN32` 段加 `#define _CRT_SECURE_NO_WARNINGS`（消 strncpy / CRT insecure 警告）；windows flags 移除两条库目录路径。sgemm 走 `oneapi::mkl::blas::row_major::gemm`，queue 静态单例 USM shared 缓冲复用 + mutex；**桥仅 sgemm，无 hgemm / softmax 符号**。`sycl_production_assembly_wires_gpu_and_cpu` 与 `sycl_matmul_matches_reference` 均非 early-return skip：`context()` 非 None，证明 oneMKL gemm 真跑通而非空桥回退。
+- **真机实测（Win UHD750 / oneAPI 2026.0）**：
+
+  | 栈 | 命令 | 全量 lib | 过滤用例 | 真机对拍 |
+  | --- | --- | --- | --- | --- |
+  | opencl | `cargo test --features opencl --lib` | 411 passed / 0 failed / 6 ignored | opencl 过滤 8 passed / 1 ignored bench | f32 四形状（2×2×2、3×5×7、127×129×33、128×64×64）sgemm_xe MATCH；f16 对齐 hgemm MATCH |
+  | sycl | `cargo test --features sycl --lib` | 406 passed / 0 failed / 6 ignored | sycl 过滤 3 passed / 1 ignored bench | f32 oneMKL row_major::gemm MATCH；装配线 gpu+cpu 非 skip |
+
+- **本机门禁**：默认 `cargo test --workspace --all-targets` lib 406 / bin 12 / testkit 93 / xtask 19，0 failed；`cargo check --features opencl,sycl` 0 error；`clippy` 默认与 `backends-all` 双闸 0 warning；`fmt` 干净。
+- **lint 清扫（本轮顺手）**：f16 读回 `chunks_exact(2)` 改 `as_chunks::<2>().0.iter()`（opencl 新用例 + 既有 metal f16 用例同构两处）；metal 两处冗余 `as f32`（sin/cos 结果本就 f32）去除；`test.rs::assert_close` 补 `#[allow(dead_code)]`——仅各后端 feature 测试 mod 调用，零后端默认构建下无引用。
+- **状态变迁（推翻 F32 历史时点描述）**：
+  - F32 表 sycl 行「桥 `.cpp` 未本机构建；编译验证留真机 P2」→ 本轮 oneAPI icx-cl 真机编译链接成功、oneMKL gemm 对拍 MATCH。
+  - F32 表 opencl 行与 §3 搁置项「f16 网格对齐口径待真机复核」→ 经读码确认内核 `nt=(N+XE_BN-1)/XE_BN` 自算列块数，host 对齐判定 `m%128/n%32/k%16` 与 `XE_BM/BN/BK` 一致；真机 f16 对齐形状对拍 MATCH，该搁置项关闭。
+- **范围边界（不回浸，仅登记）**：SYCL 桥无 hgemm，registry `sycl-matmul` 仅 f32，sycl f16 不属本轮闭环（P2）；OpenCL f16 已真机对拍；rocm / vulkan 本轮未触及（仍无 L4 工厂 / 内核桥）；其余算子族与 bf16 / i8 设备内核维持 native reference 兜底。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
