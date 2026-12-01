@@ -235,6 +235,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：抽 `resolve(field, default, fallback)` 单点三级回退，`.max(1)` 留在需下限的调用方；回退口径（用例显式 > 档案缺省 > 门禁/内置兜底）不变。
 - **数据**：`gate.rs` 19 增 16 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529 全绿，取值行为不变。
 
+#### F27 格式族单一事实源：`REGISTRY` 归一五张映射与第二份族清单
+
+- **现象**：`weight/mod.rs` 的 `FormatKind` 五个 match（magic/short_name/extensions/tier/category）与 `REGISTRY` 表各维护一份格式映射；`format.rs` 另立 `FORMAT_KINDS` 族清单，与注册表第三份同源枚举，三处易漂移。
+- **处置**：描述符补 `magic` 字段，五方法改查表委托 `descriptor()`；删 `FORMAT_KINDS`，`kind_of` 与 format 测试遍历统一走 `REGISTRY`。`naming.rs` 顺带把 `WeightEntry` 逐字段恢复改为 derive `clone()`，`RemapRule` 双侧路径校验抽 `validated` 构造器。
+- **数据**：`weight/mod.rs` 21 增 32 删、`naming.rs` 13 增 19 删、`format/mod.rs` 6 增 5 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529、`--features cuda` 411 全绿，探测/扩展名/档位/拓扑判定不变。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
