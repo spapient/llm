@@ -293,6 +293,24 @@ touches = ["src/device/driver.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "A7"
+phase = 2
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 3
+risk = 2
+title = "设备缓冲原语贯通：Bridge alloc/free/upload/download 槽 + Metal 桥登记表，f32 输出上下行回环"
+accept = [
+  "Bridge 补 alloc/free/upload/download 可选槽并经 load 解析 llm_alloc/free/upload/download（缺符号 None 降级）；Metal 桥登记表 alloc 返索引 / free 置空复用 / upload-download 校验长度，llm_destroy 复位登记表",
+  "VendorKernel f32 MatMul 输出走 buffer_roundtrip（alloc→upload→download→显式 free）；缺 alloc 符号降级直通主机向量；补回环逐元素一致与越界/未知索引护栏测试；既有 Metal 对拍断言不破",
+  "fmt/clippy/test 门禁绿；all-features 0 error；default 骨架行为不变；本批不切桥计算索引入参（留 S4 后半段）、不挂 Drop free、不扩 ExecutionContext 中立契约",
+]
+touches = ["src/device/driver.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "A3"
 phase = 2
 kind = "wire"
