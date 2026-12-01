@@ -86,11 +86,11 @@
 - [ ] `Context`（`context.rs:13`）持有真实上下文 / 队列句柄；句柄不下沉中立 `ExecutionContext`，装配期由内核结构缓存（ADR-A1-002）。
 
 **对拍基线前提**
-- [ ] 复用 `testkit/verify.rs`：`reference_dispatcher:22` / `dual_run:29` / `compare_outputs:42` / `all_matched:62` 作为 e2e 对拍 harness。
+- [x] 复用 `testkit/verify.rs`：`reference_dispatcher:22` / `dual_run:29` / `compare_outputs:42` / `all_matched:62` 作为 e2e 对拍 harness。A2 用于 Silu 参考回退对账；G7（`dc5371f`）续用同一设施对 gpu 厂商 MatMul 候选与 oracle 容差对账，未另造比对。
 
 **解除标志（验收打勾）**
 - [ ] `native_handle` 返回非 NULL 真实句柄；打开 / 关闭 / 析构完整。
-- [ ] 至少一条链路 Context → Dispatcher → Kernel → TensorView 贯通并对拍通过。
+- [~] 至少一条链路 Context → Dispatcher → Kernel → TensorView 贯通并对拍通过。主机参考链 A2 已闭环；G7（`dc5371f`）生产链 gpu 回路贯通 metal-mps apple 精确键选核 → VendorKernel `forward` → 回读张量与 oracle 容差对账一致（default 无 feature 记 skip，不伪造命中）；其余后端栈随远端接入复测。
 - [ ] 占位命中清零（placeholder / NULL / Foreign 不透明存储退出生产路径）。
 
 ### 3.2 A3 单态轨 ↔ 擦除视图装配桥（phase2/wire · impact4/risk4）
