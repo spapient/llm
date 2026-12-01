@@ -1,4 +1,4 @@
-# llm2 — 单 crate 大模型推理 / 训练框架骨架
+# llm — 单 crate 大模型推理 / 训练框架骨架
 
 单 crate、泛型 + 配置化 + 注解优先的工业级骨架。配置解析仅引入 `toml`（parse + serde，
 不挂 derive / JSON）；其余厂商后端、内核实现、编解码、分词器均以 trait 适配点接入，
@@ -172,10 +172,10 @@ archive   算子档案 TOML 表装配
 $ cargo check --workspace --all-targets   通过（0 error）
 $ cargo clippy --workspace --all-targets  通过（0 warning）
 $ cargo fmt --check                       通过
-$ cargo test --workspace --all-targets    529 passed（llm2 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored（llm2 6 + testkit 2）/ 0 failed
+$ cargo test --workspace --all-targets    529 passed（llm 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored（llm 6 + testkit 2）/ 0 failed
 ```
 
-工作区含三个包：`llm2`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm2）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm2 与 testkit）。
+工作区含三个包：`llm`（生产 lib，`src/`，不含测试 / 门禁工具代码）、`testkit`（测试与门禁工具 lib：harness 夹具、measure/prop/fuzz/e2e/bench/iai/cov 分层、gate 口径配置与 baseline 基线裁决，`testkit/`，单向路径依赖 llm）与 `xtask`（门禁编排 bin，`xtask/`，路径依赖 llm 与 testkit）。
 
 覆盖的骨架单测：行主/列主步长连续性、步长连乘与坐标偏移溢出拒绝、元素数、标量字节、量化块字节长度推算；
 标量 dtype 映射与单位元、浮点能力；算子回退链解析/未知回退拒绝/精度过滤；
@@ -187,7 +187,7 @@ $ cargo test --workspace --all-targets    529 passed（llm2 405 + bin 12 + testk
 TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `convert::from_source` 独立转换；i18n：`lang` 中文/英文取值、未知语言回退 en、未知键返回 None，`render` 占位符替换与缺键回退键名；xtask 阶段默认集 / `all` / 按 id / 分类展开 / 未知键拒绝；泛型核心 trait
 后端/精度约束编译期满足性（桩后端 + `KernelOp`/`Forward`）。
 属性层抽查形状 numel 与行列主序连续性、dtype 名往返与字节长度、reshape 守恒、二维分片划分；模糊层对格式识别、算子档案解析、枚举名解析、小端定长读取回灌种子语料与变异字节；端到端层跑随仓档案装配 → 活动适配绑定 → 算子配置灌入 → L2MF 往返 → 桩内核图指令 VM 派发整条回路；主机参考内核数值核对（matmul / add / sub / mul / scale / sqrt / recip / maximum / silu / rms_norm / layer_norm / softmax / gelu / embedding 查表，F16 等不支持精度显式拒绝），反传对拍覆盖矩阵乘 / 归一化 / softmax / embedding 与全部元素族；SGD 耦合衰减 / 动量首步与 AdamW 首步数值对拍；采样贪心平局 / top-p 窄核 / 跨阈值保留 / top-k 截断 / 温度地板回退 / 种子可复现；L2MF 数值 / 形状 / 元数据存活、字节翻转被校验和检出、坏魔数 / 截断 manifest 拒绝，safetensors 往返与越界偏移拒绝；注册表抽象层（`nn` / 流水 / 优化器只面向 `KernelRegistry` trait）、跨后端容差对拍比对器与双跑 harness、参考档装配桥、算子 `adjoint` 反向钩子、优化器经注册表派发参数更新、量化块元信息与去量化由 `QuantCodec` 注册表派生；图 IR 访问者模式：算子族计数只读遍历、死分支整图消除，经 `VisitorPass` 接入既有 Pass 流水线，新增优化不改 `Node` 结构；bench 层在 release 下计时形状算术、算子档案解析、按名选核、权重分片、KV 分配回收、格式识别、采样抽取、格式往返、优化器步长九个纯逻辑入口，暖身后防优化采样，报 min/mean 与 p50/p95/p99/p999 分位及 ops/s、GiB/s 吞吐；iai 层同口径跑形状算术、档案解析、按名选核、格式识别、采样抽取、格式往返六个入口，固定轮次无暖身，报 min/median/mean/max 与标准分位档位；覆盖率层登记九个纯逻辑边界场景并按配置行覆盖下限做计数、比例与裁决纯函数；testkit `baseline` 模块解析基准报告行、TSV 建档并按预登记容差比例裁决延迟 / 吞吐回归，xtask `bench` 阶段复用同一套纯函数完成首跑建档与回归比对。
-测试统一走自研 `rstest!` / `bench_case!`（lib）与 `bench!` / `iai!`（testkit）宏登记，无裸 `#[test]`；用例编排由随仓档案 `.cargo/testkit/test.toml` 声明式驱动——执行体按名登记一次，形状 / 格式 / 算子名 / 轮次 / 暖身 / 种子 / 抽样数与工作量口径全部写档案，**加一条 `[[cases]]` 即加一个测试**（bench / iai / prop / fuzz 四层各有唯一档案驱动入口，运行期读档，`LLM2_TEST_ARCHIVE` 可指向外部档案）；`rstest!` / `bench_case!` 原语留在主 crate `src/test.rs`（lib 内部测试树与外置 testkit 经 `use llm2::rstest;` 复用），`bench!` / `iai!` 与跨层 harness 外置到工作区成员 `testkit/`（单向依赖 llm2），分层为：`gate` 配置单源（门禁口径 `.cargo/testkit/gate.toml` + 用例编排档案 `.cargo/testkit/test.toml` 在此装配为 typed 结构，路径经根清单 `[package.metadata.paths]` 的 `gate_archive` / `test_archive` 锚点解析，共用键白名单 / 缺省回退 / 不变量校验同一套解析纪律，层 ↔ 执行体闭集在解析期校验）、`baseline` 基线归档（报告行解析、TSV 建档与容差回归裁决纯函数）、`unit` 主机 CPU 夹具（存储 / 连续视图构造与随仓档案装载，路径回查 `archive_paths` 锚点）、`cases` 两 harness 共用的基准边界夹具（统一实现 `Boundary` 契约）、`measure` 防优化采样、分位汇总、吞吐换算与 bootstrap 置信区间 / A/B 裁决原语、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路、`bench` release wall-clock 计时基准（`#[ignore]`，经 xtask `bench` 阶段触发）、`iai` 确定性基准（`#[ignore]`，`iai_` 前缀，经 xtask `iai` 阶段过滤器触发）、`cov` 覆盖率场景登记与阈值裁决（行覆盖统计本体走 xtask `cov` 阶段外部 llvm-cov）。外置 harness 用例装在各自 `mod tests` 内 `cfg(test)` 编译，主 crate 内部夹具仅随 `cfg(test)` 装配；`gate` / `baseline` 与 harness 同属 testkit 工具层，不进生产 lib。门禁口径缺档回退内置默认并在启动期校验不变量；基准轮次仍允许环境变量临时覆写，env 优先于档案。libfuzzer 进程、llvm-cov 产物解析与场景到源码行回挂、设备侧真实执行留 P2。
+测试统一走自研 `rstest!` / `bench_case!`（lib）与 `bench!` / `iai!`（testkit）宏登记，无裸 `#[test]`；用例编排由随仓档案 `.cargo/testkit/test.toml` 声明式驱动——执行体按名登记一次，形状 / 格式 / 算子名 / 轮次 / 暖身 / 种子 / 抽样数与工作量口径全部写档案，**加一条 `[[cases]]` 即加一个测试**（bench / iai / prop / fuzz 四层各有唯一档案驱动入口，运行期读档，`LLM_TEST_ARCHIVE` 可指向外部档案）；`rstest!` / `bench_case!` 原语留在主 crate `src/test.rs`（lib 内部测试树与外置 testkit 经 `use llm::rstest;` 复用），`bench!` / `iai!` 与跨层 harness 外置到工作区成员 `testkit/`（单向依赖 llm），分层为：`gate` 配置单源（门禁口径 `.cargo/testkit/gate.toml` + 用例编排档案 `.cargo/testkit/test.toml` 在此装配为 typed 结构，路径经根清单 `[package.metadata.paths]` 的 `gate_archive` / `test_archive` 锚点解析，共用键白名单 / 缺省回退 / 不变量校验同一套解析纪律，层 ↔ 执行体闭集在解析期校验）、`baseline` 基线归档（报告行解析、TSV 建档与容差回归裁决纯函数）、`unit` 主机 CPU 夹具（存储 / 连续视图构造与随仓档案装载，路径回查 `archive_paths` 锚点）、`cases` 两 harness 共用的基准边界夹具（统一实现 `Boundary` 契约）、`measure` 防优化采样、分位汇总、吞吐换算与 bootstrap 置信区间 / A/B 裁决原语、`prop` 确定性种子属性引擎（不变量抽查，失败按种子复现）、`fuzz` 任意字节 harness 契约 + 种子语料回灌与确定性变异、`e2e` 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路、`bench` release wall-clock 计时基准（`#[ignore]`，经 xtask `bench` 阶段触发）、`iai` 确定性基准（`#[ignore]`，`iai_` 前缀，经 xtask `iai` 阶段过滤器触发）、`cov` 覆盖率场景登记与阈值裁决（行覆盖统计本体走 xtask `cov` 阶段外部 llvm-cov）。外置 harness 用例装在各自 `mod tests` 内 `cfg(test)` 编译，主 crate 内部夹具仅随 `cfg(test)` 装配；`gate` / `baseline` 与 harness 同属 testkit 工具层，不进生产 lib。门禁口径缺档回退内置默认并在启动期校验不变量；基准轮次仍允许环境变量临时覆写，env 优先于档案。libfuzzer 进程、llvm-cov 产物解析与场景到源码行回挂、设备侧真实执行留 P2。
 
 ## 7. 边界与后续（P2）
 
@@ -208,4 +208,4 @@ TOML 泛型抽取：u32/u64 解析、负数与缺失拒绝、裸 Value 经 `conv
 - 参数形状与待加载权重一致性断言（当前 `validate_shapes` 空钩子，模块树回填按名匹配后由后端 Kernel 写入前补齐）、上下文显存上限探测（当前给固定上限，真实值由引擎显存利用率探测回填）；
 - 错误与门禁提示按运行时环境语言渲染（错误 → 消息键/参数映射、环境语言自动解析、字典解析结果缓存、目录由配置层覆盖留 P2；占位符插值已由 `render` 落地；`FrameError::Display` 暂走内置英文口径）；
 - 装配现状与待决：参考档回退内核仅在 `pipeline::assemble_dispatcher` 单一装配桥登记，是否默认挂进所有生产上下文由后端接入阶段按策略决定；容差比对器落在 lib `reference::compare`，双跑编排在 testkit `verify`；`OpDef` 暂不携带 adjoint 声明名，反向钩子只挂运行时 `Operator` trait。
-- xtask 已接成依赖 lib 与 testkit 的 workspace bin（提示文案走 `llm2::std::toml::render`）；`bench` 阶段捕获报告行经 testkit `baseline` 模块建档并比对回归（告警不阻断，归档写入失败不阻断）；阈值与轮次经 testkit `gate` 从 `.cargo/testkit/gate.toml`（清单锚点 `gate_archive`）注入；库成员（llm2 / testkit）由 runner 按根 manifest `[workspace] members` 枚举进入 orphans 阶段，typos 目录参数覆盖 `src` / `xtask` / `testkit`；分类/工具名改读自有 TOML 注册表留 P2，当前阶段表自洽校验只查 id 唯一与字段非空。
+- xtask 已接成依赖 lib 与 testkit 的 workspace bin（提示文案走 `llm::std::toml::render`）；`bench` 阶段捕获报告行经 testkit `baseline` 模块建档并比对回归（告警不阻断，归档写入失败不阻断）；阈值与轮次经 testkit `gate` 从 `.cargo/testkit/gate.toml`（清单锚点 `gate_archive`）注入；库成员（llm / testkit）由 runner 按根 manifest `[workspace] members` 枚举进入 orphans 阶段，typos 目录参数覆盖 `src` / `xtask` / `testkit`；分类/工具名改读自有 TOML 注册表留 P2，当前阶段表自洽校验只查 id 唯一与字段非空。

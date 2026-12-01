@@ -471,17 +471,17 @@ mod tests {
 
     rstest!(command_line_appends_extra_after_base_args, [] {
         let stage = stage("check", "cargo", &["check", "--workspace"]);
-        let (program, args) = command_line(&stage, &["-p".into(), "llm2".into()]);
+        let (program, args) = command_line(&stage, &["-p".into(), "llm".into()]);
         assert_eq!(program, "cargo");
-        assert_eq!(args, vec!["check", "--workspace", "-p", "llm2"]);
+        assert_eq!(args, vec!["check", "--workspace", "-p", "llm"]);
     });
 
     rstest!(package_extra_single_target_lib_only, [] {
         let member = Member {
-            name: "llm2".into(),
+            name: "llm".into(),
             both_targets: false,
         };
-        assert_eq!(package_extra(&member), vec!["-p", "llm2"]);
+        assert_eq!(package_extra(&member), vec!["-p", "llm"]);
     });
 
     rstest!(package_extra_dual_target_adds_lib, [] {

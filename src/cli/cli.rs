@@ -81,7 +81,7 @@ fn command_list() -> String {
 /// 打印用法与命令目录；`list_only` 时不输出用法行。
 fn print_help(list_only: bool) {
     if !list_only {
-        println!("usage: llm2 [--help] [--list] <command>");
+        println!("usage: llm [--help] [--list] <command>");
     }
     for command in COMMANDS {
         println!("  {:<12} {}", command.id, command.summary);

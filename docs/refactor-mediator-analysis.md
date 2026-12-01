@@ -313,7 +313,7 @@
 ### 8.2 保持不变的外部面
 
 - `storage.rs` 文件名与符号不动；`prof`、`tensor`、`device`、`dtype`、`std`、`graph`、`nn`、`train`、`engine`、`weight`、`format`、`tile`、`test` 文件名不变。
-- prelude 既有导出名（`Context`、`Communicator`、`ReduceOp`、`EngineConfig` 等）建议保留别名，上层 `use llm2::prelude::*` 不破窗。
+- prelude 既有导出名（`Context`、`Communicator`、`ReduceOp`、`EngineConfig` 等）建议保留别名，上层 `use llm::prelude::*` 不破窗。
 
 ### 8.3 测试约束迁移
 

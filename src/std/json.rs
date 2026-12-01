@@ -323,14 +323,14 @@ mod tests {
 
     crate::rstest!(object_roundtrip_preserves_keys_and_values, [] {
         let value = Json::Obj(HashMap::from([
-            ("arch".into(), Json::Str("llm2".into())),
+            ("arch".into(), Json::Str("llm".into())),
             ("group_size".into(), Json::Num(64.0)),
             ("heads".into(), Json::Arr(vec![Json::Num(8.0), Json::Num(8.0)])),
         ]));
         let text = encode(&value);
         let back = parse(&text).expect("parse roundtrip");
         assert_eq!(back, value);
-        assert_eq!(back.get("arch").and_then(Json::as_str), Some("llm2"));
+        assert_eq!(back.get("arch").and_then(Json::as_str), Some("llm"));
         assert_eq!(back.get("group_size").and_then(Json::as_usize), Some(64));
     });
 

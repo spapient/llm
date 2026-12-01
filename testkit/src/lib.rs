@@ -1,6 +1,6 @@
-//! 测试基座工作区成员：跨层 harness、共享夹具、门禁配置与基线裁决原语，**单向**路径依赖主 crate [`llm2`]。
+//! 测试基座工作区成员：跨层 harness、共享夹具、门禁配置与基线裁决原语，**单向**路径依赖主 crate [`llm`]。
 //!
-//! 依赖方向与 xtask 一致：本 crate 只消费 `llm2` 公共 API，主 crate 不反向依赖本 crate，
+//! 依赖方向与 xtask 一致：本 crate 只消费 `llm` 公共 API，主 crate 不反向依赖本 crate，
 //! 因此不存在 dev-dep 循环、也不会出现主 crate 副本重复。分层：
 //!
 //! - [`gate`]：配置单源——门禁口径（`.cargo/testkit/gate.toml`：轮次、归档目录、回归容差、覆盖下限）
@@ -21,7 +21,7 @@
 //! - [`cov`]：覆盖率契约——边界场景登记 + 阈值裁决纯函数，行覆盖统计本体走外部 llvm-cov；
 //! - [`mutate`]：变异测试汇总——cargo-mutants `mutants.out` 四清单解析、kill rate 与门槛裁决。
 //!
-//! 用例登记原语 `rstest!` 由主 crate `llm2` 的测试基座导出（测试模块内 `use llm::rstest;`
+//! 用例登记原语 `rstest!` 由主 crate `llm` 的测试基座导出（测试模块内 `use llm::rstest;`
 //! 后调用 `rstest!`）；本 crate 只持有 `bench!` / `iai!` 两个基准登记宏。各文件内部的
 //! `mod tests` 仍只在 `cfg(test)` 下编译。
 //! 真实 libfuzzer 进程与覆盖率反馈、设备侧内核执行、权重加载与采样落地属 P2；本层只固化

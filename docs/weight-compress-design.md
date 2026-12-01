@@ -283,8 +283,8 @@ kept = len(rans_frame) + table_bytes < len(raw)
 ```
 
 原型入口：`crate::std::weight::compr` / `decompr`，容器后缀 `.u`；测试经 `crate::rstest!`；基准用例 `#[ignore]`：
-- 合成重尾集：`cargo test --release -p llm2 weight_bench_synthetic -- --ignored --nocapture`
-- 真实权重：`LLM2_WEIGHT_FILE=/path/to/model.safetensors cargo test --release -p llm2 weight_bench_real_file -- --ignored --nocapture`（未设环境变量则跳过）
+- 合成重尾集：`cargo test --release -p llm weight_bench_synthetic -- --ignored --nocapture`
+- 真实权重：`LLM_WEIGHT_FILE=/path/to/model.safetensors cargo test --release -p llm weight_bench_real_file -- --ignored --nocapture`（未设环境变量则跳过）
 
 ---
 

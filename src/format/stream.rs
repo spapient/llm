@@ -743,11 +743,11 @@ mod tests {
             FormatKind::SafeTensors,
             &[("w.a", 2, &[1.0, 2.0]), ("w.b", 3, &[3.0, 4.0, 5.0])],
         );
-        bag.set_metadata("arch", "llm2-test");
+        bag.set_metadata("arch", "llm-test");
         let back = roundtrip::<JsonIndex>(&bag);
         assert_eq!(value(&back, "w.a"), vec![1.0, 2.0]);
         assert_eq!(value(&back, "w.b"), vec![3.0, 4.0, 5.0]);
-        assert_eq!(back.metadata("arch"), Some("llm2-test"));
+        assert_eq!(back.metadata("arch"), Some("llm-test"));
     });
 
     crate::rstest!(safetensors_rejects_out_of_bounds_offset, [] {
@@ -913,7 +913,7 @@ mod tests {
             &[("w.a", 2, &[1.0, 2.0]), ("w.b", 4, &[3.0, 4.0, 5.0, 6.0])],
         );
         for (key, val) in [
-            ("arch", "llm2-test"),
+            ("arch", "llm-test"),
             ("quant_scheme", "fp32"),
             ("group_size", "64"),
         ] {
@@ -927,7 +927,7 @@ mod tests {
         assert_eq!(value(&back, "w.a"), vec![1.0, 2.0]);
         assert_eq!(value(&back, "w.b"), vec![3.0, 4.0, 5.0, 6.0]);
         assert_eq!(back.get("w.b").expect("entry").tensor.shape().dims(), &[4]);
-        assert_eq!(back.metadata("arch"), Some("llm2-test"));
+        assert_eq!(back.metadata("arch"), Some("llm-test"));
         assert_eq!(back.metadata("quant_scheme"), Some("fp32"));
         assert_eq!(back.metadata("group_size"), Some("64"));
         assert_eq!(back.metadata("l2mf.version"), Some("1"));

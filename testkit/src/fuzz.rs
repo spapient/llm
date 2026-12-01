@@ -389,7 +389,7 @@ mod tests {
     });
 
     fn temp_corpus(tag: &str) -> crate::corpus::Corpus {
-        let dir = std::env::temp_dir().join(format!("llm2-fuzz-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("llm-fuzz-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::corpus::Corpus::at(dir.join("target.txt"))
     }

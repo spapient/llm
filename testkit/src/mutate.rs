@@ -66,7 +66,7 @@ mod tests {
     fn fixture(entries: &[(&str, &str)]) -> Summary {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let tag = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("llm2-mutate-{}-{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("llm-mutate-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         for (name, text) in entries {

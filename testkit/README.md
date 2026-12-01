@@ -1,6 +1,6 @@
 # testkit — 测试与门禁基座
 
-工作区成员 crate，**单向**路径依赖主 crate `llm2`；主 crate 不反向依赖本层，故无 dev-dep 循环。
+工作区成员 crate，**单向**路径依赖主 crate `llm`；主 crate 不反向依赖本层，故无 dev-dep 循环。
 生产 lib 不含测试 / 门禁工具代码，跨层 harness 全部落在这里。
 
 ## 加配置即加测试
@@ -26,12 +26,12 @@ format = "gguf"                  # 参数化：格式
 rounds = 64                      # 参数化：采样轮次（缺省回退 [defaults]）
 ```
 
-档案在**运行期**读取（改配置下一次运行即生效）；`LLM2_TEST_ARCHIVE` / `LLM2_GATE_ARCHIVE`
+档案在**运行期**读取（改配置下一次运行即生效）；`LLM_TEST_ARCHIVE` / `LLM_GATE_ARCHIVE`
 可指向外部档案。解析走键白名单：未知键、重复用例名、非法层名一律报错，不静默忽略；
 **层 ↔ 执行体闭集校验**在解析期拒绝错配（杜绝「找不到执行体 → 空跑假绿」）。
 
 轮次等口径的优先级链：**用例 > 档案 `[defaults]` > `gate.toml` > 内置缺省**；基准轮次仍允许
-环境变量临时覆写（`LLM2_BENCH_ITERS` / `LLM2_BENCH_WARMUP` / `LLM2_IAI_ITERS`），env 最优先。
+环境变量临时覆写（`LLM_BENCH_ITERS` / `LLM_BENCH_WARMUP` / `LLM_IAI_ITERS`），env 最优先。
 
 | 层 | 入口 | 执行体登记处 | 触发方式 |
 |---|---|---|---|

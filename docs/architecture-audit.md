@@ -483,3 +483,26 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **K-quant 打包**：Q2_K / Q3_K / Q5_K / Q8_K 已按 ggml ref 移植分组尺度 / 零点搜索打包（Q8_K 同时写 `bsums` i16[16]），打包→解包往返有容差回归；量化块配对点积内核仍留独立量化项。
 - **写出精度边界**：torch 写出限于 10 类 storage 映射精度（F32/F16/BF16/F64/I64/I32/I16/I8/U8/Bool）；numpy 写出限于标量整数 / 浮点 / 布尔族；量化块、FP8 不出这两类容器。
 - **ZIP64 范围**：宽字段回退覆盖 EOCD 记录 / 定位器与条目 extra 四槽（原长 / 压缩长 / 本地偏移 / 起始盘号）；EOCD 与条目盘号非 0 显式拒绝多卷归档；条目数与尺寸收窄到 `usize`；deflate 压缩条目仍 `unsupported`（无 flate2 依赖）。
+
+## 9. crate 名统一与 MUSA 真机回归（2026-12-01）
+
+### 9.1 命名收口
+
+- 工作区三成员包名 / lib 名 / bin 名统一为 `llm`（`Cargo.toml` `[package] name`、`[lib] name`、`[[bin]] name` 一致）；xtask / testkit 路径依赖键同步为 `llm = { path = ".." }`。
+- 源码 crate 路径引用 `llm2::` 全部清零为 `llm::`；运行期标识字面量（arch 元数据、编译缓存目录 `llm-native`、application name、CLI 产品名 / usage、testkit 临时目录前缀）与环境变量前缀 `LLM2_*` 一并归一为 `LLM_*`；文档 / 注释称呼同步。`Cargo.lock` 解析为 `name = "llm"`。
+
+### 9.2 门禁实测（双端全绿）
+
+| 端 | 命令 | 实测 |
+| --- | --- | --- |
+| 本机 | `cargo run -p xtask`（十阶段） | 530 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 解析为 `llm`，machete 无未用依赖 |
+| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 409 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
+| 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
+
+### 9.3 性能 / 架构扫描结论（本轮不新增预埋）
+
+- **复用度核对**：`libload` 通用装载器（opencl/rocm/vulkan/sycl）与 `native` 通用桥引擎（metal/sycl/cuda/musa）已把「读档案 → 平台匹配 → dlopen → 统一 C ABI」只写一次；各后端 mod 仅保留枚举 / 句柄 / 装配与测试，无专属加载码重复。
+- **剩余性能主因**：端到端开销仍来自每轮 H2D 上传；设备常驻（权重 / 激活免重复上行）属 Storage / 接线层 P2，抽象见 #125 ADR；计算 / 拷贝异步重叠可在 pinned 路径再评估，当前 sync 与 pinned async 带宽持平，不预埋孤立入口。
+- **冻结适配点**：桥内 bf16 `llm_bgemm` 接线随 #121；cuBLASLt / muBLASLt epilogue 融合、非对齐小尺寸布局待确有需求再评估。
+- **可选 P1（纯搬迁不改行为，未在本轮动工）**：`src/device/driver.rs` 单文件 2879 行内联 8 个后端 mod，可按既有 `src/device/*.rs` 约定拆为子模块文件；可见性经 `super::*` 共享，拆分需双端门禁回归背书，收益为可读性、不改善当前性能。
+

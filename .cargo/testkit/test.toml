@@ -10,7 +10,7 @@
 # 层名闭集：bench（wall-clock，release + --ignored）/ iai（确定性，release + --ignored）
 #           / prop（属性抽查，常规 cargo test）/ fuzz（脏字节靶，常规 cargo test）。
 # `name` 即报告行与基线记录的主键，须唯一；`area` 供覆盖率场景与归档分组。
-# 运行期读取：改本文件下一次运行即生效；`LLM2_TEST_ARCHIVE` 可指向外部档案。
+# 运行期读取：改本文件下一次运行即生效；`LLM_TEST_ARCHIVE` 可指向外部档案。
 
 [meta]
 schema_version = 1

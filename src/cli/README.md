@@ -6,9 +6,9 @@
 
 ## 1. 定位
 
-- 根包 `llm2` 的**二进制入口**：根清单 `[[bin]]` 指向 `src/cli/main.rs`【事实，`Cargo.toml`】；`cli` 不挂载进 `llm2` lib，`src/lib.rs` 无 `cli` 模块声明。
+- 根包 `llm` 的**二进制入口**：根清单 `[[bin]]` 指向 `src/cli/main.rs`【事实，`Cargo.toml`】；`cli` 不挂载进 `llm` lib，`src/lib.rs` 无 `cli` 模块声明。
 - 当前只做**随仓档案 / 画像检视**：读取 `ProfileConfig` 装载结果并打印，不启设备句柄、不跑真实推理 / 训练【事实，`app.rs`】。
-- 调用方式：`cargo run -- <command>`，或构建后运行产物 `target/debug/llm2 <command>`。
+- 调用方式：`cargo run -- <command>`，或构建后运行产物 `target/debug/llm <command>`。
 
 ### 1.1 分层与依赖方向（自上而下，下层不反向引用上层）
 
@@ -17,7 +17,7 @@ main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻�
  ├─► cli.rs    编排根：目录自检 → 解析 → 按表装载画像 → 动作绑定 → 退出码
  │     ├─► cmd.rs   纯解析：命令目录表 + 封闭动作轴 + 选择结果 + 失败分流 + 健康自检
  │     └─► app.rs   处理器：Ctx 上下文 + 各检视 Action 渲染
- └─► llm2 lib       app 只依赖 lib 公开 API（profile / meta / FrameError）
+ └─► llm lib       app 只依赖 lib 公开 API（profile / meta / FrameError）
 ```
 
 `cmd.rs` 不依赖 `app.rs` 与档案装载；`app.rs` 不做参数解析与退出码编排；进程边界只在 `main.rs`。
@@ -44,7 +44,7 @@ main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻�
 
 ### 3.1 输出格式（照 `app.rs` 渲染，不另造格式）
 
-- `version`：两行——`llm2 <包版本>`、`schema <SCHEMA_VERSION>`。
+- `version`：两行——`llm <包版本>`、`schema <SCHEMA_VERSION>`。
 - `devices`：每台设备一行
 
   ```text
@@ -128,4 +128,4 @@ run(args)
 - 命令集合以 `cmd.rs::COMMANDS` 为唯一事实源；本文件 §3 表必须与之逐项对齐，新增命令两处同改。
 - 输出格式以 `app.rs` 各处理器的 `println!` 为准；调整格式时同步 §3.1。
 - 文档不记行号；符号改名时同步本文件的符号引用。
-- 测试沿用仓内自研 `llm2::rstest!`，禁止裸 `#[test]`；解析、分流、健康自检与退出码用例在 `cmd.rs` / `cli.rs` 各自 `#[cfg(test)]` 模块内。
+- 测试沿用仓内自研 `llm::rstest!`，禁止裸 `#[test]`；解析、分流、健康自检与退出码用例在 `cmd.rs` / `cli.rs` 各自 `#[cfg(test)]` 模块内。

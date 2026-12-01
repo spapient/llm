@@ -48,7 +48,7 @@
 | 诊断 | 现状问题 | 本轮修复 |
 | --- | --- | --- |
 | glm P0-1 / kimi D6：配置反查全表线性扫描 | `config_by_kind` 对 `op_configs.values()` 逐个 `find` | `Dispatcher` 新增 `kind_index: HashMap<OpKind, String>`，注册配置时同步建索引，族路径反查 O(1) |
-| —（死代码清扫） | `src/cli/lib.rs` 空文件 + `pub mod lib;` 零消费，触发 `special_module_name` 警告 | 删除空嵌套模块与文件；cli 经外部 crate 路径 `llm2::…` 引用库，不依赖该模块 |
+| —（死代码清扫） | `src/cli/lib.rs` 空文件 + `pub mod lib;` 零消费，触发 `special_module_name` 警告 | 删除空嵌套模块与文件；cli 经外部 crate 路径 `llm::…` 引用库，不依赖该模块 |
 
 ## 3. 依赖与分层核对
 

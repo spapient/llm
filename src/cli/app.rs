@@ -25,7 +25,7 @@ pub type Action = fn(&Ctx) -> Result<()>;
 
 /// 版本 / schema 检视：不依赖档案装载。
 pub fn version(_ctx: &Ctx) -> Result<()> {
-    println!("llm2 {}", env!("CARGO_PKG_VERSION"));
+    println!("llm {}", env!("CARGO_PKG_VERSION"));
     println!("schema {}", llm::meta::SCHEMA_VERSION);
     Ok(())
 }

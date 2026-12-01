@@ -1,6 +1,6 @@
-# llm2 全维度架构与设计审计报告
+# llm 全维度架构与设计审计报告
 
-> 审计对象：本机工程目录 `/Users/fei/Documents/llm`（crate 名 `llm2`，`Cargo.toml:2`）。
+> 审计对象：本机工程目录 `/Users/fei/Documents/llm`（crate 名 `llm`，`Cargo.toml:2`）。
 > 审计方法：仅遍历本仓 `src/`、`testkit/`、`xtask/`、`.cargo/` 内源码与随仓档案；结论锚定到源码行号。未引用任何外部官方文档；凡代码未直接体现的设计意图，均标注「源码未明确体现」或「基于代码推测」。
 > 证据分级：**【事实】**= 源码可直接核对的代码内容；**【推断】**= 由代码证据推导的判断；**【占位】**= 源码注释或结构显式声明为骨架 / P2 待落地。
 > 规模基线：`src` Rust 源码合计 **23,398 行**（`find src -name '*.rs' | xargs wc -l` 实测）；工作区成员 `testkit` 3,007 行、`xtask` 929 行；lib 测试用例经自研 `rstest!` 宏登记，`src` 内代码用例调用 **367** 处；宏定义在 `src/test.rs:20`，另 `src/test.rs:13` 有 1 处文档示例；全仓 `unsafe` 仅集中在 mmap 块 5 处（`src/storage.rs:47,50,69,102,112`）。
@@ -164,7 +164,7 @@
 
 - 语言：Rust `edition = "2021"`，`rust-version = "1.100"`。
 - 外部依赖：唯一依赖 `toml = 1.2`，`default-features = false`，启用 `std / parse / serde`（serde 仅暴露 Value/Table，无 derive）（`Cargo.toml:13`）。
-- 产物：lib `llm2`（`src/lib.rs`）；bin `llm2`（`src/cli/main.rs`）。
+- 产物：lib `llm`（`src/lib.rs`）；bin `llm`（`src/cli/main.rs`）。
 - release：`opt-level = 3`，`lto = "thin"`（`Cargo.toml:24-25`）。
 - feature 门控：`default = []`，可选 `metal / cuda / opencl / sycl / vulkan / rocm`（`Cargo.toml:30-36`）；未启用栈不编译进注册表。
 - 工作区：`members = ["xtask", "testkit"]`，`resolver = "2"`（`Cargo.toml:39-40`）。
@@ -757,7 +757,7 @@
 | `format` | 1 | 7 | `device, dtype, std, storage, tensor, weight` | 格式适配 |
 | `engine` | 0 | 7 | `dtype, pipeline, profile, std, tensor, weight` | 顶层应用 |
 
-工作区成员单向依赖：`testkit → llm2`（`testkit/Cargo.toml:14`），`xtask → llm2` 与 `xtask → testkit`（`xtask/Cargo.toml:14-15`），主 crate 不反向依赖两者。
+工作区成员单向依赖：`testkit → llm`（`testkit/Cargo.toml:14`），`xtask → llm` 与 `xtask → testkit`（`xtask/Cargo.toml:14-15`），主 crate 不反向依赖两者。
 
 **统计口径说明：** 出度含模块内 `use` 语句与函数体内全限定路径（如 `crate::device::DeviceId::cpu()`）；测试（`#[cfg(test)]` / `tests` 模块）内的引用已单独标注，不计入生产边；文档链接（`[`crate::format`]` 形式）不计入代码依赖。入度按「被其他模块顶层 `use` 或函数体引用」统计，为近似口径。
 

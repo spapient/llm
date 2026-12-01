@@ -1,6 +1,6 @@
-# 底层专项架构审计：性能 · 量化精度 · 内存资源（llm2 仓）
+# 底层专项架构审计：性能 · 量化精度 · 内存资源（llm 仓）
 
-> 审计对象：仓根 `/Users/fei/Documents/llm`，单 lib crate `llm2` + 同包 bin `llm2`（`Cargo.toml:15-21`），工作区成员 `xtask`、`testkit`（`Cargo.toml:38-40`）。
+> 审计对象：仓根 `/Users/fei/Documents/llm`，单 lib crate `llm` + 同包 bin `llm`（`Cargo.toml:15-21`），工作区成员 `xtask`、`testkit`（`Cargo.toml:38-40`）。
 > 审计口径：**仅基于仓内源码与随仓 TOML 档案**；所有结论附源码锚点【`相对路径:起始行-结束行`】；源码未落地、仅为 trait/占位/契约的内容，一律标注「源码未明确体现」，不反推设计意图。
 > 审计日期：2026-12-01。工具链：`rust-version = "1.100"`（`Cargo.toml:5`）。
 

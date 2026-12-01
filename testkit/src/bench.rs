@@ -37,8 +37,8 @@ pub struct BenchReport {
 /// 轮次 / 暖身取门禁口径并允许环境变量覆盖；用例名取执行体标签。
 pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
     let gate = GateConfig::resolved();
-    let warmup = measure::rounds("LLM2_BENCH_WARMUP", gate.bench.warmup);
-    let iterations = measure::rounds("LLM2_BENCH_ITERS", gate.bench.iterations);
+    let warmup = measure::rounds("LLM_BENCH_WARMUP", gate.bench.warmup);
+    let iterations = measure::rounds("LLM_BENCH_ITERS", gate.bench.iterations);
     run_named(B::LABEL, case, iterations, warmup)
 }
 

@@ -4,7 +4,7 @@
 //!   覆盖下限）。缺失字段回退内置默认，装载即校验不变量；经 [`OnceLock`] 只读缓存。
 //! - **用例编排**：`.cargo/testkit/test.toml` → [`CaseArchive`]（`[[cases]]` 声明 bench / iai /
 //!   prop / fuzz 四层用例；形状、格式、算子名、轮次、暖身、种子与工作量口径全部配置化）。
-//!   运行期读档，改配置下一次运行即生效；`LLM2_TEST_ARCHIVE` 可指向外部档案。
+//!   运行期读档，改配置下一次运行即生效；`LLM_TEST_ARCHIVE` 可指向外部档案。
 //!
 //! 两份档案共用同一套解析纪律：键白名单（未知键报错）、缺省回退、启动期不变量校验。
 //! 职责边界：本层只承载配置口径，不 spawn 工具、不读覆盖率产物；命令骨架归 xtask 阶段表，
@@ -32,7 +32,7 @@ fn manifest_path() -> std::path::PathBuf {
 pub const GATE_PATH: &str = ".cargo/testkit/gate.toml";
 
 /// 用例编排档案缺省路径（相对工作区根）；清单锚点 `test_archive` 可覆盖，
-/// `LLM2_TEST_ARCHIVE` 环境变量优先于两者。
+/// `LLM_TEST_ARCHIVE` 环境变量优先于两者。
 pub const ARCHIVE_PATH: &str = ".cargo/testkit/test.toml";
 
 /// 用例层：决定由哪个 harness 入口消费。
@@ -176,9 +176,9 @@ impl Default for MutantsGate {
 
 impl GateConfig {
     /// 从门禁档案装载并校验：路径经清单锚点 `gate_archive` 解析，缺段 / 缺键回退内置默认，
-    /// 非法 TOML / 非法值报错；`LLM2_GATE_ARCHIVE` 可指向外部档案（优先于随仓）。
+    /// 非法 TOML / 非法值报错；`LLM_GATE_ARCHIVE` 可指向外部档案（优先于随仓）。
     pub fn load() -> Result<Self, String> {
-        let path = std::env::var("LLM2_GATE_ARCHIVE")
+        let path = std::env::var("LLM_GATE_ARCHIVE")
             .ok()
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| archive_anchor("gate_archive", GATE_PATH));
@@ -381,7 +381,7 @@ pub struct CaseArchive {
 }
 
 impl CaseArchive {
-    /// 从随仓档案装载；`LLM2_TEST_ARCHIVE` 可指向外部档案（优先于随仓）。
+    /// 从随仓档案装载；`LLM_TEST_ARCHIVE` 可指向外部档案（优先于随仓）。
     pub fn load() -> Result<Self, String> {
         let path = archive_path();
         let text =
@@ -482,9 +482,9 @@ fn archive_anchor(key: &str, fallback: &str) -> std::path::PathBuf {
     workspace_root().join(path)
 }
 
-/// 用例档案定位：`LLM2_TEST_ARCHIVE` 优先，否则经清单锚点 `test_archive` 取随仓档案。
+/// 用例档案定位：`LLM_TEST_ARCHIVE` 优先，否则经清单锚点 `test_archive` 取随仓档案。
 fn archive_path() -> std::path::PathBuf {
-    std::env::var("LLM2_TEST_ARCHIVE")
+    std::env::var("LLM_TEST_ARCHIVE")
         .ok()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| archive_anchor("test_archive", ARCHIVE_PATH))

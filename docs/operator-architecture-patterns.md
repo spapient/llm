@@ -1,6 +1,6 @@
 # 算子链路架构优化：设计模式 × 配置文件深度分析
 
-> 范围：`llm2` 骨架仓的算子注册、资格判定、策略选核、回退链、候选变体与调优缓存。
+> 范围：`llm` 骨架仓的算子注册、资格判定、策略选核、回退链、候选变体与调优缓存。
 > 方法：先联网对标 PyTorch / ONNX Runtime / TVM / TensorRT / CUTLASS / SGLang / vLLM / Burn 与 Rust 静态注册表实践，再回读本仓 `prof/operator.rs`、`config/operator.rs`、`config/policy.rs`、`pipeline/dispatch/`、`device/framework.rs`、`operators.toml`，逐条映射到可落地的类型与字段。
 > 立场：骨架期不引新依赖；P0 改动全部为纯结构体 + 纯函数，可被现有 `rstest` 真值表穷举；P1/P2 标注前置条件，不把占位当已实现。
 

@@ -211,7 +211,7 @@ mod tests {
     });
 
     rstest!(corpus_dedups_and_filters_by_kind, [] {
-        let dir = std::env::temp_dir().join(format!("llm2-corpus-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("llm-corpus-{}", std::process::id()));
         let corpus = Corpus {
             path: dir.join("target.txt"),
         };

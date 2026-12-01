@@ -1,6 +1,6 @@
 //! 基准基线归档：报告行解析、TSV 建档与按容差比例的回归裁决。
 //!
-//! 本模块为 testkit 工具层，供 xtask 门禁编排与基准 harness 复用；不依赖 llm2 运行时，
+//! 本模块为 testkit 工具层，供 xtask 门禁编排与基准 harness 复用；不依赖 llm 运行时，
 //! 也不持有设备句柄。harness 透出的报告行在此收敛为可比对的标量记录：延迟主指标取
 //! p999 尾延迟（缺档回退 mean），吞吐主指标取 ops/s；基线落 `target/bench`（`target/`
 //! 已 gitignore，不入库）。
@@ -335,7 +335,7 @@ mod tests {
     });
 
     rstest!(report_from_text_first_run_archives_without_regression, [] {
-        let dir = std::env::temp_dir().join(format!("llm2-baseline-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("llm-baseline-{}", std::process::id()));
         let text = "[shape] n=1000 min=41ns mean=95ns p999=10.1µs\n[archive] 21429 ops/s 0.108 GiB/s";
         let regressions = report_from_text(text, dir.to_str().expect("temp dir"), 0.20);
         assert!(regressions.is_empty());

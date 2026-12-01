@@ -535,7 +535,7 @@ mod native {
 
     fn compile(name: &str, source: &str, cfg: &BuildCfg) -> Option<PathBuf> {
         let cache = std::env::temp_dir()
-            .join("llm2-native")
+            .join("llm-native")
             .join(name)
             .join(format!("{:016x}", fnv1a(source.as_bytes())));
         let artifact = cache.join(&cfg.output);
@@ -2471,7 +2471,7 @@ mod vulkan {
             let app_info = VkApplicationInfo {
                 s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
                 p_next: std::ptr::null(),
-                p_application_name: c"llm2".as_ptr(),
+                p_application_name: c"llm".as_ptr(),
                 application_version: 0,
                 p_engine_name: std::ptr::null(),
                 engine_version: 0,

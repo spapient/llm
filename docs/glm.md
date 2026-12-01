@@ -1,6 +1,6 @@
-# `llm2` 源码架构与设计审计报告
+# `llm` 源码架构与设计审计报告
 
-> 审计对象：仓根 `/Users/fei/Documents/llm` 全部源码（主 crate `llm2` + workspace 成员 `testkit`、`xtask`）。
+> 审计对象：仓根 `/Users/fei/Documents/llm` 全部源码（主 crate `llm` + workspace 成员 `testkit`、`xtask`）。
 > 证据口径：本报告结论仅来自所提供源码与随仓档案（`.cargo/**/*.toml`）；未引用任何外部文档或框架官方说明。
 > 标注约定：
 > - **【事实】**：可在锚点代码中直接读到的结构、字段、签名与控制流。
@@ -8,7 +8,7 @@
 > - 锚点格式：`【文件相对路径:起始行-结束行】`；行号以本次审计快照为准。
 > - 总体状态：源码自述为「框架骨架（skeleton）」。大量后端 FFI、设备句柄、真实内核执行、图 lowering 在注释中标记为 P2 占位（如 `src/device/framework.rs:166-169`、`src/graph.rs:293-295`、`src/engine/mod.rs:152-173`）。审计按「已落地契约 + 预留扩展点」两层分别评价。
 >
-> 本次复核基线（审计会话内实测）：`cargo check --workspace` 通过；`cargo test --workspace` 结果为 lib 355 passed / 0 failed，bin `llm2` 12 passed，testkit 56 passed / 15 ignored，xtask 19 passed，0 failed。
+> 本次复核基线（审计会话内实测）：`cargo check --workspace` 通过；`cargo test --workspace` 结果为 lib 355 passed / 0 failed，bin `llm` 12 passed，testkit 56 passed / 15 ignored，xtask 19 passed，0 failed。
 
 ---
 
@@ -16,9 +16,9 @@
 
 ### 1.1 项目定位与核心功能
 
-**【事实】** 清单自述：`Single-crate industrial-grade LLM inference/training framework skeleton: generic, config-driven, annotation-first`，包名 `llm2`，版本 `0.1.0`，MIT 许可，edition `2021`，`rust-version = "1.100"`【Cargo.toml:2-7】。
+**【事实】** 清单自述：`Single-crate industrial-grade LLM inference/training framework skeleton: generic, config-driven, annotation-first`，包名 `llm`，版本 `0.1.0`，MIT 许可，edition `2021`，`rust-version = "1.100"`【Cargo.toml:2-7】。
 
-**【事实】** 主 crate 同时暴露一个 lib 目标与一个 bin 目标：`[lib] name="llm2" path="src/lib.rs"`，`[[bin]] name="llm2" path="src/cli/main.rs"`【Cargo.toml:15-21】。workspace 成员为 `xtask`、`testkit`【Cargo.toml:38-39】。
+**【事实】** 主 crate 同时暴露一个 lib 目标与一个 bin 目标：`[lib] name="llm" path="src/lib.rs"`，`[[bin]] name="llm" path="src/cli/main.rs"`【Cargo.toml:15-21】。workspace 成员为 `xtask`、`testkit`【Cargo.toml:38-39】。
 
 **【事实】** 源码按能力域覆盖以下功能面，当前以「契约 / 画像 / 纯判定 / 主机参考实现」形态落地，设备侧真实执行多为预留：
 
@@ -41,7 +41,7 @@
 
 **【事实】** 主 crate 唯一运行时第三方依赖：`toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }`【Cargo.toml:13】。清单注释说明：JSON codec 与 mmap 走 trait 端口，serde 仅暴露 `Value/Table`，不使用 derive【Cargo.toml:9-11】。
 
-**【事实】** `testkit` 依赖 `llm2 = { path = ".." }` 与同一 `toml` 1.2；`xtask` 依赖 `llm2` 与 `testkit`，无其他外部 crate【testkit/Cargo.toml:13-15】【xtask/Cargo.toml:13-15】。
+**【事实】** `testkit` 依赖 `llm = { path = ".." }` 与同一 `toml` 1.2；`xtask` 依赖 `llm` 与 `testkit`，无其他外部 crate【testkit/Cargo.toml:13-15】【xtask/Cargo.toml:13-15】。
 
 **【事实】** 编译门控 feature：`default = []`，另列 `metal / cuda / opencl / sycl / vulkan / rocm` 六个空门控位，无对应 optional 依赖【Cargo.toml:29-36】。release 剖面 `opt-level = 3`、`lto = "thin"`【Cargo.toml:23-25】。
 
@@ -361,7 +361,7 @@
 
 **【事实】** 三层合并口径（注释与代码一致）：内置 `Default` → `profile.toml` 画像基线 → `llm.toml` 顶层覆写；`ProfileConfig::merge` 中设备/精度/并行/量化/引擎/压缩段整体取 overlay，算子清单与设备档案按名合并（不整表冲掉）【src/profile.rs:7-8,744-755】【src/profile.rs:466】【src/device/registry.rs:222】。
 
-**【事实】** 基准轮次存在环境变量临时覆写通道：清单注释列明 `LLM2_BENCH_WARMUP` / `LLM2_BENCH_ITERS` / `LLM2_IAI_ITERS`，env 优先【Cargo.toml:50-52】。**【源码未明确体现】** 除基准轮次外，运行期环境变量覆写业务画像的通道；CLI 也不读环境配置（见 `src/cli/` 仅解析 argv）。
+**【事实】** 基准轮次存在环境变量临时覆写通道：清单注释列明 `LLM_BENCH_WARMUP` / `LLM_BENCH_ITERS` / `LLM_IAI_ITERS`，env 优先【Cargo.toml:50-52】。**【源码未明确体现】** 除基准轮次外，运行期环境变量覆写业务画像的通道；CLI 也不读环境配置（见 `src/cli/` 仅解析 argv）。
 
 ### 5.3 配置与代码的解耦程度
 

@@ -30,7 +30,7 @@ pub struct IaiReport {
 /// 跑一个基准：固定轮次逐轮防优化计时（不做暖身），汇总分布档位并把报告打到 stderr。
 pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
     let gate = GateConfig::resolved();
-    let iterations = measure::rounds("LLM2_IAI_ITERS", gate.iai.iterations);
+    let iterations = measure::rounds("LLM_IAI_ITERS", gate.iai.iterations);
     run_named(B::LABEL, case, iterations)
 }
 
