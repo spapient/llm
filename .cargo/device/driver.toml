@@ -77,7 +77,7 @@ library = { linux = "libvulkan.so.1", windows = "vulkan-1.dll", macos = "libvulk
 probe = "enumerate"
 probe_symbols = { ids = "vkEnumeratePhysicalDevices", props = "vkGetPhysicalDeviceProperties" }
 driver = "vulkan-chain"
-driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue" }
+driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue", destroy = "vkDestroyInstance" }
 handle = "queue"
 sync = true
 

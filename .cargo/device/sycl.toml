@@ -1,0 +1,82 @@
+# SYCL 后端桥 —— 原生 oneMKL SYCL → C ABI，配置驱动、多平台复用。
+#
+# 加载流程（loader 读本文件，无需在仓库里另存 .cpp）：
+#   1) 按目标平台取 [build.<platform>]；
+#   2) 把 source 写为临时 .cpp；
+#   3) 用该平台 compiler + env + flags + libs 编译出 output；
+#   4) driver.toml 的 sycl.library 指向 output；Rust 运行时 dlopen 并 dlsym symbols。
+#
+# 内核本体是 Intel oneMKL 二进制，本文件只做 C++ 模板 → C ABI 的薄翻译。
+
+[meta]
+name = "sycl"
+api = "oneMKL-SYCL"        # 原生 oneMKL，非 ggml；GPU 内核为 Intel 厂商二进制
+symbols = ["sycl_sgemm", "sycl_device_count", "sycl_device_name"]   # 导出的 C 符号，Rust 按名 dlsym
+
+# SYCL 源在同平台可移植，一份 source 跨 linux/windows。
+source = '''
+#include <CL/sycl.hpp>
+#include "oneapi/mkl/blas.hpp"
+#include <cstring>
+#include <string>
+
+extern "C" int sycl_sgemm(int m, int n, int k,
+                          float alpha, const float *a, int lda,
+                          const float *b, int ldb,
+                          float beta, float *c, int ldc) {
+    try {
+        sycl::queue q(sycl::gpu_selector_v, {});
+        float *da = sycl::malloc_device<float>((size_t)m * (size_t)k, q);
+        float *db = sycl::malloc_device<float>((size_t)k * (size_t)n, q);
+        float *dc = sycl::malloc_device<float>((size_t)m * (size_t)n, q);
+        q.memcpy(da, a, (size_t)m * (size_t)k * sizeof(float)).wait();
+        q.memcpy(db, b, (size_t)k * (size_t)n * sizeof(float)).wait();
+        oneapi::mkl::blas::row_major::gemm(
+            q,
+            oneapi::mkl::transpose::nontrans,
+            oneapi::mkl::transpose::nontrans,
+            m, n, k, alpha, da, lda, db, ldb, beta, dc, ldc);
+        q.wait();
+        q.memcpy(c, dc, (size_t)m * (size_t)n * sizeof(float)).wait();
+        sycl::free(da, q); sycl::free(db, q); sycl::free(dc, q);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int sycl_device_count() {
+    try {
+        return (int)sycl::device::get_devices(sycl::info::device_type::gpu).size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" int sycl_device_name(int idx, char *out, int cap) {
+    try {
+        auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+        if (idx < 0 || idx >= (int)devs.size() || cap <= 0) return -1;
+        std::string name = devs[idx].get_info<sycl::info::device::name>();
+        std::strncpy(out, name.c_str(), (size_t)cap);
+        out[cap - 1] = '\0';
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+'''
+
+[build.linux]
+compiler = "icpx"
+env = "source /opt/intel/oneapi/setvars.sh"
+flags = ["-fsycl", "-fsycl-device-code-split=per_kernel", "-shared", "-fPIC", "-O2"]
+libs = ["mkl_sycl_blas", "mkl_sycl", "mkl_core", "mkl_tbb_thread", "tbb", "sycl"]
+output = "libsycl_bridge.so"
+
+[build.windows]
+compiler = "icx-cl"
+env = "call \"%ProgramFiles(x86)%\\Intel\\oneAPI\\setvars.bat\""
+flags = ["/fsycl", "/LD", "/O2"]
+libs = ["mkl_sycl_blas.lib", "mkl_sycl.lib", "mkl_core.lib", "mkl_tbb_thread.lib", "tbb.lib", "sycl.lib"]
+output = "sycl_bridge.dll"

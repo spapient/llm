@@ -282,7 +282,23 @@ fn ports_for(
     {
         return crate::device::driver::ports(driver, firmware, ownership);
     }
-    let _ = (driver, firmware); // 其余族（rocm / vulkan / sycl）真实 FFI 待落地，骨架期占位
+    #[cfg(feature = "rocm")]
+    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "rocm"
+    {
+        return crate::device::driver::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "vulkan")]
+    if driver.binding == crate::device::registry::DriverBinding::Libloading
+        && driver.name == "vulkan"
+    {
+        return crate::device::driver::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "sycl")]
+    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "sycl"
+    {
+        return crate::device::driver::ports(driver, firmware, ownership);
+    }
+    let _ = (driver, firmware); // 其余族真实 FFI 待落地，骨架期占位
     Ports {
         probe: Some(Arc::new(ConfigProbe)),
         driver: Some(Arc::new(ConfigDriver {
@@ -766,24 +782,22 @@ mod tests {
     });
 
     crate::rstest!(config_ports_skeleton_semantics, [] {
-        // 配置驱动骨架端口（仍占位的 libloading 族，以 rocm 为例）：探测不枚举、驱动归属内
-        // 占位 / 归属外拒绝、固件能力回退档案。cuda / metal 已真实落地，不再用于骨架语义。
-        let (_, _, drivers, firmwares) = shipped();
-        let driver = drivers.get("rocm").expect("rocm driver entry");
+        // 骨架占位端口（ConfigProbe / ConfigDriver / ConfigFirmware）语义：探测不枚举、
+        // 归属内句柄占位 / 归属外拒绝、固件能力回退档案。六端已由真实后端接管 ports_for，
+        // 故本测试直接锚定占位类型，不依赖某端仍处骨架态（避免随接线落地而误报）。
         let mut ownership = Ownership::new();
         ownership
             .entry(DeviceKind::Gpu)
             .or_default()
             .insert("amd".into(), Capability::default());
-        let ports = ports_for(driver, firmwares.get("rocm"), &ownership);
+        assert!(ConfigProbe.probe().expect("probe ok").is_empty());
         let nvidia = DeviceId::gpu(vendor("amd"), 0);
         let amd = DeviceId::gpu(vendor("nvidia"), 0);
-        assert!(ports.probe().expect("probe port").probe().expect("probe ok").is_empty());
-        let drv = ports.driver().expect("driver port");
+        let drv = ConfigDriver { ownership: ownership.clone() };
         assert!(drv.supports(&nvidia) && !drv.supports(&amd));
         assert!(drv.handle(&nvidia).is_ok() && drv.handle(&amd).is_err());
         assert!(drv.open(&nvidia).is_ok() && drv.open(&amd).is_err());
-        let rep = ports.report().expect("report port");
+        let rep = ConfigFirmware { ownership };
         let profile = Capability::default().with(CapabilityFlag::Fp16);
         assert_eq!(rep.measure_capability(&nvidia, &profile), profile);
         assert_eq!(rep.measure_capability(&amd, &profile), Capability::default());

@@ -5,21 +5,70 @@
 //! 骨架期只提供端口契约与主机 CPU 参考实现，句柄沿用零值占位，不解引用。
 
 use crate::device::framework::NativeHandle;
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use crate::device::framework::{owned, Capability};
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use crate::device::framework::{Ownership, Ports};
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use crate::device::hardware::{DetectedDevice, DeviceProbe};
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use crate::device::registry::{DriverEntry, FirmwareEntry};
 use crate::device::DeviceId;
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use crate::device::{FirmwareInfo, FirmwareReport, Health};
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use crate::std::error::FrameError;
 use crate::std::error::Result;
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 use std::sync::Arc;
 
 /// 原生驱动契约：一条栈实现一份，运行时以 `dyn NativeDriver` 注册。
@@ -72,13 +121,27 @@ impl NativeDriver for CpuDriver {
 // ── 通用 L3 套件：Probe / Driver / Firmware / ports 只写一次，六端复用 ─────────
 // 各后端仅注入「上下文 + 枚举 / 句柄 / 能力实测 / 版本串」四个差异点。
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 pub(crate) struct VendorProbe<C> {
     pub(crate) context: fn() -> Option<Arc<C>>,
     pub(crate) enumerate: fn(&C) -> Vec<DetectedDevice>,
 }
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
     fn probe(&self) -> Result<Vec<DetectedDevice>> {
         let ctx = (self.context)().ok_or_else(|| FrameError::InvalidState("no device".into()))?;
@@ -86,14 +149,28 @@ impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
     }
 }
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 pub(crate) struct VendorDriver<C> {
     pub(crate) ownership: Ownership,
     pub(crate) ctx: Option<Arc<C>>,
     pub(crate) handle: fn(&C) -> usize,
 }
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     fn supports(&self, device: &DeviceId) -> bool {
         owned(&self.ownership, device) && self.ctx.is_some()
@@ -118,7 +195,14 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     }
 }
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 pub(crate) struct VendorFirmware<C> {
     pub(crate) ownership: Ownership,
     pub(crate) ctx: Option<Arc<C>>,
@@ -126,7 +210,14 @@ pub(crate) struct VendorFirmware<C> {
     pub(crate) measure: fn(&C, &Capability) -> Capability,
 }
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
         if !owned(&self.ownership, device) {
@@ -158,7 +249,14 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
 }
 
 /// 端口装配：一处组装 Probe / Driver / Firmware。
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
     ownership: &Ownership,
     ctx: Option<Arc<C>>,
@@ -182,6 +280,86 @@ pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
             measure,
         })),
     )
+}
+
+// ── libloading 族通用装载器：opencl / rocm / vulkan / sycl 共用 ──────────────
+//
+// 四端都是「配置读 driver.toml → 按平台 dlopen → 读符号名」同一套动作；差异只在 ABI 与符号。
+// 这里把「读档案 / 平台匹配 / 厂商归名 / 按名 dlopen」只写一次，各端模块只保留枚举 / 句柄 / 实测。
+
+#[cfg(any(
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
+mod libload {
+    // 共享装载工具：各函数按 feature 组合被不同后端引用，允许部分未引用。
+    #![allow(dead_code)]
+
+    use super::*;
+    use crate::device::registry::DriverArchive;
+    use std::sync::OnceLock;
+
+    pub(crate) fn platform_matches(p: &str) -> bool {
+        match p {
+            "macos" => cfg!(target_os = "macos"),
+            "linux" => cfg!(target_os = "linux"),
+            "windows" => cfg!(target_os = "windows"),
+            "android" => cfg!(target_os = "android"),
+            _ => false,
+        }
+    }
+
+    /// 厂商字符串 → 规范厂商名（多后端共用的归名规则）。
+    #[allow(dead_code)] // opencl 使用；rocm/vulkan/sycl 单独构建时可能未引用
+    pub(crate) fn vendor_name(v: &str) -> &'static str {
+        let lv = v.to_ascii_lowercase();
+        if lv.contains("intel") {
+            "intel"
+        } else if lv.contains("nvidia") {
+            "nvidia"
+        } else if lv.contains("amd") || lv.contains("advanced micro") || lv.contains("hygon") {
+            "amd"
+        } else if lv.contains("apple") {
+            "apple"
+        } else if lv.contains("arm") || lv.contains("mali") {
+            "arm"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// 配置事实源：`driver.toml` 全表（一次读取、进程级缓存）。
+    static ARCHIVE: OnceLock<Option<DriverArchive>> = OnceLock::new();
+
+    fn archive() -> Option<&'static DriverArchive> {
+        ARCHIVE
+            .get_or_init(|| {
+                let paths = crate::meta::archive_paths();
+                let table = crate::std::toml::load_table(
+                    paths.driver.to_str().expect("driver archive path utf-8"),
+                )
+                .ok()?;
+                DriverArchive::from_table(&table).ok()
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn entry(name: &str) -> Option<&'static DriverEntry> {
+        archive().and_then(|a| a.get(name))
+    }
+
+    /// 配置读 Lib：运行期 dlopen `driver.toml` 声明的当前平台库（调用方自行缓存）。
+    pub(crate) fn library(name: &str) -> Option<libloading::Library> {
+        let e = entry(name)?;
+        let branch = e
+            .library
+            .iter()
+            .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
+        // SAFETY: 配置声明的系统运行库路径，dlopen 装载系统库。
+        unsafe { libloading::Library::new(&branch.path) }.ok()
+    }
 }
 
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
@@ -1314,8 +1492,8 @@ mod cuda {
 
 #[cfg(feature = "opencl")]
 mod opencl {
+    use super::libload::{entry, vendor_name};
     use super::*;
-    use crate::device::registry::DriverArchive;
     use crate::device::Vendor;
     use std::ffi::c_void;
     use std::sync::OnceLock;
@@ -1342,64 +1520,12 @@ mod opencl {
     type FnGetDeviceInfo =
         unsafe extern "C" fn(ClDeviceId, u32, usize, *mut c_void, *mut usize) -> ClInt;
 
-    /// 配置事实源：`driver.toml` opencl 条目（library 路径 + probe/driver 符号名）。
-    static ENTRY: OnceLock<Option<DriverEntry>> = OnceLock::new();
-
-    fn entry() -> Option<&'static DriverEntry> {
-        ENTRY
-            .get_or_init(|| {
-                let paths = crate::meta::archive_paths();
-                let table = crate::std::toml::load_table(
-                    paths.driver.to_str().expect("driver archive path utf-8"),
-                )
-                .ok()?;
-                let archive = DriverArchive::from_table(&table).ok()?;
-                archive.get("opencl").cloned()
-            })
-            .as_ref()
-    }
-
-    fn platform_matches(p: &str) -> bool {
-        match p {
-            "macos" => cfg!(target_os = "macos"),
-            "linux" => cfg!(target_os = "linux"),
-            "windows" => cfg!(target_os = "windows"),
-            "android" => cfg!(target_os = "android"),
-            _ => false,
-        }
-    }
-
     /// 配置读 Lib：运行期 dlopen `driver.toml` 声明的当前平台 OpenCL 运行库。
     static LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
 
     fn library() -> Option<&'static libloading::Library> {
-        LIB.get_or_init(|| {
-            let e = entry()?;
-            let branch = e
-                .library
-                .iter()
-                .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
-            // SAFETY: 配置声明的系统 OpenCL 运行库路径，dlopen 装载系统库。
-            unsafe { libloading::Library::new(&branch.path) }.ok()
-        })
-        .as_ref()
-    }
-
-    fn vendor_name(v: &str) -> &'static str {
-        let lv = v.to_ascii_lowercase();
-        if lv.contains("intel") {
-            "intel"
-        } else if lv.contains("nvidia") {
-            "nvidia"
-        } else if lv.contains("amd") || lv.contains("advanced micro") {
-            "amd"
-        } else if lv.contains("apple") {
-            "apple"
-        } else if lv.contains("arm") || lv.contains("mali") {
-            "arm"
-        } else {
-            "unknown"
-        }
+        LIB.get_or_init(|| super::libload::library("opencl"))
+            .as_ref()
     }
 
     /// 进程级 OpenCL GPU 设备快照：(设备句柄, 型号, 厂商字符串)。
@@ -1440,7 +1566,7 @@ mod opencl {
 
     fn enumerate() -> Option<Vec<(ClDeviceId, String, String)>> {
         let lib = library()?;
-        let e = entry()?;
+        let e = entry("opencl")?;
         let platform_sym = e.driver_symbols.get("platform")?;
         let ids_sym = e.probe_symbols.get("ids")?;
         let info_sym = e.probe_symbols.get("info")?;
@@ -1566,7 +1692,7 @@ mod opencl {
             if library().is_none() {
                 return; // 无 OpenCL 运行库跳过
             }
-            let e = entry().expect("opencl driver entry");
+            let e = entry("opencl").expect("opencl driver entry");
             assert_eq!(e.probe_symbols.get("ids").map(String::as_str), Some("clGetDeviceIDs"));
             assert_eq!(e.probe_symbols.get("info").map(String::as_str), Some("clGetDeviceInfo"));
             assert_eq!(e.driver_symbols.get("platform").map(String::as_str), Some("clGetPlatformIDs"));
@@ -1609,17 +1735,598 @@ mod opencl {
     }
 }
 
+// ── AMD ROCm 绑定族（HIP C ABI，libloading 共用装载器）──────────────────────────
+//
+// 与 CUDA 同构：hipGetDeviceCount → 逐 ordinal hipGetDeviceName。win 无 AMD 设备，
+// 本端「先配好、后验证」：枚举路径真实走 HIP C ABI，设备缺失时 context() 安全返回 None。
+// L4 说明：rocBLAS 为 C ABI 可再接，但当前机器无 ROCm，暂不接算子（不伪接通）。
+
+#[cfg(feature = "rocm")]
+mod rocm {
+    use super::libload::entry;
+    use super::*;
+    use crate::device::Vendor;
+    use std::ffi::c_char;
+    use std::sync::OnceLock;
+
+    type HipError = i32;
+    const HIP_SUCCESS: HipError = 0;
+
+    type FnGetDeviceCount = unsafe extern "C" fn(*mut i32) -> HipError;
+    type FnGetDeviceName = unsafe extern "C" fn(*mut c_char, i32, i32) -> HipError;
+
+    /// 进程级 ROCm GPU 设备快照：型号列表（ordinal = 下标）。
+    pub(crate) struct RocmCtx {
+        names: Vec<String>,
+    }
+    // SAFETY: 纯字符串快照，跨线程只读共享安全。
+    unsafe impl Send for RocmCtx {}
+    unsafe impl Sync for RocmCtx {}
+
+    static CONTEXT: OnceLock<Option<Arc<RocmCtx>>> = OnceLock::new();
+
+    pub(crate) fn context() -> Option<Arc<RocmCtx>> {
+        CONTEXT
+            .get_or_init(|| enumerate().map(|names| Arc::new(RocmCtx { names })))
+            .clone()
+    }
+
+    fn enumerate() -> Option<Vec<String>> {
+        let lib = super::libload::library("rocm")?;
+        let e = entry("rocm")?;
+        let count_sym = e.probe_symbols.get("count")?;
+        let name_sym = e.probe_symbols.get("name")?;
+        // SAFETY: 符号名取自配置且为 HIP 标准 C ABI；名称缓冲长度固定 256。
+        unsafe {
+            let count: libloading::Symbol<FnGetDeviceCount> = lib.get(count_sym.as_bytes()).ok()?;
+            let name: libloading::Symbol<FnGetDeviceName> = lib.get(name_sym.as_bytes()).ok()?;
+            let mut n = 0i32;
+            if count(&mut n) != HIP_SUCCESS || n <= 0 {
+                return None;
+            }
+            let mut names = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let mut buf = [0i8; 256];
+                if name(buf.as_mut_ptr(), buf.len() as i32, i) != HIP_SUCCESS {
+                    continue;
+                }
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
+                names.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            (!names.is_empty()).then_some(names)
+        }
+    }
+
+    fn list_devices(ctx: &RocmCtx) -> Vec<DetectedDevice> {
+        ctx.names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| DetectedDevice {
+                id: DeviceId::gpu(Vendor::new("amd"), i as u32),
+                model: Some(name.clone()),
+            })
+            .collect()
+    }
+
+    /// 首设备 ordinal+1（与 CUDA 同口径）；无设备时 context 已为 None，不会命中。
+    fn handle(ctx: &RocmCtx) -> usize {
+        if ctx.names.is_empty() {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn measure(_ctx: &RocmCtx, fallback: &Capability) -> Capability {
+        *fallback
+    }
+
+    pub(crate) fn ports(
+        driver: &DriverEntry,
+        firmware: Option<&FirmwareEntry>,
+        ownership: &Ownership,
+    ) -> Ports {
+        let _ = (driver, firmware);
+        let ctx = context();
+        vendor_ports(
+            ownership,
+            ctx,
+            context,
+            list_devices,
+            handle,
+            "ROCm",
+            measure,
+        )
+    }
+}
+
+// ── Vulkan 绑定族（C ABI 枚举层，libloading 共用装载器）────────────────────────
+//
+// L3 设备层真实接通：vkCreateInstance → vkEnumeratePhysicalDevices →
+// vkGetPhysicalDeviceProperties 取 vendorID + deviceName。L4 明确不接：Vulkan 生态
+// 无 BLAS C ABI（必须手写 GLSL/SPIR-V 着色器），违背零手写着色器约束，故只做枚举。
+
+#[cfg(feature = "vulkan")]
+mod vulkan {
+    use super::libload::entry;
+    use super::*;
+    use crate::device::Vendor;
+    use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+
+    type VkResult = i32;
+    const VK_SUCCESS: VkResult = 0;
+    type VkInstance = *mut c_void;
+    type VkPhysicalDevice = *mut c_void;
+
+    const VK_STRUCTURE_TYPE_APPLICATION_INFO: i32 = 0;
+    const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: i32 = 1;
+
+    #[repr(C)]
+    struct VkApplicationInfo {
+        s_type: i32,
+        p_next: *const c_void,
+        p_application_name: *const c_char,
+        application_version: u32,
+        p_engine_name: *const c_char,
+        engine_version: u32,
+        api_version: u32,
+    }
+
+    #[repr(C)]
+    struct VkInstanceCreateInfo {
+        s_type: i32,
+        p_next: *const c_void,
+        flags: u32,
+        p_application_info: *const VkApplicationInfo,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const c_char,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const c_char,
+    }
+
+    // 只读字段到 deviceName；_tail 吸收 limits/sparse（本层不读），保证不越界。
+    #[repr(C)]
+    struct VkPhysicalDeviceProperties {
+        api_version: u32,
+        driver_version: u32,
+        vendor_id: u32,
+        device_id: u32,
+        device_type: i32,
+        device_name: [c_char; 256],
+        _tail: [u8; 1024],
+    }
+
+    type FnCreateInstance = unsafe extern "C" fn(
+        *const VkInstanceCreateInfo,
+        *const c_void,
+        *mut VkInstance,
+    ) -> VkResult;
+    type FnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void) -> ();
+    type FnEnumeratePhysicalDevices =
+        unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
+    type FnGetPhysicalDeviceProperties =
+        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties) -> ();
+
+    /// 进程级 Vulkan GPU 设备快照：(vendorID, 型号)。句柄不跨 instance 存活，故只存元数据。
+    pub(crate) struct VulkanCtx {
+        devices: Vec<(u32, String)>,
+    }
+    // SAFETY: 纯元数据快照，跨线程只读共享安全。
+    unsafe impl Send for VulkanCtx {}
+    unsafe impl Sync for VulkanCtx {}
+
+    static CONTEXT: OnceLock<Option<Arc<VulkanCtx>>> = OnceLock::new();
+
+    pub(crate) fn context() -> Option<Arc<VulkanCtx>> {
+        CONTEXT
+            .get_or_init(|| enumerate().map(|devices| Arc::new(VulkanCtx { devices })))
+            .clone()
+    }
+
+    fn vendor_of(id: u32) -> &'static str {
+        match id {
+            0x10DE => "nvidia",
+            0x8086 => "intel",
+            0x1002 => "amd",
+            0x13B5 | 0x13B6 => "arm",
+            0x106B => "apple",
+            _ => "unknown",
+        }
+    }
+
+    fn enumerate() -> Option<Vec<(u32, String)>> {
+        let lib = super::libload::library("vulkan")?;
+        let e = entry("vulkan")?;
+        let instance_sym = e.driver_symbols.get("instance")?;
+        let destroy_sym = e.driver_symbols.get("destroy")?;
+        let ids_sym = e.probe_symbols.get("ids")?;
+        let props_sym = e.probe_symbols.get("props")?;
+        // SAFETY: 符号名取自配置且为 Vulkan 标准 C ABI；结构体按 Vulkan 头布局。
+        unsafe {
+            let create_instance: libloading::Symbol<FnCreateInstance> =
+                lib.get(instance_sym.as_bytes()).ok()?;
+            let destroy_instance: libloading::Symbol<FnDestroyInstance> =
+                lib.get(destroy_sym.as_bytes()).ok()?;
+            let enumerate_devs: libloading::Symbol<FnEnumeratePhysicalDevices> =
+                lib.get(ids_sym.as_bytes()).ok()?;
+            let get_props: libloading::Symbol<FnGetPhysicalDeviceProperties> =
+                lib.get(props_sym.as_bytes()).ok()?;
+
+            let app_info = VkApplicationInfo {
+                s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                p_next: std::ptr::null(),
+                p_application_name: c"llm2".as_ptr(),
+                application_version: 0,
+                p_engine_name: std::ptr::null(),
+                engine_version: 0,
+                api_version: 0,
+            };
+            let create_info = VkInstanceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                p_application_info: &app_info,
+                enabled_layer_count: 0,
+                pp_enabled_layer_names: std::ptr::null(),
+                enabled_extension_count: 0,
+                pp_enabled_extension_names: std::ptr::null(),
+            };
+
+            let mut instance: VkInstance = std::ptr::null_mut();
+            if create_instance(&create_info, std::ptr::null(), &mut instance) != VK_SUCCESS {
+                return None;
+            }
+            let mut n = 0u32;
+            if enumerate_devs(instance, &mut n, std::ptr::null_mut()) != VK_SUCCESS || n == 0 {
+                destroy_instance(instance, std::ptr::null());
+                return None;
+            }
+            let mut devs: Vec<VkPhysicalDevice> = vec![std::ptr::null_mut(); n as usize];
+            if enumerate_devs(instance, &mut n, devs.as_mut_ptr()) != VK_SUCCESS {
+                destroy_instance(instance, std::ptr::null());
+                return None;
+            }
+            let mut out = Vec::with_capacity(n as usize);
+            for dev in devs {
+                let mut props =
+                    std::mem::MaybeUninit::<VkPhysicalDeviceProperties>::zeroed().assume_init();
+                get_props(dev, &mut props);
+                let end = props
+                    .device_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(props.device_name.len());
+                let bytes = props.device_name[..end]
+                    .iter()
+                    .map(|&b| b as u8)
+                    .collect::<Vec<_>>();
+                out.push((
+                    props.vendor_id,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
+            destroy_instance(instance, std::ptr::null());
+            (!out.is_empty()).then_some(out)
+        }
+    }
+
+    fn list_devices(ctx: &VulkanCtx) -> Vec<DetectedDevice> {
+        ctx.devices
+            .iter()
+            .enumerate()
+            .map(|(i, (vid, name))| DetectedDevice {
+                id: DeviceId::gpu(Vendor::new(vendor_of(*vid)), i as u32),
+                model: Some(name.clone()),
+            })
+            .collect()
+    }
+
+    /// 枚举层无跨 instance 存活的设备句柄，占位非零；L4 未接，不暴露原生句柄。
+    fn handle(ctx: &VulkanCtx) -> usize {
+        if ctx.devices.is_empty() {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn measure(_ctx: &VulkanCtx, fallback: &Capability) -> Capability {
+        *fallback
+    }
+
+    pub(crate) fn ports(
+        driver: &DriverEntry,
+        firmware: Option<&FirmwareEntry>,
+        ownership: &Ownership,
+    ) -> Ports {
+        let _ = (driver, firmware);
+        let ctx = context();
+        vendor_ports(
+            ownership,
+            ctx,
+            context,
+            list_devices,
+            handle,
+            "Vulkan",
+            measure,
+        )
+    }
+}
+
+// ── SYCL 绑定族：读 SYCL.toml → 编译内嵌桥 → dlopen → L3 套件 ─────────────────
+//
+// 不写 build.rs / 不写独立 .cpp：本模块只提供「一个方法」`load()`——运行期读
+// `.cargo/device/SYCL.toml`，取其内嵌 C++ 桥（原生 oneMKL SYCL，非 ggml），按
+// `[build.<platform>]` 用 icpx / icx-cl 编译出 .so/.dll（按 source 哈希磁盘缓存），
+// dlopen 后 dlsym `sycl_sgemm / sycl_device_count / sycl_device_name`。
+// L3 经桥枚举设备并复用通用套件；L4 的 sgemm 函数指针保留为后续算子工厂接入点。
+
+#[cfg(feature = "sycl")]
+mod sycl {
+    use super::libload::vendor_name;
+    use super::*;
+    use crate::device::Vendor;
+    use crate::std::toml::{extract, extract_array, parse, Table};
+    use std::ffi::c_char;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    type FnSgemm = unsafe extern "C" fn(
+        i32,
+        i32,
+        i32,
+        f32,
+        *const f32,
+        i32,
+        *const f32,
+        i32,
+        f32,
+        *mut f32,
+        i32,
+    ) -> i32;
+    type FnDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
+    type FnDeviceName = unsafe extern "C" fn(i32, *mut c_char, i32) -> i32;
+
+    struct BuildCfg<'a> {
+        compiler: &'a str,
+        env: &'a str,
+        flags: Vec<String>,
+        libs: Vec<String>,
+        output: String,
+    }
+
+    /// 编译产物缓存：source 哈希分目录，跨进程复用（源码变更即换目录重编）。
+    struct Bridge {
+        _lib: libloading::Library,
+        #[allow(dead_code)] // L4 接入点：oneMKL sgemm，后续算子工厂复用
+        sgemm: FnSgemm,
+        device_count: FnDeviceCount,
+        device_name: FnDeviceName,
+    }
+    // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
+    unsafe impl Send for Bridge {}
+    unsafe impl Sync for Bridge {}
+
+    static BRIDGE: OnceLock<Option<Arc<Bridge>>> = OnceLock::new();
+
+    fn bridge() -> Option<Arc<Bridge>> {
+        BRIDGE.get_or_init(|| load().map(Arc::new)).clone()
+    }
+
+    fn config_path() -> PathBuf {
+        crate::meta::archive_paths()
+            .driver
+            .parent()
+            .expect("driver archive has parent dir")
+            .join("SYCL.toml")
+    }
+
+    fn build_cfg<'a>(table: &'a Table, platform: &str) -> Option<BuildCfg<'a>> {
+        let builds = extract::<&Table>(table, "build")?;
+        let b = extract::<&Table>(builds, platform)?;
+        Some(BuildCfg {
+            compiler: extract(b, "compiler")?,
+            env: extract(b, "env").unwrap_or(""),
+            flags: extract_array::<String>(b, "flags"),
+            libs: extract_array::<String>(b, "libs"),
+            output: extract(b, "output")?,
+        })
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+
+    fn compile(source: &str, cfg: &BuildCfg) -> Option<PathBuf> {
+        let root = std::env::temp_dir().join("llm2-sycl");
+        let cache = root.join(format!("{:016x}", fnv1a(source.as_bytes())));
+        let artifact = cache.join(&cfg.output);
+        if artifact.is_file() {
+            return Some(artifact);
+        }
+        std::fs::create_dir_all(&cache).ok()?;
+        let cpp = cache.join("bridge.cpp");
+        std::fs::write(&cpp, source).ok()?;
+
+        let windows = cfg!(target_os = "windows");
+        let mut tokens: Vec<String> = vec![cfg.compiler.to_string()];
+        tokens.extend(cfg.flags.iter().cloned());
+        tokens.push(format!("\"{}\"", cpp.display()));
+        if windows {
+            tokens.push(format!("/Fe:\"{}\"", artifact.display()));
+        } else {
+            tokens.push("-o".to_string());
+            tokens.push(format!("\"{}\"", artifact.display()));
+        }
+        for l in &cfg.libs {
+            tokens.push(if windows { l.clone() } else { format!("-l{l}") });
+        }
+        let cmdline = tokens.join(" ");
+        let full = if cfg.env.is_empty() {
+            cmdline
+        } else {
+            format!("{} && {}", cfg.env, cmdline)
+        };
+        let status = if windows {
+            Command::new("cmd")
+                .arg("/C")
+                .arg(&full)
+                .current_dir(&cache)
+                .status()
+                .ok()?
+        } else {
+            Command::new("bash")
+                .arg("-c")
+                .arg(&full)
+                .current_dir(&cache)
+                .status()
+                .ok()?
+        };
+        (status.success() && artifact.is_file()).then_some(artifact)
+    }
+
+    /// 「一个方法」：读 SYCL.toml → 编译 → dlopen → dlsym（进程级缓存）。
+    fn load() -> Option<Bridge> {
+        let text = std::fs::read_to_string(config_path()).ok()?;
+        let table: Table = parse(&text).ok()?;
+        let source: String = extract(&table, "source")?;
+        let meta = extract::<&Table>(&table, "meta")?;
+        let symbols: Vec<String> = extract_array(meta, "symbols");
+        let sgemm_name = symbols.first()?;
+        let count_name = symbols.get(1)?;
+        let name_name = symbols.get(2)?;
+        let cfg = if cfg!(target_os = "linux") {
+            build_cfg(&table, "linux")?
+        } else if cfg!(target_os = "windows") {
+            build_cfg(&table, "windows")?
+        } else {
+            return None;
+        };
+        let artifact = compile(&source, &cfg)?;
+        // SAFETY: 自编译的桥 .so/.dll，符号为本文件导出的 C ABI。
+        unsafe {
+            let lib = libloading::Library::new(&artifact).ok()?;
+            let sgemm: FnSgemm = *lib.get(sgemm_name.as_bytes()).ok()?;
+            let device_count: FnDeviceCount = *lib.get(count_name.as_bytes()).ok()?;
+            let device_name: FnDeviceName = *lib.get(name_name.as_bytes()).ok()?;
+            Some(Bridge {
+                _lib: lib,
+                sgemm,
+                device_count,
+                device_name,
+            })
+        }
+    }
+
+    /// 进程级 SYCL GPU 设备快照：型号列表（ordinal = 下标）。
+    pub(crate) struct SyclCtx {
+        names: Vec<String>,
+    }
+    // SAFETY: 纯字符串快照，跨线程只读共享安全。
+    unsafe impl Send for SyclCtx {}
+    unsafe impl Sync for SyclCtx {}
+
+    static CONTEXT: OnceLock<Option<Arc<SyclCtx>>> = OnceLock::new();
+
+    pub(crate) fn context() -> Option<Arc<SyclCtx>> {
+        CONTEXT
+            .get_or_init(|| enumerate().map(|names| Arc::new(SyclCtx { names })))
+            .clone()
+    }
+
+    fn enumerate() -> Option<Vec<String>> {
+        let b = bridge()?;
+        let mut n = 0i32;
+        // SAFETY: 桥符号为 C ABI，名称缓冲长度固定 256。
+        unsafe {
+            if (b.device_count)(&mut n) != 0 || n <= 0 {
+                return None;
+            }
+            let mut names = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let mut buf = [0i8; 256];
+                if (b.device_name)(i, buf.as_mut_ptr(), buf.len() as i32) != 0 {
+                    continue;
+                }
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
+                names.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            (!names.is_empty()).then_some(names)
+        }
+    }
+
+    fn list_devices(ctx: &SyclCtx) -> Vec<DetectedDevice> {
+        ctx.names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| DetectedDevice {
+                id: DeviceId::gpu(Vendor::new(vendor_name(name)), i as u32),
+                model: Some(name.clone()),
+            })
+            .collect()
+    }
+
+    fn handle(ctx: &SyclCtx) -> usize {
+        if ctx.names.is_empty() {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn measure(_ctx: &SyclCtx, fallback: &Capability) -> Capability {
+        *fallback
+    }
+
+    pub(crate) fn ports(
+        driver: &DriverEntry,
+        firmware: Option<&FirmwareEntry>,
+        ownership: &Ownership,
+    ) -> Ports {
+        let _ = (driver, firmware);
+        let ctx = context();
+        vendor_ports(
+            ownership,
+            ctx,
+            context,
+            list_devices,
+            handle,
+            "SYCL",
+            measure,
+        )
+    }
+}
+
 // ── 通用端口分派：按 `driver.binding` 分族落到对应后端模块 ─────────────────────────
 
 #[cfg(any(
     all(feature = "metal", target_vendor = "apple"),
     feature = "cuda",
-    feature = "opencl"
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
 ))]
 use crate::device::registry::DriverBinding;
 
 /// 端口工厂总入口（`framework::ports_for` 对真实绑定族分派至此）；未落地族回退空端口。
-#[cfg(any(feature = "metal", feature = "cuda", feature = "opencl"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl"
+))]
 pub(crate) fn ports(
     driver: &DriverEntry,
     firmware: Option<&FirmwareEntry>,
@@ -1636,6 +2343,18 @@ pub(crate) fn ports(
     #[cfg(feature = "opencl")]
     if driver.binding == DriverBinding::Libloading && driver.name == "opencl" {
         return opencl::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "rocm")]
+    if driver.binding == DriverBinding::Libloading && driver.name == "rocm" {
+        return rocm::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "vulkan")]
+    if driver.binding == DriverBinding::Libloading && driver.name == "vulkan" {
+        return vulkan::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "sycl")]
+    if driver.binding == DriverBinding::Libloading && driver.name == "sycl" {
+        return sycl::ports(driver, firmware, ownership);
     }
     let _ = (driver, firmware, ownership);
     Ports::new(None, None, None)
