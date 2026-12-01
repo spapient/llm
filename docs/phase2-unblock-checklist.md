@@ -23,23 +23,35 @@
 
 | 项 | 现状 | 等级 |
 | --- | --- | --- |
-| 驱动 | 580.105.08 | memory |
-| 运行库版本 | **必须 CUDA 12.6**（cuBLAS 12.6.4.1 / cudart 12.6.77）；CUDA 13.0 cuBLAS 13.1.1.3 在 sm70 上 `cublasCreate` 直接返回 status=8 `NOT_SUPPORTED`、句柄空 | memory |
-| 版本教训 | 编译器版本无关，链接 / 运行库须 12.6；远端 `/usr/local/cuda` alternatives 已手动切到 cuda-12.6（13.0 保留） | memory |
-| 桥诊断 | 句柄空回传 `-(3000 + cuBLAS status)` | memory |
+| 硬件 / 驱动 | Tesla V100-SXM2-32GB，32768 MiB，compute 7.0，驱动 580.105.08 | confirmed（本轮 `nvidia-smi` 实测） |
+| CUDA 运行库 | `/usr/local/cuda` 软链 → `cuda-12.6`；cudart `12.6.77`、cuBLAS `12.6.4.1`、nvcc 12.6 V12.6.85；`cuda-13.0`（cuBLAS `13.1.1.3`）仍保留未删 | confirmed（本轮库目录实测） |
+| 版本教训 | sm70 上运行库必须链 12.6；13.0 cuBLAS `13.1.1.3` `cublasCreate` 返回 status=8 `NOT_SUPPORTED`、句柄空；编译器版本无关，链接 / 运行库须 12.6 | memory（历史实测，本轮未重跑 `cublasCreate`） |
+| cudnn / nccl | 系统 `/usr/lib/x86_64-linux-gnu` 在位 cuDNN 9 全套（`libcudnn.so.9` + cnn/adv/graph/engines/ops/heuristic）与 `libnccl.so.2`；**非** CUDA 目录内，ldconfig 可见 | confirmed（本轮 `ldconfig` 实测） |
+| Rust | rustc 1.100.0 / cargo 1.100.1，装在 `~/.cargo/bin`（默认 PATH 需 source） | confirmed（本轮实测） |
+| 仓快照 | `/root/llm` 为解压快照（含 src/testkit/xtask/Cargo.lock/target），无 `.git` | confirmed |
+| 桥诊断 | 句柄空回传 `-(3000 + cuBLAS status)` | memory（历史约定，动工接线时复核） |
 
-### 1.3 Win 对拍机：`ssh win`（192.168.0.65，fei）
+### 1.3 Win 对拍机：`ssh win`（192.168.0.65，fei，cmd 壳）
 
 | 栈 | 现状 | 等级 |
 | --- | --- | --- |
-| 独显 / 核显 | RTX A3000 sm86 12GB + Intel UHD750；i7-11700 | memory |
-| CUDA | v13.3（nvcc 13.3.33）；`lib\x64` 在位 cublas / cublasLt / cusparse / cusolver / cufft / curand；**缺 cudnn、nccl** | memory |
-| OpenCL | 加载器在；Intel NEO ICD，设备 UHD750 GPU + i7-11700 CPU×2；无 NVIDIA OpenCL；clblast / clblas 未装 | memory |
-| SYCL | oneAPI 2026.0 base kit（compiler / runtime / TBB / UMF / DPL）；`sycl-ls` 枚举 Level-Zero UHD750 + OpenCL 后端；**oneMKL / oneDNN 未装** | memory |
-| Vulkan | loader 在位、无 VulkanSDK；设备 UHD750 1.4.323 + A3000 1.4.357 | memory |
-| 工具链 | rust / cargo 固定 1.100.0；2026-11-28 同步仓后 843 passed / 0 failed、clippy 干净；仓内无各栈 Backend/FFI，feature 为空门控位 | memory |
+| 独显 / 核显 | RTX A3000 12GB Laptop（sm86）+ Intel UHD750；i7-11700；Windows 10.0.26300.9974；NVIDIA 驱动 621.14 | confirmed（本轮 `nvidia-smi` 实测） |
+| CUDA | nvcc 13.3 V13.3.33；`lib\x64` 在位 cublas / cublasLt / cufft / curand / cusolver / cusparse / NPP 全套 / nvjpeg / `OpenCL.lib`；**缺 cudnn、nccl**（lib 与 bin 均无） | confirmed（本轮库目录实测） |
+| OpenCL | `OpenCL.dll` 在位；Intel NEO ICD：UHD750 GPU（OpenCL 3.0 NEO 32.0.101.7088）+ i7-11700 CPU×2；无 NVIDIA OpenCL 设备；clblast / clblas 未装 | confirmed（本轮 `sycl-ls` OpenCL 后端枚举） |
+| SYCL | oneAPI 2026.0（compiler / dpl / tbb / umf / common / ocloc / mkl）；`sycl-ls` 枚举 Level-Zero UHD750 + OpenCL 后端；**oneMKL 库在位**（`mkl_blas95_lp64/ilp64`、`mkl_sycl_blas_dll.lib`）；**oneDNN 缺失**（无 dnnl 目录） | confirmed（本轮目录 + sycl-ls 实测；修正旧记“oneMKL 未装”） |
+| Vulkan | loader / `vulkaninfo.exe` 在位；双设备 UHD750 + A3000；无 VulkanSDK | confirmed（本轮 `vulkaninfo --summary` 枚举） |
+| 工具链 | rustc / cargo **1.100.0-nightly**（非 stable；rustc 0dfb098f3、cargo e8cb624d5）；仓为多份解压快照（`llm`/`llm-sync`/`llm-cuda` 等），无 `.git`，本轮未重跑全量测试 | confirmed（本轮实测；修正旧记“固定 1.100.0 stable”） |
 
-### 1.4 旧仓参考件（仅作接入参照，不直接拷贝运行库假设）
+### 1.4 sha1：Moore Threads MUSA（MTT S4000）
+
+| 项 | 现状 | 等级 |
+| --- | --- | --- |
+| 硬件 | lspci 见 8 颗 Moore Threads `0327`；`mthreads-gmi` 枚举到 1 张 **MTT S4000 48GB**（49152 MiB），驱动 5.2.0-server，gmi 2.4.2；其余卡虚拟化未暴露 | confirmed（本轮实测） |
+| MUSA 工具链 | MUSA toolkit 5.2.0（2026-06-02）/ mcc 5.2.0，clang/LLVM 工具链在 `/usr/local/musa/bin`；runtime `libmusa.so.1` 在位 | confirmed（本轮 `version.json` + 目录实测） |
+| BLAS / DNN / 集合通信 | `libmublas.so.1.13.0` + `libmublasLt.so.1.13.0`；`libmudnn.so.3.4.0.0`；`libmccl.so.2.11.4`（MUSA 集合通信，对应 nccl） | confirmed（本轮库目录实测） |
+| Rust / 仓 | rustc 1.100.0（`~/.cargo/bin`）；`/root/llm` 解压快照，无 `.git`；无独立 CUDA 目录，OpenCL 仅见 CL 兼容头 | confirmed（本轮实测） |
+
+### 1.5 旧仓参考件（仅作接入参照，不直接拷贝运行库假设）
 
 | 来源 | 可复用参考 | 教训 |
 | --- | --- | --- |
@@ -149,5 +161,6 @@ D4 热路径去重复用 ─────┘
 ## 5. 不臆断声明
 
 - 除 r20 已观测的 Metal / OpenCL 条件路径外，各栈 L4 内核回读、L5 常驻队列、异步同步、数值边界与性能均为 `unknown`，动工前须在目标机复测并留日志。
+- 本轮 region41 / sha1 / Win 复测仅为**环境在位探测**（驱动 / 运行库 / 编译器 / 设备枚举 / Rust），未在这些机器上编译本仓、未跑设备内核回读；库在位不代表仓内对应 feature 可编译或后端接线通过，L3/L4 仍以仓内探针与对拍实测为准。
 - 环境表中标 `memory` 的库版本 / 设备能力可能已漂移，不得作为已验证结论引用；接入前以目标机 `sycl-ls` / `clinfo` / `nvidia-smi` / Vulkan 枚举与实际加载结果为准。
 - 本清单是动工前置核对表，不替代台账 `agent.toml` 的 accept / touches / gate 定义；条目口径冲突以台账为准。
