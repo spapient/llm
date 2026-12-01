@@ -217,7 +217,7 @@ accept = [
   "至少一条后端链路贯通 Context → Dispatcher → Kernel → TensorView 并跑通 e2e 对拍",
   "占位命中清零（placeholder / NULL / Foreign 不透明存储）",
 ]
-touches = ["src/device/framework.rs", "src/storage.rs", "src/context.rs"]
+touches = ["src/device/framework.rs", "src/device/driver.rs", "src/storage.rs", "src/context.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]

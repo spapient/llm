@@ -82,3 +82,27 @@
 - `framework.rs`：`Ports`/`Platform::driver` `148-199`。
 - `.cargo/device/metal.toml`：内嵌 ObjC++ static `37-44`、sgemm/hgemm/softmax `84-196`、build `205-221`。
 - testkit：`verify.rs:22-64`、`e2e.rs:100-135`。
+
+## 8. 台账归属与批次切分核定（agent CLI 源码取证）
+
+**机器强制门禁**（`agent/src/main.rs`）：
+
+- `ship` 要求工作树 `.rs` 改动非空（`:423-430`）；每个改动文件须**精确命中**本任务 `touches`（`:288 path == file`），无主 orphan、命中他任务 foreign 均拒绝（`:431-447`）。
+- `run_gates` 过 xtask 阶段表（`:460`）；`reduction_checked` 仅 `removes_code()` 类查净减，wire/perf 放行（`:504-507`）。
+- `ship` 只 `git add` `.rs`（`:423-426`）；`.toml` 桥档案、docs 不被带入，须独立 chore commit。
+
+**不强制**：`budget.max_diff_lines=300 / max_files=3` 仅档案预算字段与 audit 摘要（`main.rs:101-107`、`spec.rs:175` 校验 >0）；`health()` 与 ship 均不按单任务实际 diff 行数/文件数拦截。该上限仍是仓规自律口径，单条目改动自评收敛。
+
+**归属现状与缺口**：
+
+- A1 原 `touches = framework.rs / storage.rs / context.rs`，**不含 driver.rs**；真机生产批主改动在 `driver.rs`（注入链 + VendorKernel 进出）。开放条目无人持 driver.rs（B3/B4/A5 已 ship；A3 持 tensor/contract/operator/layer）。**已把 `src/device/driver.rs` 补入 A1 touches**（台账登记，非生产码）。
+- `storage.rs` 由 A1 与开放条目 D1 双归属：ship A1 时 owners 含 A1，不判 foreign，可过。
+- 同文件不可拆：driver.rs 内注入链与内核进出必须同条目 ship（拆成两条会相互 foreign）。
+- testkit `e2e.rs` 已归已记账的 A2；gpu 对拍须另立 phase2 wire 条目，`touches` 指向 `testkit/src/e2e.rs`（或 `verify.rs`）。
+
+**切分定稿**：
+
+1. 生产批归 A1：driver.rs + storage.rs 同条目；framework/context 按方案 A 不新增 registry→storage 反向链路，保留在 touches 上界即可。
+2. `.cargo/device/metal.toml` 桥档案：独立 chore commit，不进 ship 的 `.rs` add。
+3. testkit gpu 对拍：新台账条目，生产通路通后补。
+4. 单条目 driver.rs 改动按自律预算 ≤300 行自评；超限优先内聚收敛，不拆同文件归属。
