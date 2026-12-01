@@ -270,17 +270,17 @@ fn ports_for(
     // 真实 FFI 按 binding 分族落地：通用厂商库执行器（配置驱动，零手写着色器）。
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     if driver.binding == crate::device::registry::DriverBinding::Objc2Metal {
-        return crate::device::vendor::ports(driver, firmware, ownership);
+        return crate::device::driver::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "cuda")]
     if driver.binding == crate::device::registry::DriverBinding::Cudarc {
-        return crate::device::vendor::ports(driver, firmware, ownership);
+        return crate::device::driver::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "opencl")]
     if driver.binding == crate::device::registry::DriverBinding::Libloading
         && driver.name == "opencl"
     {
-        return crate::device::vendor::ports(driver, firmware, ownership);
+        return crate::device::driver::ports(driver, firmware, ownership);
     }
     let _ = (driver, firmware); // 其余族（rocm / vulkan / sycl）真实 FFI 待落地，骨架期占位
     Ports {
