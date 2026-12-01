@@ -13,10 +13,11 @@
 
 | 项 | 现状 | 等级 |
 | --- | --- | --- |
-| Metal 运行时 | Metal 4；`Metal.framework` / `MPS`(blas) / `MPSCNN`(dnn) / `MPSGraph` 系统在位；metal 编译器在 cryptex MetalToolchain 27.2.47 | memory |
-| Metal 探针 | 探针 / 固件 / 句柄测试本机通过；基础 `metal` 与 `metal-mps` 为两个子能力档，MPS 工厂受 `metal-mps` 约束 | confirmed（r20 §2.1） |
-| Metal 缺口 | `framework-metal` 为空门控位；真实 Backend、MPS 句柄、`.metal`/`.air` 内核注册属 P2 | confirmed |
-| OpenCL | 库加载 / 探针 / 句柄 / 固件 / 生产装配 / SGEMM·HGEMM 对拍用例在日志中通过 | confirmed（r20 §2.1，条件观测） |
+| 系统 / SDK | `sw_vers`：macOS 27.0.1 build 26A434；`xcrun --sdk macosx`：SDK 27.2；`system_profiler`：Apple M5 Pro，20 核，Metal 4 | confirmed（本轮系统命令实测） |
+| Metal 运行时 | `Metal.framework` / `MetalPerformanceShaders`(blas) / `MPSNeuralNetwork`(MPSCNN 子框架) / `MetalPerformanceShadersGraph` 系统在位；metal 编译器在 cryptex MetalToolchain 27.2.47，`metalfe-32023.922.4`，target `air64-apple-darwin27.0.0` | confirmed（本轮 `ls` / `xcrun metal --version` 实测） |
+| Metal 探针 / 对拍 | `--features metal-mps` 下 8 项 Metal 测试全过：probe 枚举 apple 设备、driver 真实 registryID 非零、firmware Healthy、MPS matmul / hgemm / softmax 对拍 reference 一致；观测到一条 `UNSUPPORTED: createKernel: newComputePipelineState failed` 降级日志（对应测试仍 ok，降级到可用路径），P2 自写 shader 注册时需复核 | confirmed（本轮 18 项 `device::driver` 测试） |
+| Metal 缺口 | objc2 桥 + MPS 厂商预置内核回读已通；缺口仍是自写 `.metal`/`.air` shader 编译注册、常驻命令队列与异步依赖、顶层 `framework-metal` Backend trait 落地，属 P2 | confirmed |
+| OpenCL | `OpenCL.framework` 在位；`--features opencl` 下库从档案装载、probe 枚举 GPU、real handle、firmware、matmul / hgemm 对拍 reference 一致 | confirmed（本轮复测） |
 
 ### 1.2 region41：V100-SXM2-32GB（sm70）
 
@@ -51,8 +52,8 @@
 | --- | --- | --- |
 | L1 编译接入 | feature / 依赖可编译；只证明源码分支可达 | 七主栈 feature 声明、`backends-all` 可编译（confirmed） |
 | L2 档案 / 桥源码 | TOML 档案、FFI 类型、工厂、内核映射、桥实现静态在位 | 六栈工厂静态导出；ROCm 仅 HIP 探测 / 端口档案，无 L4 工厂（confirmed） |
-| L3 本机上下文 | 测试 / 探针建立到设备 / 库的句柄 | Metal 探针通过；OpenCL 库加载通过；CUDA/MUSA/SYCL/Vulkan 测试 `context().is_none() → return` 跳过（conditional） |
-| L4 内核回读 | 厂商内核实际执行并回传 Host 对拍通过 | 除 Metal/OpenCL 条件观测外，其余栈 unknown |
+| L3 本机上下文 | 测试 / 探针建立到设备 / 库的句柄 | 本轮 `--features metal-mps,opencl` 复测：Metal/OpenCL 探针枚举、真实句柄、固件报告通过；CUDA/MUSA/SYCL/Vulkan/ROCm 测试 `context().is_none() → return` 跳过（conditional） |
+| L4 内核回读 | 厂商内核实际执行并回传 Host 对拍通过 | 本机 Metal MPS matmul/hgemm/softmax、OpenCL matmul/hgemm 对拍 reference 一致（本轮实测）；其余栈 unknown |
 | L5 常驻设备 / 队列 | 常驻张量、队列生命周期、异步依赖、跨后端内存语义与一致性 / 性能证据 | 全部 unknown |
 
 ## 3. 五条待办解锁前置清单
