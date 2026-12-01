@@ -585,68 +585,273 @@ mod native {
             })
             .collect()
     }
-}
 
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
-mod metal {
-    use super::native::{self, Bridge};
-    use super::*;
-    use crate::device::framework::CapabilityFlag;
-    use std::sync::OnceLock;
+    // ── 通用 L3 适配：metal / cuda 共享（上下文 + 句柄 + 能力实测）────────────────
 
-    // ── 共享上下文（native 桥：metal.toml 内嵌 MPS ObjC++）──────────────────────
-
-    /// 进程级 Metal 上下文：native 桥句柄。无设备时为 `None`。
-    pub(crate) struct MetalContext {
-        bridge: Arc<Bridge>,
+    /// 通用 native 后端上下文：持桥句柄。metal / cuda 共用，替代各自的 XxxContext。
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    pub(crate) struct Ctx {
+        pub bridge: Arc<Bridge>,
     }
-    // SAFETY: Bridge 为只读共享的 dlopen 句柄 + 函数指针。
-    unsafe impl Send for MetalContext {}
-    unsafe impl Sync for MetalContext {}
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    unsafe impl Send for Ctx {}
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    unsafe impl Sync for Ctx {}
 
-    static CONTEXT: OnceLock<Option<Arc<MetalContext>>> = OnceLock::new();
-
-    /// 进程级上下文懒初始化；无 Metal 设备返回 `None`（端口 / 工厂据此降级，不伪接通）。
-    pub(crate) fn context() -> Option<Arc<MetalContext>> {
-        CONTEXT
-            .get_or_init(|| {
-                let bridge = native::bridge("metal")?;
+    /// 进程级后端上下文（按名缓存）：桥装载成功且有设备才接通，否则 `None` 降级。
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    pub(crate) fn ctx(name: &'static str) -> Option<Arc<Ctx>> {
+        type CtxCache = OnceLock<Mutex<HashMap<&'static str, Option<Arc<Ctx>>>>>;
+        static CTXS: CtxCache = OnceLock::new();
+        let cache = CTXS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().ok()?;
+        map.entry(name)
+            .or_insert_with(|| {
+                let bridge = bridge(name)?;
                 // SAFETY: 桥符号为 C ABI；无设备则不接通。
                 if unsafe { (bridge.count)() } <= 0 {
                     return None;
                 }
-                Some(Arc::new(MetalContext { bridge }))
+                Some(Arc::new(Ctx { bridge }))
             })
             .clone()
     }
 
-    // ── L3 端口：探测 / 驱动 / 固件（全部经 native 统一 C ABI 契约）──────────────
+    /// 句柄取设备 0 的稳定非零句柄（Metal registryID / CUDA 序号+1）。
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    pub(crate) fn handle(ctx: &Ctx) -> usize {
+        ctx.bridge.handle_of(0) as usize
+    }
+
+    /// 能力实测：`llm_cap_flags` → fp16/bf16，余量回退档案。
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    pub(crate) fn measure(ctx: &Ctx, fallback: &Capability) -> Capability {
+        use crate::device::framework::CapabilityFlag;
+        let mut cap = *fallback;
+        let flags = ctx.bridge.caps_of(0);
+        if flags & CAP_FP16 != 0 {
+            cap = cap.with(CapabilityFlag::Fp16);
+        }
+        if flags & CAP_BF16 != 0 {
+            cap = cap.with(CapabilityFlag::Bf16);
+        }
+        cap
+    }
+
+    // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/softmax），metal/cuda 共享 ──
+
+    #[cfg(any(feature = "metal-mps", feature = "cuda"))]
+    pub(crate) mod vendor {
+        use super::{ctx, Ctx};
+        use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
+        use crate::device::registry::{KernelArchive, KernelEntry};
+        use crate::device::DeviceId;
+        use crate::dtype::DType;
+        use crate::prof::operator::{OpDef, OpKind};
+        use crate::reference::host::{read_view, write_view};
+        use crate::std::error::{FrameError, Result};
+        use crate::std::shape::MemoryLayout;
+        use crate::strategy::KernelStrategy;
+        use crate::tensor::TensorView;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        /// 厂商内核档位：配置标签（MPS 类名 / cuBLAS 函数名）→ 统一契约操作。
+        #[derive(Clone, Copy)]
+        pub(crate) enum Op {
+            MatMul,
+            SoftMax,
+        }
+
+        impl Op {
+            fn from_label(label: &str) -> Option<Self> {
+                match label {
+                    "MPSMatrixMultiplication" | "cublasSgemm" => Some(Self::MatMul),
+                    "MPSMatrixSoftMax" => Some(Self::SoftMax),
+                    _ => None,
+                }
+            }
+        }
+
+        /// 配置事实源：registry.toml → 算子名 → (厂商标签, 策略)。`select` 取本端标签字段。
+        pub(crate) fn kernel_map(
+            select: fn(&KernelEntry) -> Option<String>,
+        ) -> HashMap<String, (String, KernelStrategy)> {
+            let paths = crate::meta::archive_paths();
+            let table = crate::std::toml::load_table(
+                paths.registry.to_str().expect("registry archive path utf-8"),
+            )
+            .expect("registry archive parses");
+            let archive = KernelArchive::from_table(&table).expect("registry archive valid");
+            archive
+                .kernels
+                .iter()
+                .filter_map(|e| {
+                    select(e).map(|label| (e.kind.as_str().to_string(), (label, e.strategy)))
+                })
+                .collect()
+        }
+
+        /// 厂商预置内核：持 native 上下文 + 操作档位；前向经统一 C ABI。
+        pub(crate) struct VendorKernel {
+            def: OpDef,
+            key: OpKey,
+            ctx: Arc<Ctx>,
+            op: Op,
+            strategy: KernelStrategy,
+        }
+
+        impl VendorKernel {
+            fn sgemm(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+                if m * n == 0 {
+                    return Ok(Vec::new());
+                }
+                let f = self
+                    .ctx
+                    .bridge
+                    .sgemm
+                    .ok_or_else(|| FrameError::InvalidState("native: llm_sgemm absent".into()))?;
+                let mut out = vec![0f32; m * n];
+                // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
+                let rc = unsafe {
+                    f(m as i32, n as i32, k as i32, a.as_ptr(), b.as_ptr(), out.as_mut_ptr())
+                };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("native sgemm rc={rc}")));
+                }
+                Ok(out)
+            }
+
+            fn softmax(&self, x: &[f32], rows: usize, d: usize) -> Result<Vec<f32>> {
+                if rows == 0 {
+                    return Ok(Vec::new());
+                }
+                let f = self
+                    .ctx
+                    .bridge
+                    .softmax
+                    .ok_or_else(|| FrameError::InvalidState("native: llm_softmax absent".into()))?;
+                let mut out = vec![0f32; x.len()];
+                // SAFETY: 桥 C ABI，行 softmax；输入 / 输出长度 rows·d 一致。
+                let rc = unsafe { f(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("native softmax rc={rc}")));
+                }
+                Ok(out)
+            }
+        }
+
+        impl Operator for VendorKernel {
+            fn def(&self) -> &OpDef {
+                &self.def
+            }
+
+            fn forward(&self, ctx: &dyn ExecutionContext, inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+                let dev = ctx.device();
+                let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
+                if dt != DType::F32 {
+                    return Err(FrameError::UnsupportedDtype(dt.as_str()));
+                }
+                match self.op {
+                    Op::MatMul => {
+                        let [a, b] = inputs else {
+                            return Err(FrameError::InvalidState(format!(
+                                "native matmul: expected 2 inputs, got {}",
+                                inputs.len()
+                            )));
+                        };
+                        let a = read_view::<f32>(a)?;
+                        let b = read_view::<f32>(b)?;
+                        if a.dims.len() != 2 || b.dims.len() != 2 {
+                            return Err(FrameError::shape_mismatch(&[2, 2], &[a.dims.len(), b.dims.len()]));
+                        }
+                        let (m, k) = (a.dims[0], a.dims[1]);
+                        let (k2, n) = (b.dims[0], b.dims[1]);
+                        if k != k2 {
+                            return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                        }
+                        let out = self.sgemm(&a.elems, &b.elems, m, k, n)?;
+                        Ok(vec![write_view(&[m, n], &out, dev)?])
+                    }
+                    Op::SoftMax => {
+                        let [x] = inputs else {
+                            return Err(FrameError::InvalidState(format!(
+                                "native softmax: expected 1 input, got {}",
+                                inputs.len()
+                            )));
+                        };
+                        let a = read_view::<f32>(x)?;
+                        let d = *a.dims.last().ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
+                        let rows = a.elems.len() / d;
+                        let out = self.softmax(&a.elems, rows, d)?;
+                        Ok(vec![write_view(&a.dims, &out, dev)?])
+                    }
+                }
+            }
+        }
+
+        impl Kernel for VendorKernel {
+            fn key(&self) -> OpKey {
+                self.key.clone()
+            }
+
+            fn strategy(&self) -> KernelStrategy {
+                self.strategy
+            }
+        }
+
+        /// 通用厂商内核工厂：`prefix` 剥算子名，`map` 查标签，`backend` 取上下文。
+        /// 无设备 / 非 f32 / 未配置 / 标签不支持返回 `None`（回退参考，不伪接通）。
+        pub(crate) fn factory(
+            backend: &'static str,
+            name: &str,
+            device: DeviceId,
+            dtype: DType,
+            layout: MemoryLayout,
+            prefix: &str,
+            map: &HashMap<String, (String, KernelStrategy)>,
+        ) -> Option<Arc<dyn Kernel>> {
+            if dtype != DType::F32 {
+                return None;
+            }
+            let op_name = name.strip_prefix(prefix)?.replace('-', "_");
+            let (label, strategy) = map.get(&op_name)?;
+            let op = Op::from_label(label)?;
+            let ctx = ctx(backend)?;
+            let kind = OpKind::from_name(&op_name);
+            Some(Arc::new(VendorKernel {
+                def: OpDef::new(kind.clone(), name),
+                key: OpKey {
+                    kind,
+                    device,
+                    dtype,
+                    layout,
+                },
+                ctx,
+                op,
+                strategy: *strategy,
+            }))
+        }
+    }
+}
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+mod metal {
+    use super::native::{self, handle, measure, Ctx};
+    use super::*;
 
     fn apple_vendor(_name: &str) -> &'static str {
         "apple"
     }
 
-    /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 GPU，型号取设备名。
-    fn enumerate(ctx: &MetalContext) -> Vec<DetectedDevice> {
+    /// 进程级 Metal 上下文（native 桥：metal.toml 内嵌 MPS ObjC++）。
+    pub(crate) fn context() -> Option<Arc<Ctx>> {
+        native::ctx("metal")
+    }
+
+    /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 Metal GPU。
+    fn enumerate(ctx: &Ctx) -> Vec<DetectedDevice> {
         native::enumerate(&ctx.bridge, apple_vendor)
-    }
-
-    /// 句柄取设备 `registryID`（真实非零）。
-    fn handle(ctx: &MetalContext) -> usize {
-        ctx.bridge.handle_of(0) as usize
-    }
-
-    /// 能力实测：`llm_cap_flags`（fp16 全系、Apple9 起 bf16），余量回退档案。
-    fn measure(ctx: &MetalContext, fallback: &Capability) -> Capability {
-        let mut cap = *fallback;
-        let flags = ctx.bridge.caps_of(0);
-        if flags & native::CAP_FP16 != 0 {
-            cap = cap.with(CapabilityFlag::Fp16);
-        }
-        if flags & native::CAP_BF16 != 0 {
-            cap = cap.with(CapabilityFlag::Bf16);
-        }
-        cap
     }
 
     /// 端口工厂入口（`framework::ports_for` 按 `Objc2Metal` 绑定族分派至此）。
@@ -660,243 +865,54 @@ mod metal {
         vendor_ports(ownership, ctx, context, enumerate, handle, "Metal", measure)
     }
 
-    // ── L4 厂商预置内核：MPS 经 native 桥（llm_sgemm / llm_softmax）─────────────
+    // ── L4 厂商预置内核：MPS 经 native 通用工厂（registry.mps → 统一契约）─────────
 
     #[cfg(feature = "metal-mps")]
     mod mps {
-        use super::{context, MetalContext};
-        use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
-        use crate::device::registry::KernelArchive;
+        use super::super::native::vendor;
+        use crate::contract::Kernel;
+        use crate::device::registry::KernelEntry;
         use crate::device::DeviceId;
         use crate::dtype::DType;
-        use crate::prof::operator::{OpDef, OpKind};
-        use crate::reference::host::{read_view, write_view};
-        use crate::std::error::{FrameError, Result};
         use crate::std::shape::MemoryLayout;
         use crate::strategy::KernelStrategy;
-        use crate::tensor::TensorView;
         use std::collections::HashMap;
         use std::sync::{Arc, OnceLock};
 
-        /// 声明式内核档位：配置 MPS 类名 → 统一契约函数（薄分派，非着色器）。
-        #[derive(Clone, Copy)]
-        enum MpsOp {
-            MatMul,
-            SoftMax,
-        }
-
-        impl MpsOp {
-            fn from_class(class: &str) -> Option<Self> {
-                match class {
-                    "MPSMatrixMultiplication" => Some(Self::MatMul),
-                    "MPSMatrixSoftMax" => Some(Self::SoftMax),
-                    _ => None,
-                }
-            }
-        }
-
-        /// 配置事实源：算子规范名 → (厂商内核类名, 策略档位)，取自随仓 `registry.toml`。
+        /// 配置事实源：registry.toml 的 `mps` 字段 → 算子名 → (MPS 类名, 策略)。
         static MPS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
 
         fn mps_map() -> &'static HashMap<String, (String, KernelStrategy)> {
-            MPS_MAP.get_or_init(|| {
-                let paths = crate::meta::archive_paths();
-                let table = crate::std::toml::load_table(
-                    paths
-                        .registry
-                        .to_str()
-                        .expect("registry archive path utf-8"),
-                )
-                .expect("registry archive parses");
-                let archive = KernelArchive::from_table(&table).expect("registry archive valid");
-                archive
-                    .kernels
-                    .iter()
-                    .filter_map(|entry| {
-                        entry.mps.as_ref().map(|class| {
-                            (
-                                entry.kind.as_str().to_string(),
-                                (class.clone(), entry.strategy),
-                            )
-                        })
-                    })
-                    .collect()
-            })
+            MPS_MAP.get_or_init(|| vendor::kernel_map(|e: &KernelEntry| e.mps.clone()))
         }
 
-        /// 厂商预置内核：持 native 桥 + 编码档位；前向经统一 C ABI 调 MPS。
-        struct MpsKernel {
-            def: OpDef,
-            key: OpKey,
-            ctx: Arc<MetalContext>,
-            op: MpsOp,
-            strategy: KernelStrategy,
-        }
-
-        fn arity_err(op: &str, expected: usize, actual: usize) -> FrameError {
-            FrameError::InvalidState(format!(
-                "metal {op}: expected {expected} inputs, got {actual}"
-            ))
-        }
-
-        impl MpsKernel {
-            /// 矩阵乘：`llm_sgemm`（MPSMatrixMultiplication）→ C = A·B（行主序）。
-            fn run_matmul(
-                &self,
-                a: &[f32],
-                b: &[f32],
-                m: usize,
-                k: usize,
-                n: usize,
-            ) -> Result<Vec<f32>> {
-                if m * n == 0 {
-                    return Ok(Vec::new());
-                }
-                let sgemm =
-                    self.ctx.bridge.sgemm.ok_or_else(|| {
-                        FrameError::InvalidState("metal: llm_sgemm absent".into())
-                    })?;
-                let mut out = vec![0f32; m * n];
-                // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
-                let rc = unsafe {
-                    sgemm(
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        a.as_ptr(),
-                        b.as_ptr(),
-                        out.as_mut_ptr(),
-                    )
-                };
-                if rc != 0 {
-                    return Err(FrameError::InvalidState(format!("metal sgemm rc={rc}")));
-                }
-                Ok(out)
-            }
-
-            /// 行 softmax：`llm_softmax`（MPSMatrixSoftMax）→ 每行 d 维归一。
-            fn run_softmax(&self, x: &[f32], rows: usize, d: usize) -> Result<Vec<f32>> {
-                if rows == 0 {
-                    return Ok(Vec::new());
-                }
-                let softmax =
-                    self.ctx.bridge.softmax.ok_or_else(|| {
-                        FrameError::InvalidState("metal: llm_softmax absent".into())
-                    })?;
-                let mut out = vec![0f32; x.len()];
-                // SAFETY: 桥 C ABI，行主序；输入 / 输出长度 rows·d 一致。
-                let rc = unsafe { softmax(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
-                if rc != 0 {
-                    return Err(FrameError::InvalidState(format!("metal softmax rc={rc}")));
-                }
-                Ok(out)
-            }
-        }
-
-        impl Operator for MpsKernel {
-            fn def(&self) -> &OpDef {
-                &self.def
-            }
-
-            fn forward(
-                &self,
-                ctx: &dyn ExecutionContext,
-                inputs: &[TensorView],
-            ) -> Result<Vec<TensorView>> {
-                let dev = ctx.device();
-                let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
-                if dt != DType::F32 {
-                    return Err(FrameError::UnsupportedDtype(dt.as_str()));
-                }
-                match self.op {
-                    MpsOp::MatMul => {
-                        let [a, b] = inputs else {
-                            return Err(arity_err("matmul", 2, inputs.len()));
-                        };
-                        let a = read_view::<f32>(a)?;
-                        let b = read_view::<f32>(b)?;
-                        if a.dims.len() != 2 || b.dims.len() != 2 {
-                            return Err(FrameError::shape_mismatch(
-                                &[2, 2],
-                                &[a.dims.len(), b.dims.len()],
-                            ));
-                        }
-                        let (m, k) = (a.dims[0], a.dims[1]);
-                        let (k2, n) = (b.dims[0], b.dims[1]);
-                        if k != k2 {
-                            return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                        }
-                        let out = self.run_matmul(&a.elems, &b.elems, m, k, n)?;
-                        Ok(vec![write_view(&[m, n], &out, dev)?])
-                    }
-                    MpsOp::SoftMax => {
-                        let [x] = inputs else {
-                            return Err(arity_err("softmax", 1, inputs.len()));
-                        };
-                        let a = read_view::<f32>(x)?;
-                        let d = *a
-                            .dims
-                            .last()
-                            .ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
-                        let rows = a.elems.len() / d;
-                        let out = self.run_softmax(&a.elems, rows, d)?;
-                        Ok(vec![write_view(&a.dims, &out, dev)?])
-                    }
-                }
-            }
-        }
-
-        impl Kernel for MpsKernel {
-            fn key(&self) -> OpKey {
-                self.key.clone()
-            }
-
-            fn strategy(&self) -> KernelStrategy {
-                self.strategy
-            }
-        }
-
-        /// 厂商内核工厂（`KernelFactoryFn` 契约）：工厂键 `metal-<算子名>` → 配置声明的预置内核。
-        /// 类名 / 策略由 `registry.toml` 的 `mps` 字段驱动；MPS 调用由 `metal.toml` 内嵌桥承载。
-        /// 无设备 / 非 f32 / 未配置 / 桥装载失败返回 `None`（回退参考，不伪接通）。
+        /// 厂商内核工厂（`KernelFactoryFn` 契约）：`metal-<算子名>` → MPS 预置内核（native 通用工厂）。
+        /// 类名 / 策略由 `registry.toml` 驱动；MPS 调用由 `metal.toml` 内嵌桥承载。
         pub fn metal_factory(
             name: &str,
             device: DeviceId,
             dtype: DType,
             layout: MemoryLayout,
         ) -> Option<Arc<dyn Kernel>> {
-            if dtype != DType::F32 {
-                return None;
-            }
-            let op_name = name.strip_prefix("metal-")?.replace('-', "_");
-            let (class, strategy) = mps_map().get(&op_name)?;
-            let op = MpsOp::from_class(class)?;
-            let ctx = context()?;
-            let kind = OpKind::from_name(&op_name);
-            Some(Arc::new(MpsKernel {
-                def: OpDef::new(kind.clone(), name),
-                key: OpKey {
-                    kind,
-                    device,
-                    dtype,
-                    layout,
-                },
-                ctx,
-                op,
-                strategy: *strategy,
-            }))
+            vendor::factory("metal", name, device, dtype, layout, "metal-", mps_map())
         }
 
         #[cfg(test)]
         mod tests {
+            use super::super::super::native::{self, Ctx};
+            use super::super::context;
+            use super::{metal_factory, mps_map};
             use super::*;
             use crate::contract::ExecutionContext;
-            use crate::device::{FrameworkArchive, KernelEntry, Vendor};
-            use crate::reference::host::{self, read_view};
+            use crate::device::{FrameworkArchive, KernelArchive, KernelEntry, Vendor};
+            use crate::prof::operator::OpKind;
+            use crate::reference::host::{self, read_view, write_view};
             use crate::registry::Dispatcher;
             use crate::std::shape::MemoryLayout;
+            use crate::tensor::TensorView;
+            use std::sync::Arc;
 
-            fn ctx_or_skip() -> Arc<MetalContext> {
+            fn ctx_or_skip() -> Arc<Ctx> {
                 context().expect("Apple Silicon 真机应有 Metal 设备")
             }
 
@@ -920,18 +936,8 @@ mod metal {
 
             fn mps_archive() -> KernelArchive {
                 let entries: &[(&str, OpKind, KernelStrategy, &str)] = &[
-                    (
-                        "metal-matmul",
-                        OpKind::Matmul,
-                        KernelStrategy::Vendor,
-                        "MPSMatrixMultiplication",
-                    ),
-                    (
-                        "metal-softmax",
-                        OpKind::Softmax,
-                        KernelStrategy::Vectorized,
-                        "MPSMatrixSoftMax",
-                    ),
+                    ("metal-matmul", OpKind::Matmul, KernelStrategy::Vendor, "MPSMatrixMultiplication"),
+                    ("metal-softmax", OpKind::Softmax, KernelStrategy::Vectorized, "MPSMatrixSoftMax"),
                 ];
                 KernelArchive {
                     kernels: entries
@@ -951,15 +957,8 @@ mod metal {
             }
 
             fn mps_dispatcher() -> Dispatcher {
-                let mut dispatcher =
-                    Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
-                crate::reference::register_kernels(
-                    &mut dispatcher,
-                    &mps_archive(),
-                    gpu(),
-                    &shipped_frameworks(),
-                    metal_factory,
-                );
+                let mut dispatcher = Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+                crate::reference::register_kernels(&mut dispatcher, &mps_archive(), gpu(), &shipped_frameworks(), metal_factory);
                 dispatcher
             }
 
@@ -978,17 +977,14 @@ mod metal {
             fn assert_close(actual: &[f32], expected: &[f32]) {
                 assert_eq!(actual.len(), expected.len(), "length mismatch");
                 for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                    assert!(
-                        (a - e).abs() <= 1e-4 + 1e-4 * e.abs(),
-                        "index {i}: metal {a} vs reference {e}"
-                    );
+                    assert!((a - e).abs() <= 1e-4 + 1e-4 * e.abs(), "index {i}: metal {a} vs reference {e}");
                 }
             }
 
             // native 桥：metal.toml 内嵌 MPS 桥编译装载成功，契约函数齐备。
             crate::rstest!(metal_mps_bridge_loaded_from_config, [] {
                 let _ = ctx_or_skip();
-                let b = super::super::native::bridge("metal").expect("native bridge");
+                let b = native::bridge("metal").expect("native bridge");
                 assert!(b.sgemm.is_some(), "桥应导出 llm_sgemm");
                 assert!(b.softmax.is_some(), "桥应导出 llm_softmax");
             });
@@ -999,9 +995,7 @@ mod metal {
                 let d = mps_dispatcher();
                 let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
                 let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-                let expected =
-                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                        .unwrap();
+                let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
                 let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
                 assert_close(&actual, &expected);
             });
@@ -1025,23 +1019,11 @@ mod metal {
                 let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
                 let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
                 let gpu_kernel = d
-                    .select(
-                        OpKind::Matmul,
-                        gpu(),
-                        DType::F32,
-                        MemoryLayout::RowMajor,
-                        &[a.clone(), b.clone()],
-                    )
+                    .select(OpKind::Matmul, gpu(), DType::F32, MemoryLayout::RowMajor, &[a.clone(), b.clone()])
                     .expect("gpu select");
                 assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
                 let cpu_kernel = d
-                    .select(
-                        OpKind::Matmul,
-                        DeviceId::cpu(),
-                        DType::F32,
-                        MemoryLayout::RowMajor,
-                        &[a, b],
-                    )
+                    .select(OpKind::Matmul, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[a, b])
                     .expect("cpu select");
                 assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
             });
@@ -1049,14 +1031,8 @@ mod metal {
             // 配置事实源：mps 映射取自 registry.toml。
             crate::rstest!(metal_mps_map_is_config_driven, [] {
                 let map = mps_map();
-                assert_eq!(
-                    map.get("matmul").map(|(c, _)| c.as_str()),
-                    Some("MPSMatrixMultiplication")
-                );
-                assert_eq!(
-                    map.get("softmax").map(|(c, _)| c.as_str()),
-                    Some("MPSMatrixSoftMax")
-                );
+                assert_eq!(map.get("matmul").map(|(c, _)| c.as_str()), Some("MPSMatrixMultiplication"));
+                assert_eq!(map.get("softmax").map(|(c, _)| c.as_str()), Some("MPSMatrixSoftMax"));
                 assert!(!map.contains_key("add"));
             });
         }
@@ -1068,10 +1044,10 @@ mod metal {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::device::framework::Capability;
+        use crate::device::framework::{Capability, CapabilityFlag};
         use crate::device::{DeviceKind, Health, Vendor};
 
-        fn ctx_or_skip() -> Arc<MetalContext> {
+        fn ctx_or_skip() -> Arc<Ctx> {
             context().expect("Apple Silicon 真机应有 Metal 设备")
         }
 
@@ -1129,69 +1105,28 @@ mod metal {
 
 #[cfg(feature = "cuda")]
 mod cuda {
-    use super::native::{self, Bridge};
+    use super::native::{self, handle, measure, Ctx};
     use super::*;
-    use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
-    use crate::device::framework::CapabilityFlag;
-    use crate::device::registry::KernelArchive;
+    use crate::contract::Kernel;
+    use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
-    use crate::prof::operator::{OpDef, OpKind};
-    use crate::reference::host::{read_view, write_view};
     use crate::std::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
-    use crate::tensor::TensorView;
     use std::collections::HashMap;
     use std::sync::OnceLock;
-
-    /// 进程级 CUDA 上下文：native 桥句柄。无 NVIDIA 设备时为 `None`。
-    pub(crate) struct CudaCtx {
-        bridge: Arc<Bridge>,
-    }
-    // SAFETY: Bridge 为只读共享的 dlopen 句柄 + 函数指针。
-    unsafe impl Send for CudaCtx {}
-    unsafe impl Sync for CudaCtx {}
-
-    static CONTEXT: OnceLock<Option<Arc<CudaCtx>>> = OnceLock::new();
-
-    /// 进程级上下文懒初始化；无 CUDA 设备返回 `None`（端口 / 工厂据此降级，不伪接通）。
-    pub(crate) fn context() -> Option<Arc<CudaCtx>> {
-        CONTEXT
-            .get_or_init(|| {
-                let bridge = native::bridge("cuda")?;
-                // SAFETY: 桥符号为 C ABI；无设备则不接通。
-                if unsafe { (bridge.count)() } <= 0 {
-                    return None;
-                }
-                Some(Arc::new(CudaCtx { bridge }))
-            })
-            .clone()
-    }
 
     fn nvidia_vendor(_name: &str) -> &'static str {
         "nvidia"
     }
 
+    /// 进程级 CUDA 上下文（native 桥：cuda.toml 内嵌 CUDA+cuBLAS 源码）。
+    pub(crate) fn context() -> Option<Arc<Ctx>> {
+        native::ctx("cuda")
+    }
+
     /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 NVIDIA GPU。
-    fn enumerate(ctx: &CudaCtx) -> Vec<DetectedDevice> {
+    fn enumerate(ctx: &Ctx) -> Vec<DetectedDevice> {
         native::enumerate(&ctx.bridge, nvidia_vendor)
-    }
-
-    /// 句柄取设备序号 +1（真实非零）。
-    fn handle(ctx: &CudaCtx) -> usize {
-        ctx.bridge.handle_of(0) as usize
-    }
-
-    /// 能力实测：`llm_cap_flags`（fp16 全系、SM8.0 起 bf16），余量回退档案。
-    fn measure(ctx: &CudaCtx, fallback: &Capability) -> Capability {
-        let mut cap = *fallback;
-        let flags = ctx.bridge.caps_of(0);
-        if flags & native::CAP_FP16 != 0 {
-            cap = cap.with(CapabilityFlag::Fp16);
-        }
-        if flags & native::CAP_BF16 != 0 {
-            cap = cap.with(CapabilityFlag::Bf16);
-        }
-        cap
     }
 
     /// 端口工厂入口（`framework::ports_for` 按 `Cudarc` 绑定族分派至此）。
@@ -1205,175 +1140,36 @@ mod cuda {
         vendor_ports(ownership, ctx, context, enumerate, handle, "CUDA", measure)
     }
 
-    // ── L4 厂商预置内核：配置读函数名（registry.cublas）→ native 桥调 cuBLAS ──────
+    // ── L4 厂商预置内核：cuBLAS 经 native 通用工厂（registry.cublas → 统一契约）─────
 
+    /// 配置事实源：registry.toml 的 `cublas` 字段 → 算子名 → (cuBLAS 函数名, 策略)。
     static CUBLAS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
 
-    /// 配置事实源：算子名 → (cuBLAS 函数名, 策略)，取自 `registry.toml` 的 `cublas` 字段。
     fn cublas_map() -> &'static HashMap<String, (String, KernelStrategy)> {
-        CUBLAS_MAP.get_or_init(|| {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(
-                paths
-                    .registry
-                    .to_str()
-                    .expect("registry archive path utf-8"),
-            )
-            .expect("registry archive parses");
-            let archive = KernelArchive::from_table(&table).expect("registry archive valid");
-            archive
-                .kernels
-                .iter()
-                .filter_map(|entry| {
-                    entry.cublas.as_ref().map(|func| {
-                        (
-                            entry.kind.as_str().to_string(),
-                            (func.clone(), entry.strategy),
-                        )
-                    })
-                })
-                .collect()
-        })
+        CUBLAS_MAP.get_or_init(|| native::vendor::kernel_map(|e: &KernelEntry| e.cublas.clone()))
     }
 
-    /// 厂商预置内核：持 native 桥 + 配置函数名；前向经 `llm_sgemm` 调 cuBLAS。
-    struct CudaKernel {
-        def: OpDef,
-        key: OpKey,
-        ctx: Arc<CudaCtx>,
-        func: String,
-        strategy: KernelStrategy,
-    }
-
-    impl CudaKernel {
-        /// 矩阵乘：`llm_sgemm`（cuBLAS）→ C = A·B（行主序经列主序转置等价式落地）。
-        fn run_matmul(
-            &self,
-            a: &[f32],
-            b: &[f32],
-            m: usize,
-            k: usize,
-            n: usize,
-        ) -> Result<Vec<f32>> {
-            if m * n == 0 {
-                return Ok(Vec::new());
-            }
-            let sgemm = self
-                .ctx
-                .bridge
-                .sgemm
-                .ok_or_else(|| FrameError::InvalidState("cuda: llm_sgemm absent".into()))?;
-            let mut out = vec![0f32; m * n];
-            // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
-            let rc = unsafe {
-                sgemm(
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    a.as_ptr(),
-                    b.as_ptr(),
-                    out.as_mut_ptr(),
-                )
-            };
-            if rc != 0 {
-                return Err(FrameError::InvalidState(format!("cuda sgemm rc={rc}")));
-            }
-            Ok(out)
-        }
-    }
-
-    impl Operator for CudaKernel {
-        fn def(&self) -> &OpDef {
-            &self.def
-        }
-
-        fn forward(
-            &self,
-            ctx: &dyn ExecutionContext,
-            inputs: &[TensorView],
-        ) -> Result<Vec<TensorView>> {
-            let dev = ctx.device();
-            let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
-            if dt != DType::F32 {
-                return Err(FrameError::UnsupportedDtype(dt.as_str()));
-            }
-            let [a, b] = inputs else {
-                return Err(FrameError::InvalidState(format!(
-                    "cuda {}: expected 2 inputs, got {}",
-                    self.func,
-                    inputs.len()
-                )));
-            };
-            let a = read_view::<f32>(a)?;
-            let b = read_view::<f32>(b)?;
-            if a.dims.len() != 2 || b.dims.len() != 2 {
-                return Err(FrameError::shape_mismatch(
-                    &[2, 2],
-                    &[a.dims.len(), b.dims.len()],
-                ));
-            }
-            let (m, k) = (a.dims[0], a.dims[1]);
-            let (k2, n) = (b.dims[0], b.dims[1]);
-            if k != k2 {
-                return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-            }
-            let out = self.run_matmul(&a.elems, &b.elems, m, k, n)?;
-            Ok(vec![write_view(&[m, n], &out, dev)?])
-        }
-    }
-
-    impl Kernel for CudaKernel {
-        fn key(&self) -> OpKey {
-            self.key.clone()
-        }
-
-        fn strategy(&self) -> KernelStrategy {
-            self.strategy
-        }
-    }
-
-    /// 厂商内核工厂（`KernelFactoryFn` 契约）：工厂键 `cuda-<算子名>` → 配置声明的预置内核。
-    /// 函数名 / 策略由 `registry.toml` 的 `cublas` 字段驱动；cuBLAS 调用由 `cuda.toml` 内嵌桥承载。
-    /// 无设备 / 非 f32 / 未配置 / 桥装载失败返回 `None`（回退参考，不伪接通）。
+    /// 厂商内核工厂（`KernelFactoryFn` 契约）：`cuda-<算子名>` → cuBLAS 预置内核（native 通用工厂）。
+    /// 函数名 / 策略由 `registry.toml` 驱动；cuBLAS 调用由 `cuda.toml` 内嵌桥承载。
     pub fn cuda_factory(
         name: &str,
         device: DeviceId,
         dtype: DType,
         layout: MemoryLayout,
     ) -> Option<Arc<dyn Kernel>> {
-        if dtype != DType::F32 {
-            return None;
-        }
-        let op_name = name.strip_prefix("cuda-")?.replace('-', "_");
-        let (func, strategy) = cublas_map().get(&op_name)?;
-        // 当前仅接通 cuBLAS 单精度矩阵乘；其余函数名不伪接通。
-        if func != "cublasSgemm" {
-            return None;
-        }
-        let ctx = context()?;
-        let kind = OpKind::from_name(&op_name);
-        Some(Arc::new(CudaKernel {
-            def: OpDef::new(kind.clone(), name),
-            key: OpKey {
-                kind,
-                device,
-                dtype,
-                layout,
-            },
-            ctx,
-            func: func.clone(),
-            strategy: *strategy,
-        }))
+        native::vendor::factory("cuda", name, device, dtype, layout, "cuda-", cublas_map())
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::contract::ExecutionContext;
-        use crate::device::{FrameworkArchive, KernelEntry, Vendor};
-        use crate::reference::host::{self, read_view};
+        use crate::device::framework::CapabilityFlag;
+        use crate::device::{FrameworkArchive, KernelArchive, Vendor};
+        use crate::prof::operator::OpKind;
+        use crate::reference::host::{self, read_view, write_view};
         use crate::registry::Dispatcher;
-        use crate::std::shape::MemoryLayout;
+        use crate::tensor::TensorView;
 
         fn gpu() -> DeviceId {
             DeviceId::gpu(Vendor::new("nvidia"), 0)
@@ -1409,15 +1205,8 @@ mod cuda {
         }
 
         fn cuda_dispatcher() -> Dispatcher {
-            let mut dispatcher =
-                Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
-            crate::reference::register_kernels(
-                &mut dispatcher,
-                &cuda_archive(),
-                gpu(),
-                &shipped_frameworks(),
-                cuda_factory,
-            );
+            let mut dispatcher = Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+            crate::reference::register_kernels(&mut dispatcher, &cuda_archive(), gpu(), &shipped_frameworks(), cuda_factory);
             dispatcher
         }
 
@@ -1436,10 +1225,7 @@ mod cuda {
         fn assert_close(actual: &[f32], expected: &[f32]) {
             assert_eq!(actual.len(), expected.len(), "length mismatch");
             for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
-                    "index {i}: cuda {a} vs reference {e}"
-                );
+                assert!((a - e).abs() <= 1e-3 + 1e-3 * e.abs(), "index {i}: cuda {a} vs reference {e}");
             }
         }
 
@@ -1497,9 +1283,7 @@ mod cuda {
             let d = cuda_dispatcher();
             let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
             let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
+            let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
             let actual = run_cuda(&d, OpKind::Matmul, &[a, b]);
             assert_close(&actual, &expected);
         });
