@@ -81,8 +81,8 @@
 
 **接线前提**（在位能力与 G1–G9 缺口、S1–S5 子切片见 `phase2-a1-x2-metal-gap.md`；Rust↔桥 FFI 签名 / 所有权 / 待定裁决见 `phase2-a1-s1s3-ffi-contract.md`；行号级落码步骤 / 签名 / 门禁 / 回滚见 `phase2-a1-build-execution.md`）
 - [~] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。A4（`b237b41`）已打通 adapter→driver 委托接缝；真机设备 / 队列对象句柄上提仍待 X2-G1（桥 `llm_queue` 导出 + 内核缓存队列位）。
-- [~] 句柄打开 / 懒初始化 / 关闭 / Drop 释放路径完整，线程安全与早释护栏齐备（ADR-A1-003）。A5（`692d422`）落地 `NativeDriver::close` 默认幂等空实现；A6（`c442668`）贯通 destroy 注入链（`Bridge.destroy` 槽 + `native::destroy` + `VendorDriver.destroy` 注入 + `close` 覆写）。剩余：桥端 `llm_destroy`/`llm_queue` 导出、close 后再取句柄回错误的早释护栏（G2/G3）。
-- [ ] `StorageKind::Foreign { opaque }`（`storage.rs:131`）登记真实不透明句柄，替换 `opaque: 0` 占位（`:201`）；设备侧结果可回拷主机进 `TensorView`（ADR-A1-004；缺口 G4/G5/G6/G8）。
+- [~] 句柄打开 / 懒初始化 / 关闭 / Drop 释放路径完整，线程安全与早释护栏齐备（ADR-A1-003）。A5（`692d422`）落地 `NativeDriver::close` 默认幂等空实现；A6（`c442668`）贯通 destroy 注入链（`Bridge.destroy` 槽 + `native::destroy` + `VendorDriver.destroy` 注入 + `close` 覆写）；A7（`491ecea`）Metal 桥端 `llm_destroy` 复位登记表。剩余：`llm_queue` 队列句柄导出（D2 无读取方暂不落地）、close 后再取句柄回错误的早释护栏（G2/G3）。
+- [~] `StorageKind::Foreign { opaque }`（`storage.rs:131`）登记真实不透明句柄，替换 `opaque: 0` 占位（`:201`）；设备侧结果可回拷主机进 `TensorView`（ADR-A1-004；缺口 G4/G5/G6/G8）。A7 已贯通 `alloc/free/upload/download` 桥原语与 f32 输出上下行回环（缺符号直通降级）；`Storage::foreign` 构造点、设备索引入参与 Foreign 输入直传留 S4 同批落地。
 - [ ] `Context`（`context.rs:13`）持有真实上下文 / 队列句柄；句柄不下沉中立 `ExecutionContext`，装配期由内核结构缓存（ADR-A1-002）。
 
 **对拍基线前提**
