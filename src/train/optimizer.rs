@@ -411,22 +411,29 @@ mod tests {
     use crate::contract::Operator;
     use crate::prof::operator::OpDef;
     use crate::prof::parameter::Parameter;
+    use crate::registry::Dispatcher;
     use crate::test::{fixture_f32, fixture_reference_registry, read_f32};
     use crate::train::autodiff::GradFn;
 
-    crate::rstest!(sgd_plain_step_dispatches_update, [] {
-        let param = Parameter::trainable(
-            "w",
-            fixture_f32(&[2], &[1.0, 2.0]),
-        );
+    /// 两元素可训练参数（权重 `[1.0, 2.0]`、梯度 `[0.5, 1.0]`）+ 参考注册表 / CPU 上下文；
+    /// 四个优化器步入口共用同一夹具，用例只声明配置与期望步长。
+    fn two_param_case() -> (ParameterSet, Context, Dispatcher) {
+        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
         let mut params = ParameterSet::new(vec![param]);
         params
             .get_mut("w")
             .expect("param")
             .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
-
         let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
+        let ctx = Context::new(
+            DeviceId::cpu(),
+            crate::device::framework::Framework::native(),
+        );
+        (params, ctx, registry)
+    }
+
+    crate::rstest!(sgd_plain_step_dispatches_update, [] {
+        let (mut params, ctx, registry) = two_param_case();
         let mut sgd = Sgd::new(SgdConfig {
             lr: 0.1,
             ..Default::default()
@@ -440,15 +447,7 @@ mod tests {
     });
 
     crate::rstest!(sgd_weight_decay_couples_to_gradient, [] {
-        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
-        let mut params = ParameterSet::new(vec![param]);
-        params
-            .get_mut("w")
-            .expect("param")
-            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
-
-        let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
+        let (mut params, ctx, registry) = two_param_case();
         let mut sgd = Sgd::new(SgdConfig {
             lr: 0.1,
             weight_decay: 0.1,
@@ -464,15 +463,7 @@ mod tests {
     });
 
     crate::rstest!(sgd_momentum_first_step_matches_velocity, [] {
-        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
-        let mut params = ParameterSet::new(vec![param]);
-        params
-            .get_mut("w")
-            .expect("param")
-            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
-
-        let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
+        let (mut params, ctx, registry) = two_param_case();
         let mut sgd = Sgd::new(SgdConfig {
             lr: 0.1,
             momentum: 0.9,
@@ -488,15 +479,7 @@ mod tests {
     });
 
     crate::rstest!(adamw_first_step_matches_preconditioned_update, [] {
-        let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
-        let mut params = ParameterSet::new(vec![param]);
-        params
-            .get_mut("w")
-            .expect("param")
-            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
-
-        let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), crate::device::framework::Framework::native());
+        let (mut params, ctx, registry) = two_param_case();
         let mut adamw = AdamW::new(AdamWConfig::default());
         adamw
             .step(&mut params, &ctx, &registry)
