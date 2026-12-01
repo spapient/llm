@@ -6,6 +6,7 @@ pub mod compress;
 pub mod error;
 pub mod i18n;
 pub mod json;
+pub mod measure;
 pub mod name;
 pub mod scalar;
 pub mod sha2;
