@@ -41,15 +41,15 @@
 - Shared 存储模式；句柄位不复用后校验；Rust 侧只存 `opaque: usize`，不持裸 ObjC 引用（契约 §3）。
 - 符号缺失 → Rust 侧 `None` 降级，不硬失败（6.4）。
 
-## 3. 设备分配端口归属（待裁决，影响改动面）
+## 3. 设备分配端口归属（定稿 A）
 
 `Storage::alloc` 静态路径拿不到桥。三选项：
 
-- **A. 内核经 `Ctx/bridge` 分配**：`VendorKernel` 执行时持 `Arc<Ctx>`，经 `ctx.bridge.alloc` 取索引，直接构造 `Foreign{opaque: index}`。`Storage::alloc` 设备分支不在本批接通；设备缓冲由内核侧产出。**倾向**：与现有 `Ctx` 缓存/句柄装配（ADR-A1-002）一致，不新增 registry→storage 反向链路。
-- **B. 设备 allocator 端口**：`NativeDriver` 加 `alloc(&self, device, bytes, dtype) -> Result<NativeHandle>`，registry 按 device `port(...)` 解析；`Storage::alloc` 经 registry 取 driver。需把 registry 句柄带进静态分配路径，链路最长。
-- **C. 桥进程缓存按设备名取**：仿 `native::ctx(name)`，alloc 时按 device 名查桥缓存。仅 native 族可用，libloading 族不适用。
+- **A（定稿）. 内核经 `Ctx/bridge` 分配**：`VendorKernel` 执行时持 `Arc<Ctx>`，经 `ctx.bridge.alloc` 取索引，直接构造 `Foreign{opaque: index}`。`Storage::alloc` 设备分支不在本批接通；设备缓冲由内核侧产出。与现有 `Ctx` 缓存/句柄装配（ADR-A1-002）一致，不新增 registry→storage 反向链路。
+- ~~B. 设备 allocator 端口~~：否决。`NativeDriver` 加 `alloc`，registry 按 device `port(...)` 解析；需把 registry 句柄带进静态分配路径，链路最长。
+- ~~C. 桥进程缓存按设备名取~~：否决。仿 `native::ctx(name)` 按 device 名查桥缓存；仅 native 族可用，libloading 族不适用。
 
-> 倾向 **A**：S3a 只把桥符号 + native 注入槽 + `Foreign` 登记结构就位；真正设备分配消费方是 S4 内核。
+> 定稿 **A**：桥符号 + native 注入槽 + `Foreign` 登记结构随 S4 内核同批落地；设备分配消费方是内核，不在静态 `Storage::alloc` 接通。
 
 ## 4. Foreign 登记与回拷接缝（S3a 仅登记结构，回拷属 S3b/S4）
 
@@ -63,14 +63,14 @@
 - 独立 feature 全 `--no-run` + default `clippy` 0 warning/error 门禁；Metal 专项 `cargo test --features metal-mps --lib device::driver`（触发现场编译，源码哈希缓存 temp/llm-native）。
 - 不改 `reference.rs` 数值语义与既有测试断言；CPU/骨架 ConfigDriver/测试桩占位 NULL 白名单保留（ADR-A1-005）。
 
-## 6. 待裁决项
+## 6. 定稿裁决项（对齐契约 §6）
 
-| # | 项 | 倾向 | 备选 / 风险 |
+| # | 事项 | 定稿 | 否决项 / 理由 |
 | --- | --- | --- | --- |
 | 6.1 | 分配端口归属（§3 A/B/C） | **A 内核经 Ctx/bridge** | B 链路最长；C 仅 native 族 |
-| 6.2 | S3a 是否与 S4 合并批次 | **合并为一个真机批**：alloc/free/destroy 槽随设备张量内核同批落地，规避 dead_code 预埋 | 先出符号骨架：再踩 S2 同类预埋红线 |
+| 6.2 | S3a 是否与 S4 合并批次 | **合并为一个 A1 真机批**：alloc/free/destroy 槽随设备张量内核同批落地，规避 dead_code 预埋 | 先出符号骨架：再踩 S2 同类预埋红线 |
 | 6.3 | libloading 族本批槽位 | 全 `None` 降级，仅 metal/native 族接通 | 强行注入无参 fn：与静态 LIB 生命周期耦合 |
-| 6.4 | `Foreign` Drop 是否挂 `free` | 首版不挂，索引回收随 S4 明确所有权 | 首版挂 free：悬挂/重复 free 风险 |
+| 6.4 | `Foreign` Drop 是否挂 `free` | 首版不挂，索引回收随内核调用结束显式 free | 首版挂 free：悬挂/重复 free 风险 |
 | 6.5 | 登记表索引类型 | `i64`，-1/负为错误码位 | `usize`：错误码需另立返回通道 |
 
 ## 7. 落码前置核对清单
@@ -78,4 +78,4 @@
 - [ ] 复核 `native::Ctx`/`Bridge` 可见性与符号表解析（`driver.rs:434-460, 616-644, 717-721`）。
 - [ ] 复核 Metal `.mm` static 生命周期与 Shared 存储（`metal.toml:37-44`）。
 - [ ] 复核 `Storage::alloc`/`Foreign`/`host_bytes` 接缝（`storage.rs:131,180,198-207,313`）。
-- [ ] 定 §6.2 批次切分后再写生产码；台账 A1 一次性 ship，不可重复记账。
+- [x] §6 裁决已定稿（对齐契约 §6）；台账 A1 一次性 ship，不可重复记账。
