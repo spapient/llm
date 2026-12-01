@@ -114,3 +114,10 @@ fn bench_musa() {
     #[cfg(feature = "musa")]
     run("mthreads");
 }
+
+#[test]
+#[ignore]
+fn bench_sycl() {
+    #[cfg(feature = "sycl")]
+    run("intel");
+}

@@ -180,3 +180,16 @@ backend = "musa"
 fallback = false
 dtypes = ["f32"]
 musa = "mublasSgemm"
+
+# ── SYCL oneMKL 精确键（libloading 绑定族，配置驱动厂商库内核）─────────────────
+# 仅 sycl feature 编译期登记。不手写任何 kernel：sycl 字段声明 oneMKL SYCL 接口的
+# GEMM 预置内核（mklSgemm），执行器经 native 桥调用 Intel 已编译优化的 GPU 内核
+# （Intel 集显/独显）。未覆盖算子由 native 参考兜底。
+[[kernels]]
+name = "sycl-matmul"
+kind = "matmul"
+strategy = "vendor"
+backend = "sycl"
+fallback = false
+dtypes = ["f32"]
+sycl = "mklSgemm"

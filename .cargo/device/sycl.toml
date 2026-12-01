@@ -8,18 +8,20 @@
 #
 # 内核本体是 Intel oneMKL 二进制，本文件只做 C++ 模板 → 统一 C ABI 的薄翻译。
 
-[meta]
-name = "sycl"
-api = "oneMKL-SYCL"        # 原生 oneMKL，非 ggml；GPU 内核为 Intel 厂商二进制
-
-# SYCL 源在同平台可移植，一份 source 跨 linux/windows。
 source = '''
+// Windows 动态库需显式导出统一 C ABI 符号；其他平台默认可见。
+#ifdef _WIN32
+#define LLM_EXPORT extern "C" __declspec(dllexport)
+#else
+#define LLM_EXPORT extern "C"
+#endif
+
 #include <CL/sycl.hpp>
 #include "oneapi/mkl/blas.hpp"
 #include <cstring>
 #include <string>
 
-extern "C" int llm_dev_count() {
+LLM_EXPORT int llm_dev_count() {
     try {
         return (int)sycl::device::get_devices(sycl::info::device_type::gpu).size();
     } catch (...) {
@@ -27,7 +29,7 @@ extern "C" int llm_dev_count() {
     }
 }
 
-extern "C" int llm_dev_name(int idx, char *out, int cap) {
+LLM_EXPORT int llm_dev_name(int idx, char *out, int cap) {
     try {
         auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
         if (idx < 0 || idx >= (int)devs.size() || cap <= 0) return -1;
@@ -40,7 +42,7 @@ extern "C" int llm_dev_name(int idx, char *out, int cap) {
     }
 }
 
-extern "C" int llm_cap_flags(int idx) {
+LLM_EXPORT int llm_cap_flags(int idx) {
     try {
         auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
         if (idx < 0 || idx >= (int)devs.size()) return 0;
@@ -52,10 +54,10 @@ extern "C" int llm_cap_flags(int idx) {
     }
 }
 
-extern "C" int llm_sgemm(int m, int n, int k,
+LLM_EXPORT int llm_sgemm(int m, int n, int k,
                          const float *a, const float *b, float *c) {
     try {
-        sycl::queue q(sycl::gpu_selector_v, {});
+        sycl::queue q(sycl::gpu_selector_v);
         float *da = sycl::malloc_device<float>((size_t)m * (size_t)k, q);
         float *db = sycl::malloc_device<float>((size_t)k * (size_t)n, q);
         float *dc = sycl::malloc_device<float>((size_t)m * (size_t)n, q);
@@ -75,6 +77,12 @@ extern "C" int llm_sgemm(int m, int n, int k,
     }
 }
 '''
+[meta]
+name = "sycl"
+api = "oneMKL-SYCL"        # 原生 oneMKL，非 ggml；GPU 内核为 Intel 厂商二进制
+
+# SYCL 源在同平台可移植，一份 source 跨 linux/windows。
+
 
 [build.linux]
 compiler = "icpx"
@@ -85,9 +93,9 @@ output = "libsycl_bridge.so"
 
 [build.windows]
 compiler = "icx-cl"
-env = "call \"%ProgramFiles(x86)%\\Intel\\oneAPI\\setvars.bat\""
-flags = ["/fsycl", "/LD", "/O2"]
-libs = ["mkl_sycl_blas.lib", "mkl_sycl.lib", "mkl_core.lib", "mkl_tbb_thread.lib", "tbb.lib", "sycl.lib"]
+env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\" && call \"C:\\PROGRA~2\\Intel\\oneAPI\\setvars.bat\""
+flags = ["/fsycl", "/EHsc", "/LD", "/O2", "/LIBPATH:C:\\PROGRA~2\\Intel\\oneAPI\\mkl\\2026.0\\lib", "/LIBPATH:C:\\PROGRA~2\\Intel\\oneAPI\\tbb\\latest\\lib"]
+libs = ["mkl_sycl_blas_dll.lib", "mkl_sycl_dll.lib", "mkl_core_dll.lib", "mkl_tbb_thread_dll.lib", "tbb.lib", "sycl.lib"]
 output = "sycl_bridge.dll"
 
 # ── 驱动 / 探测端口档案（原 driver.toml [[drivers]]，本端 owns）──────────

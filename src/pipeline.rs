@@ -81,6 +81,16 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         &profile.frameworks,
         crate::device::driver::musa_factory,
     );
+    // SYCL oneMKL GPU 精确键挂 gpu:intel:0：sycl_factory 只认 sycl-* 键，内核函数名由
+    // registry.toml 的 sycl 字段声明（oneMKL SYCL GEMM，Intel 厂商内核，零手写 kernel）。
+    #[cfg(feature = "sycl")]
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        crate::device::DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+        &profile.frameworks,
+        crate::device::driver::sycl_factory,
+    );
     dispatcher
 }
 

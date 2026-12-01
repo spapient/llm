@@ -2040,6 +2040,7 @@ mod tests {
             mps: None,
             cublas: None,
             musa: None,
+            sycl: None,
         }
     }
 

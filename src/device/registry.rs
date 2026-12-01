@@ -1127,6 +1127,9 @@ pub struct KernelEntry {
     /// 厂商预置内核函数名（真机 MUSA SDK 为 mublas 前缀，如 `mublasSgemm`）：声明式指定
     /// MUSA 厂商库内核，无需手写 MUSA C++；仅 musa 后端使用，缺省为 `None`。
     pub musa: Option<String>,
+    /// 厂商预置内核函数名（oneMKL SYCL 接口，如 `mklSgemm`）：声明式指定 Intel 厂商库
+    /// 内核（SYCL 后端，Intel 集显/独显），无需手写 kernel；仅 sycl 后端使用，缺省为 `None`。
+    pub sycl: Option<String>,
 }
 
 /// 内核档案：一条内核一条登记条目。
@@ -1207,6 +1210,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     let mps = extract::<String>(table, "mps");
     let cublas = extract::<String>(table, "cublas");
     let musa = extract::<String>(table, "musa");
+    let sycl = extract::<String>(table, "sycl");
     Ok(KernelEntry {
         name,
         kind,
@@ -1217,6 +1221,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
         mps,
         cublas,
         musa,
+        sycl,
     })
 }
 
@@ -1252,7 +1257,7 @@ const ARCH_FLAG_KEYS: &[&str] = &["min", "flags"];
 const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
 /// 内核条目允许的键。
 const KERNEL_ENTRY_KEYS: &[&str] = &[
-    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas", "musa",
+    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas", "musa", "sycl",
 ];
 
 #[cfg(test)]
@@ -1608,8 +1613,8 @@ mod tests {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
         // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
-        // + 1 个 MUSA muBLAS 精确键（musa）。
-        assert_eq!(kernels.kernels.len(), 18);
+        // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）。
+        assert_eq!(kernels.kernels.len(), 19);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
         assert_eq!(native.len(), 14);
         for entry in &native {
@@ -1649,6 +1654,15 @@ mod tests {
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：musa 精确键必须指定 muBLAS 内核函数名（兼容 cuBLAS 命名）。
             assert!(entry.musa.as_deref().is_some_and(|c| c.starts_with("mublas")));
+        }
+        let sycl: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "sycl").collect();
+        assert_eq!(sycl.len(), 1);
+        for entry in &sycl {
+            assert!(!entry.fallback);
+            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert!(frameworks.get(&entry.backend).is_some());
+            // 声明式厂商内核：sycl 精确键必须指定 oneMKL SYCL GEMM 预置内核。
+            assert!(entry.sycl.as_deref().is_some_and(|c| c.starts_with("mkl")));
         }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);
