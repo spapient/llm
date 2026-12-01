@@ -121,6 +121,19 @@ pub const REGISTRY: &[BoundaryMeta] = &[
     },
 ];
 
+/// 可被 [`boundary`] 接受的执行体登记键；与下方 match 臂一一对应。展示标签见 [`REGISTRY`]。
+pub const EXECUTORS: &[&str] = &[
+    "shape_arithmetic",
+    "archive_parse",
+    "dispatch_select",
+    "weight_shard",
+    "paged_kv_cycle",
+    "format_detect",
+    "sampler_sample",
+    "format_roundtrip",
+    "optimizer_step",
+];
+
 const SHAPES: [&[usize]; 4] = [&[2, 3, 4], &[16, 32], &[1, 512, 7], &[8, 8, 8, 8]];
 
 /// 形状元素数推算 + 行主序步长推导。
