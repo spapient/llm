@@ -86,27 +86,21 @@ fn integer<T: TryFrom<i64>>(source: &Value) -> Option<T> {
     Value::as_integer(source).and_then(|v| T::try_from(v).ok())
 }
 
-impl FromSource<'_, Value> for u32 {
-    fn from_source(source: &Value) -> Option<Self> {
-        integer(source)
-    }
+macro_rules! int_source {
+    ($($ty:ty),*) => {$(
+        impl FromSource<'_, Value> for $ty {
+            fn from_source(source: &Value) -> Option<Self> {
+                integer(source)
+            }
+        }
+    )*};
 }
 
-impl FromSource<'_, Value> for u64 {
-    fn from_source(source: &Value) -> Option<Self> {
-        integer(source)
-    }
-}
+int_source!(u32, u64, usize);
 
 impl FromSource<'_, Value> for i64 {
     fn from_source(source: &Value) -> Option<Self> {
         Value::as_integer(source)
-    }
-}
-
-impl FromSource<'_, Value> for usize {
-    fn from_source(source: &Value) -> Option<Self> {
-        integer(source)
     }
 }
 
