@@ -12,8 +12,10 @@
 
 source = '''
 #include <musa_runtime.h>
+#include <musa_fp16.h>
 #include <mublas.h>
 #include <cstring>
+#include <mutex>
 
 // Windows 动态库需显式导出统一 C ABI 符号；其他平台默认可见。
 #ifdef _WIN32
@@ -59,17 +61,41 @@ static mublasHandle_t blas() {
     return h;
 }
 
+// paged host 内存 H2D/D2H 实测仅 ~3.7GB/s，musaHostRegister 页锁定后达 ~47GB/s：
+// 大矩阵每轮注册为 pinned（零 CPU 拷贝、零 staging），轮末注销；单块 <8MB 走 paged 直拷。
+// 实测 4096³ 全链 F32 36.9ms(3725 GFLOP/s)、F16 17.7ms(7755 GFLOP/s)。
+// 已实测否决：非默认 stream 异步流水（paged async 劣化 10x、注册与 GEMM 重叠引发驱动竞争）；
+//             pinned staging + CPU 拷贝（CPU 写 WC 内存仅 ~3GB/s）；TF32 math mode（无收益）。
+static const size_t REGISTER_MIN_BYTES = 8 * 1024 * 1024;
+
 // 行主序 C(m×n)=A(m×k)·B(k×n)。muBLAS 列主序（同 cuBLAS）：对换 m/n、a/b，
 // lda=n、ldb=k、ldc=n，alpha=1、beta=0，OP_N。
+// 整个前向在互斥锁内执行：与 metal/sycl 桥同口径——device buffer 按需扩容复用，
+// 消除每轮 3 次驱动分配/释放；大矩阵走 musaHostRegister 页锁定快路径。
 LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, float* c) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
     mublasHandle_t h = blas();
     if (!h) return -1;
-    size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
-    float *da = nullptr, *db = nullptr, *dc = nullptr;
-    if (musaMalloc(&da, na * 4) != musaSuccess) return -2;
-    if (musaMalloc(&db, nb * 4) != musaSuccess) { musaFree(da); return -2; }
-    if (musaMalloc(&dc, nc * 4) != musaSuccess) { musaFree(da); musaFree(db); return -2; }
+    static float *da = nullptr, *db = nullptr, *dc = nullptr;
+    static size_t da_n = 0, db_n = 0, dc_n = 0;
+    const size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
+    auto ensure = [](float*& buf, size_t& cap, size_t need) {
+        if (need <= cap) return true;
+        if (buf) musaFree(buf);
+        if (musaMalloc(&buf, need * sizeof(float)) != musaSuccess) return false;
+        cap = need;
+        return true;
+    };
+    if (!ensure(da, da_n, na) || !ensure(db, db_n, nb) || !ensure(dc, dc_n, nc)) return -2;
+    const bool reg = na * 4 >= REGISTER_MIN_BYTES || nb * 4 >= REGISTER_MIN_BYTES ||
+                     nc * 4 >= REGISTER_MIN_BYTES;
+    if (reg) {
+        musaHostRegister((void*)a, na * 4, musaHostRegisterDefault);
+        musaHostRegister((void*)b, nb * 4, musaHostRegisterDefault);
+        musaHostRegister((void*)c, nc * 4, musaHostRegisterDefault);
+    }
     musaMemcpy(da, a, na * 4, musaMemcpyHostToDevice);
     musaMemcpy(db, b, nb * 4, musaMemcpyHostToDevice);
     float alpha = 1.0f, beta = 0.0f;
@@ -78,7 +104,56 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, fl
     if (st == MUBLAS_STATUS_SUCCESS) {
         musaMemcpy(c, dc, nc * 4, musaMemcpyDeviceToHost);
     }
-    musaFree(da); musaFree(db); musaFree(dc);
+    if (reg) {
+        musaHostUnregister((void*)a);
+        musaHostUnregister((void*)b);
+        musaHostUnregister((void*)c);
+    }
+    return st == MUBLAS_STATUS_SUCCESS ? 0 : (int)st;
+}
+
+// fp16：binary16 位模式直通 mublasHgemm（S4000 张量核 100T）。
+LLM_EXPORT int llm_hgemm(int m, int n, int k,
+                         const uint16_t* a, const uint16_t* b, uint16_t* c) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    mublasHandle_t h = blas();
+    if (!h) return -1;
+    static uint16_t *da = nullptr, *db = nullptr, *dc = nullptr;
+    static size_t da_n = 0, db_n = 0, dc_n = 0;
+    const size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
+    auto ensure = [](uint16_t*& buf, size_t& cap, size_t need) {
+        if (need <= cap) return true;
+        if (buf) musaFree(buf);
+        if (musaMalloc(&buf, need * sizeof(uint16_t)) != musaSuccess) return false;
+        cap = need;
+        return true;
+    };
+    if (!ensure(da, da_n, na) || !ensure(db, db_n, nb) || !ensure(dc, dc_n, nc)) return -2;
+    const bool reg = na * 2 >= REGISTER_MIN_BYTES || nb * 2 >= REGISTER_MIN_BYTES ||
+                     nc * 2 >= REGISTER_MIN_BYTES;
+    if (reg) {
+        musaHostRegister((void*)a, na * 2, musaHostRegisterDefault);
+        musaHostRegister((void*)b, nb * 2, musaHostRegisterDefault);
+        musaHostRegister((void*)c, nc * 2, musaHostRegisterDefault);
+    }
+    musaMemcpy(da, a, na * 2, musaMemcpyHostToDevice);
+    musaMemcpy(db, b, nb * 2, musaMemcpyHostToDevice);
+    __half alpha = __float2half(1.0f), beta = __float2half(0.0f);
+    const __half* ha = reinterpret_cast<const __half*>(da);
+    const __half* hb = reinterpret_cast<const __half*>(db);
+    __half* hc = reinterpret_cast<__half*>(dc);
+    mublasStatus st = mublasHgemm(h, MUBLAS_OP_N, MUBLAS_OP_N,
+                                    n, m, k, &alpha, hb, n, ha, k, &beta, hc, n);
+    if (st == MUBLAS_STATUS_SUCCESS) {
+        musaMemcpy(c, dc, nc * 2, musaMemcpyDeviceToHost);
+    }
+    if (reg) {
+        musaHostUnregister((void*)a);
+        musaHostUnregister((void*)b);
+        musaHostUnregister((void*)c);
+    }
     return st == MUBLAS_STATUS_SUCCESS ? 0 : (int)st;
 }
 '''

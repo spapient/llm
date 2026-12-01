@@ -1650,7 +1650,8 @@ mod tests {
         assert_eq!(musa.len(), 1);
         for entry in &musa {
             assert!(!entry.fallback);
-            assert_eq!(entry.dtypes, vec![DType::F32]);
+            // matmul 登记 f32+f16（muBLAS fp16 张量核）。
+            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：musa 精确键必须指定 muBLAS 内核函数名（兼容 cuBLAS 命名）。
             assert!(entry.musa.as_deref().is_some_and(|c| c.starts_with("mublas")));

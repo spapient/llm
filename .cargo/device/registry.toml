@@ -178,7 +178,7 @@ kind = "matmul"
 strategy = "vendor"
 backend = "musa"
 fallback = false
-dtypes = ["f32"]
+dtypes = ["f32", "f16"]
 musa = "mublasSgemm"
 
 # ── SYCL oneMKL 精确键（libloading 绑定族，配置驱动厂商库内核）─────────────────
