@@ -189,6 +189,49 @@ extern "C" int llm_sgemm(int m, int n, int k,
     }
 }
 
+// 设备索引版 GEMM：a/b/c 为登记表索引；数据已在 Shared 缓冲内，桥内不再 memcpy 输入，
+// 结果留在 c 缓冲由 Rust download 回主机。MPSMatrix 按当前索引缓冲包装，MM 内核按 shape 复用。
+extern "C" int llm_sgemm_idx(int m, int n, int k,
+                             long long a_idx, long long b_idx, long long c_idx) {
+    @autoreleasepool {
+        if (m <= 0 || n <= 0 || k <= 0) return 0;
+        static std::mutex mtx_idx;
+        std::lock_guard<std::mutex> lock(mtx_idx);
+        id<MTLDevice> dev = shared_device();
+        if (!dev) return -1;
+        id<MTLCommandQueue> q = shared_queue();
+        id<MTLBuffer> ab, bb, cb;
+        {
+            std::lock_guard<std::mutex> rlock(reg_mtx);
+            if (a_idx < 0 || b_idx < 0 || c_idx < 0) return -1;
+            size_t ai = (size_t)a_idx, bi = (size_t)b_idx, ci = (size_t)c_idx;
+            if (ai >= registry.size() || bi >= registry.size() || ci >= registry.size()) return -1;
+            if (!registry[ai].buf || !registry[bi].buf || !registry[ci].buf) return -1;
+            ab = registry[ai].buf;
+            bb = registry[bi].buf;
+            cb = registry[ci].buf;
+        }
+        MPSMatrixDescriptor *ad = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:k rowBytes:k * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *bd = [MPSMatrixDescriptor matrixDescriptorWithRows:k columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *cd = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrix *am = [[MPSMatrix alloc] initWithBuffer:ab descriptor:ad];
+        MPSMatrix *bm = [[MPSMatrix alloc] initWithBuffer:bb descriptor:bd];
+        MPSMatrix *cm = [[MPSMatrix alloc] initWithBuffer:cb descriptor:cd];
+        static MPSMatrixMultiplication *mm = nil;
+        static int pm = 0, pn = 0, pk = 0;
+        if (mm == nil || pm != m || pn != n || pk != k) {
+            mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:m resultColumns:n interiorColumns:k];
+            pm = m; pn = n; pk = k;
+        }
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        [mm encodeToCommandBuffer:cmd leftMatrix:am rightMatrix:bm resultMatrix:cm];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status == MTLCommandBufferStatusError) return -2;
+        return 0;
+    }
+}
+
 // fp16 GEMM：a/b/c 为 IEEE754 binary16 位模式（2 字节/元素），MPS 内部 fp16 内核
 // （Apple GPU fp16 算力为 fp32 两倍；M5 Pro 实测纯内核 ~28.7 TFLOPS @4096³）。
 extern "C" int llm_hgemm(int m, int n, int k,
