@@ -96,12 +96,13 @@ fn close(&self, _device: &DeviceId) -> Result<()> { Ok(()) }
 | 6.2 | `llm_destroy` 首版是否真正释放静态 device/queue | **首版仅复位静态缓存对象，device/queue 留进程退出析构**：规避 magic static 销毁顺序与 ObjC 释放时序风险 | 全量释放：需精确管理 static 初始化/销毁顺序，risk 高 |
 | 6.3 | S3 改造深度：首版 Foreign 仅登记占位 vs 一步到位 upload/download 常驻 | **分两步**：S3a 先 alloc/free + Foreign 登记；S3b 再接 upload/download 与内核进出 | 一步到位：改动面大，对拍回归风险集中 |
 | 6.4 | 新符号缺失时端口行为 | 缺符号 → 对应能力 `None` 降级，回退参考档，不标已接通 | 报错硬失败：与现有可选符号降级口径不一致 |
+| 6.5 | destroy 转发挂在哪一层 | **仿 `handle` 加 `destroy: Option<fn(&C)->i32>` 注入字段**，经 vendor_ports/宏由各栈注入；不假设泛型 `C: bridge` | 给 `C` 加 bridge 访问 trait：要改各栈上下文结构，面更大 |
 
 ## 7. 落码顺序（对齐 §6.3）
 
-1. **S1**：`Bridge` 类型别名 + 字段（可选）、`load` 解析降级、`NativeDriver::close` 默认空实现；Config/Cpu/Vendor 三实现对齐。
-2. **S2**：`llm_queue`/`llm_destroy` 桥导出 + Rust 取队列句柄位；`VendorDriver.close` 接 destroy；早释护栏测试。
-3. **S3a**：`llm_alloc`/`llm_free` + 登记表；`Storage::alloc` 设备侧接 alloc，Foreign 登记真实位。
+1. **S1（已 ship A5 `692d422`）**：`NativeDriver::close` 默认幂等空实现契约端口；Config/Cpu/Vendor 继承默认。**未扩 Bridge 字段**——无消费方的可选槽会触 dead_code，留到对应消费方同批落地。
+2. **S2（调整：推迟并入 S3）**：`VendorDriver<C>` 的 `ctx: Arc<C>` 是各栈上下文泛型，不保证含 `bridge` 字段；destroy 转发须先贯通 端口工厂 `vendor_ports` → `native_l3!` 宏 → 各栈 `ports` 注入链（仿 `handle: fn(&C)->usize` 加 `destroy: Option<fn(&C)->i32>`）。桥端符号此刻全占位返回 0，单独打通注入链属预埋未消费释放通道。**裁决**：destroy/queue 转发与 S3 alloc/free 缓冲生命周期一次成型，不在本阶段预埋。
+3. **S3a**：`llm_alloc`/`llm_free` + 登记表；`Storage::alloc` 设备侧接 alloc，Foreign 登记真实位；同期落地 destroy 函数指针注入与 `VendorDriver::close` 覆写。
 4. **S3b**：`llm_upload`/`llm_download`；为 S4 设备张量链路备好上下行原语。
 
 ## 8. 不触碰面（本批红线）
