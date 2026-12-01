@@ -14,6 +14,7 @@ use crate::format::wire::{
     Record,
 };
 use crate::format::{limits, spec, WeightCodec};
+use crate::std::compress::Crc32;
 use crate::std::error::{FrameError, Result};
 use crate::std::json::{parse, Json};
 use crate::weight::{FormatKind, WeightBag};
@@ -301,30 +302,39 @@ fn locate_eocd(bytes: &[u8]) -> Result<usize> {
 
 /// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]），直接追加进 `out`。
 /// 条目计数与尺寸走 32 位窄字段；CRC-32 复用仓内 `std::compress::crc32`，与标准解压工具互通。
-pub(crate) fn build_stored(out: &mut Vec<u8>, entries: &[(&str, &[u8])]) {
+pub(crate) fn build_stored(out: &mut Vec<u8>, entries: &[(&str, &[&[u8]])]) {
     let base = out.len();
     let mut central = Vec::new();
-    for (name, data) in entries {
+    for (name, parts) in entries {
         let name_bytes = name.as_bytes();
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let mut hasher = Crc32::new();
+        for part in *parts {
+            hasher.update(part);
+        }
+        let crc = hasher.finish();
         let local_offset = (out.len() - base) as u32;
-        let crc = crate::std::compress::crc32(data);
         let mut local = [0u8; 30];
         local[0..4].copy_from_slice(&LOCAL_SIG.to_le_bytes());
         local[4..6].copy_from_slice(&20u16.to_le_bytes());
         local[8..10].copy_from_slice(&STORED.to_le_bytes());
         local[14..18].copy_from_slice(&crc.to_le_bytes());
+        local[18..22].copy_from_slice(&(len as u32).to_le_bytes());
+        local[22..26].copy_from_slice(&(len as u32).to_le_bytes());
         local[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(&local);
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
+        for part in *parts {
+            out.extend_from_slice(part);
+        }
 
         let mut cd = [0u8; 46];
         cd[0..4].copy_from_slice(&CD_SIG.to_le_bytes());
         cd[4..6].copy_from_slice(&20u16.to_le_bytes());
         cd[6..8].copy_from_slice(&20u16.to_le_bytes());
         cd[16..20].copy_from_slice(&crc.to_le_bytes());
-        cd[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        cd[24..28].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        cd[20..24].copy_from_slice(&(len as u32).to_le_bytes());
+        cd[24..28].copy_from_slice(&(len as u32).to_le_bytes());
         cd[28..30].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         cd[42..46].copy_from_slice(&local_offset.to_le_bytes());
         central.extend_from_slice(&cd);
@@ -394,13 +404,15 @@ impl WeightCodec for PickleContainer {
         let declared = spec(FormatKind::Torch);
         let prefix = &declared.member_prefix;
         let names: Vec<String> = keys.iter().map(|key| format!("{prefix}{key}")).collect();
-        let mut members: Vec<(&str, &[u8])> = Vec::with_capacity(planned.len() + 1);
-        members.push((&declared.index_member, &index));
+        let index_parts: [&[u8]; 1] = [&index];
+        let bodies: Vec<[&[u8]; 1]> = planned.iter().map(|item| [item.bytes]).collect();
+        let mut members: Vec<(&str, &[&[u8]])> = Vec::with_capacity(planned.len() + 1);
+        members.push((declared.index_member.as_str(), &index_parts));
         members.extend(
             names
                 .iter()
                 .map(String::as_str)
-                .zip(planned.iter().map(|item| item.bytes)),
+                .zip(bodies.iter().map(|body| body.as_slice())),
         );
         build_stored(out, &members);
         Ok(())
@@ -466,12 +478,13 @@ impl WeightCodec for ArrayContainer {
         if planned.is_empty() {
             return Err(bad!("numpy: empty archive"));
         }
-        let members: Vec<Vec<u8>> = planned
+        let headers: Vec<Vec<u8>> = planned
             .iter()
-            .map(|item| encode_member(item.dtype, &item.shape, item.bytes))
+            .map(|item| member_header(item.dtype, &item.shape, item.bytes.len()))
             .collect::<Result<_>>()?;
-        if let [single] = members.as_slice() {
+        if let [single] = headers.as_slice() {
             out.extend_from_slice(single);
+            out.extend_from_slice(planned[0].bytes);
             return Ok(());
         }
         let suffix = &spec(FormatKind::Numpy).member_suffix;
@@ -479,10 +492,15 @@ impl WeightCodec for ArrayContainer {
             .iter()
             .map(|item| format!("{}{suffix}", item.name))
             .collect();
-        let entries: Vec<(&str, &[u8])> = names
+        let bodies: Vec<[&[u8]; 2]> = headers
+            .iter()
+            .zip(&planned)
+            .map(|(header, item)| [header.as_slice(), item.bytes])
+            .collect();
+        let entries: Vec<(&str, &[&[u8]])> = names
             .iter()
             .map(String::as_str)
-            .zip(members.iter().map(Vec::as_slice))
+            .zip(bodies.iter().map(|body| body.as_slice()))
             .collect();
         build_stored(out, &entries);
         Ok(())
@@ -513,11 +531,11 @@ fn dtype_of(typestring: &str) -> Result<DType> {
 }
 
 /// 装配单个 `.npy` 成员：v1.0 头字典按 64 字节边界空格补齐并以换行收尾。
-fn encode_member(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> {
+fn member_header(dtype: DType, shape: &[usize], data_len: usize) -> Result<Vec<u8>> {
     check_rank(shape.len())?;
     let expected = byte_extent(dtype, shape)?;
-    if data.len() != expected {
-        return Err(bad!("npy: data length {} != {expected}", data.len()));
+    if data_len != expected {
+        return Err(bad!("npy: data length {data_len} != {expected}"));
     }
     let dims = shape
         .iter()
@@ -528,17 +546,15 @@ fn encode_member(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> 
         "{{'descr': '{}', 'fortran_order': False, 'shape': ({dims}), }}",
         descr_of(dtype)?
     );
-    while (10 + header.len() + 1) % 64 != 0 {
-        header.push(' ');
-    }
+    // 头字典补空格到 64B 对齐（含尾换行），一次算出补白量。
+    header.push_str(&" ".repeat((64 - (11 + header.len()) % 64) % 64));
     header.push('\n');
-    let mut out = Vec::with_capacity(10 + header.len() + data.len());
+    let mut out = Vec::with_capacity(10 + header.len());
     out.extend_from_slice(array_magic());
     out.push(1);
     out.push(0);
     out.extend_from_slice(&(header.len() as u16).to_le_bytes());
     out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(data);
     Ok(out)
 }
 
@@ -1183,8 +1199,14 @@ mod tests {
 
     /// 独立档案构造（用例夹具）：生产写出直接追加进调用方缓冲。
     fn stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let bodies: Vec<[&[u8]; 1]> = entries.iter().map(|(_, data)| [*data]).collect();
+        let parts: Vec<(&str, &[&[u8]])> = entries
+            .iter()
+            .map(|(name, _)| *name)
+            .zip(bodies.iter().map(|body| body.as_slice()))
+            .collect();
         let mut out = Vec::new();
-        build_stored(&mut out, entries);
+        build_stored(&mut out, &parts);
         out
     }
     use crate::test::{fixture_f32, read_f32};
