@@ -239,6 +239,24 @@ touches = ["testkit/src/e2e.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "A4"
+phase = 2
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 1
+title = "adapter 句柄委托 driver 端口收口：native_handle 转发 NativeDriver，骨架/CPU 口径等价"
+accept = [
+  "BundlePlatform / ReferencePlatform native_handle 优先委托 ports.driver().handle；端口缺失回退原 placeholder 口径",
+  "既有归属外 is_err、骨架归属内 NULL 等价断言不破；本批不补 close / Foreign 登记 / Context 句柄",
+  "fmt/clippy/test 门禁绿；default 骨架编译行为不变",
+]
+touches = ["src/device/framework.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "A3"
 phase = 2
 kind = "wire"
