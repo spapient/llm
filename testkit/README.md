@@ -61,6 +61,7 @@ rounds = 64                      # 参数化：采样轮次（缺省回退 [defa
 | `verify` | 参考内核与候选内核双跑对拍 |
 | `bench` / `iai` | wall-clock / 确定性计时 harness 与报告模型 |
 | `cov` | 覆盖率场景登记与阈值裁决（行覆盖统计本体走外部 llvm-cov） |
+| `mutate` | 变异测试汇总：cargo-mutants `mutants.out` 四清单解析、kill rate 与 `[mutants].kill_floor_pct` 门槛裁决（xtask `mutants` 阶段消费） |
 
 ## 约定
 

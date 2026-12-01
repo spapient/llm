@@ -125,12 +125,20 @@ pub struct CovGate {
     pub line_floor_pct: f64,
 }
 
+/// 变异测试（`mutants` 阶段）口径。
+#[derive(Clone, Debug)]
+pub struct MutantsGate {
+    /// kill rate 下限（百分比，`0..=100`）：`caught / (caught + missed + timeout)`。
+    pub kill_floor_pct: f64,
+}
+
 /// 门禁配置全集；各子段独立装配、独立校验。
 #[derive(Clone, Debug, Default)]
 pub struct GateConfig {
     pub bench: BenchGate,
     pub iai: IaiGate,
     pub cov: CovGate,
+    pub mutants: MutantsGate,
 }
 
 impl Default for BenchGate {
@@ -154,6 +162,14 @@ impl Default for CovGate {
     fn default() -> Self {
         Self {
             line_floor_pct: 55.0,
+        }
+    }
+}
+
+impl Default for MutantsGate {
+    fn default() -> Self {
+        Self {
+            kill_floor_pct: 100.0,
         }
     }
 }
@@ -223,10 +239,25 @@ impl GateConfig {
             None => CovGate::default(),
         };
 
-        Ok(Self { bench, iai, cov })
+        let mutants = match table.get("mutants").and_then(|v| v.as_table()) {
+            Some(section) => {
+                reject_unknown(section, &["kill_floor_pct"], "mutants")?;
+                MutantsGate {
+                    kill_floor_pct: f64_at(section, "kill_floor_pct").unwrap_or_default(),
+                }
+            }
+            None => MutantsGate::default(),
+        };
+
+        Ok(Self {
+            bench,
+            iai,
+            cov,
+            mutants,
+        })
     }
 
-    /// 校验不变量：容差开区间 `(0,1)`、覆盖下限闭区间 `[0,100]`、基准轮次与暖身 ≥ 1。
+    /// 校验不变量：容差开区间 `(0,1)`、覆盖与 kill rate 下限闭区间 `[0,100]`、基准轮次与暖身 ≥ 1。
     fn validate(&self) -> Result<(), String> {
         let limit = self.bench.regression_limit;
         if !(limit > 0.0 && limit < 1.0) {
@@ -235,6 +266,10 @@ impl GateConfig {
         let floor = self.cov.line_floor_pct;
         if !(0.0..=100.0).contains(&floor) {
             return Err(format!("cov.line_floor_pct {floor} out of [0, 100]"));
+        }
+        let kill = self.mutants.kill_floor_pct;
+        if !(0.0..=100.0).contains(&kill) {
+            return Err(format!("mutants.kill_floor_pct {kill} out of [0, 100]"));
         }
         if self.bench.warmup == 0 || self.bench.iterations == 0 || self.iai.iterations == 0 {
             return Err("bench/iai iterations and warmup must be >= 1".to_owned());
@@ -584,6 +619,8 @@ mod tests {
             iterations = 200
             [cov]
             line_floor_pct = 60.5
+            [mutants]
+            kill_floor_pct = 65.0
             "#,
         );
         let config = GateConfig::from_table(&table).expect("sections assemble");
@@ -593,6 +630,7 @@ mod tests {
         assert_eq!(config.bench.iterations, 500);
         assert_eq!(config.iai.iterations, 200);
         assert_eq!(config.cov.line_floor_pct, 60.5);
+        assert_eq!(config.mutants.kill_floor_pct, 65.0);
         config.validate().expect("overrides validate");
     });
 

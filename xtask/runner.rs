@@ -10,6 +10,7 @@ use std::time::Instant;
 use llm2::std::i18n::render;
 use testkit::baseline::report_from_text;
 use testkit::gate::GateConfig;
+use testkit::mutate;
 
 use crate::stage::{Selection, Stage};
 
@@ -264,11 +265,14 @@ fn launch_per_package(stage: &Stage, gate: &GateConfig) -> bool {
 }
 
 /// 单条命令执行：计时并按退出状态归类成败；入口缺失与非零退出分别记录。
-/// 基准阶段捕获输出以归档对比，其余阶段输出继承终端流式回显。
+/// 基准阶段捕获输出以归档对比，变异测试阶段加 kill rate 裁决，其余阶段输出继承终端流式回显。
 fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
     let started = Instant::now();
     let (program, mut args) = command_line(stage, extra);
     args = apply_gate_threshold(args, stage, gate);
+    if stage.id == "mutants" {
+        return launch_mutants(program, args, gate, started);
+    }
     let status = if stage.id == "bench" {
         run_bench(program, args, gate)
     } else {
@@ -311,6 +315,37 @@ fn apply_gate_threshold(mut args: Vec<String>, stage: &Stage, gate: &GateConfig)
         args.push(gate.cov.line_floor_pct.to_string());
     }
     args
+}
+
+/// 变异测试阶段：工具退出码 + kill rate 门槛双裁决。
+///
+/// `cargo mutants` 退出码 2 表示存在漏网变异体；随后由 [`mutate::Summary`] 读 `mutants.out`
+/// 四清单复核 `[mutants].kill_floor_pct`。任一不过即阶段失败，便于把「0 漏网」设为长期门槛
+/// 的同时用当前实测基线渐进逼近。
+fn launch_mutants(program: String, args: Vec<String>, gate: &GateConfig, started: Instant) -> bool {
+    let tool_ok = matches!(Command::new(program).args(args).status(), Ok(s) if s.success());
+    let summary = mutate::Summary::from_dir("mutants.out");
+    let rate = summary.kill_rate().unwrap_or(0.0);
+    eprintln!(
+        "    mutants caught={} missed={} timeout={} unviable={} kill={:.1}% floor={:.1}%",
+        summary.caught,
+        summary.missed,
+        summary.timed_out,
+        summary.unviable,
+        rate * 100.0,
+        gate.mutants.kill_floor_pct
+    );
+    let passed = tool_ok && summary.pass(gate.mutants.kill_floor_pct);
+    let elapsed = format_elapsed(started);
+    if passed {
+        println!("    {}", render("en", "xtask.ok", &[("elapsed", &elapsed)]));
+    } else {
+        eprintln!(
+            "    {}",
+            render("en", "xtask.exit_failed", &[("code", "kill-rate")])
+        );
+    }
+    passed
 }
 
 /// 基准阶段：捕获 stdout/stderr 并原样透传，成功后归档自研报告行并比对基线；回归只告警不阻断。

@@ -197,6 +197,18 @@ pub const STAGES: &[Stage] = &[
         default: false,
         per_package: false,
     },
+    Stage {
+        id: "mutants",
+        category: "mutants",
+        tool: "mutants",
+        program: "cargo",
+        // 变异测试是重量级门禁（每个变异体一次编译 + 测试套件），不进默认集。
+        // 工具退出码 2 = 存在漏网变异体；kill rate 门槛裁决由 runner 读 `mutants.out`
+        // 四清单后按 `[mutants].kill_floor_pct` 复核（见 `runner::launch_mutants`）。
+        args: &["mutants", "--no-shuffle"],
+        default: false,
+        per_package: false,
+    },
 ];
 
 /// 已解析的选择结果：待执行阶段列表与全局开关。

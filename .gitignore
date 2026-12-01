@@ -12,3 +12,6 @@
 # 编辑器备份
 *.rs.bk
 *.orig
+
+# cargo-mutants 产出
+mutants.out/
