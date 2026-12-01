@@ -3,12 +3,13 @@
 # 只调 Runtime/muBLAS C API，无自定义 kernel）→ 按 source 哈希缓存 → dlopen 绑定统一符号。
 # 换平台只改 [build.*]，Rust 零改动。缺省符号自动降级。矩阵乘走 muBLAS。
 #
-# 已按真机 MUSA SDK 5.2.0（Linux，mcc 5.2.0）校准：
+# 已按真机 MUSA SDK 5.2.0（Linux x86_64，mcc 5.2.0 / clang-14，MTT S4000 cc2.2）校准：
 #   Runtime = musa 前缀（musaGetDeviceCount / musaGetDeviceProperties / musaMalloc / musaMemcpy /
 #             musaFree，库 libmusart.so）；
-#   muBLAS = mublas 前缀（mublasCreate / mublasSgemm / mublasHandle_t / MUBLAS_OP_N /
-#            MUBLAS_STATUS_SUCCESS，库 libmublas.so）。
-# Windows 侧的 mcc / 库名仍按同构推断（无 win 真机），待 win 真机校准。
+#   muBLAS = mublas 前缀（mublasCreate / mublasSgemm / mublasHgemm / mublasHandle_t /
+#            MUBLAS_OP_N / MUBLAS_STATUS_SUCCESS，库 libmublas.so；库目录是 lib 而非 lib64）。
+# 真机对拍：桥 .so dlopen 7 符号齐全，sgemm / hgemm 端到端数值一致；mcc 按 `-x musa` 内置
+# 头/库搜索，不依赖 MUSA_HOME 环境变量。Windows 侧的 mcc / 库名仍按同构推断（无 win 真机）。
 
 source = '''
 #include <musa_runtime.h>
@@ -47,7 +48,8 @@ LLM_EXPORT unsigned long long llm_dev_handle(int idx) {
     return (unsigned long long)(idx + 1);
 }
 
-// MUSA 支持 fp16/bf16：bit0=fp16、bit1=bf16，按统一契约直接给出（代际细分可待真机校准）。
+// 能力位报硬件支持（bit0=fp16、bit1=bf16；S4000 官方规格 FP16/BF16 张量在位）。桥内当前仅接
+// fp16 GEMM，bf16 算子走 mublasGemmEx 备选路径，属 P2；能力位与桥算子实现分层，不随后者回退。
 LLM_EXPORT int llm_cap_flags(int idx) {
     if (idx < 0 || idx >= dev_count()) return 0;
     return 3;
@@ -141,7 +143,7 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, fl
         });
 }
 
-// fp16：binary16 位模式直通 mublasHgemm（S4000 张量核 100T）。
+// fp16：binary16 位模式直通 mublasHgemm（S4000 FP16/BF16 张量理论峰值 100 TFLOPS，官方规格）。
 LLM_EXPORT int llm_hgemm(int m, int n, int k,
                          const uint16_t* a, const uint16_t* b, uint16_t* c) {
     return gemm_forward(m, n, k, a, b, c,

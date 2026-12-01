@@ -167,6 +167,15 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：删除 `src/device/bench.rs` 与 `device/mod.rs` 的 `mod bench;` 声明；夹具迁入 `test.rs`（`cfg(test)`），设备夹具与 CPU 参考夹具分段注释；新增 `bench_case!` 登记宏（生成 `#[test] #[ignore]`），6 个入口一律经宏登记，消除裸 `#[test]`；CPU 基线夹具更名 `cpu_baseline` 避免与入口 `bench_cpu` 同名重定义；零后端未引用的 `bench_matmul` / `run` 补 `#[allow(dead_code)]`；补 `cfg(test)` 导入；README / audit 测试纪律口径补 `bench_case!`，顺带修正 `src/test.rs` 路径笔误。
 - **验证**：门禁十阶段全绿；529 passed（llm2 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored / 0 failed；default 与 `backends-all` `--all-targets` check 干净（仅已知 `cudarc` / `objc2-metal` 预留依赖 manifest 警告）。
 
+#### F19 MUSA 真机闭环：SDK 符号核对 + 桥编译 + sgemm/hgemm 对拍基准
+
+- **现象**：F17 仅文档层核对，桥内 `mublasHgemm`、`musaHostRegister/Unregister/Default` 等符号与端到端数值未经真机验证；本轮在 sha1 云主机 Moore Threads 真机集群（MTT S4000，cc 2.2，MUSA SDK 5.2.0 / mcc 5.2.0 封装 clang-14）完成桥 native 层真机闭环。
+- **真机核对**：SDK 根 `/usr/local/musa`，库目录是 `lib`（非 `lib64`）；Runtime 族（`musaGetDeviceCount/Properties/Malloc/Free/Memcpy/Success/HostRegister/HostUnregister/HostRegisterDefault`）、muBLAS（`mublasSgemm`/`mublasHgemm`、`mublasHandle_t`、`mublasStatus`、`MUBLAS_OP_N=111`、`MUBLAS_STATUS_SUCCESS=0`）与 `__half`/`__float2half` 均在位；host 编译 `mcc -x musa` 不依赖 `MUSA_HOME` 环境变量，内置头/库搜索可达。基础 muBLAS 无独立 bf16 GEMM（bf16 走 `mublasGemmEx` 泛型入口）。
+- **编译 / 对拍**：从 `musa.toml` `source` 抽出桥源码，mcc 编成 `libmusa_bridge.so`，7 个统一契约符号导出齐全，`ldd` 把 `libmublas.so.1`/`libmusart.so.5` 解析到 SDK lib；C 驱动 `dlopen` 后 `dev_count=1`、`dev_name=MTT S4000`，2×3×2 形状 `sgemm` 与 `hgemm` 结果与主机参考矩阵 MATCH（fp16 精度容差内）。
+- **基准**：端到端（含 H2D/D2H 同步拷贝、桥内缓冲复用/持久 pin）多档位实测——f16 大尺寸显著领先 f32；4096³ f16 ≈31.4 TFLOPS、f32 ≈5.0 TFLOPS（含拷贝与调度噪声，非纯 kernel 峰值；官方规格 FP16/BF16 张量理论峰值 100 TFLOPS、FP32 25T）。小档位受 kernel 启动开销占比影响，数字抖动大。
+- **处置**：Linux flags 去掉 nvcc 风格 `-Xcompiler`（mcc/clang-14 不认，触发 unused-command-line-argument 告警），`-fPIC` 直传；保留 `-x musa`（去掉后内置头路径失效、`musa_runtime.h` not found）；档案头注释补真机校准结论与库目录事实；hgemm 注释 100T 标注为官方理论峰值；bf16 能力位澄清为硬件能力声明、桥算子路径属 P2。
+- **验证**：门禁十阶段全绿，529 passed / 8 skipped；本轮未增删 Rust 用例。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -179,7 +188,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`MemoryPool` 容量上限 / 释放记账**：`cap()` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`；真实指针 / VA 由 framework 适配托管，待设备侧存储落地再补。
 - **`Context::stream()` 锁中毒口径**：当前 `read().ok()?` 把 poison 静默降级为 `None`；与 `graph.rs` 显式报错口径不一致，但该访问器暂无生产调用方，待多流并发落地时一并改 `Result`。
 - **`config_by_kind` 索引化**：族选核反查配置当前线性扫描；骨架配置数极少，待算子清单增长后再建 kind→config 索引。
-- **MUSA 桥符号真机校准**：`musa.toml` 内嵌桥的 `mublasHgemm` 常规接口名（官方 fp16 示例走 muBLASLt `mublasLtMatmul` + `MUSA_R_16F`）、`musaHostRegister` / `musaHostUnregister` / `musaHostRegisterDefault` 符号，需在真机 SDK 5.2 头文件逐一核对；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
+- **MUSA 剩余真机与接线候选**：F19 已在 S4000 真机完成桥符号核对、`.so` 编译与 sgemm/hgemm 对拍；远端无 cargo/rustc 与仓源码副本，Rust 侧 libloading 装载链 + 端到端对拍/基准待装工具链同步源码后跑通。bf16 GEMM 走 `mublasGemmEx` 泛型入口、fp16 备选 muBLASLt（`mublasLtMatmul` + 工作区/算法选择调优）尚未接入；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
 - **OpenCL Xe f16 内核网格待真机复核**：`opencl.toml` 的 `sgemm_xe_f16` 常量 `XE_BN=32`，但 host 对齐判定 `n%64`、列组数 `ceil(n/64)`；内核 `nt` 取 `get_num_groups(1)`（一维压缩 grid 下恒为 1），与已真机验证的 f32 `sgemm_xe` 内核在内部按 `N/XE_BN` 自算 `nt` 的模式分歧，列维 SLM / 线程映射亦待核对。本机 macOS 无 Intel iGPU 与 OpenCL 编译器，未编译对拍；非整块对齐形状回退到主机侧 fp32 路径保证正确性。待 Win UHD750 真机编译并与 f32 结果对拍后再定块宽 / 网格。
 
 ### P2 — 本轮评估后搁置的 engine 候选（附取舍，不在骨架期预埋）
