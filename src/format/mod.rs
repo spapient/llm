@@ -25,6 +25,7 @@ pub(crate) mod wire;
 #[allow(clippy::module_inception)]
 mod format;
 pub(crate) use format::{limits, spec, Spec};
+pub(crate) use wire::Body;
 
 pub use crate::weight::FormatKind;
 
@@ -39,7 +40,13 @@ use std::sync::{Arc, OnceLock};
 /// 格式编解码契约。写出统一为**追加**语义（在 `out` 末尾续写整份档案）。
 pub(crate) trait WeightCodec: Send + Sync {
     fn kind(&self) -> FormatKind;
-    fn read(&self, bytes: &[u8]) -> Result<WeightBag>;
+    /// 按载体读入：文件映射块走零拷贝切片，内存字节走拷贝装配。
+    fn read_body(&self, body: &Body<'_>) -> Result<WeightBag>;
+
+    /// 内存字节读入（载体无 backing 块时的便捷入口）。
+    fn read(&self, bytes: &[u8]) -> Result<WeightBag> {
+        self.read_body(&Body::Bytes(bytes))
+    }
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>;
 }
 
@@ -80,7 +87,8 @@ pub fn read(bytes: &[u8]) -> Result<WeightBag> {
 /// 从文件只读映射装载整份档案：档案字节不经过 `Vec` 拷贝，识别与解析直接借用映射段。
 pub fn read_file(path: &std::path::Path) -> Result<WeightBag> {
     let block = crate::storage::Storage::mmap_block(path)?;
-    read(block.bytes())
+    let codec = codec_of(detect(block.bytes())?)?;
+    codec.read_body(&Body::Block(block))
 }
 
 /// 按指定格式族读取。
@@ -224,21 +232,29 @@ mod tests {
     });
 
     #[cfg(unix)]
-    crate::rstest!(read_file_maps_archive_zero_copy, [] {
+    crate::rstest!(read_file_maps_every_format_zero_copy, [] {
+        use crate::storage::StorageKind;
         use crate::test::{fixture_f32, read_f32};
-        let mut bag = WeightBag::new(FormatKind::L2m);
-        bag.insert("head", WeightEntry::new(fixture_f32(&[2], &[0.25, -0.25])))
-            .expect("valid name");
-        let mut archive = Vec::new();
-        write(FormatKind::L2m, &bag, &mut archive).expect("write");
-        let path = std::env::temp_dir().join("llm-format-read-file.bin");
-        std::fs::write(&path, &archive).expect("write fixture");
-        let back = read_file(&path).expect("mmap read");
-        assert_eq!(back.format(), FormatKind::L2m);
-        assert_eq!(
-            read_f32(&back.get("head").expect("entry").tensor),
-            vec![0.25, -0.25]
-        );
-        let _ = std::fs::remove_file(&path);
+        for kind in format::FORMAT_KINDS {
+            let mut bag = WeightBag::new(*kind);
+            bag.insert("head", WeightEntry::new(fixture_f32(&[2], &[0.25, -0.25])))
+                .expect("valid name");
+            let mut archive = Vec::new();
+            write(*kind, &bag, &mut archive).expect("write");
+            let path = std::env::temp_dir().join(format!("llm-format-{}.bin", kind.short_name()));
+            std::fs::write(&path, &archive).expect("write fixture");
+            let back = read_file(&path).expect("mmap read");
+            assert_eq!(back.format(), *kind);
+            // 单数组 .npy 会把成员名归一为 "array"，按唯一条目取。
+            let (_, entry) = back.entries().next().expect("entry");
+            let view = &entry.tensor;
+            assert_eq!(read_f32(view), vec![0.25, -0.25]);
+            assert!(
+                matches!(view.storage().kind(), StorageKind::Slice { .. }),
+                "{} 应按映射块切片装配",
+                kind.short_name()
+            );
+            let _ = std::fs::remove_file(&path);
+        }
     });
 }

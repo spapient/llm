@@ -10,7 +10,7 @@
 use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
-    byte_extent, le_u16, le_u32, le_u64, materialize, payload, plan, DTypeTable, Record,
+    byte_extent, le_u16, le_u32, le_u64, materialize, payload, plan, Body, DTypeTable, Record,
 };
 use crate::format::{limits, spec, WeightCodec};
 use crate::std::error::{FrameError, Result};
@@ -43,6 +43,12 @@ impl ArchiveEntry {
     #[must_use]
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// 成员数据在整份字节流中的绝对起点（零拷贝切片用）。
+    #[must_use]
+    pub(crate) fn start(&self) -> usize {
+        self.start
     }
 }
 
@@ -82,12 +88,19 @@ impl<'a> Archive<'a> {
         what: &str,
         matches: impl Fn(&ArchiveEntry) -> bool,
     ) -> Result<&'a [u8]> {
-        let entry = self
-            .entries
+        self.data(self.entry_where(what, matches)?)
+    }
+
+    /// 按谓词取首个命中条目；需要成员绝对起点做零拷贝切片时用。
+    pub(crate) fn entry_where(
+        &self,
+        what: &str,
+        matches: impl Fn(&ArchiveEntry) -> bool,
+    ) -> Result<&ArchiveEntry> {
+        self.entries
             .iter()
             .find(|e| matches(e))
-            .ok_or_else(|| FrameError::NotFound(format!("zip: entry {what}")))?;
-        self.data(entry)
+            .ok_or_else(|| FrameError::NotFound(format!("zip: entry {what}")))
     }
 
     /// 按目录条目取数据区间；压缩条目归 `unsupported`，区间越界归 `Format`。
@@ -336,8 +349,8 @@ impl WeightCodec for PickleContainer {
         FormatKind::Torch
     }
 
-    fn read(&self, bytes: &[u8]) -> Result<WeightBag> {
-        let archive = Archive::parse(bytes)?;
+    fn read_body(&self, body: &Body<'_>) -> Result<WeightBag> {
+        let archive = Archive::parse(body.bytes())?;
         let declared = spec(FormatKind::Torch);
         let index_name = declared.index_member.as_str();
         let tensors =
@@ -350,10 +363,11 @@ impl WeightCodec for PickleContainer {
             // 不同写出方对存储成员是否带归档根前缀不一致，两种都接受。
             let member = format!("{}{}", declared.member_prefix, tensor.storage_key);
             let rooted = format!("/{member}");
-            let storage = archive.data_where(&member, |e| e.name == member || e.name == rooted)?;
+            let entry = archive.entry_where(&member, |e| e.name == member || e.name == rooted)?;
             let record = Record::at(tensor.name, tensor.dtype, tensor.shape, tensor.offset)?;
-            let body = payload(storage, &record)?;
-            materialize(&mut bag, record, body)?;
+            // 区间先按成员长度校验（不能越进相邻成员），再按绝对起点装配。
+            payload(archive.data(entry)?, &record)?;
+            materialize(&mut bag, record, body, entry.start())?;
         }
         Ok(bag)
     }
@@ -411,11 +425,12 @@ impl WeightCodec for ArrayContainer {
         FormatKind::Numpy
     }
 
-    fn read(&self, bytes: &[u8]) -> Result<WeightBag> {
+    fn read_body(&self, body: &Body<'_>) -> Result<WeightBag> {
+        let bytes = body.bytes();
         let mut bag = WeightBag::new(FormatKind::Numpy);
         if bytes.starts_with(array_magic()) {
-            let (record, body) = parse_member(bytes)?;
-            materialize(&mut bag, record.with_name("array"), body)?;
+            let record = parse_member(bytes)?;
+            materialize(&mut bag, record.with_name("array"), body, 0)?;
             return Ok(bag);
         }
         let archive = Archive::parse(bytes)?;
@@ -429,9 +444,14 @@ impl WeightCodec for ArrayContainer {
             if members > limits().max_prealloc {
                 return Err(bad!("numpy: npz member count"));
             }
-            let (record, body) = parse_member(archive.data(entry)?)?;
+            let record = parse_member(archive.data(entry)?)?;
             // 成员名去后缀、`/` 转 `.`。
-            materialize(&mut bag, record.with_name(stem.replace('/', ".")), body)?;
+            materialize(
+                &mut bag,
+                record.with_name(stem.replace('/', ".")),
+                body,
+                entry.start(),
+            )?;
         }
         if members == 0 {
             return Err(bad!("numpy: npz has no .npy member"));
@@ -524,7 +544,7 @@ fn encode_member(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> 
 
 /// 解析单个 `.npy` 成员：`[magic][major u8][minor u8][头长 u16|u32][头字典][原始数据]`。
 /// 版本、字段、元素类型与数据段长度全部校验；返回未命名记录与成员字节借用。
-fn parse_member(bytes: &[u8]) -> Result<(Record, &[u8])> {
+fn parse_member(bytes: &[u8]) -> Result<Record> {
     let head = bytes
         .get(0..8)
         .ok_or_else(|| bad!("npy: magic truncated"))?;
@@ -554,14 +574,14 @@ fn parse_member(bytes: &[u8]) -> Result<(Record, &[u8])> {
 
     let (dtype, shape) = header_fields(header)?;
     let record = Record::at("", dtype, shape, header_end)?;
-    let body = bytes.get(record.range[0]..record.range[1]).ok_or_else(|| {
-        bad!(
+    if bytes.get(record.range[0]..record.range[1]).is_none() {
+        return Err(bad!(
             "npy: data length {} != {}",
             bytes.len() - header_end,
             record.range[1] - header_end
-        )
-    })?;
-    Ok((record, body))
+        ));
+    }
+    Ok(record)
 }
 
 /// npy 头字典 → JSON：Python 字面量（单引号 / 元组 / 尾逗号 / True / False）规范化后 复用仓内 JSON 解析器，不再自写字段扫描与引号配对。

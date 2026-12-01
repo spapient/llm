@@ -18,10 +18,11 @@ pub(crate) use bad;
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
 use crate::std::shape::Shape;
-use crate::storage::Storage;
+use crate::storage::{MemoryBlock, Storage};
 use crate::tensor::TensorView;
 use crate::weight::{QuantMeta, WeightBag, WeightEntry};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // ── 字节 ────────────────────────────────────────────────────────────────────────
 
@@ -420,10 +421,39 @@ pub(crate) fn view_host_bytes(view: &TensorView) -> Result<&[u8]> {
         .ok_or_else(|| bad!("format: view bytes truncated"))
 }
 
-/// 从主机字节段重建连续视图（CPU 路径；mmap 零拷贝为后续适配点）。
-pub(crate) fn view_from_bytes(dtype: DType, shape: &[usize], bytes: Vec<u8>) -> Result<TensorView> {
-    let storage = Storage::from_host(bytes, dtype, crate::device::DeviceId::cpu());
-    TensorView::contiguous(storage, Shape::new(shape))
+/// 读入载体：内存字节段或文件映射块。映射块路径按切片装配张量（零拷贝），
+/// 内存路径拷贝装配；两条路径共用同一套区间校验与视图构造。
+pub(crate) enum Body<'a> {
+    Bytes(&'a [u8]),
+    Block(Arc<dyn MemoryBlock>),
+}
+
+impl Body<'_> {
+    /// 解析用字节段：索引 / 头 / 校验和都按它读。
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Block(block) => block.bytes(),
+        }
+    }
+
+    /// 按绝对区间装配连续视图；越界与非连续由存储层兜底拒绝。
+    fn view(&self, dtype: DType, shape: &[usize], at: usize, len: usize) -> Result<TensorView> {
+        let device = crate::device::DeviceId::cpu();
+        let storage = match self {
+            Self::Block(block) => Storage::from_block(block.clone(), at, len, dtype, device)?,
+            Self::Bytes(bytes) => {
+                let end = at
+                    .checked_add(len)
+                    .ok_or_else(|| bad!("format: range overflow"))?;
+                let body = bytes
+                    .get(at..end)
+                    .ok_or_else(|| bad!("format: payload out of bounds"))?;
+                Storage::from_host(body.to_vec(), dtype, device)
+            }
+        };
+        TensorView::contiguous(storage, Shape::new(shape))
+    }
 }
 
 /// 写出前的一条计划载荷：名字、精度、形状、量化元信息与主机连续字节段。
@@ -538,9 +568,19 @@ pub(crate) fn byte_extent(dtype: DType, shape: &[usize]) -> Result<usize> {
     Ok(dtype.byte_len(shape_product(shape)?))
 }
 
-/// 读侧装配：载荷字节重建连续视图、回写量化元信息并入包。载荷长度与形状的匹配由 [`TensorView::contiguous`] 兜底校验。
-pub(crate) fn materialize(bag: &mut WeightBag, record: Record, payload: &[u8]) -> Result<()> {
-    let view = view_from_bytes(record.dtype, &record.shape, payload.to_vec())?;
+/// 读侧装配：按记录区间从载体装配视图、回写量化元信息并入包。`base` 为记录区间的绝对起点
+/// （单流格式的数据段起点 / 容器成员的数据起点）；长度与形状的匹配由 [`TensorView::contiguous`] 兜底。
+pub(crate) fn materialize(
+    bag: &mut WeightBag,
+    record: Record,
+    body: &Body<'_>,
+    base: usize,
+) -> Result<()> {
+    let [begin, end] = record.range;
+    let at = base
+        .checked_add(begin)
+        .ok_or_else(|| bad!("format: range overflow"))?;
+    let view = body.view(record.dtype, &record.shape, at, end - begin)?;
     let mut entry = WeightEntry::new(view);
     entry.quant = record.quant;
     bag.insert(record.name, entry)

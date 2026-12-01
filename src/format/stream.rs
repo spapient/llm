@@ -15,7 +15,8 @@ use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
     align_up, check_ranges, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
-    prefixed_text, str_map_from_json, Cursor, DTypeTable, Endian, Layout, Planned, Record, Writer,
+    prefixed_text, str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout, Planned, Record,
+    Writer,
 };
 use crate::format::WeightCodec;
 use crate::format::{limits, spec};
@@ -62,8 +63,9 @@ pub(super) trait StreamIndex: Send + Sync {
 }
 
 /// 读入主干：索引 → 区间校验 → 校验和 → 切片 → 物化。
-fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
+fn read<I: StreamIndex>(body: &Body<'_>) -> Result<WeightBag> {
     let what = I::KIND.short_name();
+    let bytes = body.bytes();
     let index = I::decode_index(bytes)?;
     let data = bytes
         .get(index.data_start..)
@@ -75,13 +77,13 @@ fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
         bag.set_metadata(key, value);
     }
     for record in index.records {
-        let body = payload(data, &record)?;
+        let chunk = payload(data, &record)?;
         if let Some(expected) = record.checksum {
-            if fnv1a32(body) != expected {
+            if fnv1a32(chunk) != expected {
                 return Err(bad!("{what}: checksum mismatch for '{}'", record.name));
             }
         }
-        materialize(&mut bag, record, body)?;
+        materialize(&mut bag, record, body, index.data_start)?;
     }
     Ok(bag)
 }
@@ -105,8 +107,8 @@ impl<T: StreamIndex> WeightCodec for T {
         T::KIND
     }
 
-    fn read(&self, bytes: &[u8]) -> Result<WeightBag> {
-        read::<T>(bytes)
+    fn read_body(&self, body: &Body<'_>) -> Result<WeightBag> {
+        read::<T>(body)
     }
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
@@ -710,10 +712,14 @@ mod tests {
         bag
     }
 
+    fn read_bytes<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
+        read::<I>(&Body::Bytes(bytes))
+    }
+
     fn roundtrip<I: StreamIndex>(bag: &WeightBag) -> WeightBag {
         let mut bytes = Vec::new();
         write::<I>(bag, &mut bytes).expect("write");
-        read::<I>(&bytes).expect("read")
+        read_bytes::<I>(&bytes).expect("read")
     }
 
     fn value(bag: &WeightBag, name: &str) -> Vec<f32> {
@@ -756,7 +762,7 @@ mod tests {
     crate::rstest!(safetensors_rejects_out_of_bounds_offset, [] {
         // 数据段为空：偏移 [0,999) 必然越界。
         let out = header_only(vec![("bad".into(), entry("F32", vec![2], [0, 999]))]);
-        assert!(read::<JsonIndex>(&out).is_err());
+        assert!(read_bytes::<JsonIndex>(&out).is_err());
     });
 
     crate::rstest!(safetensors_rejects_overlapping_and_duplicate, [] {
@@ -766,19 +772,19 @@ mod tests {
             ("b".into(), entry("F32", vec![1], [2, 6])),
         ]);
         bytes.extend_from_slice(&[0u8; 6]);
-        assert!(read::<JsonIndex>(&bytes).is_err());
+        assert!(read_bytes::<JsonIndex>(&bytes).is_err());
 
         // 重复键：JSON 对象层不允许同名键，手构头文本亦被拒绝。
         let text = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
         let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(text.as_bytes());
         bytes.extend_from_slice(&[0u8; 8]);
-        assert!(read::<JsonIndex>(&bytes).is_err());
+        assert!(read_bytes::<JsonIndex>(&bytes).is_err());
     });
 
     crate::rstest!(safetensors_rejects_unknown_dtype_and_non_string_metadata, [] {
         let out = header_only(vec![("q".into(), entry("BOGUS", vec![2], [0, 8]))]);
-        assert!(read::<JsonIndex>(&out).is_err());
+        assert!(read_bytes::<JsonIndex>(&out).is_err());
         assert!(json::names().code(DType::Q8_0).is_none());
         assert!(json::names().dtype("BOGUS").is_none());
 
@@ -787,7 +793,7 @@ mod tests {
             map.insert("n".into(), Json::Num(1.0));
         }
         let out = header_only(vec![("__metadata__".into(), meta)]);
-        assert!(read::<JsonIndex>(&out).is_err());
+        assert!(read_bytes::<JsonIndex>(&out).is_err());
     });
 
     crate::rstest!(safetensors_dtype_names_roundtrip, [] {
@@ -827,7 +833,7 @@ mod tests {
 
     crate::rstest!(gguf_parses_kv_and_scalar_tensor, [] {
         let payload: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let bag = read::<KvIndex>(&kv_build(2, &payload)).expect("parse valid gguf");
+        let bag = read_bytes::<KvIndex>(&kv_build(2, &payload)).expect("parse valid gguf");
         assert_eq!(bag.metadata("general.name"), Some("demo"));
         assert_eq!(bag.metadata("gguf.version"), Some("3"));
         assert_eq!(bag.get("blk.weight").expect("tensor").tensor.shape().dims(), &[2]);
@@ -837,8 +843,8 @@ mod tests {
     crate::rstest!(gguf_rejects_bad_magic_and_truncation, [] {
         let mut file = kv_build(2, &[0u8; 8]);
         file[..4].copy_from_slice(b"XXXX");
-        assert!(read::<KvIndex>(&file).is_err());
-        assert!(read::<KvIndex>(&kv_build(2, &[0u8; 8])[..16]).is_err());
+        assert!(read_bytes::<KvIndex>(&file).is_err());
+        assert!(read_bytes::<KvIndex>(&kv_build(2, &[0u8; 8])[..16]).is_err());
     });
 
     crate::rstest!(gguf_rejects_unknown_tensor_code, [] {
@@ -853,7 +859,7 @@ mod tests {
             .u64(2)
             .u32(99)
             .u64(0);
-        assert!(read::<KvIndex>(&out).is_err());
+        assert!(read_bytes::<KvIndex>(&out).is_err());
     });
 
     crate::rstest!(gguf_rejects_duplicate_tensor_names, [] {
@@ -870,7 +876,7 @@ mod tests {
         }
         out.resize(align_up(out.len(), 32), 0);
         out.extend_from_slice(&[0u8; 4]);
-        assert!(read::<KvIndex>(&out).is_err());
+        assert!(read_bytes::<KvIndex>(&out).is_err());
     });
 
     crate::rstest!(gguf_code_mapping_roundtrip, [] {
@@ -904,7 +910,7 @@ mod tests {
         out.extend_from_slice(&0u64.to_be_bytes());
         out.resize(align_up(out.len(), 32), 0);
         out.extend_from_slice(&[1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
-        let bag = read::<KvIndex>(&out).expect("BE gguf");
+        let bag = read_bytes::<KvIndex>(&out).expect("BE gguf");
         assert_eq!(value(&bag, "w"), vec![1.0, 2.0]);
     });
 
@@ -942,19 +948,19 @@ mod tests {
         // 翻转数据段最后一个字节；条目校验和应不匹配。
         let last = bytes.len() - 1;
         bytes[last] ^= 0xFF;
-        assert!(read::<ManifestIndex>(&bytes).is_err());
+        assert!(read_bytes::<ManifestIndex>(&bytes).is_err());
     });
 
     crate::rstest!(l2mf_rejects_bad_magic_and_truncated_manifest, [] {
         let mut bytes = Vec::new();
         write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
         bytes[0..4].copy_from_slice(b"XXXX");
-        assert!(read::<ManifestIndex>(&bytes).is_err());
+        assert!(read_bytes::<ManifestIndex>(&bytes).is_err());
 
         let mut bytes = Vec::new();
         write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
         bytes.truncate(20);
-        assert!(read::<ManifestIndex>(&bytes).is_err());
+        assert!(read_bytes::<ManifestIndex>(&bytes).is_err());
     });
 
     crate::rstest!(l2mf_respects_manifest_alignment, [] {
@@ -965,7 +971,7 @@ mod tests {
         let index = ManifestIndex::decode_index(&bytes).expect("index");
         assert_eq!(index.data_start % 64, 0);
         assert_eq!(index.records[1].range[0] % 64, 0, "条目间同样对齐");
-        assert_eq!(read::<ManifestIndex>(&bytes).expect("read").entry_count(), 2);
+        assert_eq!(read_bytes::<ManifestIndex>(&bytes).expect("read").entry_count(), 2);
     });
 
     crate::rstest!(l2mf_rejects_unknown_checksum_algo, [] {
