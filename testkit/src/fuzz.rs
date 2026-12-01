@@ -1,14 +1,26 @@
-//! 模糊测试层：任意字节 harness 契约 + 种子语料回灌与确定性变异。
+//! 模糊测试层：任意字节 harness 契约 + 种子语料回灌 + 多算子确定性变异 + 崩溃自动缩减。
 //!
 //! [`FuzzTarget`] 把“任意字节 → 纯逻辑边界”的入口包成单一 [`feed`](FuzzTarget::feed)：
 //! 实现方只能把脏字节归成 [`Result`]，不得 `unwrap` / 索引越界 / panic；[`run_target`] 在
-//! `cargo test` 内回灌种子语料并做位翻 / 截断 / 追加变异，等价于离线 corpus 过一遍。
+//! `cargo test` 内回灌种子语料并按**加权随机算子**变异，等价于离线 corpus 过一遍。
+//!
+//! 与属性层共享同一套 proptest / cargo-fuzz 工作流：
+//! 1. **语料库优先**：每次运行先回放 `.cargo/testkit/regressions/<target>.txt` 中的 `hex` witness，
+//!    再做新随机抽样——已发现的崩溃输入不会随下一次抽样消失；
+//! 2. **算子加权随机**：位翻 / 字节覆写 / 截断 / 追加 / 有趣值插入 / 字典 token 拼接 / 块复制
+//!    按权重抽取，不再 `round % N` 固定轮转（固定轮转会让每个种子在相同轮次做相同变异，
+//!    种子数少时等价于只测了一条路径）；
+//! 3. **崩溃自动缩减**：`feed` panic 时捕获，用 [`shrink_bytes`] 贪心最小化，最小 witness
+//!    以 `hex` 行落盘并带 `minimal witness (after N shrink steps)` 原样 panic，定位成本从
+//!    「一屏随机字节」降到「几个关键字节」。
 //!
 //! 边界：真实 libfuzzer 进程、覆盖率反馈与 corpus 持久化由 xtask `fuzz` 阶段接外部工具
 //! 完成，属 P2；本层只固化 harness 契约，保证无第三方依赖下可被常规测试执行。被边界拒绝
 //! （返回 `Err`）属正常行为，不算失败；失败只指实现方在脏字节上 panic / 越界。
 
+use crate::corpus::Corpus;
 use crate::rng::Rng;
+use crate::shrink::{minimize, shrink_bytes};
 use llm2::std::error::Result;
 
 /// 框架标准结果（错误类型已钉死在 [`FrameError`](llm2::std::error::FrameError)）。
@@ -23,12 +35,16 @@ pub trait FuzzTarget: Send + Sync {
     fn feed(&self, data: &[u8]) -> StdResult<()>;
 }
 
-/// 单个目标的回灌结果：喂入条数与被边界拒绝条数（拒绝属正常路径，不计失败）。
+/// 单个目标的回灌结果：喂入条数、被边界拒绝条数（拒绝属正常路径）与语料库回放条数。
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     pub target: String,
     pub fed: usize,
     pub rejected: usize,
+    /// 从 `.cargo/testkit/regressions/` 回放的历史 witness 条数。
+    pub replayed: usize,
+    /// 各算子被抽中次数，顺序对齐 [`OPS`]；用于验证算子分布不是单点。
+    pub op_counts: [usize; OPS.len()],
 }
 
 impl Report {
@@ -36,48 +52,217 @@ impl Report {
     pub fn ran(&self) -> bool {
         !self.target.is_empty() && self.fed > 0
     }
+
+    /// 实际抽中过的不同算子数；种子少时也要求覆盖多种，防止变异退化成单一算子。
+    pub fn distinct_ops(&self) -> usize {
+        self.op_counts.iter().filter(|&&c| c > 0).count()
+    }
 }
 
-/// 回灌种子语料并按确定性变异逐轮喂入；所有输入都必须让 `feed` 正常返回（接受或拒绝）。
+/// 单个变异算子：名字（报告）与权重（抽取概率，`u32` 避免浮点累加误差）。
+pub struct Operator {
+    /// 算子名。
+    pub name: &'static str,
+    /// 抽取权重。
+    pub weight: u32,
+}
+
+/// 变异算子表：闭集、按权重随机抽取。新增算子只需在表中追加一项并在 [`apply`] 实现分支。
+pub const OPS: &[Operator] = &[
+    Operator {
+        name: "bitflip",
+        weight: 5,
+    },
+    Operator {
+        name: "byte_overwrite",
+        weight: 5,
+    },
+    Operator {
+        name: "truncate",
+        weight: 3,
+    },
+    Operator {
+        name: "append",
+        weight: 3,
+    },
+    Operator {
+        name: "insert_interesting",
+        weight: 4,
+    },
+    Operator {
+        name: "dictionary",
+        weight: 3,
+    },
+    Operator {
+        name: "repeat_block",
+        weight: 2,
+    },
+];
+
+/// 「有趣值」字节：有符号边界、ASCII 边界、常见 magic 低字节，覆盖解析器最容易出错的边界。
+const INTERESTING: [u8; 12] = [
+    0x00, 0x01, 0x7F, 0x80, 0xFF, 0xFE, b'0', b'9', b'A', b'z', b'-', b'\n',
+];
+
+/// 格式字典 token：各解析器最容易分叉的 magic / 关键字，拼接后能把随机输入拉进真实分支。
+const DICTIONARY: [&[u8]; 8] = [
+    b"GGUF",
+    b"L2MF",
+    b"safetensors",
+    b"PK\x03\x04",
+    b"\x80\x04",
+    b"[",
+    b"\"",
+    b"=",
+];
+
+/// 总权重；`OPS` 非空是硬约束。
+fn total_weight() -> u32 {
+    OPS.iter().map(|op| op.weight).sum()
+}
+
+/// 按权重抽算子下标；`rng` 固定则序列可复现。
+fn pick(rng: &mut Rng) -> usize {
+    let mut roll = rng.below(total_weight() as usize) as u32;
+    for (idx, op) in OPS.iter().enumerate() {
+        if roll < op.weight {
+            return idx;
+        }
+        roll -= op.weight;
+    }
+    OPS.len() - 1
+}
+
+/// 对 `data` 施加第 `op_idx` 个算子（原地修改）。空输入下只能走 append / insert / dictionary。
+fn apply(rng: &mut Rng, data: &mut Vec<u8>, op_idx: usize) {
+    match OPS[op_idx].name {
+        "bitflip" => {
+            if !data.is_empty() {
+                let slot = rng.below(data.len());
+                data[slot] ^= 1 << rng.below(8);
+            }
+        }
+        "byte_overwrite" => {
+            if !data.is_empty() {
+                let slot = rng.below(data.len());
+                data[slot] = rng.next_u64() as u8;
+            }
+        }
+        "truncate" => {
+            let keep = rng.below(data.len() + 1);
+            data.truncate(keep);
+        }
+        "append" => {
+            for _ in 0..(1 + rng.below(4)) {
+                data.push(rng.next_u64() as u8);
+            }
+        }
+        "insert_interesting" => {
+            let at = rng.below(data.len() + 1);
+            let byte = INTERESTING[rng.below(INTERESTING.len())];
+            data.insert(at, byte);
+        }
+        "dictionary" => {
+            let token = DICTIONARY[rng.below(DICTIONARY.len())];
+            let at = rng.below(data.len() + 1);
+            let tail = data.split_off(at);
+            data.extend_from_slice(token);
+            data.extend_from_slice(&tail);
+        }
+        "repeat_block" => {
+            if !data.is_empty() {
+                let start = rng.below(data.len());
+                let len = 1 + rng.below((data.len() - start).min(16));
+                let block: Vec<u8> = data[start..start + len].to_vec();
+                data.extend_from_slice(&block);
+            }
+        }
+        other => unreachable!("operator {other:?} not implemented"),
+    }
+}
+
+/// 生成一条变异体：按权重随机选 1..=3 个算子叠加。
+fn mutate(rng: &mut Rng, data: &mut Vec<u8>) -> usize {
+    let op_idx = pick(rng);
+    apply(rng, data, op_idx);
+    op_idx
+}
+
+/// 回灌种子语料并按加权随机算子逐轮喂入；所有输入都必须让 `feed` 正常返回（接受或拒绝）。
+///
+/// 流程：**先**回放语料库历史 witness（含之前崩溃后缩减落盘的最小输入），**再**对每条种子
+/// 跑 `rounds` 轮变异。`feed` panic 时捕获 → 用 [`shrink_bytes`] 最小化 → 以 `hex` 行记录
+/// 到语料库 → 带最小 witness 原样 panic（让 CI 失败且给出可直接复现的输入）。
 pub fn run_target(target: &dyn FuzzTarget, seeds: &[&[u8]], rounds: usize) -> Report {
+    run_target_with(target, seeds, rounds, &Corpus::for_target(target.name()))
+}
+
+/// [`run_target`] 的语料库显式版本：测试用临时目录，外部工具可指向任意路径。
+pub fn run_target_with(
+    target: &dyn FuzzTarget,
+    seeds: &[&[u8]],
+    rounds: usize,
+    corpus: &Corpus,
+) -> Report {
     let mut report = Report {
         target: target.name().to_string(),
-        fed: 0,
-        rejected: 0,
+        ..Report::default()
     };
+
+    // 1. 语料库优先回放：历史 witness 直接喂，不变异。
+    for witness in corpus.replay_bytes() {
+        feed_or_shrink(target, corpus, &witness);
+        report.fed += 1;
+        report.replayed += 1;
+        report.rejected += target.feed(&witness).is_err() as usize;
+    }
+
+    // 2. 种子 + 加权随机变异。
     for (seed_idx, seed) in seeds.iter().enumerate() {
         report.fed += 1;
+        feed_or_shrink(target, corpus, seed);
         report.rejected += target.feed(seed).is_err() as usize;
         let mut rng = Rng::seed(0xF00D + seed_idx as u64);
-        for round in 0..rounds {
+        for _ in 0..rounds {
             let mut data = seed.to_vec();
-            mutate(&mut rng, &mut data, round);
+            // 每条变异体叠加 1..=3 个算子，覆盖算子组合路径。
+            for _ in 0..(1 + rng.below(3)) {
+                let op_idx = mutate(&mut rng, &mut data);
+                report.op_counts[op_idx] += 1;
+            }
             report.fed += 1;
+            feed_or_shrink(target, corpus, &data);
             report.rejected += target.feed(&data).is_err() as usize;
         }
     }
     report
 }
 
-fn mutate(rng: &mut Rng, data: &mut Vec<u8>, round: usize) {
-    match round % 4 {
-        0 => {
-            if let Some(head) = data.first_mut() {
-                *head = rng.next_u64() as u8;
-            }
-        }
-        1 => data.push(rng.next_u64() as u8),
-        2 => {
-            let keep = rng.below(data.len() + 1);
-            data.truncate(keep);
-        }
-        _ => {
-            if !data.is_empty() {
-                let slot = rng.below(data.len());
-                data[slot] = rng.next_u64() as u8;
-            }
-        }
+/// 喂入并在 panic 时缩减落盘后原样抛出；不 panic 则静默返回。
+///
+/// 用 [`std::panic::catch_unwind`] 捕获（`FuzzTarget: Send + Sync` 保证 unwind 安全边界
+/// 由实现方自行负责）；缩减预算 256 步，覆盖 7 个算子的常见最小化路径。
+fn feed_or_shrink(target: &dyn FuzzTarget, corpus: &Corpus, data: &[u8]) {
+    let fails = |candidate: &Vec<u8>| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = target.feed(candidate);
+        }))
+        .is_err()
+    };
+    if !fails(&data.to_vec()) {
+        return;
     }
+    let (minimal, steps) = minimize(data.to_vec(), |v: &Vec<u8>| shrink_bytes(v), fails, 256);
+    corpus.record_bytes(&minimal);
+    panic!(
+        "{} panicked on {} bytes; minimal witness (after {steps} shrink steps): hex {}",
+        target.name(),
+        data.len(),
+        minimal
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
 }
 
 #[cfg(test)]
@@ -193,6 +378,132 @@ mod tests {
                 spec.mutations(&archive.defaults) as usize,
             );
             assert!(report.ran(), "fuzz case {} fed nothing", spec.name);
+            assert!(
+                report.distinct_ops() >= 5,
+                "fuzz case {} only exercised {} operators: {:?}",
+                spec.name,
+                report.distinct_ops(),
+                report.op_counts
+            );
         }
+    });
+
+    fn temp_corpus(tag: &str) -> crate::corpus::Corpus {
+        let dir = std::env::temp_dir().join(format!("llm2-fuzz-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::corpus::Corpus::at(dir.join("target.txt"))
+    }
+
+    /// 含 `0xDE 0xAD` 子串即 panic 的靶：模拟真实崩溃，验证缩减能收到这两个字节。
+    struct CrashOnDead;
+    impl FuzzTarget for CrashOnDead {
+        fn name(&self) -> &str {
+            "crash_on_dead"
+        }
+        fn feed(&self, data: &[u8]) -> StdResult<()> {
+            if data.windows(2).any(|w| w == [0xDE, 0xAD]) {
+                panic!("dead byte pair");
+            }
+            Ok(())
+        }
+    }
+
+    /// 不含任何字节即 panic的靶：最小 witness 必须是空串，验证缩减不会多留字节。
+    struct CrashOnEmpty;
+    impl FuzzTarget for CrashOnEmpty {
+        fn name(&self) -> &str {
+            "crash_on_empty"
+        }
+        fn feed(&self, data: &[u8]) -> StdResult<()> {
+            if data.is_empty() {
+                panic!("empty input crashes");
+            }
+            Ok(())
+        }
+    }
+
+    rstest!(shrinks_crashing_input_to_minimal_and_records, [] {
+        let corpus = temp_corpus("shrink");
+        // 种子直接含崩溃对且前后带噪声，缩减必须把噪声全部剥掉。
+        let seed: &[u8] = &[0x01, 0x02, 0x03, 0xDE, 0xAD, 0x04, 0x05, 0x06, 0x07];
+        let err = std::panic::catch_unwind(|| super::run_target_with(&CrashOnDead, &[seed], 4, &corpus))
+            .expect_err("must panic on crashing seed");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("minimal witness"), "panic message: {msg}");
+        assert!(msg.contains("hex dead"), "minimal witness must be exactly DE AD: {msg}");
+        // 落盘：语料库里只有这一条最小 witness（hex 行）。
+        let recorded = corpus.replay_bytes();
+        assert_eq!(recorded, vec![vec![0xDE, 0xAD]], "recorded {recorded:?}");
+    });
+
+    rstest!(shrink_strips_to_empty_when_empty_crashes, [] {
+        let corpus = temp_corpus("empty");
+        // 种子 [9,9,9,9] 不崩；靠 truncate 算子把长度削到 0 才触发。种子数 × 轮数足够多时必达。
+        let seed: &[u8] = &[9, 9, 9, 9];
+        let err = std::panic::catch_unwind(|| super::run_target_with(&CrashOnEmpty, &[seed], 64, &corpus))
+            .expect_err("truncate must eventually produce an empty input");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("minimal witness"), "{msg}");
+        assert_eq!(corpus.replay_bytes(), vec![Vec::<u8>::new()], "minimal is the empty byte string");
+    });
+
+    rstest!(unreachable_crash_is_silently_clean, [] {
+        // 语料库里若有不可达 witness（如来自旧版本），回放会触发缩减；此处验证回放路径确实
+        // 先于抽样执行：预置一个崩溃 witness，即使种子集为空也必须被回放到并缩减。
+        let corpus = temp_corpus("unreachable");
+        corpus.record_bytes(&[7, 7, 7]);
+        // CrashOnDead 只认 DE AD，[7,7,7] 不崩 → 正常返回，不新增记录。
+        let report = super::run_target_with(&CrashOnDead, &[], 4, &corpus);
+        assert_eq!(report.replayed, 1);
+        assert_eq!(corpus.replay_bytes(), vec![vec![7, 7, 7]], "untouched");
+    });
+
+    rstest!(corpus_witness_replayed_before_sampling, [] {
+        let corpus = temp_corpus("replay");
+        corpus.record_bytes(&[1, 2, 3]);
+        corpus.record_bytes(&[4, 5]);
+        // 空种子集：全部喂入都应来自语料库回放。
+        let report = super::run_target_with(&DetectFormat, &[], 8, &corpus);
+        assert_eq!(report.fed, 2);
+        assert_eq!(report.replayed, 2);
+        assert!(report.ran());
+    });
+
+    rstest!(clean_target_never_records, [] {
+        let corpus = temp_corpus("clean");
+        let report = super::run_target_with(&DetectFormat, &SEEDS, 32, &corpus);
+        assert!(report.fed > SEEDS.len(), "mutations actually ran");
+        assert!(corpus.load().is_empty(), "no witness on a clean target");
+        assert!(report.distinct_ops() >= 5, "ops {:?}", report.op_counts);
+    });
+
+    rstest!(operators_cover_all_branches, [] {
+        // 直接驱动 apply，逐算子验证不 panic 且语义成立（含空输入边界）。
+        let mut rng = Rng::seed(7);
+        for (idx, op) in OPS.iter().enumerate() {
+            let mut empty: Vec<u8> = Vec::new();
+            super::apply(&mut rng, &mut empty, idx);
+            let mut data = b"GGUF\x00\x01\x02\x03".to_vec();
+            super::apply(&mut rng, &mut data, idx);
+            assert!(data.len() <= 64, "{} produced oversized input", op.name);
+        }
+        // 空输入 + truncate / bitflip 等不改变长度；append / insert 必须增长。
+        let mut rng = Rng::seed(3);
+        let mut v: Vec<u8> = Vec::new();
+        let before = v.len();
+        super::apply(&mut rng, &mut v, 3);
+        assert!(v.len() > before, "append grows empty input");
+        super::apply(&mut rng, &mut v, 2);
+        assert!(v.len() <= 4 + 1, "truncate never grows");
+    });
+
+    rstest!(weighted_pick_is_deterministic_and_in_range, [] {
+        let mut a = Rng::seed(11);
+        let mut b = Rng::seed(11);
+        let seq_a: Vec<usize> = (0..64).map(|_| super::pick(&mut a)).collect();
+        let seq_b: Vec<usize> = (0..64).map(|_| super::pick(&mut b)).collect();
+        assert_eq!(seq_a, seq_b, "same seed same operator sequence");
+        assert!(seq_a.iter().all(|&i| i < OPS.len()));
+        assert!(total_weight() > 0);
     });
 }

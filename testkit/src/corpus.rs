@@ -44,12 +44,15 @@ impl Witness {
     }
 
     /// 从语料库行解析；注释与未知前缀返回 `None`。
+    ///
+    /// `hex` 的主体可省略（`hex ` / `hex`）：空字节串是合法 witness——「空输入即崩」是
+    /// 模糊靶最常见也最该固化的回归用例，不能因无 body 而丢失。
     pub fn parse_line(line: &str) -> Option<Self> {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             return None;
         }
-        let (kind, rest) = line.split_once(' ')?;
+        let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
         match kind {
             "seed" => rest.trim().parse().ok().map(Self::Seed),
             "value" => Some(Self::Value(rest.trim().to_owned())),
@@ -83,6 +86,11 @@ impl Corpus {
         Self {
             path: crate::gate::workspace_root().join(CORPUS_DIR).join(file),
         }
+    }
+
+    /// 显式路径打开（测试 / 外部工具用）：同一套读写语义，不依赖工作区根。
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 
     /// 语料库文件路径（panic 信息回显用）。
@@ -188,6 +196,17 @@ mod tests {
 
     rstest!(hex_handles_empty_and_odd_input, [] {
         assert_eq!(Witness::Bytes(vec![]).to_line(), "hex ");
+        // 空字节串是合法 witness，必须能解析回来（曾因 split_once(' ') 对 "hex" 失败而丢失）。
+        assert_eq!(
+            Witness::parse_line("hex ").as_ref(),
+            Some(&Witness::Bytes(vec![])),
+            "empty hex body round-trips"
+        );
+        assert_eq!(
+            Witness::parse_line("hex").as_ref(),
+            Some(&Witness::Bytes(vec![])),
+            "bare hex keyword round-trips"
+        );
         assert!(Witness::parse_line("hex abc").is_none(), "odd length rejected");
     });
 
