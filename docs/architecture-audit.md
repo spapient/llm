@@ -302,6 +302,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
   5. **算子 / 精度覆盖**：L4 精确键仅 matmul（metal 另加 softmax），其余算子族由 native reference 兜底；设备内核精度 cuda / sycl 仅 f32，musa / metal / opencl f32 + f16；设备侧 bf16 / i8 内核未接（musa bf16 `llm_bgemm` 桥入口留 P2）。
   6. **画像预留标签**：`device.toml` 中 `odnn/zdnn/qdnn/ov/coreml/cann/ethos/neuware/qnn/ttnn/neuron/mtia/openexplorer/hip` 等无对应 feature 与代码，仅画像目录条目，不在七主栈接线轴内。
 
+#### F33 后端对拍断言上收测试基座：`assert_close` 单一容差 / 口径入口
+
+- **现象**：`driver.rs` 五个后端 mod（metal / cuda / musa / opencl / sycl）测试内联同构 `assert_close`：长度断言 + 逐元素绝对 / 相对容差比较，仅容差（metal `1e-4`，其余 `1e-3`）与后端文案标签不同。
+- **处置**：`test.rs` 新增 `assert_close(actual, expected, tol, label)` 共享夹具；五处局部实现改为一行薄委托，逐后端保留原容差与标签；调用点与对拍数值不变。
+- **数据**：`driver.rs` 35 删 / `test.rs` +12，净减 18 行；exact 重复行 `1841 → 1811`；本机 530 passed / 8 skipped / 0 failed，clippy 0 warning、fmt 干净；远端 musa lib 409 passed / 6 ignored、bin 12 passed / 0 failed，真机对拍 ok。
+- **搁置**：各后端 `f32_view` 包装设备侧 `write_view(gpu())`，与基座 CPU `fixture_f32` 设备归属不同，不上收；五处档案 `get` 为不同类型 `Vec` 线性查找委托，Rust 无共享基类，泛型化需闭包键且可读性下降，保留手写。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -552,4 +559,5 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **剩余性能主因**：端到端开销仍来自每轮 H2D 上传；设备常驻（权重 / 激活免重复上行）属 Storage / 接线层 P2，抽象见 #125 ADR；计算 / 拷贝异步重叠可在 pinned 路径再评估，当前 sync 与 pinned async 带宽持平，不预埋孤立入口。
 - **冻结适配点**：桥内 bf16 `llm_bgemm` 接线随 #121；cuBLASLt / muBLASLt epilogue 融合、非对齐小尺寸布局待确有需求再评估。
 - **可选 P1（纯搬迁不改行为，未在本轮动工）**：`src/device/driver.rs` 单文件 2879 行内联 8 个后端 mod，可按既有 `src/device/*.rs` 约定拆为子模块文件；可见性经 `super::*` 共享，拆分需双端门禁回归背书，收益为可读性、不改善当前性能。
+- **本轮复核保留边界**：exact 重复多为 `len/is_empty/key/device` 等三行单行委托，跨不同类型，Rust 无继承不自然收敛；near 重复为 `Linear/Embedding` 尺寸访问器与 `weight()` 取出器（模型装配 P2 契约桩，无生产引用）；`reference.rs` f32/f64 二态分发各 `*_typed` 助手签名 / 返回不同，按 F29 不泛型合并；host 内 `broadcast_align/numel` 为 feature 门控预留端口与内部助手，非死码。
 
