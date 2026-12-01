@@ -76,7 +76,7 @@
 - [x] 首条贯通栈选定：优先 CPU 参考栈（native reference）先把链路跑通对拍，不依赖真机；真机栈作为第二步回读句柄。A2（`bcb02d0`）已把 e2e 回路参考档回退从形状校验升级为 oracle 容差对账，主机参考栈对拍闭环。
 - [x] 真机候选复测：本机 Metal（`--features metal-mps` 11 项 driver 测试全过：probe 枚举、real_handle registryID 非零、firmware Healthy、matmul/hgemm/softmax 对拍 reference 一致 + A6 close 四分支；本轮复测 `nextest` 633/8/0、default clippy 0、clang++ 21 在位、桥缓存命中）。region41 V100（CUDA 12.6 库，禁止 13.0 运行库上 sm70）待同步仓后复测；Win 机栈库不齐（缺 cudnn/nccl、oneMKL/oneDNN、clblast），仅作对照不作为首条闭环。
 
-**接线前提**（在位能力与 G1–G9 缺口、S1–S5 子切片见 `phase2-a1-x2-metal-gap.md`；Rust↔桥 FFI 签名 / 所有权 / 待定裁决见 `phase2-a1-s1s3-ffi-contract.md`）
+**接线前提**（在位能力与 G1–G9 缺口、S1–S5 子切片见 `phase2-a1-x2-metal-gap.md`；Rust↔桥 FFI 签名 / 所有权 / 待定裁决见 `phase2-a1-s1s3-ffi-contract.md`；行号级落码步骤 / 签名 / 门禁 / 回滚见 `phase2-a1-build-execution.md`）
 - [~] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。A4（`b237b41`）已打通 adapter→driver 委托接缝；真机设备 / 队列对象句柄上提仍待 X2-G1（桥 `llm_queue` 导出 + 内核缓存队列位）。
 - [~] 句柄打开 / 懒初始化 / 关闭 / Drop 释放路径完整，线程安全与早释护栏齐备（ADR-A1-003）。A5（`692d422`）落地 `NativeDriver::close` 默认幂等空实现；A6（`c442668`）贯通 destroy 注入链（`Bridge.destroy` 槽 + `native::destroy` + `VendorDriver.destroy` 注入 + `close` 覆写）。剩余：桥端 `llm_destroy`/`llm_queue` 导出、close 后再取句柄回错误的早释护栏（G2/G3）。
 - [ ] `StorageKind::Foreign { opaque }`（`storage.rs:131`）登记真实不透明句柄，替换 `opaque: 0` 占位（`:201`）；设备侧结果可回拷主机进 `TensorView`（ADR-A1-004；缺口 G4/G5/G6/G8）。
