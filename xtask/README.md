@@ -9,7 +9,7 @@
 | 文件 | 职责 | 抽象入口 |
 | --- | --- | --- |
 | `main.rs` | 进程入口：注册表健康校验 → 解析参数 → 执行；未知阶段渲染受控提示 | `run` |
-| `stage.rs` | 阶段表（程序 / 参数 / 分类 / 工具 / 默认标记 / 逐包标记）、选择结果与参数展开 | `Stage`、`Selection`、`parse`、`by_category` |
+| `stage.rs` | 阶段表（const 构造器收敛入口 / 逐包标记）、分类白名单、表自洽校验、选择结果与参数展开 | `Stage`、`CATEGORIES`、`health`、`Selection`、`parse`、`by_category` |
 | `runner.rs` | 库成员探测、命令拼装、启动策略分派、门禁阈值注入、基准归档比对、变异 kill-rate 裁决、结果汇总 | `Runner`、`Member`、`Outcome` |
 | `test.rs` | 选择层单测：默认集 / `all` / 按 id / 分类 / 排除 / 开关 / 去重 | — |
 
@@ -23,7 +23,7 @@
 
 ## 不变量
 
-- 阶段 `id` 唯一，`program` / `category` / `tool` 非空；`registry_health` 启动期校验。
+- 阶段 `id` 唯一且非空，`category` 命中 `CATEGORIES` 白名单，`program` / `tool` 非空；`stage::health` 启动期校验，`registry_health` 委托同一事实源。
 - 空参取默认集（`is_default` 置位阶段）；`all` 取全表；分类名整组展开；`--exclude` 按 id 剔除。
 - 重复选择保序去重；所选阶段全部跑完再汇总，不因首条失败短路。
 - 覆盖率行覆盖下限由门禁档案 `[cov].line_floor_pct` 注入 `--fail-under-lines`，单一事实源在 testkit 层。
@@ -41,3 +41,29 @@
 
 自有 TOML 注册表接入、`[workspace] members` 通配符展开、阶段并行执行与跨阶段缓存，均留待
 后端 / 配置层就位后落地；本层只固化阶段表、选择纯函数与可离线复跑的编排回路。
+
+## CI 工作流
+
+远端流水线落在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，与本地共用同一 xtask
+入口：YAML 只准备工具链 / 外部工具与缓存，阶段选择一律 `cargo run -p xtask -- <stage-id ...>`，
+命令事实源仍在 [`stage.rs`](stage.rs)，不在流水线里另造平行命令序列。
+
+| Job | 触发 | xtask 阶段 | 预装外部工具 |
+| --- | --- | --- | --- |
+| `format` | push / PR | `fmt` | rustfmt component |
+| `check` | push / PR | `check` | — |
+| `clippy` | push / PR | `clippy` | clippy component |
+| `test` | push / PR | `test` `prop` | nextest |
+| `doc` | push / PR | `doc` | — |
+| `security` | push / PR | `deny` `audit` | cargo-deny、cargo-audit |
+| `arch-lint` | push / PR | `machete` `orphans` `dupes` `typos` | cargo-machete、cargo-modules、cargo-dupes、typos-cli |
+| `coverage` | 手动 / 每周一定时 | `cov` | nextest、cargo-llvm-cov、llvm-tools-preview |
+| `miri` | 手动 / 每周一定时 | `miri` | nightly + miri component |
+| `bench` | 手动 / 每周一定时 | `bench` `iai` | —（release ignored 用例） |
+| `mutants` | 手动 / 每周一定时 | `mutants` | cargo-mutants |
+
+- 主流水线（push / PR）只跑轻量阻塞 job；coverage / miri / bench / mutants 为重型，仅
+  `workflow_dispatch` 或每周定时触发，不阻塞合入。
+- `fuzz` 阶段当前无 libfuzzer target（见上文 P2 边界），暂未接入流水线，待 fuzz target 落地后补 job。
+- Rust 版本由流水线 `RUST_VERSION` 固定 `1.100.0`，与 `rust-version` 对齐。
+

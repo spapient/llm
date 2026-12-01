@@ -91,13 +91,7 @@ pub const CATEGORIES: &[&str] = &[
 /// 门禁阶段表；顺序即默认集与 `all` 展开顺序。
 pub const STAGES: &[Stage] = &[
     Stage::cargo("fmt", "lint", "rustfmt", &["fmt", "--check"], true),
-    Stage::cargo(
-        "check",
-        "compile",
-        "check",
-        &["check", "--workspace"],
-        true,
-    ),
+    Stage::cargo("check", "compile", "check", &["check", "--workspace"], true),
     Stage::cargo(
         "clippy",
         "lint",
@@ -123,14 +117,7 @@ pub const STAGES: &[Stage] = &[
     Stage::cargo("audit", "sec", "audit", &["audit"], true),
     // 外部二进制直连：经 `cargo machete` 转发时，子命令名会被 0.9.2 当作待扫描目录
     // 位置参数而报 IO error；直连 `cargo-machete`、不带位置参数时默认扫描当前工作区。
-    Stage::external(
-        "cargo-machete",
-        "machete",
-        "arch",
-        "machete",
-        &[],
-        true,
-    ),
+    Stage::external("cargo-machete", "machete", "arch", "machete", &[], true),
     // crate 级工具：执行层逐库成员展开；`--cfg-test` 让 `#[cfg(test)]` 模块被识别，避免误判为孤儿。
     Stage::cargo_package(
         "orphans",
@@ -172,7 +159,14 @@ pub const STAGES: &[Stage] = &[
         "bench",
         "bench",
         "criterion",
-        &["test", "--release", "--", "--ignored", "--nocapture", "bench"],
+        &[
+            "test",
+            "--release",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "bench",
+        ],
         false,
     ),
     // iai 口径用例由外置 `testkit` crate 的 `iai!` 宏登记为 `iai_` 前缀 ignored 测试；末位过滤器
@@ -184,13 +178,7 @@ pub const STAGES: &[Stage] = &[
         &["test", "--release", "--", "--ignored", "--nocapture", "iai"],
         false,
     ),
-    Stage::cargo(
-        "miri",
-        "miri",
-        "miri",
-        &["+nightly", "miri", "test"],
-        false,
-    ),
+    Stage::cargo("miri", "miri", "miri", &["+nightly", "miri", "test"], false),
     Stage::cargo("fuzz", "fuzz", "fuzz", &["fuzz"], false),
     // 变异测试是重量级门禁（每个变异体一次编译 + 测试套件），不进默认集。
     // 工具退出码 2 = 存在漏网变异体；kill rate 门槛裁决由 runner 读 `mutants.out`
@@ -225,7 +213,7 @@ pub struct Unknown(pub String);
 pub fn health() -> Result<(), &'static str> {
     let mut seen = std::collections::HashSet::new();
     for stage in STAGES {
-        if stage.program.is_empty() || stage.tool.is_empty() {
+        if stage.program.is_empty() || stage.tool.is_empty() || stage.id.is_empty() {
             return Err("empty-stage-field");
         }
         if !CATEGORIES.contains(&stage.category) {

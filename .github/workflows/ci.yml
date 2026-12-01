@@ -1,0 +1,173 @@
+# CI 流水线：本地与远端共用同一门禁入口（xtask）。
+#
+# 命令事实源只在 `xtask/src/stage.rs`：本文件只负责准备 Rust 工具链 / 外部工具与缓存，
+# 阶段选择一律经 `cargo run -p xtask -- <stage-id ...>` 下发，不在 YAML 里另造平行命令序列。
+# 阶段 id 与命令以 `cargo run -p xtask -- --list` 为准。
+#
+# 分层：
+#   - 主流水线（push / PR）：fmt、check、clippy、test(+prop)、doc、security、arch-lint，阻塞合入；
+#   - 重型按需（workflow_dispatch / 每周定时）：coverage、miri、bench、mutants，不阻塞主流水线；
+#   - fuzz 当前无 libfuzzer target（P2），暂不建 job，见 xtask README 冻结边界。
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # 每周一 06:00 UTC 跑重型回归（coverage / miri / bench / mutants）。
+    - cron: "0 6 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format (rustfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- fmt
+
+  check:
+    name: Compile check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- check
+
+  clippy:
+    name: Lint (clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- clippy
+
+  test:
+    name: Unit + property tests (nextest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo run -p xtask -- test prop
+
+  doc:
+    name: Doc tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- doc
+
+  security:
+    name: Supply-chain (deny + audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install deny + audit
+        run: cargo install --locked cargo-deny cargo-audit
+      - run: cargo run -p xtask -- deny audit
+
+  arch-lint:
+    name: Architecture lint (machete + orphans + dupes + typos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install arch-lint tools
+        run: cargo install --locked cargo-machete cargo-modules cargo-dupes typos-cli
+      - run: cargo run -p xtask -- machete orphans dupes typos
+
+  coverage:
+    name: Coverage (llvm-cov)
+    # 重型：仅手动触发或每周定时，不随 push / PR 跑。
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Install llvm-cov
+        run: cargo install --locked cargo-llvm-cov
+      - run: cargo run -p xtask -- cov
+
+  miri:
+    name: Miri (nightly)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- miri
+
+  bench:
+    name: Benchmark (bench + iai, release)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p xtask -- bench iai
+
+  mutants:
+    name: Mutation testing (cargo-mutants)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants
+      - run: cargo run -p xtask -- mutants

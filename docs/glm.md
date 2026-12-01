@@ -80,7 +80,7 @@
 
 **【事实】** bin 入口 `src/cli/` 四文件：`main.rs`（进程边界）、`cmd.rs`（目录表 + 解析 + 健康自检）、`app.rs`（处理器）、`cli.rs`（编排根）【src/cli/main.rs:1-9】【src/cli/cmd.rs:9-121】【src/cli/app.rs:10-91】【src/cli/cli.rs:12】。
 
-**【事实】** workspace 成员：`testkit`（baseline/bench/cases/corpus/cov/e2e/fuzz/gate/iai/measure/mutate/prop/rng/shrink/unit/verify 十六层 harness）【testkit/src/lib.rs:30-45】；`xtask`（stage 阶段表 + runner 执行 + 入口）【xtask/src/main.rs:7-19】【xtask/src/stage.rs:27-252】。
+**【事实】** workspace 成员：`testkit`（baseline/bench/cases/corpus/cov/e2e/fuzz/gate/iai/measure/mutate/prop/rng/shrink/unit/verify 十六层 harness）【testkit/src/lib.rs:30-45】；`xtask`（stage 阶段表 + runner 执行 + 入口）【xtask/src/main.rs:7-19】【xtask/src/stage.rs:9-318】。
 
 ### 1.4 核心符号索引
 
@@ -116,7 +116,8 @@
 | 分块 | `TileDim`、`ScheduleAnnot`、`TileBinding`、`TileConfig`、`ReduceKind`、`TileStmt`、`TileKernel`、`CompiledKernel`、`TileLowering`、`TilePrimitiveKernel` | src/tile/config.rs:13,26,40,66；src/tile/desc.rs:20,38,62；src/tile/dsl.rs:15,23,71,83,91；src/tile/primitives.rs:32 |
 | 对拍 | `register_reference`、`Mismatch`、`CompareReport`、`compare`、`allclose` | src/reference.rs:1469,1510,1523,1559,1569 |
 | CLI | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health`、`Ctx`、`Action`、`run` | src/cli/cmd.rs:9,22,34,63,77,86,121；src/cli/app.rs:10,24；src/cli/cli.rs:12 |
-| 门禁 | `Stage`、`STAGES`、`Selection`、`Unknown`、`parse`（xtask） | xtask/src/stage.rs:9,27,216,229,232 |
+| 门禁 | `Stage`、`CATEGORIES`、`STAGES`、`health`、`Selection`、`Unknown`、`parse`、`by_category`（xtask） | xtask/src/stage.rs:9,86,92,213,197,210,230,313 |
+| CI | GitHub Actions `ci.yml`：主流水线 job（format/check/clippy/test/doc/security/arch-lint）+ 重型按需 job（coverage/miri/bench/mutants）；阶段选择经 `cargo run -p xtask -- <id>` 下发 | .github/workflows/ci.yml:1-173 |
 
 ---
 
