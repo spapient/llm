@@ -147,7 +147,9 @@ pub(crate) fn read_f32(view: &TensorView) -> Vec<f32> {
 }
 
 /// 数值对拍：长度逐元素一致后按绝对 + 相对容差断言；`label` 标识后端便于定位失配索引。
+/// 仅各后端 feature 的测试 mod 调用；零后端默认构建下无引用，故放宽 dead_code。
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
     assert_eq!(actual.len(), expected.len(), "length mismatch");
     for (i, (a, e)) in actual.iter().zip(expected).enumerate() {

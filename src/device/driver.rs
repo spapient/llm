@@ -1316,10 +1316,10 @@ mod metal {
                 let (m, k, n) = (64usize, 64, 64);
                 // 确定性伪随机输入（幅值 ≤1，避免 fp16 溢出；不依赖 rand crate）。
                 let a32: Vec<f32> = (0..m * k)
-                    .map(|i| ((i as f32 * 0.371).sin() * 0.8) as f32)
+                    .map(|i| (i as f32 * 0.371).sin() * 0.8)
                     .collect();
                 let b32: Vec<f32> = (0..k * n)
-                    .map(|i| ((i as f32 * 0.523).cos() * 0.7) as f32)
+                    .map(|i| (i as f32 * 0.523).cos() * 0.7)
                     .collect();
                 let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
                 let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
@@ -1344,7 +1344,9 @@ mod metal {
                 let outs = kernel.forward(&GpuCtx, &[a, b]).expect("forward");
                 let bytes = outs[0].storage().host_bytes().expect("host output");
                 let actual: Vec<f32> = bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect();
                 assert_eq!(actual.len(), expected.len());
@@ -2100,7 +2102,7 @@ mod opencl {
                     strategy: KernelStrategy::Vendor,
                     backend: "opencl".to_string(),
                     fallback: false,
-                    dtypes: vec![DType::F32],
+                    dtypes: vec![DType::F32, DType::F16],
                     mps: None,
                     cublas: None,
                     musa: None,
@@ -2177,6 +2179,68 @@ mod opencl {
                         .unwrap();
                 let actual = run_opencl(&d, device.clone(), &[a, b]);
                 assert_close(&actual, &expected);
+            }
+        });
+
+        // FP16 GEMM：整块对齐形状走 sgemm_xe_f16，非对齐形状桥内转 fp32 路径回退。
+        crate::rstest!(opencl_hgemm_matches_reference, [] {
+            use crate::dtype::float::{f16_to_f32, f32_to_f16};
+            let Some(device) = bridge_gpu() else { return };
+            let d = opencl_dispatcher(device.clone());
+            // 对齐：m%128=0、n%32=0、k%16=0 命中 xe_f16；3×5×7 走主机转 fp32 回退。
+            for (m, n, k) in [(128usize, 32usize, 16usize), (3, 5, 7)] {
+                let a32: Vec<f32> = (0..m * k)
+                    .map(|i| (i as f32 * 0.371).sin() * 0.8)
+                    .collect();
+                let b32: Vec<f32> = (0..k * n)
+                    .map(|i| (i as f32 * 0.523).cos() * 0.7)
+                    .collect();
+                let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+                let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+                let a = TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(ah, device.clone()),
+                    crate::std::shape::Shape::new(&[m, k]),
+                )
+                .expect("a view");
+                let b = TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(bh, device.clone()),
+                    crate::std::shape::Shape::new(&[k, n]),
+                )
+                .expect("b view");
+                let af = f32_view(&[m, k], &a32, device.clone());
+                let bf = f32_view(&[k, n], &b32, device.clone());
+                let expected = host::matmul(
+                    &read_view::<f32>(&af).unwrap(),
+                    &read_view::<f32>(&bf).unwrap(),
+                )
+                .unwrap();
+                let kernel = d
+                    .select(
+                        OpKind::Matmul,
+                        device.clone(),
+                        DType::F16,
+                        MemoryLayout::RowMajor,
+                        &[a.clone(), b.clone()],
+                    )
+                    .expect("select opencl f16 kernel");
+                assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+                let outs = kernel
+                    .forward(&GpuCtx(device.clone()), &[a, b])
+                    .expect("forward");
+                let bytes = outs[0].storage().host_bytes().expect("host output");
+                let actual: Vec<f32> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                        "index {i}: opencl f16 {x} vs reference {e}"
+                    );
+                }
             }
         });
 

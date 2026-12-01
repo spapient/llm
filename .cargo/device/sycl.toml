@@ -13,11 +13,12 @@ source = '''
 // Windows 动态库需显式导出统一 C ABI 符号；其他平台默认可见。
 #ifdef _WIN32
 #define LLM_EXPORT extern "C" __declspec(dllexport)
+#define _CRT_SECURE_NO_WARNINGS
 #else
 #define LLM_EXPORT extern "C"
 #endif
 
-#include <CL/sycl.hpp>
+#include <sycl/sycl.hpp>
 #include "oneapi/mkl/blas.hpp"
 #include <cstring>
 #include <string>
@@ -130,7 +131,9 @@ output = "libsycl_bridge.so"
 [build.windows]
 compiler = "icx-cl"
 env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\" && call \"C:\\PROGRA~2\\Intel\\oneAPI\\setvars.bat\""
-flags = ["/fsycl", "/EHsc", "/LD", "/O2", "/LIBPATH:C:\\PROGRA~2\\Intel\\oneAPI\\mkl\\2026.0\\lib", "/LIBPATH:C:\\PROGRA~2\\Intel\\oneAPI\\tbb\\latest\\lib"]
+# 库目录由 oneAPI setvars.bat 注入 LIB 环境变量；icx-cl 前端不解析 /LIBPATH 与 -L，
+# 显式路径参数会被忽略并告警，故此处不重复声明。
+flags = ["/fsycl", "/EHsc", "/LD", "/O2"]
 libs = ["mkl_sycl_blas_dll.lib", "mkl_sycl_dll.lib", "mkl_core_dll.lib", "mkl_tbb_thread_dll.lib", "tbb.lib", "sycl.lib"]
 output = "sycl_bridge.dll"
 
