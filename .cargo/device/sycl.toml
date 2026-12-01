@@ -20,6 +20,7 @@ source = '''
 #include "oneapi/mkl/blas.hpp"
 #include <cstring>
 #include <string>
+#include <mutex>
 
 LLM_EXPORT int llm_dev_count() {
     try {
@@ -57,20 +58,44 @@ LLM_EXPORT int llm_cap_flags(int idx) {
 LLM_EXPORT int llm_sgemm(int m, int n, int k,
                          const float *a, const float *b, float *c) {
     try {
-        sycl::queue q(sycl::gpu_selector_v);
-        float *da = sycl::malloc_device<float>((size_t)m * (size_t)k, q);
-        float *db = sycl::malloc_device<float>((size_t)k * (size_t)n, q);
-        float *dc = sycl::malloc_device<float>((size_t)m * (size_t)n, q);
-        q.memcpy(da, a, (size_t)m * (size_t)k * sizeof(float)).wait();
-        q.memcpy(db, b, (size_t)k * (size_t)n * sizeof(float)).wait();
+        if (m <= 0 || n <= 0 || k <= 0) return 0;
+        // 整个前向在互斥锁内执行：与 metal 桥同口径——queue 一次构造、
+        // USM shared buffer 按需扩容复用。核显 host/device 共享物理内存：
+        // 输入/输出用 CPU memcpy（实测 ~20GB/s，且免 3 笔 GPU copy 提交，
+        // 每笔 ~150µs 驱动往返），仅 gemm 一次提交 + 单次 wait。
+                static std::mutex mtx;
+        std::lock_guard<std::mutex> lock(mtx);
+        static sycl::queue *gq = nullptr;
+        if (!gq) gq = new sycl::queue(sycl::gpu_selector_v);
+        sycl::queue &q = *gq;
+        static float *da = nullptr;
+        static size_t da_n = 0;
+        static float *db = nullptr;
+        static size_t db_n = 0;
+        static float *dc = nullptr;
+        static size_t dc_n = 0;
+        const size_t na = (size_t)m * (size_t)k;
+        const size_t nb = (size_t)k * (size_t)n;
+        const size_t nc = (size_t)m * (size_t)n;
+        auto ensure = [&](float *&buf, size_t &cap, size_t need) {
+            if (need > cap) {
+                if (buf) sycl::free(buf, q);
+                buf = sycl::malloc_shared<float>(need, q);
+                cap = need;
+            }
+        };
+        ensure(da, da_n, na);
+        ensure(db, db_n, nb);
+        ensure(dc, dc_n, nc);
+        std::memcpy(da, a, na * sizeof(float));
+        std::memcpy(db, b, nb * sizeof(float));
         oneapi::mkl::blas::row_major::gemm(
             q,
             oneapi::mkl::transpose::nontrans,
             oneapi::mkl::transpose::nontrans,
             m, n, k, 1.0f, da, k, db, n, 0.0f, dc, n);
         q.wait();
-        q.memcpy(c, dc, (size_t)m * (size_t)n * sizeof(float)).wait();
-        sycl::free(da, q); sycl::free(db, q); sycl::free(dc, q);
+        std::memcpy(c, dc, nc * sizeof(float));
         return 0;
     } catch (...) {
         return -1;
