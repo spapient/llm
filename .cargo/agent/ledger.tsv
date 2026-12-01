@@ -1,2 +1,4 @@
 #measure	1796148296	ncloc=24707 files=81
 #measure	1796150531	ncloc=24879 files=81
+#measure	1796150957	ncloc=24914 files=81
+B1	1796150957	ports_for 六段 cfg if 臂收敛为 PortRule 规则表+any 遍历（命中→driver::ports，未命中→Config 占位，回退语义不变）；assemble_dispatcher 六段同构 register_kernels 收敛登记表+for 遍历；nextest 627 passed/8 skipped/0 failed，clippy 默认集零告警，fmt 干净，default/all-features 双编译通过 · 9d5a904
