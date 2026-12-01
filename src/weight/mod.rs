@@ -51,74 +51,59 @@ pub enum CodecCategory {
 }
 
 impl FormatKind {
+    /// 闭集查表：每种格式在 [`REGISTRY`] 中有且仅有一行。
+    fn descriptor(self) -> &'static FormatDescriptor {
+        REGISTRY
+            .iter()
+            .find(|d| d.kind == self)
+            .expect("format registry closed set")
+    }
+
     pub fn magic(self) -> Option<&'static [u8]> {
-        match self {
-            FormatKind::Gguf => Some(b"GGUF"),
-            FormatKind::L2m => Some(b"L2MF"),
-            FormatKind::Numpy => Some(b"\x93NUMPY"),
-            FormatKind::Torch => Some(b"PK\x03\x04"),
-            FormatKind::SafeTensors => None,
-        }
+        self.descriptor().magic
     }
 
     /// 稳定短名（清单 / 日志 / 配置统一锚点）。
     #[must_use]
     pub fn short_name(self) -> &'static str {
-        match self {
-            FormatKind::L2m => "l2mf",
-            FormatKind::SafeTensors => "safetensors",
-            FormatKind::Gguf => "gguf",
-            FormatKind::Torch => "torch",
-            FormatKind::Numpy => "numpy",
-        }
+        self.descriptor().short
     }
 
     /// 扩展名兜底清单（不含点，小写）。
     #[must_use]
     pub fn extensions(self) -> &'static [&'static str] {
-        match self {
-            FormatKind::L2m => &["l2mf", "u"],
-            FormatKind::SafeTensors => &["safetensors", "st"],
-            FormatKind::Gguf => &["gguf"],
-            FormatKind::Torch => &["bin", "pth", "pt"],
-            FormatKind::Numpy => &["npy", "npz"],
-        }
+        self.descriptor().extensions
     }
 
     /// 接入档位。
     #[must_use]
     pub fn tier(self) -> Tier {
-        match self {
-            FormatKind::L2m => Tier::Native,
-            FormatKind::SafeTensors | FormatKind::Gguf => Tier::ImportReady,
-            FormatKind::Torch | FormatKind::Numpy => Tier::ImportReady,
-        }
+        self.descriptor().tier
     }
 
     /// 线协议拓扑分类。
     #[must_use]
     pub fn category(self) -> CodecCategory {
-        match self {
-            FormatKind::L2m | FormatKind::SafeTensors | FormatKind::Gguf => CodecCategory::Flat,
-            FormatKind::Torch | FormatKind::Numpy => CodecCategory::Archive,
-        }
+        self.descriptor().category
     }
 }
 
-/// 格式静态描述符：探测、扩展名兜底与档位共用一张闭集表。
+/// 格式静态描述符：探测、扩展名兜底与档位共用一张闭集表，是各格式映射的唯一事实源。
 #[derive(Clone, Copy, Debug)]
 pub struct FormatDescriptor {
     pub kind: FormatKind,
+    pub magic: Option<&'static [u8]>,
     pub short: &'static str,
     pub extensions: &'static [&'static str],
     pub tier: Tier,
     pub category: CodecCategory,
 }
 
-/// 已登记格式闭集；新增格式只在此表加一行槽位。
+/// 已登记格式闭集；新增格式只在此表加一行槽位，枚举方法经本表查表，不再手抄分支。
 pub const REGISTRY: &[FormatDescriptor] = &[
     FormatDescriptor {
         kind: FormatKind::L2m,
+        magic: Some(b"L2MF"),
         short: "l2mf",
         extensions: &["l2mf", "u"],
         tier: Tier::Native,
@@ -126,6 +111,7 @@ pub const REGISTRY: &[FormatDescriptor] = &[
     },
     FormatDescriptor {
         kind: FormatKind::SafeTensors,
+        magic: None,
         short: "safetensors",
         extensions: &["safetensors", "st"],
         tier: Tier::ImportReady,
@@ -133,6 +119,7 @@ pub const REGISTRY: &[FormatDescriptor] = &[
     },
     FormatDescriptor {
         kind: FormatKind::Gguf,
+        magic: Some(b"GGUF"),
         short: "gguf",
         extensions: &["gguf"],
         tier: Tier::ImportReady,
@@ -140,6 +127,7 @@ pub const REGISTRY: &[FormatDescriptor] = &[
     },
     FormatDescriptor {
         kind: FormatKind::Torch,
+        magic: Some(b"PK\x03\x04"),
         short: "torch",
         extensions: &["bin", "pth", "pt"],
         tier: Tier::ImportReady,
@@ -147,6 +135,7 @@ pub const REGISTRY: &[FormatDescriptor] = &[
     },
     FormatDescriptor {
         kind: FormatKind::Numpy,
+        magic: Some(b"\x93NUMPY"),
         short: "numpy",
         extensions: &["npy", "npz"],
         tier: Tier::ImportReady,
