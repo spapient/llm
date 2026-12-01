@@ -389,7 +389,10 @@ impl FrameworkAdapter for ReferencePlatform {
     }
 
     fn native_handle(&self, device: &DeviceId) -> Result<NativeHandle> {
-        placeholder_handle(device, device.is_cpu())
+        match self.ports.driver() {
+            Some(driver) => driver.handle(device),
+            None => placeholder_handle(device, device.is_cpu()),
+        }
     }
 
     fn capability(&self, _device: &DeviceId) -> Capability {
@@ -487,7 +490,10 @@ impl FrameworkAdapter for BundlePlatform {
     }
 
     fn native_handle(&self, device: &DeviceId) -> Result<NativeHandle> {
-        placeholder_handle(device, self.capability_for(device).is_some())
+        match self.ports.driver() {
+            Some(driver) => driver.handle(device),
+            None => placeholder_handle(device, self.capability_for(device).is_some()),
+        }
     }
 
     fn capability(&self, device: &DeviceId) -> Capability {
