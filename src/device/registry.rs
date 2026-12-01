@@ -1676,7 +1676,8 @@ mod tests {
         assert_eq!(opencl.len(), 1);
         for entry in &opencl {
             assert!(!entry.fallback);
-            assert_eq!(entry.dtypes, vec![DType::F32]);
+            // matmul 登记 f32+f16（Xe iGPU half 内积 GEMM），其余算子仅 f32。
+            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式内核：opencl 精确键必须指定内嵌桥的 sgemm_xe 内核族。
             assert_eq!(entry.opencl.as_deref(), Some("sgemmXe"));

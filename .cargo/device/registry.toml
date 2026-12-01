@@ -205,5 +205,5 @@ kind = "matmul"
 strategy = "vendor"
 backend = "opencl"
 fallback = false
-dtypes = ["f32"]
+dtypes = ["f32", "f16"]
 opencl = "sgemmXe"

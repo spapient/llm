@@ -57,7 +57,7 @@ cuda-nccl = ["cuda", "cudarc/nccl"]
 metal-mps = ["metal", "dep:libloading"]
 metal-mpsgraph = ["metal", "dep:objc2-metal-performance-shaders-graph"]
 
-# ── 聚合轴：一次选齐六条原生栈；全量构建 / 对拍用。 ──
+# ── 聚合轴：一次选齐七条原生栈；全量构建 / 对拍用。 ──
 backends-all = ["cuda", "metal", "opencl", "sycl", "vulkan", "rocm", "musa"]
 
 [workspace]
@@ -83,3 +83,8 @@ llm_archive = ".cargo/llm.toml"
 gate_archive = ".cargo/testkit/gate.toml"
 # 用例编排档案：`[[cases]]` 声明 bench / iai / prop / fuzz 四层用例，加一条配置即加一个测试。
 test_archive = ".cargo/testkit/test.toml"
+
+# 骨架期预留的原生绑定 crate：Rust 侧暂经 libloading 自编译 native 桥接通，未直连 crate；
+# 真实 FFI 属 P2。machete 据此不把它们当未用依赖误删。
+[package.metadata.cargo-machete]
+ignored = ["cudarc", "objc2-metal"]

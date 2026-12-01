@@ -31,6 +31,7 @@ impl ExecutionContext for GpuCtx {
 
 /// 测某厂商 GPU matmul 在 (m,k,n) 下每次 forward 的平均延迟与有效 GFLOP/s。
 /// f16 档输入在准备阶段 cast（真实推理中权重/激活本就 fp16），forward 内零转换。
+#[allow(dead_code)] // 仅各 feature 门控的手动 bench 入口调用；零后端构建未引用
 fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters: usize) {
     let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
     let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
@@ -41,10 +42,12 @@ fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters:
             let bh = crate::dtype::float::f32_to_f16(0.25f32);
             let sa = crate::storage::Storage::from_host_u16(vec![ah; m * k], gpu.clone());
             let sb = crate::storage::Storage::from_host_u16(vec![bh; k * n], gpu.clone());
-            let a = crate::tensor::TensorView::contiguous(sa, crate::std::shape::Shape::new(&[m, k]))
-                .expect("a view");
-            let b = crate::tensor::TensorView::contiguous(sb, crate::std::shape::Shape::new(&[k, n]))
-                .expect("b view");
+            let a =
+                crate::tensor::TensorView::contiguous(sa, crate::std::shape::Shape::new(&[m, k]))
+                    .expect("a view");
+            let b =
+                crate::tensor::TensorView::contiguous(sb, crate::std::shape::Shape::new(&[k, n]))
+                    .expect("b view");
             (a, b)
         }
         _ => {
@@ -64,12 +67,17 @@ fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters:
         return;
     };
     if kernel.strategy() != KernelStrategy::Vendor {
-        eprintln!("[bench] {vendor} {dtype:?}: 未命中厂商 GPU 内核（strategy={:?}），跳过", kernel.strategy());
+        eprintln!(
+            "[bench] {vendor} {dtype:?}: 未命中厂商 GPU 内核（strategy={:?}），跳过",
+            kernel.strategy()
+        );
         return;
     }
     let ctx = GpuCtx(gpu);
     for _ in 0..5 {
-        let _ = kernel.forward(&ctx, &[a.clone(), b.clone()]).expect("warmup forward");
+        let _ = kernel
+            .forward(&ctx, &[a.clone(), b.clone()])
+            .expect("warmup forward");
     }
     let mut best = std::time::Duration::MAX;
     let start = Instant::now();
@@ -77,7 +85,9 @@ fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters:
         // 逐次计时：均值反映稳定吞吐，最小值剔除 iGPU 显示合成/调度抖动，
         // 与「峰值实测」口径一致（min-of-N）。
         let t0 = Instant::now();
-        let _ = kernel.forward(&ctx, &[a.clone(), b.clone()]).expect("forward");
+        let _ = kernel
+            .forward(&ctx, &[a.clone(), b.clone()])
+            .expect("forward");
         best = best.min(t0.elapsed());
     }
     let el = start.elapsed();
@@ -90,6 +100,7 @@ fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters:
     );
 }
 
+#[allow(dead_code)] // 仅各 feature 门控的手动 bench 入口调用；零后端构建未引用
 fn run(vendor: &str) {
     // 小矩阵暴露固定开销，大矩阵暴露有效算力。
     bench_matmul(vendor, DType::F32, 64, 64, 64, 200);

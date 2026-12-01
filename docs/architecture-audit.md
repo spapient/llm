@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored（9 bench + 6 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 529 passed（llm2 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored（llm2 6 + testkit 2）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -153,6 +153,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：`host.rs` 新增 `gelu_grad`（`grad_x = grad_out · [0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π)]`）；`kernels.rs` 补 `GeluAdjoint: Adjoint`（同 `SiluAdjoint` 取首 `grad_out` 与 saved `[x]`，下钻 `gelu_backward_grad_typed`，其余精度 `UnsupportedDtype`），`RefGelu::adjoint()` 返回 `Some(Box::new(GeluAdjoint))`；bridge 无需改。
 - **验证**：门禁十阶段全绿，234 passed / 0 failed；新增 1 个 rstest——Gelu adjoint 链式梯度对拍（x=[0,1,−1]、grad_out=[1,1,1]，grad_x≈[0.5, 1.0833155, −0.0833155]，erf 近似下容差 1e-4）并断言 `RefGelu` 暴露 name=`gelu` 的 adjoint；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
 
+#### F17 MUSA 栈调研核对与骨架层质量降噪
+
+- **现象**：MUSA（摩尔线程）骨架声明档已在位——`feature = "musa"` 门控位、`KernelEntry.musa` 厂商函数名、`driver.rs` `musa` 子模块经 `native_l3!/native_l4!` 宏装配、`moore_threads` 厂商标签、`musa.toml` 内嵌 native 桥源码；本轮对照 MUSA SDK 5.2 官方文档核对桥 API 口径，并清理骨架层编译 / 拼写 / 依赖三处噪音。
+- **调研核对**：头文件 `musa_runtime.h` / `musa_fp16.h` / `mublas.h`、运行库 `libmusart.so` / `libmublas.so`、编译开关 `mcc -x musa`、同步拷贝 `musaMemcpy` 与 `musaMemcpyHostToDevice` / `musaMemcpyDeviceToHost` 枚举、`musaDeviceProp.name`、`mublasSgemm` 列主序参数序（对换 m/n、a/b）均与桥内一致。公开文档中 fp16 GEMM 示例走 **muBLASLt**（`mublasLtMatmul` + `MUSA_R_16F`），桥内 `mublasHgemm` 常规接口名与 `musaHostRegister` / `musaHostUnregister` / `musaHostRegisterDefault` 符号未在公开文档逐一证实，留真机 SDK 头文件校准（见 P2）。
+- **处置**：`driver.rs` 给 `native_l4!` 宏补 `#[allow(unused_macros)]`（与既有 `native_l3!` 同款），消除零后端构建的 unused_macros 警告；OpenCL 段局部变量 `nd`（设备计数）改名 `ndev`，消 typos 把缩写误判为 `and`；`Cargo.toml` 聚合轴注释「六条」更正为「七条」，并新增 `[package.metadata.cargo-machete] ignored = ["cudarc", "objc2-metal"]`，声明这两个绑定 crate 为骨架期预留（Rust 侧经 libloading 自编译 native 桥接通，未直连 crate），不被当未用依赖误删。
+- **验证**：门禁十阶段全绿，529 passed / 0 failed；default `cargo check` 0 warning；本轮未增删用例；基线计数按 `--workspace --all-targets` 实测校正。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -165,6 +172,8 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`MemoryPool` 容量上限 / 释放记账**：`cap()` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`；真实指针 / VA 由 framework 适配托管，待设备侧存储落地再补。
 - **`Context::stream()` 锁中毒口径**：当前 `read().ok()?` 把 poison 静默降级为 `None`；与 `graph.rs` 显式报错口径不一致，但该访问器暂无生产调用方，待多流并发落地时一并改 `Result`。
 - **`config_by_kind` 索引化**：族选核反查配置当前线性扫描；骨架配置数极少，待算子清单增长后再建 kind→config 索引。
+- **MUSA 桥符号真机校准**：`musa.toml` 内嵌桥的 `mublasHgemm` 常规接口名（官方 fp16 示例走 muBLASLt `mublasLtMatmul` + `MUSA_R_16F`）、`musaHostRegister` / `musaHostUnregister` / `musaHostRegisterDefault` 符号，需在真机 SDK 5.2 头文件逐一核对；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
+- **OpenCL Xe f16 内核网格待真机复核**：`opencl.toml` 的 `sgemm_xe_f16` 常量 `XE_BN=32`，但 host 对齐判定 `n%64`、列组数 `ceil(n/64)`；内核 `nt` 取 `get_num_groups(1)`（一维压缩 grid 下恒为 1），与已真机验证的 f32 `sgemm_xe` 内核在内部按 `N/XE_BN` 自算 `nt` 的模式分歧，列维 SLM / 线程映射亦待核对。本机 macOS 无 Intel iGPU 与 OpenCL 编译器，未编译对拍；非整块对齐形状回退到主机侧 fp32 路径保证正确性。待 Win UHD750 真机编译并与 f32 结果对拍后再定块宽 / 网格。
 
 ### P2 — 本轮评估后搁置的 engine 候选（附取舍，不在骨架期预埋）
 

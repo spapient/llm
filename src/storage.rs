@@ -130,6 +130,26 @@ pub enum StorageKind {
     Foreign { opaque: usize },
 }
 
+#[cfg(any(
+    feature = "metal",
+    feature = "sycl",
+    feature = "cuda",
+    feature = "musa",
+    feature = "opencl"
+))]
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // native 桥持久页锁定联动：host 内存释放前通知已加载桥按区间注销。
+        // CPU / Foreign（设备句柄）无 host 注册，直接返回；字段在 drop 之后才释放，区间仍有效。
+        if self.device.is_cpu() {
+            return;
+        }
+        if let Some(bytes) = self.host_bytes() {
+            crate::device::driver::host_unregister(bytes.as_ptr() as *mut u8, bytes.len());
+        }
+    }
+}
+
 impl std::fmt::Debug for StorageKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -303,7 +323,10 @@ impl Storage {
 /// `Vec<f32>` 重解释为 `Vec<u8>`（元素 4 字节、无 padding），免一次全量 memcpy。
 /// 长度 / 容量按 ×4 换算后仍满足 `Vec` 不变量；f32 与 u8 均无对齐敏感布局。
 fn vec_f32_into_bytes(v: Vec<f32>) -> Vec<u8> {
-    assert!(v.len() <= isize::MAX as usize / 4, "f32 vec byte length overflow");
+    assert!(
+        v.len() <= isize::MAX as usize / 4,
+        "f32 vec byte length overflow"
+    );
     let mut v = std::mem::ManuallyDrop::new(v);
     let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
     // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×4 换算。
@@ -312,7 +335,10 @@ fn vec_f32_into_bytes(v: Vec<f32>) -> Vec<u8> {
 
 /// `Vec<u16>`（f16 位模式）重解释为 `Vec<u8>`，长度 / 容量按 ×2 换算。
 fn vec_u16_into_bytes(v: Vec<u16>) -> Vec<u8> {
-    assert!(v.len() <= isize::MAX as usize / 2, "u16 vec byte length overflow");
+    assert!(
+        v.len() <= isize::MAX as usize / 2,
+        "u16 vec byte length overflow"
+    );
     let mut v = std::mem::ManuallyDrop::new(v);
     let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
     // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×2 换算。

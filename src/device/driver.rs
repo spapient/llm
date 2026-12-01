@@ -387,6 +387,18 @@ mod libload {
 //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
 //                                    const float* x,float* y);
 
+/// native 桥持久页锁定联动入口：host 存储释放前按区间注销（供 `Storage::drop` 调用）。
+#[cfg(any(
+    feature = "metal",
+    feature = "sycl",
+    feature = "cuda",
+    feature = "musa",
+    feature = "opencl"
+))]
+pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
+    native::host_unregister(ptr, len);
+}
+
 #[cfg(any(
     feature = "metal",
     feature = "sycl",
@@ -398,7 +410,7 @@ mod native {
     use super::*;
     use crate::std::toml::{extract, extract_array, parse, Table};
     use std::collections::HashMap;
-    use std::ffi::c_char;
+    use std::ffi::{c_char, c_void};
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::{Mutex, OnceLock};
@@ -413,6 +425,8 @@ mod native {
     pub(crate) type FnHgemm =
         unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
+    /// host 释放联动：注销桥内持久页锁定注册表中被 [ptr, ptr+len) 包含的注册项。
+    pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
 
     /// 能力位（与 `llm_cap_flags` 对应）。
     /// opencl 仅用 L4 契约，L3 能力实测走 libloading 族，故这些项可能未引用。
@@ -436,6 +450,7 @@ mod native {
         pub hgemm: Option<FnHgemm>,
         #[allow(dead_code)]
         pub softmax: Option<FnSoftmax>,
+        pub host_unregister: Option<FnHostUnregister>,
     }
     // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
     unsafe impl Send for Bridge {}
@@ -593,6 +608,10 @@ mod native {
             let sgemm = lib.get::<FnSgemm>(b"llm_sgemm\0").ok().map(|s| *s);
             let hgemm = lib.get::<FnHgemm>(b"llm_hgemm\0").ok().map(|s| *s);
             let softmax = lib.get::<FnSoftmax>(b"llm_softmax\0").ok().map(|s| *s);
+            let host_unregister = lib
+                .get::<FnHostUnregister>(b"llm_host_unregister\0")
+                .ok()
+                .map(|s| *s);
             Some(Bridge {
                 _lib: lib,
                 count,
@@ -602,14 +621,17 @@ mod native {
                 sgemm,
                 hgemm,
                 softmax,
+                host_unregister,
             })
         }
     }
 
-    /// 按后端名取桥（进程级缓存；首次触发编译，后续进程命中磁盘缓存）。
+    /// 桥进程级缓存：首次触发编译，后续进程命中磁盘缓存。
+    static BRIDGES: OnceLock<Mutex<HashMap<String, Option<Arc<Bridge>>>>> = OnceLock::new();
+
+    /// 按后端名取桥。
     pub(crate) fn bridge(name: &str) -> Option<Arc<Bridge>> {
-        static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Bridge>>>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cache = BRIDGES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = cache.lock().ok()?;
         if let Some(b) = map.get(name) {
             return b.clone();
@@ -617,6 +639,22 @@ mod native {
         let loaded = load(name).map(Arc::new);
         map.insert(name.to_string(), loaded.clone());
         loaded
+    }
+
+    /// host 内存释放联动（Storage Drop）：把释放区间通知所有已加载 native 桥，
+    /// 桥内持久页锁定注册表按区间包含注销；未加载的桥不可能持有注册，未导出符号为 no-op。
+    pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
+        let Some(cache) = BRIDGES.get() else { return };
+        let loaded: Vec<Arc<Bridge>> = {
+            let Ok(map) = cache.lock() else { return };
+            map.values().flatten().cloned().collect()
+        };
+        for b in loaded {
+            if let Some(f) = b.host_unregister {
+                // SAFETY: C ABI；调用发生于 Storage 字段释放前，区间仍有效。
+                unsafe { f(ptr as *mut c_void, len) };
+            }
+        }
     }
 
     /// 通用设备枚举：`llm_dev_count` + `llm_dev_name`，vendor 由调用方给定。
@@ -883,9 +921,10 @@ mod native {
                 if m * n == 0 {
                     return Ok(Vec::new());
                 }
-                let f = self.ctx.bridge.hgemm.ok_or_else(|| {
-                    FrameError::InvalidState("native: llm_hgemm absent".into())
-                })?;
+                let f =
+                    self.ctx.bridge.hgemm.ok_or_else(|| {
+                        FrameError::InvalidState("native: llm_hgemm absent".into())
+                    })?;
                 let mut out = vec![0u16; m * n];
                 // SAFETY: 桥 C ABI，行主序 C=A·B（binary16 位模式）；缓冲长度 m·k / k·n / m·n 一致。
                 let rc = unsafe {
@@ -975,37 +1014,37 @@ mod native {
                             )?]);
                         }
                         // f32：行主序连续输入零拷贝借用直接进桥，免 read_view 物化 memcpy。
-                        let (m, n, out) =
-                            if let (Some((sa, da)), Some((sb, db))) = (Self::f32_slice(a), Self::f32_slice(b))
-                            {
-                                if da.len() != 2 || db.len() != 2 {
-                                    return Err(FrameError::shape_mismatch(
-                                        &[2, 2],
-                                        &[da.len(), db.len()],
-                                    ));
-                                }
-                                let (m, k) = (da[0], da[1]);
-                                let (k2, n) = (db[0], db[1]);
-                                if k != k2 {
-                                    return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                                }
-                                (m, n, self.sgemm(sa, sb, m, k, n)?)
-                            } else {
-                                let a = read_view::<f32>(a)?;
-                                let b = read_view::<f32>(b)?;
-                                if a.dims.len() != 2 || b.dims.len() != 2 {
-                                    return Err(FrameError::shape_mismatch(
-                                        &[2, 2],
-                                        &[a.dims.len(), b.dims.len()],
-                                    ));
-                                }
-                                let (m, k) = (a.dims[0], a.dims[1]);
-                                let (k2, n) = (b.dims[0], b.dims[1]);
-                                if k != k2 {
-                                    return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                                }
-                                (m, n, self.sgemm(&a.elems, &b.elems, m, k, n)?)
-                            };
+                        let (m, n, out) = if let (Some((sa, da)), Some((sb, db))) =
+                            (Self::f32_slice(a), Self::f32_slice(b))
+                        {
+                            if da.len() != 2 || db.len() != 2 {
+                                return Err(FrameError::shape_mismatch(
+                                    &[2, 2],
+                                    &[da.len(), db.len()],
+                                ));
+                            }
+                            let (m, k) = (da[0], da[1]);
+                            let (k2, n) = (db[0], db[1]);
+                            if k != k2 {
+                                return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                            }
+                            (m, n, self.sgemm(sa, sb, m, k, n)?)
+                        } else {
+                            let a = read_view::<f32>(a)?;
+                            let b = read_view::<f32>(b)?;
+                            if a.dims.len() != 2 || b.dims.len() != 2 {
+                                return Err(FrameError::shape_mismatch(
+                                    &[2, 2],
+                                    &[a.dims.len(), b.dims.len()],
+                                ));
+                            }
+                            let (m, k) = (a.dims[0], a.dims[1]);
+                            let (k2, n) = (b.dims[0], b.dims[1]);
+                            if k != k2 {
+                                return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                            }
+                            (m, n, self.sgemm(&a.elems, &b.elems, m, k, n)?)
+                        };
                         // 输出零拷贝入存储：f32 向量重解释为字节，免 encode_run 全量拷贝。
                         Ok(vec![crate::tensor::TensorView::contiguous(
                             crate::storage::Storage::from_host_f32(out, dev),
@@ -1118,6 +1157,7 @@ macro_rules! native_l3 {
 /// `native::vendor` 通用引擎驱动，仅绑定后端名、registry 标签字段与工厂键前缀。
 /// 与 `native_l3!` 组合即得完整后端；调用处需提供 `native`、`OnceLock`、`HashMap`、
 /// `KernelStrategy`、`KernelEntry`、`DeviceId`、`DType`、`MemoryLayout`、`Arc`、`Kernel` 导入。
+#[allow(unused_macros)] // 仅 metal/cuda/musa/sycl/opencl 展开；零后端构建时未引用
 macro_rules! native_l4 {
     (backend = $backend:literal, field = $field:ident, prefix = $prefix:literal,
      factory = $factory:ident, map = $map:ident, cache = $CACHE:ident) => {
@@ -1894,25 +1934,25 @@ mod opencl {
             }
             let mut out = Vec::new();
             for platform in platforms {
-                let mut nd: ClUint = 0;
+                let mut ndev: ClUint = 0;
                 if get_devices(
                     platform,
                     CL_DEVICE_TYPE_GPU,
                     0,
                     std::ptr::null_mut(),
-                    &mut nd,
+                    &mut ndev,
                 ) != CL_SUCCESS
-                    || nd == 0
+                    || ndev == 0
                 {
                     continue;
                 }
-                let mut devices: Vec<ClDeviceId> = vec![std::ptr::null_mut(); nd as usize];
+                let mut devices: Vec<ClDeviceId> = vec![std::ptr::null_mut(); ndev as usize];
                 if get_devices(
                     platform,
                     CL_DEVICE_TYPE_GPU,
-                    nd,
+                    ndev,
                     devices.as_mut_ptr(),
-                    &mut nd,
+                    &mut ndev,
                 ) != CL_SUCCESS
                 {
                     continue;
@@ -2776,7 +2816,6 @@ mod sycl {
             assert_close(&actual, &expected);
         });
     }
-
 }
 
 // ── 通用端口分派：按 `driver.binding` 分族落到对应后端模块 ─────────────────────────
