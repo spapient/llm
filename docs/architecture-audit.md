@@ -255,6 +255,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **数据**：`toml.rs` 9 增 15 删、`parallel.rs` 1 增 7 删；本机 lib 406 / bin 12 / testkit 93 / xtask 19 全绿，clippy 0 warning、fmt 干净；整数越界/缺失判定、并行边界校验口径不变。
 - **搁置**：`f32/f64` 经 `as` 收窄且无统一 `From` 边界，不泛型合并；`shape` 行/列主序步长循环方向相反，抽方向参数会引入分支选择，两实现各 4 行可读，保留；ZIP 局部头/中央目录定长字段偏移属格式固有双份，不抽偏移 helper；`rans` 频率表位图读写为编解码对偶，不跨向合并。
 
+#### F30 adjoint 前置解包样板收敛：上游梯度 / saved 输入助手去重复
+
+- **现象**：`reference.rs` 9 个 `Adjoint` 实现（Matmul/Add/Mul/Silu/RmsNorm/Embedding/LayerNorm/Softmax/Gelu）各重复一份「取上游梯度首元素 + arity 报错」与「解包 saved（1 或 2 个）+ arity 报错」前置样板，算子名文案在取数与解包两处各写一遍。
+- **处置**：`kernels` 内抽 `first_grad` / `saved_one` / `saved_two` 三个带生命周期助手（返回引用借用输入切片）；各 adjoint 只传族名文案，解包与 arity 报错口径单一入口；变量绑定顺序与反传内部使用保持不变。
+- **数据**：`reference.rs` 42 增 50 删、净减 8 行；本机 530 passed / 8 skipped / 0 failed，clippy 0 warning、fmt 干净；远端 musa lib 409 passed / 6 ignored、bin 12 passed / 0 failed，`musa_matmul_matches_reference` 真机对拍 ok；arity 报错文案、反传数值与遍历行为不变。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。

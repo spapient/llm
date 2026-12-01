@@ -847,6 +847,30 @@ mod kernels {
         }
     }
 
+    /// 取上游梯度首元素；缺失时按算子名报 arity（0 个上游梯度）。
+    fn first_grad<'a>(op: &str, grad_out: &'a [TensorView]) -> Result<&'a TensorView> {
+        grad_out.first().ok_or_else(|| arity(op, 1, 0))
+    }
+
+    /// 解包前向保存的单个输入；数量不符按算子名报 arity。
+    fn saved_one<'a>(op: &str, saved: &'a [TensorView]) -> Result<&'a TensorView> {
+        let [v] = saved else {
+            return Err(arity(op, 1, saved.len()));
+        };
+        Ok(v)
+    }
+
+    /// 解包前向保存的两个输入；数量不符按算子名报 arity。
+    fn saved_two<'a>(
+        op: &str,
+        saved: &'a [TensorView],
+    ) -> Result<(&'a TensorView, &'a TensorView)> {
+        let [a, b] = saved else {
+            return Err(arity(op, 2, saved.len()));
+        };
+        Ok((a, b))
+    }
+
     /// 二元逐元素算子骨架：解包两输入 → 读视图 → `binary` 逐元素 → 写回；`op` 为无捕获
     /// 二元函数，`adjoint` 可选。算子只给族名 / 策略函数，执行样板只在本宏臂写一次。
     macro_rules! ref_binary {
@@ -943,12 +967,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("matmul adjoint", 1, 0))?;
-            let [a, b] = saved else {
-                return Err(arity("matmul adjoint saved", 2, saved.len()));
-            };
+            let gout = first_grad("matmul adjoint", grad_out)?;
+            let (a, b) = saved_two("matmul adjoint saved", saved)?;
             let (grad_a, grad_b) = match gout.dtype() {
                 DType::F32 => matmul_grad_typed::<f32>(gout, a, b)?,
                 DType::F64 => matmul_grad_typed::<f64>(gout, a, b)?,
@@ -1007,10 +1027,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out.first().ok_or_else(|| arity("add adjoint", 1, 0))?;
-            let [a, b] = saved else {
-                return Err(arity("add adjoint saved", 2, saved.len()));
-            };
+            let gout = first_grad("add adjoint", grad_out)?;
+            let (a, b) = saved_two("add adjoint saved", saved)?;
             let grad_a = reduce_grad(gout, a)?;
             let grad_b = reduce_grad(gout, b)?;
             Ok(vec![grad_a, grad_b])
@@ -1045,10 +1063,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out.first().ok_or_else(|| arity("mul adjoint", 1, 0))?;
-            let [x, y] = saved else {
-                return Err(arity("mul adjoint saved", 2, saved.len()));
-            };
+            let gout = first_grad("mul adjoint", grad_out)?;
+            let (x, y) = saved_two("mul adjoint saved", saved)?;
             let grad_x = mul_grad_broadcast(gout, y, x)?;
             let grad_y = mul_grad_broadcast(gout, x, y)?;
             Ok(vec![grad_x, grad_y])
@@ -1115,12 +1131,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("silu adjoint", 1, 0))?;
-            let [x] = saved else {
-                return Err(arity("silu adjoint saved", 1, saved.len()));
-            };
+            let gout = first_grad("silu adjoint", grad_out)?;
+            let x = saved_one("silu adjoint saved", saved)?;
             let grad_x = silu_backward_grad(gout, x)?;
             Ok(vec![grad_x])
         }
@@ -1181,12 +1193,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("rms_norm adjoint", 1, 0))?;
-            let [x, w] = saved else {
-                return Err(arity("rms_norm adjoint saved", 2, saved.len()));
-            };
+            let gout = first_grad("rms_norm adjoint", grad_out)?;
+            let (x, w) = saved_two("rms_norm adjoint saved", saved)?;
             let (grad_x, grad_w) = match gout.dtype() {
                 DType::F32 => norm_grad_typed::<f32, _>(gout, x, w, rms_norm_grad)?,
                 DType::F64 => norm_grad_typed::<f64, _>(gout, x, w, rms_norm_grad)?,
@@ -1252,12 +1260,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("embedding adjoint", 1, 0))?;
-            let [ids, weight] = saved else {
-                return Err(arity("embedding adjoint saved", 2, saved.len()));
-            };
+            let gout = first_grad("embedding adjoint", grad_out)?;
+            let (ids, weight) = saved_two("embedding adjoint saved", saved)?;
             let grad_w = match gout.dtype() {
                 DType::F32 => embed_grad_typed::<f32>(gout, ids, weight)?,
                 DType::F64 => embed_grad_typed::<f64>(gout, ids, weight)?,
@@ -1327,12 +1331,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("layer_norm adjoint", 1, 0))?;
-            let [x, w] = saved else {
-                return Err(arity("layer_norm adjoint saved", 2, saved.len()));
-            };
+            let gout = first_grad("layer_norm adjoint", grad_out)?;
+            let (x, w) = saved_two("layer_norm adjoint saved", saved)?;
             let (grad_x, grad_w) = match gout.dtype() {
                 DType::F32 => norm_grad_typed::<f32, _>(gout, x, w, layer_norm_grad)?,
                 DType::F64 => norm_grad_typed::<f64, _>(gout, x, w, layer_norm_grad)?,
@@ -1376,12 +1376,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("softmax adjoint", 1, 0))?;
-            let [y] = saved else {
-                return Err(arity("softmax adjoint saved", 1, saved.len()));
-            };
+            let gout = first_grad("softmax adjoint", grad_out)?;
+            let y = saved_one("softmax adjoint saved", saved)?;
             let grad_x = match gout.dtype() {
                 DType::F32 => softmax_grad_typed::<f32>(gout, y)?,
                 DType::F64 => softmax_grad_typed::<f64>(gout, y)?,
@@ -1432,12 +1428,8 @@ mod kernels {
         }
 
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
-            let gout = grad_out
-                .first()
-                .ok_or_else(|| arity("gelu adjoint", 1, 0))?;
-            let [x] = saved else {
-                return Err(arity("gelu adjoint saved", 1, saved.len()));
-            };
+            let gout = first_grad("gelu adjoint", grad_out)?;
+            let x = saved_one("gelu adjoint saved", saved)?;
             let grad_x = gelu_backward_grad(gout, x)?;
             Ok(vec![grad_x])
         }
