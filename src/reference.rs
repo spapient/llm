@@ -1760,33 +1760,6 @@ mod compare {
         pub first: Option<Mismatch>,
     }
 
-    impl CompareReport {
-        /// 未过时把报告转成可读诊断（容差 / 最大偏差 / 首个失配）。
-        pub fn diagnostic(&self, label: &str) -> String {
-            match &self.first {
-                Some(m) => format!(
-                    "{label}: mismatch #{index} expected {expected:.6} actual {actual:.6} \
-                 abs {abs:.6} rel {rel:.6} (max_abs {max_abs:.6} max_rel {max_rel:.6})",
-                    label = label,
-                    index = m.index,
-                    expected = m.expected,
-                    actual = m.actual,
-                    abs = m.abs,
-                    rel = m.rel,
-                    max_abs = self.max_abs,
-                    max_rel = self.max_rel,
-                ),
-                None => format!(
-                    "{label}: matched {numel} elements (max_abs {max_abs:.6} max_rel {max_rel:.6})",
-                    label = label,
-                    numel = self.numel,
-                    max_abs = self.max_abs,
-                    max_rel = self.max_rel,
-                ),
-            }
-        }
-    }
-
     /// 按精度解析容差（档案显式优先，否则取分级默认）后逐元素核对。
     pub fn compare(
         expected: &TensorView,
