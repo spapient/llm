@@ -358,6 +358,20 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **状态变迁（推翻 F34 范围边界）**：F34「rocm / vulkan 本轮未触及（仍无 L4 工厂 / 内核桥）」→ vulkan f32 L4 桥本轮真机编译链接成功、compute GEMM 四形状对拍 MATCH、生产装配 Vendor 档命中。
 - **范围边界（不回浸，仅登记）**：当前为朴素 16×16 每线程单元素累加 shader，tile 分块、向量化、`SPV_KHR_cooperative_matrix` / coopmat2 张量核路径、f16 / bf16 / i8 精度、softmax / 其余算子族、独显 A3000 的 staging buffer（当前 host-visible coherent 直通两台设备均 MATCH）均属 P2；rocm 本轮未动工——rocBLAS 有 C99 ABI（`rocblas_sgemm / hgemm`，`librocblas.so`），可照搬 cuda / musa 同构 native 桥调厂商 BLAS，模式近 sycl 而非 vulkan 手写 shader。
 
+#### F36 `src/std` 基座六维评审：分层 / 可测试性收口，定向补契约与数值内核单测
+
+- **范围**：`src/std` 16 个文件（error / scalar / shape / toml / json / name / i18n / wire / zip / sha2 + `compress/{mod,wire,crc,rans,frame,parallel}`），叶子中立基座。生产路径零上层反向依赖：唯一跨层引用 `scalar.rs:187` 在 `cfg(test)` 守卫内做名字一致性核对。
+- **六维评分（证据口径，10 分制）**：
+  1. **架构 9.5**：mod.rs 按正交职责切 11 子模块；error 只持中性值；scalar 自底向上 trait 分层（Zero/One→Scalar→Arithmetic→Float）；compress 子模块正交（位流线序 / 校验和 / 熵编码 / 帧壳 / 并行）。未到满分：`std/wire.rs` Cursor 与 `compress/wire.rs` 切片游标两套读取抽象并存（有意分层，见 F29 搁置行）。
+  2. **可维护性 9.5**：错误文案单一入口（`bad!` 宏 + compress/wire 错误工厂）；命名一致；常量集中；文档头说明口径。未到满分：zip 写端定长字段偏移手工 `copy_from_slice`（格式双份，既有取舍）。
+  3. **可扩展性 9.5**：`scalar_impl! / float_impl!` 宏登记新精度一行；`name_enum! / open_enum! / open_label!` 收敛枚举双向映射；`FromSource` 新类型实现一份。未到满分：f32/f64 窄化各写一份（F29 已判不泛型合并）。
+  4. **可测试性 8.5 → 9.5**：评审前公开契约 `MemoryLayout` 名往返、`dim_checked` 越界、`Strides` 维数匹配、`as_usize` 数值边界、rans 归一化总和 / 定点商余 / 八 lane 直方图仅经 roundtrip 间接覆盖；本轮补 9 个定向单测直打这些不变量。
+  5. **性能 9.0**：crc 八路查表 const 生成；sha2 标准调度；rans 八 lane 打断统计依赖链；位流定宽打包；全线 checked 算术无回绕。未到满分：骨架期非 GPU 热路径，`is_contiguous` 重算期望步长、i18n 线性 `find` 不在关键路径，不强改。
+  6. **综合 9.3 → 9.6**：基座边界清楚、错误可追溯、测试主路径 + 关键边界覆盖到位；剩余满分差距属骨架期刻意保留的格式双份与跨类型委托，非缺陷。
+- **本轮处置（行为不变）**：`toml.rs` `table_array` 消除与泛型 `extract_array` 的逐字重复包装，签名与全部 13 处调用点不变；`shape.rs` 补布局名往返 / 轴越界 / 步长维数匹配；`json.rs` 补 `as_usize` 负数 / 小数 / 非数值 / 空拒绝；`rans.rs` 补归一化总和恰为 `TOTAL_FREQ`、定点 `divrem` 整除与余、直方图八 lane 合并计数不变量。
+- **数据**：std 测试 70 → 78；exact 重复组 110 → 109、重复行 1813 → 1807；本机门禁 562 passed / 8 skipped / 0 failed，十阶段全绿。
+- **搁置（刻意不抽）**：定宽整数原语 `le_u16/u32/u64`、`put/read_u16/u32` 各自映射标准库固有 `from_le_bytes`，无统一定长字节 trait，强抽需自定义 trait 或闭包且可读性下降；enum 三变体访问器变体类型不同不可泛化；三处生产 `clone` 均为哈希键所有权 / store 块按值回退 / 开放文本边界必要语义。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -598,7 +612,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 
 | 端 | 命令 | 实测 |
 | --- | --- | --- |
-| 本机 | `cargo run -p xtask`（十阶段） | 530 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 解析为 `llm`，machete 无未用依赖 |
+| 本机 | `cargo run -p xtask`（十阶段） | 562 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 解析为 `llm`，machete 无未用依赖 |
 | 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 409 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
 | 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
 
