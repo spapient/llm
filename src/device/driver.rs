@@ -469,6 +469,14 @@ mod native {
     pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
     /// 常驻静态缓存复位：device/queue 留进程退出析构；幂等，rc!=0 记错误。
     pub(crate) type FnDestroy = unsafe extern "C" fn() -> i32;
+    /// 设备缓冲分配：按字节数 + dtype 标签分配 Shared 缓冲，返回桥内登记表索引；`-1` 失败。
+    pub(crate) type FnAlloc = unsafe extern "C" fn(usize, i32) -> i64;
+    /// 释放登记表索引；未知索引幂等返 `-1`，其余 rc!=0 记错误。
+    pub(crate) type FnFree = unsafe extern "C" fn(i64) -> i32;
+    /// host → device：dst 索引、host 指针、字节数。
+    pub(crate) type FnUpload = unsafe extern "C" fn(i64, *const u8, usize) -> i32;
+    /// device → host：src 索引、host 输出指针、字节数。
+    pub(crate) type FnDownload = unsafe extern "C" fn(i64, *mut u8, usize) -> i32;
 
     /// 能力位（与 `llm_cap_flags` 对应）。
     /// opencl 仅用 L4 契约，L3 能力实测走 libloading 族，故这些项可能未引用。
@@ -496,6 +504,15 @@ mod native {
         #[allow(dead_code)]
         // 仅 native 族经 native::destroy 注入读取；libloading 族单栈编译时未引用
         pub destroy: Option<FnDestroy>,
+        #[allow(dead_code)]
+        // L5 设备缓冲原语：VendorKernel 上下行回环读取；libloading 族本批 None 降级
+        pub alloc: Option<FnAlloc>,
+        #[allow(dead_code)]
+        pub free: Option<FnFree>,
+        #[allow(dead_code)]
+        pub upload: Option<FnUpload>,
+        #[allow(dead_code)]
+        pub download: Option<FnDownload>,
     }
     // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
     unsafe impl Send for Bridge {}
@@ -672,6 +689,10 @@ mod native {
                 .ok()
                 .map(|s| *s);
             let destroy = lib.get::<FnDestroy>(b"llm_destroy\0").ok().map(|s| *s);
+            let alloc = lib.get::<FnAlloc>(b"llm_alloc\0").ok().map(|s| *s);
+            let free = lib.get::<FnFree>(b"llm_free\0").ok().map(|s| *s);
+            let upload = lib.get::<FnUpload>(b"llm_upload\0").ok().map(|s| *s);
+            let download = lib.get::<FnDownload>(b"llm_download\0").ok().map(|s| *s);
             Some(Bridge {
                 _lib: lib,
                 count,
@@ -683,6 +704,10 @@ mod native {
                 softmax,
                 host_unregister,
                 destroy,
+                alloc,
+                free,
+                upload,
+                download,
             })
         }
     }
@@ -1001,6 +1026,44 @@ mod native {
                 }
                 Ok(out)
             }
+
+            /// 设备缓冲上下行回环（首版过渡）：alloc → upload(host) → download(host) → free。
+            /// 计算仍走主机指针契约，设备缓冲原语借此贯通；缺 `alloc` 符号降级直通主机向量，
+            /// 既有对拍路径不变（契约 6.4）。首版随调用结束显式 free，Drop 不挂回收（6.3/6.4）。
+            fn buffer_roundtrip(&self, elems: Vec<f32>) -> Result<Vec<f32>> {
+                let Some(alloc) = self.ctx.bridge.alloc else {
+                    return Ok(elems);
+                };
+                let bytes = elems.len() * 4;
+                // SAFETY: C ABI；bytes 为 f32 元素数 ×4，dtype 标签首版保留 0。
+                let idx = unsafe { alloc(bytes, 0) };
+                if idx < 0 {
+                    return Err(FrameError::InvalidState("device alloc failed".into()));
+                }
+                let free = self.ctx.bridge.free;
+                let mut result = vec![0f32; elems.len()];
+                match (self.ctx.bridge.upload, self.ctx.bridge.download) {
+                    (Some(upload), Some(download)) => {
+                        // SAFETY: 两个 f32 向量等长；字节区间各自有效，索引经桥登记表校验。
+                        let rc1 = unsafe { upload(idx, elems.as_ptr() as *const u8, bytes) };
+                        let rc2 = unsafe { download(idx, result.as_mut_ptr() as *mut u8, bytes) };
+                        if rc1 != 0 || rc2 != 0 {
+                            if let Some(f) = free {
+                                let _ = unsafe { f(idx) };
+                            }
+                            return Err(FrameError::InvalidState(format!(
+                                "native buffer xfer rc={rc1}/{rc2}"
+                            )));
+                        }
+                    }
+                    // 上下行符号不齐：回退直通主机向量，不标设备缓冲已接通。
+                    _ => result = elems,
+                }
+                if let Some(f) = free {
+                    let _ = unsafe { f(idx) };
+                }
+                Ok(result)
+            }
         }
 
         impl Operator for VendorKernel {
@@ -1087,6 +1150,8 @@ mod native {
                             }
                             (m, n, self.sgemm(&a.elems, &b.elems, m, k, n)?)
                         };
+                        // 设备缓冲上下行回环（首版过渡）：计算结果经 alloc→upload→download 贯通。
+                        let out = self.buffer_roundtrip(out)?;
                         // 输出零拷贝入存储：f32 向量重解释为字节，免 encode_run 全量拷贝。
                         Ok(vec![crate::tensor::TensorView::contiguous(
                             crate::storage::Storage::from_host_f32(out, dev),
@@ -1366,6 +1431,46 @@ mod metal {
                 assert!(b.sgemm.is_some(), "桥应导出 llm_sgemm");
                 assert!(b.hgemm.is_some(), "桥应导出 llm_hgemm");
                 assert!(b.softmax.is_some(), "桥应导出 llm_softmax");
+                assert!(b.alloc.is_some(), "桥应导出 llm_alloc");
+                assert!(b.free.is_some(), "桥应导出 llm_free");
+                assert!(b.upload.is_some(), "桥应导出 llm_upload");
+                assert!(b.download.is_some(), "桥应导出 llm_download");
+            });
+
+            // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
+            crate::rstest!(metal_mps_buffer_roundtrip, [] {
+                let _ = ctx_or_skip();
+                let b = native::bridge("metal").expect("native bridge");
+                let alloc = b.alloc.expect("llm_alloc");
+                let free = b.free.expect("llm_free");
+                let upload = b.upload.expect("llm_upload");
+                let download = b.download.expect("llm_download");
+                let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+                let bytes = src.len() * 4;
+                // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
+                let idx = unsafe { alloc(bytes, 0) };
+                assert!(idx >= 0, "device alloc failed");
+                let mut back = vec![0f32; src.len()];
+                let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
+                let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
+                assert_eq!(rc1, 0);
+                assert_eq!(rc2, 0);
+                assert_eq!(back, src);
+                let _ = unsafe { free(idx) };
+            });
+
+            // 护栏：未知 / 越界索引 free、upload、download 返非零，不解引用登记表外项。
+            crate::rstest!(metal_mps_buffer_guard_rails, [] {
+                let _ = ctx_or_skip();
+                let b = native::bridge("metal").expect("native bridge");
+                let free = b.free.expect("llm_free");
+                let upload = b.upload.expect("llm_upload");
+                let download = b.download.expect("llm_download");
+                let mut scratch = [0u8; 4];
+                assert_ne!(unsafe { free(-1) }, 0);
+                assert_ne!(unsafe { free(9999) }, 0);
+                assert_ne!(unsafe { upload(9999, scratch.as_ptr(), 4) }, 0);
+                assert_ne!(unsafe { download(9999, scratch.as_mut_ptr(), 4) }, 0);
             });
 
             // 矩阵乘：配置驱动厂商内核 vs 主机 oracle。
