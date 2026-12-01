@@ -160,6 +160,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：`driver.rs` 给 `native_l4!` 宏补 `#[allow(unused_macros)]`（与既有 `native_l3!` 同款），消除零后端构建的 unused_macros 警告；OpenCL 段局部变量 `nd`（设备计数）改名 `ndev`，消 typos 把缩写误判为 `and`；`Cargo.toml` 聚合轴注释「六条」更正为「七条」，并新增 `[package.metadata.cargo-machete] ignored = ["cudarc", "objc2-metal"]`，声明这两个绑定 crate 为骨架期预留（Rust 侧经 libloading 自编译 native 桥接通，未直连 crate），不被当未用依赖误删。
 - **验证**：门禁十阶段全绿，529 passed / 0 failed；default `cargo check` 0 warning；本轮未增删用例；基线计数按 `--workspace --all-targets` 实测校正。
 
+#### F18 设备手动基准下沉 test.rs 测试基座，消除裸 `#[test]`
+
+- **现象**：`src/device/bench.rs` 是全 lib 唯一的独立 test-only 基准文件，内聚 6 个裸 `#[test] #[ignore]` 手动真机基准（metal / cuda / musa / sycl / opencl / cpu）与 `GpuCtx`、`bench_matmul`、`run` 跨后端夹具；既违反「测试只经登记宏生成」纪律，又把跨层基准 harness 错放在设备生产模块目录。
+- **判定**：设备真机基准必须挂后端 feature 才能编译设备桥，而 `testkit` 依赖 `llm2` 不挂任何 feature，故不能外置 testkit；按既定 lib 测试基座边界，夹具与入口就近下沉 `src/test.rs`，与主机 CPU 夹具同属 lib 测试树。
+- **处置**：删除 `src/device/bench.rs` 与 `device/mod.rs` 的 `mod bench;` 声明；夹具迁入 `test.rs`（`cfg(test)`），设备夹具与 CPU 参考夹具分段注释；新增 `bench_case!` 登记宏（生成 `#[test] #[ignore]`），6 个入口一律经宏登记，消除裸 `#[test]`；CPU 基线夹具更名 `cpu_baseline` 避免与入口 `bench_cpu` 同名重定义；零后端未引用的 `bench_matmul` / `run` 补 `#[allow(dead_code)]`；补 `cfg(test)` 导入；README / audit 测试纪律口径补 `bench_case!`，顺带修正 `src/test.rs` 路径笔误。
+- **验证**：门禁十阶段全绿；529 passed（llm2 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored / 0 failed；default 与 `backends-all` `--all-targets` check 干净（仅已知 `cudarc` / `objc2-metal` 预留依赖 manifest 警告）。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -196,7 +203,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **单一事实源**：封闭单元枚举的 `as_str` / `from_name` 由 `std::name::name_enum!` 同表生成，新增变体不会漏同步；算子/设备档案走键白名单与 schema 版本锚定。
 - **泛型核心 + 擦除 facade 双层**：`KernelOp<B,E>` / `Forward<B,E>` 在装配边界单态化；dyn 注册表侧用擦除 `TensorView`，vtable 不分派泛型方法，边界清晰。通信当前只落擦除 `Communicator`，类型化对应物留 P2；优化器当前只落擦除 `Optimizer`，类型化单态对应物留 P2。
 - **配置化三层合并**：内置默认 → 档案覆盖 → 运行时覆写；资格判定收敛为 `KernelEligibility` 结构化谓词，选核先资格过滤、再策略档位、最后 autotune 代价；启动期对账拒绝漂移。
-- **测试纪律**：唯一登记入口 `rstest!`（主 crate）+ `bench!` / `iai!`（testkit），无裸 `#[test]`；脏字节路径只返回 `Result`。
+- **测试纪律**：登记入口 `rstest!` / `bench_case!`（主 crate）+ `bench!` / `iai!`（testkit），无裸 `#[test]`；脏字节路径只返回 `Result`。
 - **依赖单向**：工具层不被生产 lib 反向依赖；配置取值导航收敛在 `std::toml`，外部 `toml` crate 引用只在该模块直连。
 
 ## 5. 命名规范复核

@@ -1,12 +1,15 @@
 //! 测试登记原语与 lib 测试树共享夹具。
 //!
-//! - [`rstest!`]：唯一测试入口宏——所有用例只经本宏生成，测试源码禁止裸写 `#[test]`；
+//! - [`rstest!`]：常规单测入口宏——用例只经本宏生成，测试源码禁止裸写 `#[test]`；
 //!   参数由调用方字面量直接传入，宏只负责登记入口。
+//! - [`bench_case!`]：手动真机基准入口宏——生成 `#[ignore]` 用例，release 下经
+//!   `--ignored` 触发；设备 / 基线基准因需挂后端 feature，不能进不挂 feature 的 testkit，
+//!   故就近留在 lib 测试基座。
 //! - 共享夹具（`#[cfg(test)]`）：主机 CPU 存储 / 连续视图构造与维度断言，收敛自各业务模块
-//!   的 `#[cfg(test)] mod tests`；夹具一律落主机 CPU 参考路径，不触设备侧句柄。
+//!   的 `#[cfg(test)] mod tests`；CPU 参考夹具不触设备句柄，设备基准夹具例外（feature 门控）。
 //!
-//! 跨层 harness（基准 / 属性 / 模糊 / 回路 / 覆盖率）外置到工作区成员 crate `testkit`，
-//! 单向依赖本 crate；本文件只保留 lib 测试树自包含所需的最小原语。
+//! 跨层 harness（属性 / 模糊 / 回路 / 覆盖率，以及 CPU 中立基准）外置到工作区成员 crate
+//! `testkit`，单向依赖本 crate；本文件只保留 lib 测试树自包含所需的最小原语。
 //!
 //! 用法（示意，不参与编译）：
 //! ```text
@@ -27,14 +30,34 @@ macro_rules! rstest {
     };
 }
 
+/// 手动真机基准登记宏：生成 `#[test] #[ignore]` 入口，常规 `cargo test` 跳过；
+/// release 下 `cargo test --release --features <栈> --lib <name> -- --ignored --nocapture` 触发。
+/// 与 [`rstest!`] 并列：常规单测走 `rstest!`，设备 / 基线手动基准走本宏。
+#[macro_export]
+macro_rules! bench_case {
+    ($name:ident, $body:block) => {
+        #[test]
+        #[ignore = "release benchmark: cargo test --release --features <stack> -- --ignored --nocapture"]
+        fn $name() $body
+    };
+}
+
+#[cfg(test)]
+use crate::contract::ExecutionContext;
 #[cfg(test)]
 use crate::device::registry::{DeviceArchive, DriverArchive, FirmwareArchive, FrameworkArchive};
 #[cfg(test)]
 use crate::device::DeviceId;
 #[cfg(test)]
+use crate::device::Vendor;
+#[cfg(test)]
 use crate::dtype::DType;
 #[cfg(test)]
 use crate::meta::archive_paths;
+#[cfg(test)]
+use crate::prof::operator::OpKind;
+#[cfg(test)]
+use crate::reference::host::write_view;
 #[cfg(test)]
 use crate::reference::register_reference;
 #[cfg(test)]
@@ -42,15 +65,21 @@ use crate::registry::Dispatcher;
 #[cfg(test)]
 use crate::std::error::{FrameError, Result};
 #[cfg(test)]
+use crate::std::shape::MemoryLayout;
+#[cfg(test)]
 use crate::std::shape::Shape;
 #[cfg(test)]
 use crate::std::toml::load_table;
 #[cfg(test)]
 use crate::storage::Storage;
 #[cfg(test)]
+use crate::strategy::KernelStrategy;
+#[cfg(test)]
 use crate::tensor::TensorView;
 #[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Instant;
 
 /// 随仓设备 / 栈 / 驱动 / 固件档案夹具：测试与装配入口共享同一路径事实源，断言回查条目
 /// 自身字段，不在测试里内联第二份设备画像。
@@ -139,3 +168,168 @@ pub(crate) fn fixture_reference_registry() -> Dispatcher {
     register_reference(&mut registry, DeviceId::cpu());
     registry
 }
+
+// ── 设备 / 基线手动基准夹具（feature 门控，release + `--ignored` 触发）─────────────
+// 与主机 CPU 参考路径夹具不同，本段触设备厂商句柄；无对应 feature / 真机时入口空跑跳过。
+
+/// 最小执行上下文：只回绑设备标识，供厂商内核前向调用。
+#[cfg(test)]
+struct GpuCtx(DeviceId);
+
+#[cfg(test)]
+impl ExecutionContext for GpuCtx {
+    fn device(&self) -> DeviceId {
+        self.0.clone()
+    }
+}
+
+/// 测某厂商 GPU matmul 在 (m,k,n) 下每次 forward 的平均延迟与有效 GFLOP/s。
+/// f16 档输入在准备阶段 cast（真实推理中权重 / 激活本就 fp16），forward 内零转换。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters: usize) {
+    let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+    let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+    let gpu = DeviceId::gpu(Vendor::new(vendor), 0);
+    let (a, b) = match dtype {
+        DType::F16 => {
+            let ah = crate::dtype::float::f32_to_f16(0.5f32);
+            let bh = crate::dtype::float::f32_to_f16(0.25f32);
+            let sa = Storage::from_host_u16(vec![ah; m * k], gpu.clone());
+            let sb = Storage::from_host_u16(vec![bh; k * n], gpu.clone());
+            let a = TensorView::contiguous(sa, Shape::new(&[m, k])).expect("a view");
+            let b = TensorView::contiguous(sb, Shape::new(&[k, n])).expect("b view");
+            (a, b)
+        }
+        _ => {
+            let a = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("a view");
+            let b = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("b view");
+            (a, b)
+        }
+    };
+    let Ok(kernel) = dispatcher.select(
+        OpKind::Matmul,
+        gpu.clone(),
+        dtype,
+        MemoryLayout::RowMajor,
+        &[a.clone(), b.clone()],
+    ) else {
+        eprintln!("[bench] {vendor} {dtype:?}: 无可用内核，跳过");
+        return;
+    };
+    if kernel.strategy() != KernelStrategy::Vendor {
+        eprintln!(
+            "[bench] {vendor} {dtype:?}: 未命中厂商 GPU 内核（strategy={:?}），跳过",
+            kernel.strategy()
+        );
+        return;
+    }
+    let ctx = GpuCtx(gpu);
+    for _ in 0..5 {
+        let _ = kernel
+            .forward(&ctx, &[a.clone(), b.clone()])
+            .expect("warmup forward");
+    }
+    let mut best = std::time::Duration::MAX;
+    let start = Instant::now();
+    for _ in 0..iters {
+        // 逐次计时：均值反映稳定吞吐，最小值剔除 iGPU 显示合成 / 调度抖动（min-of-N）。
+        let t0 = Instant::now();
+        let _ = kernel
+            .forward(&ctx, &[a.clone(), b.clone()])
+            .expect("forward");
+        best = best.min(t0.elapsed());
+    }
+    let el = start.elapsed();
+    let per = el / iters as u32;
+    let gflops = 2.0 * (m * k * n) as f64 / per.as_secs_f64() / 1e9;
+    let peak = 2.0 * (m * k * n) as f64 / best.as_secs_f64() / 1e9;
+    eprintln!(
+        "[bench] {vendor} {dtype:?} matmul {m}×{k}×{n}: {:>10.1?}/iter  (~{gflops:.1} GFLOP/s avg, {peak:.1} GFLOP/s min {:?}, {iters} iters)",
+        per, best
+    );
+}
+
+/// 一档形状序列：小矩阵暴露固定开销，大矩阵暴露有效算力；附 fp16 厂商内核档。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn run(vendor: &str) {
+    bench_matmul(vendor, DType::F32, 64, 64, 64, 200);
+    bench_matmul(vendor, DType::F32, 256, 256, 256, 100);
+    bench_matmul(vendor, DType::F32, 512, 512, 512, 50);
+    bench_matmul(vendor, DType::F32, 1024, 1024, 1024, 20);
+    bench_matmul(vendor, DType::F32, 2048, 2048, 2048, 10);
+    bench_matmul(vendor, DType::F32, 4096, 4096, 4096, 5);
+    // fp16：厂商 fp16 内核（Apple GPU fp16 算力为 fp32 两倍）。
+    bench_matmul(vendor, DType::F16, 1024, 1024, 1024, 20);
+    bench_matmul(vendor, DType::F16, 2048, 2048, 2048, 10);
+    bench_matmul(vendor, DType::F16, 4096, 4096, 4096, 5);
+}
+
+/// CPU 参考基线：opencl/sycl L4 之前，gpu:intel:0 只能回退 native 参考路径，
+/// 用于量化「GPU 内核接通」带来的加速比（同机同形状对比）。
+#[cfg(test)]
+fn cpu_baseline() {
+    let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+    let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+    let cpu = DeviceId::cpu();
+    for (m, k, n, iters) in [(256usize, 256usize, 256usize, 3), (1024, 1024, 1024, 2)] {
+        let a = write_view(&[m, k], &vec![0.5f32; m * k], cpu.clone()).expect("a view");
+        let b = write_view(&[k, n], &vec![0.25f32; k * n], cpu.clone()).expect("b view");
+        let kernel = dispatcher
+            .select(
+                OpKind::Matmul,
+                cpu.clone(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &[a.clone(), b.clone()],
+            )
+            .expect("cpu select");
+        let ctx = GpuCtx(cpu.clone());
+        let _ = kernel
+            .forward(&ctx, &[a.clone(), b.clone()])
+            .expect("warmup");
+        let start = Instant::now();
+        for _ in 0..iters {
+            let _ = kernel
+                .forward(&ctx, &[a.clone(), b.clone()])
+                .expect("forward");
+        }
+        let per = start.elapsed() / iters;
+        let gflops = 2.0 * (m * k * n) as f64 / per.as_secs_f64() / 1e9;
+        eprintln!(
+            "[bench] cpu reference F32 matmul {m}×{k}×{n}: {:>10.1?}/iter (~{gflops:.2} GFLOP/s)",
+            per
+        );
+    }
+}
+
+bench_case!(bench_metal, {
+    #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
+    run("apple");
+});
+
+bench_case!(bench_cuda, {
+    #[cfg(feature = "cuda")]
+    run("nvidia");
+});
+
+bench_case!(bench_musa, {
+    #[cfg(feature = "musa")]
+    run("mthreads");
+});
+
+bench_case!(bench_cpu, {
+    cpu_baseline();
+});
+
+bench_case!(bench_sycl, {
+    #[cfg(feature = "sycl")]
+    run("intel");
+});
+
+// OpenCL（Intel 核显）：建议单 feature 运行，避免与 sycl 的 vendor 内核互相抢占。
+bench_case!(bench_opencl, {
+    #[cfg(feature = "opencl")]
+    run("intel");
+});

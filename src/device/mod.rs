@@ -12,9 +12,6 @@ pub mod driver;
 pub mod firmware;
 pub mod hardware;
 
-#[cfg(test)]
-mod bench;
-
 pub use device::{DeviceId, DeviceKind, IsaPreference, Vendor};
 pub use driver::{CpuDriver, NativeDriver};
 pub use firmware::{CpuFirmware, FirmwareInfo, FirmwareReport, Health};
