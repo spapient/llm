@@ -257,6 +257,24 @@ touches = ["src/device/framework.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "A5"
+phase = 2
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 1
+title = "NativeDriver close 端口契约：默认幂等空实现，供 S2 真机后端覆写接桥释放"
+accept = [
+  "NativeDriver trait 补 close(device) 默认幂等 Ok(())；CpuDriver / ConfigDriver / VendorDriver 继承默认，本批不接桥 destroy",
+  "close 重复调用不报错；既有 open / handle 归属语义与断言不变；未扩 Bridge 无消费方字段（留 S2 与桥符号同批，避 dead_code）",
+  "fmt/clippy/test 门禁绿；default 骨架行为不变",
+]
+touches = ["src/device/driver.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "A3"
 phase = 2
 kind = "wire"
