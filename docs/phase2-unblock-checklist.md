@@ -77,10 +77,10 @@
 - [ ] 真机候选复测：region41 V100（CUDA 12.6 库，禁止 13.0 运行库上 sm70）；或本机 Metal（MPS 句柄 + `.metal` 注册）。Win 机栈库不齐（缺 cudnn/nccl、oneMKL/oneDNN、clblast），仅作对照不作为首条闭环。
 
 **接线前提**
-- [ ] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。
-- [ ] 句柄打开 / 懒初始化 / 关闭 / Drop 释放路径完整，线程安全与早释护栏齐备。
-- [ ] `StorageKind::Foreign { opaque }`（`storage.rs:131`）登记真实不透明句柄，替换 `opaque: 0` 占位（`:201`）；设备侧结果可回拷主机进 `TensorView`。
-- [ ] `Context`（`context.rs:13`）持有真实上下文 / 队列句柄。
+- [ ] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。接缝拆解与 ADR 见 `phase2-a1-handle-lifecycle-design.md` §3（ADR-A1-001 委托 driver 端口）。
+- [ ] 句柄打开 / 懒初始化 / 关闭 / Drop 释放路径完整，线程安全与早释护栏齐备（ADR-A1-003：NativeDriver 补 close，进程缓存与 Drop 分责）。
+- [ ] `StorageKind::Foreign { opaque }`（`storage.rs:131`）登记真实不透明句柄，替换 `opaque: 0` 占位（`:201`）；设备侧结果可回拷主机进 `TensorView`（ADR-A1-004）。
+- [ ] `Context`（`context.rs:13`）持有真实上下文 / 队列句柄；句柄不下沉中立 `ExecutionContext`，装配期由内核结构缓存（ADR-A1-002）。
 
 **对拍基线前提**
 - [ ] 复用 `testkit/verify.rs`：`reference_dispatcher:22` / `dual_run:29` / `compare_outputs:42` / `all_matched:62` 作为 e2e 对拍 harness。
