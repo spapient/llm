@@ -140,11 +140,11 @@ net_lines = 0
 blocking = false
 impact = 3
 risk = 2
-title = "热路径去重与缓冲复用（待 M1 计数 + bench 基线取证）"
+title = "热路径去重与缓冲复用（计数/bench 基线通道已通，热路径改动待取证裁决）"
 accept = [
-  "选核有序候选按 OpKey 复用，不每次 run 重排；落地前须在 M1 计数 / bench 基线上取证",
+  "选核有序候选按 OpKey 复用，不每次 run 重排；落地前须在计数 / bench 基线上取证——骨架期每 OpKey 候选稀少，重排无可测收益，不提前优化",
   "top-p 有序累计为语义必需，保留幸存集排序；waiting 原地分区替代 drain 重建，同样待基线",
-  "M1 CountingAlloc 接入 testkit/bench 二进制安装分配计数；基线接通前不改热路径、不报提速倍数",
+  "计数分配器经独立 testkit bin 根部安装（bench 测试二进制在 lib 内声明 global allocator 被忽略，架构上不可装）；bench lat/thr 归档与独立 bin 计数基线通道已通，基线接通前不改热路径、不报提速倍数",
 ]
 touches = ["src/registry.rs", "src/engine/sampler.rs", "src/engine/scheduler.rs", "src/std/shape.rs"]
 gate = ["fmt", "clippy", "test", "bench"]
@@ -194,11 +194,11 @@ impact = 4
 risk = 4
 title = "贯通单态泛型轨与擦除视图的装配桥"
 accept = [
-  "KernelOp / Forward / LayerCore 可经装配桥包成 Operator 入注册表",
-  "TypedTensor / BackendTensor 与 TensorView 的转换成套且带形状 / 精度断言",
+  "KernelOp<B,E> / LayerCore<B,E> 单态轨经装配桥适配成擦除 Operator / Layer 入注册表（源码前向面为 Operator::forward / Layer::forward_one，Forward 为设计稿旧名）",
+  "Backend::Tensor<E> 经 BackendTensorLike 转成 TensorView，成套且带形状 / 精度断言（TypedTensor / BackendTensor 为设计稿旧名）",
   "调用方不再手写视图转换",
 ]
-touches = ["src/tensor.rs", "src/contract.rs", "src/prof/operator.rs"]
+touches = ["src/tensor.rs", "src/contract.rs", "src/prof/operator.rs", "src/nn/layer.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
@@ -211,8 +211,8 @@ impact = 2
 risk = 1
 title = "归一化 eps 从配置与层下沉，去掉硬编码"
 accept = [
-  "装配桥三处硬编码 1e-5 清除，eps 由 OpKey 或层字段传入",
-  "nn 层 eps 字段写进前向，配置改动可观测",
+  "归一化缺省 ε 收口到 reference 单一常量；eps 由 OpKey 或层字段传入装配桥（当前工厂两处 1e-5 缺省仍引用字面量）",
+  "nn 层 eps 字段写进前向到达内核；eps 已入层字段与属性表可观测，前向属性透传通道属 P2 擦除态接缝",
 ]
 touches = ["src/reference.rs", "src/nn/layers.rs"]
 gate = ["fmt", "clippy", "test"]
@@ -229,7 +229,7 @@ impact = 5
 risk = 4
 title = "消除每跳双物化：原地写回与缓冲复用"
 accept = [
-  "同形状同 dtype 输出复用上游或池缓冲，不再每跳新建 Storage/Arc",
+  "同形状同 dtype 输出复用上游缓冲或池缓冲，不再每跳新建 Storage/Arc（复用池与跨块分配属 P2 接线边界，骨架期不经池中转）",
   "单跳分配次数用 counting allocator 实测下降 ≥ 50%",
   "算子支持 &mut [E] 写出，对拍结果与基线一致",
 ]
