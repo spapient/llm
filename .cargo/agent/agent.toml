@@ -270,3 +270,21 @@ accept = [
 ]
 touches = ["xtask/src/runner.rs", "xtask/src/stage.rs", "xtask/src/test.rs"]
 gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "C5"
+phase = 1
+kind = "clean"
+net_lines = -20
+entries = 0
+blocking = false
+impact = 2
+risk = 1
+title = "移除对拍报告上零调用的 diagnostic 格式化方法"
+accept = [
+  "CompareReport::diagnostic 全仓零调用、未进 reference re-export、测试与文档无其文案断言；移除方法及其空 impl 块",
+  "compare/allclose/CompareReport/Mismatch 判定链路保留；testkit verify.rs 对 matched/first 字段的消费零改动通过",
+  "src 实测 NCLOC 净减 ≥ 20 行（agent measure 对账；测试区不计入减量）",
+]
+touches = ["src/reference.rs"]
+gate = ["fmt", "clippy", "test"]
