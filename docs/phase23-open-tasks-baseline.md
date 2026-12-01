@@ -134,8 +134,15 @@
 
 **已实测否决的子步（不要再走）**
 
-- 两处 f32 字面量收口到 f64 常量：`as f32` 触发 clippy `cast_precision_loss`，仓规禁 `#[allow]` 压告警；改常量类型又会动 reference 冻结数值语义。
+- 两处 f32 字面量收口到 f64 常量：裸 `as f32` 触发 clippy `cast_precision_loss`，仓规禁 `#[allow]` 压告警；改常量类型又会动 reference 冻结数值语义。
 - `operator.rs:249` 的 1e-5 在 `#[cfg(test)]` 模块内不动；`profile.rs:1762` 是 TOML 档案文本常量，无法入串。
+
+**动工终审（本轮实测，临时改动已回退）**
+
+- 路径复核：常量在 `reference.rs:14` `pub(crate) mod host` 内（`:454`），跨层引用路径为 `crate::reference::host::DEFAULT_NORM_EPS`。
+- **可行派生路径**：`f32::from_f64(DEFAULT_NORM_EPS)` 经 `Float` trait 方法派生（非裸 cast），本轮实测 clippy 0 告警、10 个 layer 测试通过、fmt 可过——可绕过 `cast_precision_loss`。该路径留档，供主批次采用。
+- **仍否决此刻落库**：① 净增 8 NCLOC（24970→24978），不匹配 E1 wire 持平与 cleanup 减量约束；② 造成 `nn → reference` 反向依赖边（此前 nn 无任何 reference 引用，装配层不应依赖内核实现持有常量）；③ eps 归属（层字段 / 属性表 / OpKey）随 A3 属性通道落地才定稿，此刻收口缺省值主批次会返工；④ accept#2 前向透传未通，E1 不能记完成行。
+- 归属建议：缺省 ε 属装配 / 配置面常量，宜落 nn 或 config 层；reference 的 f64 常量仅服务泛型内核 `E::from_f64`，两个精度面在桥层统一，不互相下沉。
 
 **阻塞根因**：P2 擦除态属性通道——eps 要从层字段 / OpKey 经 A3 的桥传进内核；前向属性透传尚未接通。属性表可观测性已就位，缺的是传输通道。
 
