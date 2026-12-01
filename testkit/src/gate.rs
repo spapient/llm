@@ -312,40 +312,43 @@ pub struct CaseSpec {
 }
 
 impl CaseSpec {
+    /// 三级回退：用例显式 > 档案缺省 > 兜底值；是否下限 1 由调用方按需 `.max(1)`。
+    fn resolve(field: Option<u64>, default: Option<u64>, fallback: u64) -> u64 {
+        field.or(default).unwrap_or(fallback)
+    }
+
     /// 采样轮次：用例 > 档案缺省 > 门禁 `bench.iterations`；至少 1。
     pub fn rounds(&self, defaults: &Defaults) -> u64 {
-        self.rounds
-            .or(defaults.rounds)
-            .unwrap_or_else(|| GateConfig::resolved().bench.iterations)
-            .max(1)
+        Self::resolve(
+            self.rounds,
+            defaults.rounds,
+            GateConfig::resolved().bench.iterations,
+        )
+        .max(1)
     }
 
     /// 暖身轮次：用例 > 档案缺省 > 门禁 `bench.warmup`。
     pub fn warmup(&self, defaults: &Defaults) -> u64 {
-        self.warmup
-            .or(defaults.warmup)
-            .unwrap_or_else(|| GateConfig::resolved().bench.warmup)
+        Self::resolve(
+            self.warmup,
+            defaults.warmup,
+            GateConfig::resolved().bench.warmup,
+        )
     }
 
     /// 确定性种子：用例 > 档案缺省 > 内置 0x5EED。
     pub fn seed(&self, defaults: &Defaults) -> u64 {
-        self.seed.or(defaults.seed).unwrap_or(DEFAULT_SEED)
+        Self::resolve(self.seed, defaults.seed, DEFAULT_SEED)
     }
 
     /// 属性抽样数：用例 > 档案缺省 > 内置 24；至少 1。
     pub fn samples(&self, defaults: &Defaults) -> u64 {
-        self.samples
-            .or(defaults.samples)
-            .unwrap_or(DEFAULT_SAMPLES)
-            .max(1)
+        Self::resolve(self.samples, defaults.samples, DEFAULT_SAMPLES).max(1)
     }
 
     /// 模糊变异轮数：用例 > 档案缺省 > 内置 8；至少 1。
     pub fn mutations(&self, defaults: &Defaults) -> u64 {
-        self.mutations
-            .or(defaults.mutations)
-            .unwrap_or(DEFAULT_MUTATIONS)
-            .max(1)
+        Self::resolve(self.mutations, defaults.mutations, DEFAULT_MUTATIONS).max(1)
     }
 }
 
