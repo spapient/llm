@@ -66,6 +66,7 @@ pub fn run_dyn(prop: &dyn Property, seed: u64, cases: usize) {
 /// `[1]` 级别的最小形态；witness 以 `Debug` 文本入语料库，下次运行优先回放。
 pub fn shrink_run<P: Shrinkable>(prop: &P, seed: u64, cases: usize) {
     let corpus = crate::corpus::Corpus::for_target(prop.name());
+    replay_seeds(prop, &corpus);
     let budget = 512usize;
     for round in 0..cases {
         let mut rng = Rng::seed(seed.wrapping_add(round as u64));
@@ -88,7 +89,20 @@ pub fn shrink_run<P: Shrinkable>(prop: &P, seed: u64, cases: usize) {
             );
         }
     }
-    let _ = corpus.replay_seeds();
+}
+
+/// 回放语料库持久化的失败种子：已发现缺陷永久成为回归用例，不随新抽样消失。
+fn replay_seeds<P: Shrinkable>(prop: &P, corpus: &crate::corpus::Corpus) {
+    for saved in corpus.replay_seeds() {
+        let mut rng = Rng::seed(saved);
+        let value = prop.generate(&mut rng);
+        if let Err(reason) = prop.check(&value) {
+            panic!(
+                "property `{}` REGRESSED on corpus seed={saved}: {reason}",
+                prop.name()
+            );
+        }
+    }
 }
 
 // ── 有界生成器 ──────────────────────────────────────────────────────
@@ -329,6 +343,42 @@ mod tests {
         super::shrink_run(&NumelShrinks, 0x5EED, 24);
     });
 
+    rstest!(shrink_run_replays_persisted_seed_as_regression, [] {
+        use crate::corpus::Corpus;
+
+        struct AlwaysFail;
+
+        impl Shrinkable for AlwaysFail {
+            type Value = Vec<usize>;
+
+            fn name(&self) -> &str {
+                "always fails"
+            }
+
+            fn generate(&self, _rng: &mut Rng) -> Self::Value {
+                vec![1]
+            }
+
+            fn check(&self, _: &Self::Value) -> std::result::Result<(), String> {
+                Err("broken".into())
+            }
+
+            fn shrink(&self, _: &Self::Value) -> Vec<Self::Value> {
+                Vec::new()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("llm-prop-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let corpus = Corpus::at(dir.join("always_fail.txt"));
+        corpus.record_seed(0x5EED);
+        let err = std::panic::catch_unwind(|| super::replay_seeds(&AlwaysFail, &corpus))
+            .expect_err("persisted failing seed must regress");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("REGRESSED"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
     rstest!(shrink_minimizes_failing_witness, [] {
         // 故意写错的不变量：仅当「某维 ≥ 6 且秩 ≥ 2」才失败；最小 witness 应为秩 2、单维 6
         struct Buggy;
@@ -358,7 +408,7 @@ mod tests {
             .map(|_| Buggy.generate(&mut rng))
             .find(|d| Buggy.check(d).is_err())
             .expect("seeded search finds a failing input");
-        let (witness, steps) = crate::shrink::minimize(
+        let (witness, _) = crate::shrink::minimize(
             failing.clone(),
             |v| Buggy.shrink(v),
             |v| Buggy.check(v).is_err(),
@@ -372,7 +422,6 @@ mod tests {
         assert_eq!(witness.iter().filter(|d| **d == 6).count(), 1, "exactly one dim 6");
         assert!(witness.iter().all(|d| *d == 1 || *d == 6), "other dims minimized to 1");
         assert!(Buggy.shrink(&witness).iter().all(|c| Buggy.check(c).is_ok()), "witness is minimal");
-        let _ = steps;
     });
 
     // 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "prop"` 的每条 `[[cases]]` 各按

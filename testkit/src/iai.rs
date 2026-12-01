@@ -37,9 +37,7 @@ pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
 /// 按显式口径跑一个确定性基准：用例名与轮次由调用方（用例档案）给定；恒不暖身。
 pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64) -> IaiReport {
     let iterations = rounds.max(1) as usize;
-    let samples = measure::sample_step(|iter| case.step(iter), iterations, 0);
-
-    let summary = Summary::summarize_standard(&samples).expect("非空样本");
+    let (summary, _) = measure::sample_summary(|iter| case.step(iter), iterations, 0);
     let report = IaiReport {
         name: name.to_string(),
         iterations: iterations as u64,

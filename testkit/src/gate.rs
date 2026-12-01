@@ -200,7 +200,7 @@ impl GateConfig {
 
     /// 从 TOML 表装配；未知键在段内直接报错，拼写漂移在解析期暴露。
     fn from_table(table: &Table) -> Result<Self, String> {
-        let bench = match table.get("bench").and_then(|v| v.as_table()) {
+        let bench = match section(table, "bench") {
             Some(section) => {
                 reject_unknown(
                     section,
@@ -219,7 +219,7 @@ impl GateConfig {
             None => BenchGate::default(),
         };
 
-        let iai = match table.get("iai").and_then(|v| v.as_table()) {
+        let iai = match section(table, "iai") {
             Some(section) => {
                 reject_unknown(section, &["iterations"], "iai")?;
                 IaiGate {
@@ -229,7 +229,7 @@ impl GateConfig {
             None => IaiGate::default(),
         };
 
-        let cov = match table.get("cov").and_then(|v| v.as_table()) {
+        let cov = match section(table, "cov") {
             Some(section) => {
                 reject_unknown(section, &["line_floor_pct"], "cov")?;
                 CovGate {
@@ -239,7 +239,7 @@ impl GateConfig {
             None => CovGate::default(),
         };
 
-        let mutants = match table.get("mutants").and_then(|v| v.as_table()) {
+        let mutants = match section(table, "mutants") {
             Some(section) => {
                 reject_unknown(section, &["kill_floor_pct"], "mutants")?;
                 MutantsGate {
@@ -438,6 +438,11 @@ fn reject_unknown(table: &Table, known: &[&str], label: &str) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// 取根表下的某段表；缺段或非表返回 `None`。
+fn section<'a>(table: &'a Table, name: &str) -> Option<&'a Table> {
+    table.get(name).and_then(|v| v.as_table())
 }
 
 /// 字符串取值；非字符串返回 `None`。

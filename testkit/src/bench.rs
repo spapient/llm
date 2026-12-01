@@ -46,9 +46,7 @@ pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
 pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64, warmup: u64) -> BenchReport {
     let iterations = rounds.max(1) as usize;
     let warmup = warmup as usize;
-    let samples = measure::sample_step(|iter| case.step(iter), iterations, warmup);
-
-    let summary = Summary::summarize_standard(&samples).expect("非空样本");
+    let (summary, samples) = measure::sample_summary(|iter| case.step(iter), iterations, warmup);
     let bytes = case.bytes_per_iter() as u64;
     let ops = case.ops_per_iter();
     let elapsed: Duration = samples.iter().sum();

@@ -72,21 +72,37 @@ pub fn sample_step<F: FnMut(u64)>(mut step: F, rounds: usize, warmup: usize) -> 
     )
 }
 
+/// 逐轮采样并按标准档位汇总；返回汇总与原始样本（吞吐换算复用样本总耗时）。
+pub fn sample_summary<F: FnMut(u64)>(
+    step: F,
+    rounds: usize,
+    warmup: usize,
+) -> (Summary, Vec<Duration>) {
+    let samples = sample_step(step, rounds, warmup);
+    let summary = Summary::summarize_standard(&samples).expect("非空样本");
+    (summary, samples)
+}
+
 /// 样本在给定比例（`0..=1`）处的线性插值分位；空样本返回 [`Duration::ZERO`]。
 ///
 /// 输入须已按升序排序，本函数不复制排序；比例越界时夹到 `[0, 1]`。插值在相邻两样本间按
 /// 纳秒浮点线性混合，落回非负时长。
 pub fn percentile(sorted: &[Duration], ratio: f64) -> Duration {
-    let Some(&first) = sorted.first() else {
+    let Some((lower, upper, t)) = ranked_bounds(sorted.len(), ratio) else {
         return Duration::ZERO;
     };
-    if sorted.len() == 1 {
-        return first;
+    lerp(sorted[lower], sorted[upper], t)
+}
+
+/// 分位插值的排名边界：`(下界下标, 上界下标, 区间插值系数)`；空样本返回 `None`。
+fn ranked_bounds(len: usize, ratio: f64) -> Option<(usize, usize, f64)> {
+    if len == 0 {
+        return None;
     }
-    let position = ratio.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let position = ratio.clamp(0.0, 1.0) * (len - 1) as f64;
     let lower = position.floor() as usize;
-    let upper = (lower + 1).min(sorted.len() - 1);
-    lerp(sorted[lower], sorted[upper], position - lower as f64)
+    let upper = (lower + 1).min(len - 1);
+    Some((lower, upper, position - lower as f64))
 }
 
 /// 按给定档位批量计算分位；档位与返回结果一一对应，顺序沿用 `ratios`。输入须已升序。
@@ -473,7 +489,7 @@ pub fn bootstrap_ci(
         .map(|_| stat(&resample(&mut rng, samples)))
         .collect();
     boot.sort_unstable();
-    let (low, high) = two_tailed(&boot, confidence);
+    let (low, high) = two_tailed(&boot, confidence, percentile);
     Some(BootstrapCi {
         estimate,
         low,
@@ -560,7 +576,7 @@ fn paired_diff_bounds(
         })
         .collect();
     diffs.sort_unstable();
-    two_tailed_i64(&diffs, confidence)
+    two_tailed(&diffs, confidence, percentile_i64)
 }
 
 /// 按预登记门槛裁决差值区间：下界越过正门槛改善，上界跌破负门槛退化，否则不确定。
@@ -574,37 +590,20 @@ fn decide(low_ns: i64, high_ns: i64, gate_ns: i64) -> Decision {
     }
 }
 
-/// 双侧分位界（有符号纳秒）：输入须已升序；`confidence` 裁剪到 `0..=1`。
-fn two_tailed_i64(sorted: &[i64], confidence: f64) -> (i64, i64) {
-    let alpha = (1.0 - confidence.clamp(0.0, 1.0)).max(0.0);
-    let low = percentile_i64(sorted, alpha / 2.0);
-    let high = percentile_i64(sorted, 1.0 - alpha / 2.0);
-    (low, high)
-}
-
 /// 有符号纳秒线性插值分位；空样本返回 0。
 fn percentile_i64(sorted: &[i64], ratio: f64) -> i64 {
-    let Some(&first) = sorted.first() else {
+    let Some((lower, upper, t)) = ranked_bounds(sorted.len(), ratio) else {
         return 0;
     };
-    if sorted.len() == 1 {
-        return first;
-    }
-    let position = ratio.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lower = position.floor() as usize;
-    let upper = (lower + 1).min(sorted.len() - 1);
-    let t = position - lower as f64;
     let lo = sorted[lower];
     let hi = sorted[upper];
     lo + ((hi - lo) as f64 * t).round() as i64
 }
 
-/// 双侧分位界：输入须已升序；`confidence` 裁剪到 `0..=1`。
-fn two_tailed(sorted: &[Duration], confidence: f64) -> (Duration, Duration) {
+/// 双侧分位界：输入须已升序；`confidence` 裁剪到 `0..=1`，分位取档委托 `pick`。
+fn two_tailed<T>(sorted: &[T], confidence: f64, pick: impl Fn(&[T], f64) -> T) -> (T, T) {
     let alpha = (1.0 - confidence.clamp(0.0, 1.0)).max(0.0);
-    let low = percentile(sorted, alpha / 2.0);
-    let high = percentile(sorted, 1.0 - alpha / 2.0);
-    (low, high)
+    (pick(sorted, alpha / 2.0), pick(sorted, 1.0 - alpha / 2.0))
 }
 
 #[cfg(test)]

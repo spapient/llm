@@ -23,16 +23,20 @@ use crate::rng::Rng;
 use crate::shrink::{minimize, shrink_bytes};
 use llm::std::error::Result;
 
-/// 框架标准结果（错误类型已钉死在 [`FrameError`](llm::std::error::FrameError)）。
-type StdResult<T> = Result<T>;
-
 /// 模糊目标：一段只接受字节、不触碰设备侧的纯逻辑入口。
 pub trait FuzzTarget: Send + Sync {
     /// 目标名（报告定位用）。
     fn name(&self) -> &str;
 
     /// 喂入一段任意字节；实现方必须把非法输入归成 `Err`，不得 panic。
-    fn feed(&self, data: &[u8]) -> StdResult<()>;
+    fn feed(&self, data: &[u8]) -> Result<()>;
+}
+
+/// 单次喂入结果：正常接受 / 边界拒绝 / 触发 panic（需缩减落盘）。
+enum FeedOutcome {
+    Accepted,
+    Rejected,
+    Panicked,
 }
 
 /// 单个目标的回灌结果：喂入条数、被边界拒绝条数（拒绝属正常路径）与语料库回放条数。
@@ -211,17 +215,19 @@ pub fn run_target_with(
 
     // 1. 语料库优先回放：历史 witness 直接喂，不变异。
     for witness in corpus.replay_bytes() {
-        feed_or_shrink(target, corpus, &witness);
         report.fed += 1;
         report.replayed += 1;
-        report.rejected += target.feed(&witness).is_err() as usize;
+        if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, &witness) {
+            report.rejected += 1;
+        }
     }
 
     // 2. 种子 + 加权随机变异。
     for (seed_idx, seed) in seeds.iter().enumerate() {
         report.fed += 1;
-        feed_or_shrink(target, corpus, seed);
-        report.rejected += target.feed(seed).is_err() as usize;
+        if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, seed) {
+            report.rejected += 1;
+        }
         let mut rng = Rng::seed(0xF00D + seed_idx as u64);
         for _ in 0..rounds {
             let mut data = seed.to_vec();
@@ -231,27 +237,35 @@ pub fn run_target_with(
                 report.op_counts[op_idx] += 1;
             }
             report.fed += 1;
-            feed_or_shrink(target, corpus, &data);
-            report.rejected += target.feed(&data).is_err() as usize;
+            if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, &data) {
+                report.rejected += 1;
+            }
         }
     }
     report
 }
 
-/// 喂入并在 panic 时缩减落盘后原样抛出；不 panic 则静默返回。
+/// 喂入一次并归类结果；panic 时缩减落盘后原样抛出。
 ///
 /// 用 [`std::panic::catch_unwind`] 捕获（`FuzzTarget: Send + Sync` 保证 unwind 安全边界
 /// 由实现方自行负责）；缩减预算 256 步，覆盖 7 个算子的常见最小化路径。
-fn feed_or_shrink(target: &dyn FuzzTarget, corpus: &Corpus, data: &[u8]) {
+/// 正常接受 / 拒绝原样回传，拒绝计数只依赖这一次喂入，不对靶重复执行。
+fn feed_or_shrink(target: &dyn FuzzTarget, corpus: &Corpus, data: &[u8]) -> FeedOutcome {
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| target.feed(data)))
+    {
+        Ok(Ok(())) => FeedOutcome::Accepted,
+        Ok(Err(_)) => FeedOutcome::Rejected,
+        Err(_) => FeedOutcome::Panicked,
+    };
+    if !matches!(outcome, FeedOutcome::Panicked) {
+        return outcome;
+    }
     let fails = |candidate: &Vec<u8>| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = target.feed(candidate);
         }))
         .is_err()
     };
-    if !fails(&data.to_vec()) {
-        return;
-    }
     let (minimal, steps) = minimize(data.to_vec(), |v: &Vec<u8>| shrink_bytes(v), fails, 256);
     corpus.record_bytes(&minimal);
     panic!(
@@ -294,7 +308,7 @@ mod tests {
             "format::detect"
         }
 
-        fn feed(&self, data: &[u8]) -> StdResult<()> {
+        fn feed(&self, data: &[u8]) -> Result<()> {
             let _ = llm::format::detect(data);
             Ok(())
         }
@@ -308,7 +322,7 @@ mod tests {
             "loader::parse_operators"
         }
 
-        fn feed(&self, data: &[u8]) -> StdResult<()> {
+        fn feed(&self, data: &[u8]) -> Result<()> {
             let text = String::from_utf8_lossy(data);
             let _ = parse_operators(&text);
             Ok(())
@@ -323,7 +337,7 @@ mod tests {
             "enum name parsers"
         }
 
-        fn feed(&self, data: &[u8]) -> StdResult<()> {
+        fn feed(&self, data: &[u8]) -> Result<()> {
             let text = String::from_utf8_lossy(data);
             let _ = DType::from_name(&text);
             let _ = DeviceKind::from_name(&text);
@@ -342,7 +356,7 @@ mod tests {
             "format le_u32/le_u64"
         }
 
-        fn feed(&self, data: &[u8]) -> StdResult<()> {
+        fn feed(&self, data: &[u8]) -> Result<()> {
             let at = data
                 .first()
                 .map(|b| *b as usize % (data.len() + 1))
@@ -400,7 +414,7 @@ mod tests {
         fn name(&self) -> &str {
             "crash_on_dead"
         }
-        fn feed(&self, data: &[u8]) -> StdResult<()> {
+        fn feed(&self, data: &[u8]) -> Result<()> {
             if data.windows(2).any(|w| w == [0xDE, 0xAD]) {
                 panic!("dead byte pair");
             }
@@ -414,7 +428,7 @@ mod tests {
         fn name(&self) -> &str {
             "crash_on_empty"
         }
-        fn feed(&self, data: &[u8]) -> StdResult<()> {
+        fn feed(&self, data: &[u8]) -> Result<()> {
             if data.is_empty() {
                 panic!("empty input crashes");
             }
@@ -475,6 +489,45 @@ mod tests {
         assert!(report.fed > SEEDS.len(), "mutations actually ran");
         assert!(corpus.load().is_empty(), "no witness on a clean target");
         assert!(report.distinct_ops() >= 5, "ops {:?}", report.op_counts);
+    });
+
+    rstest!(feed_runs_once_per_payload_and_counts_rejection, [] {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting {
+            calls: AtomicUsize,
+            rejected: Vec<u8>,
+        }
+
+        impl FuzzTarget for Counting {
+            fn name(&self) -> &str {
+                "counting"
+            }
+
+            fn feed(&self, data: &[u8]) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                (data != self.rejected.as_slice())
+                    .then_some(())
+                    .ok_or_else(|| llm::std::error::FrameError::InvalidState("rejected".into()))
+            }
+        }
+
+        let corpus = temp_corpus("count");
+        let target = Counting {
+            calls: AtomicUsize::new(0),
+            rejected: vec![2],
+        };
+        let report = super::run_target_with(&target, &[&[1], &[2]], 2, &corpus);
+        assert_eq!(
+            target.calls.load(Ordering::Relaxed),
+            report.fed,
+            "each payload fed exactly once"
+        );
+        assert!(
+            (1..=report.fed).contains(&report.rejected),
+            "rejection counted from single feed"
+        );
+        let _ = std::fs::remove_dir_all(corpus.path().parent().unwrap());
     });
 
     rstest!(operators_cover_all_branches, [] {

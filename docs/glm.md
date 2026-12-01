@@ -73,7 +73,7 @@
 | `storage` | 内存块抽象、归属枚举、主机/映射/设备句柄存储 | src/storage.rs |
 | `strategy` | 内核策略档位、资格谓词、策略档与校验 | src/strategy.rs |
 | `tensor` | 擦除视图、后端抽象、类型化包装 | src/tensor.rs |
-| `tile` | 分块描述、数据流 DSL、tile 级原语 | src/tile/{desc,dsl,primitives}.rs |
+| `tile` | 分块描述、基线配置、数据流 DSL、tile 级原语 | src/tile/{config,desc,dsl,primitives}.rs |
 | `train` | 反向自动微分、优化器、检查点 | src/train/{autodiff,optimizer,checkpoint}.rs |
 | `weight` | 权重包、源读端、清单、Merkle、命名、补丁 | src/weight/{mod,source,manifest,merkle,naming,patch}.rs |
 | `test` | 测试登记宏与共享主机夹具（`#[cfg(test)]` 为主） | src/test.rs |
@@ -113,7 +113,7 @@
 | 训练 | `GradEdge`、`GradNode`、`GradGraph`、`GradFn`(= `Adjoint`)、`Optimizer`、`SgdConfig`、`Sgd`、`AdamWConfig`、`AdamWState`、`OptimizerParamState`、`AdamW`、`OptimizerSnapshot`、`Checkpoint`、`CheckpointIo` | src/train/autodiff.rs:24,30,41,20；src/train/optimizer.rs:32,77,103,200,224,231,397；src/train/checkpoint.rs:12,39 |
 | 权重 | `FormatKind`、`Tier`、`FormatDescriptor`、`REGISTRY`、`probe`、`validate_name`、`QuantMeta`、`ShardMeta`、`WeightEntry`、`Metrics`、`WeightBag`、`Source`、`Reader`、`Loader` | src/weight/mod.rs:24,35,92,100,153,183,208,232,239,260,381；src/weight/source.rs:12,52,58 |
 | 格式 | `WeightFormat`（trait 方法 `read` 109/`write` 110）、`detect`、顶层 `read`、`read_file`、`read_as`、顶层 `write`、`view_host_bytes` | src/format/mod.rs:107-111,114,120,125,131,142,33 |
-| 分块 | `TileDim`、`ScheduleAnnot`、`TileBinding`、`ReduceKind`、`TileStmt`、`TileKernel`、`CompiledKernel`、`TileLowering`、`TilePrimitiveKernel` | src/tile/desc.rs:20,38,62；src/tile/dsl.rs:15,23,71,83,91；src/tile/primitives.rs:32 |
+| 分块 | `TileDim`、`ScheduleAnnot`、`TileBinding`、`TileConfig`、`ReduceKind`、`TileStmt`、`TileKernel`、`CompiledKernel`、`TileLowering`、`TilePrimitiveKernel` | src/tile/config.rs:13,26,40,66；src/tile/desc.rs:20,38,62；src/tile/dsl.rs:15,23,71,83,91；src/tile/primitives.rs:32 |
 | 对拍 | `register_reference`、`Mismatch`、`CompareReport`、`compare`、`allclose` | src/reference.rs:1469,1510,1523,1559,1569 |
 | CLI | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health`、`Ctx`、`Action`、`run` | src/cli/cmd.rs:9,22,34,63,77,86,121；src/cli/app.rs:10,24；src/cli/cli.rs:12 |
 | 门禁 | `Stage`、`STAGES`、`Selection`、`Unknown`、`parse`（xtask） | xtask/stage.rs:9,27,204,217,220 |
