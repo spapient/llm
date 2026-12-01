@@ -90,6 +90,12 @@ pub trait NativeDriver: Send + Sync {
 
     /// 获取（或懒初始化）原生句柄；未开放或不支持时返回设备错误。
     fn handle(&self, device: &DeviceId) -> Result<NativeHandle>;
+
+    /// 显式关闭 / 释放设备上下文与队列；重复关闭幂等。未落地栈默认空实现，
+    /// 真机后端在 S2 覆写为桥释放回调；关闭后再取句柄须回设备错误，不返回悬垂句柄。
+    fn close(&self, _device: &DeviceId) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// 主机 CPU 参考驱动：不触任何原生库，句柄零值占位。
@@ -3111,6 +3117,9 @@ mod tests {
         assert!(driver.open(&DeviceId::cpu()).is_ok());
         let handle = driver.handle(&DeviceId::cpu()).expect("cpu handle");
         assert_eq!(handle, NativeHandle::NULL);
+        // 默认 close 端口幂等空实现：重复关闭不报错，不产生资源释放副作用。
+        assert!(driver.close(&DeviceId::cpu()).is_ok());
+        assert!(driver.close(&DeviceId::cpu()).is_ok());
 
         let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
         assert!(!driver.supports(&gpu));
