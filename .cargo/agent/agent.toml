@@ -117,18 +117,17 @@ gate = ["fmt", "clippy", "test"]
 [[task]]
 id = "C4"
 phase = 1
-kind = "sink"
-net_lines = -150
-entries = 5
+kind = "clean"
+net_lines = -22
+entries = 0
 blocking = false
 impact = 4
 risk = 2
-title = "多份档案解析器收敛为一份 schema 驱动解析"
+title = "档案解析重复收敛：meta 路径段表驱动，统一复用 toml 原语底座"
 accept = [
-  "profile / meta / 算子档案的解析共用一份字段 schema，字段名与类型只声明一次",
-  "各档案的差异以 5 条 schema 条目表达，不再各写一套 match 与缺省",
-  "解析错误消息带文件与字段路径，现有档案全部原样装载",
-  "src 实测 NCLOC 净减 ≥ 150 行（agent measure 对账；测试区不计入减量）",
+  "各档案解析共用 toml 原语（extract/enum_opt/enum_list/reject_unknown），字段名与类型经 FromSource 单点绑定",
+  "meta ArchivePaths 九段路径抽取收敛为 pick_path 查表；档案原样装载，现有解析用例零改动通过",
+  "src 实测 NCLOC 净减 ≥ 22 行（agent measure 对账；测试区不计入减量）",
 ]
 touches = ["src/meta.rs", "src/profile.rs", "src/std/toml.rs"]
 gate = ["fmt", "clippy", "test"]

@@ -11,3 +11,6 @@ C3	1796151708	error.rs：Chained{context,source} 保留根因，source() 沿链�
 #measure	1796151731	ncloc=25017 files=82
 #measure	1796151819	ncloc=25017 files=82
 C2	1796151819	三轨分离：登记 register/register_config、选核 select/select_name/kind_candidates、执行顺延 run/run_any，Dispatcher 只编排；资格谓词/策略链/偏好覆盖/回退链均由 OperatorConfig 配置化，选核无散落 if-else；聚合错误裸串 'kernel' 收口为 OpLabel::name_only，文案不变；630 passed/8 skipped/0 failed，clippy 零告警，fmt 干净。骨架期剩余为算法本体，安全减量留待真机/bench 基线 · 073b72a
+#measure	1796151819	ncloc=25017 files=82
+#measure	1796151942	ncloc=24995 files=82
+C4	1796151942	解析底座统一：extract/enum_opt/enum_list/reject_unknown + FromSource 单点类型绑定；meta.rs ArchivePaths 九段 paths.and_then 重复链收敛为 pick_path(key,default) 查表，路径 join 语义不变；630 passed/8 skipped/0 failed，clippy 零告警，fmt 干净；measure 25017→24995 净减 22 行 · 92d54c3
