@@ -316,4 +316,27 @@ mod tests {
         decode_rans(&frame, &mut out).expect("wide distribution direct rans decode");
         assert_eq!(out, bytes);
     });
+
+    crate::rstest!(rans_normalize_sums_to_total, [] {
+        let mut raw = [0u32; NSYMBOLS];
+        raw[0] = 100;
+        raw[1] = 200;
+        let freq = normalize(&raw);
+        assert_eq!(freq.iter().sum::<u32>(), TOTAL_FREQ);
+        assert!(freq[0] > 0 && freq[1] > 0);
+    });
+
+    crate::rstest!(rans_divrem_exact_division, [] {
+        assert_eq!(divrem(10, 1, 0), (10, 0));
+        let f = 3u32;
+        let rcp = ((1u64 << 32).div_ceil(f as u64)) as u32;
+        assert_eq!(divrem(10, f, rcp), (3, 1));
+    });
+
+    crate::rstest!(rans_histogram_counts_lanes, [] {
+        let src = vec![7u8; 256];
+        let hist = histogram(&src);
+        assert_eq!(hist[7], 256);
+        assert_eq!(hist.iter().sum::<u32>(), 256);
+    });
 }

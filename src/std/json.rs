@@ -362,4 +362,12 @@ mod tests {
     crate::rstest!(rejects_trailing_bytes, [] {
         assert!(parse("{} x").is_err());
     });
+
+    crate::rstest!(as_usize_rejects_negative_fractional_and_non_number, [] {
+        assert_eq!(Json::Num(64.0).as_usize(), Some(64));
+        assert!(Json::Num(-1.0).as_usize().is_none());
+        assert!(Json::Num(1.5).as_usize().is_none());
+        assert!(Json::Str("7".into()).as_usize().is_none());
+        assert!(Json::Null.as_usize().is_none());
+    });
 }

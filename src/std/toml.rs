@@ -149,7 +149,7 @@ pub(crate) fn extract_array<'a, T: FromSource<'a, Value>>(table: &'a Table, key:
 ///
 /// 子表是借用视图；批量转换复用 [`from_many`]，装配侧逐条装配成目标结构。
 pub(crate) fn table_array<'a>(table: &'a Table, key: &str) -> Vec<&'a Table> {
-    entries(table, key).map(from_many).unwrap_or_default()
+    extract_array(table, key)
 }
 
 // ── 档案装配辅助：键白名单 / 必填字符串 / 枚举清单与单值 ──────────────────
@@ -235,5 +235,39 @@ mod tests {
         let u: Option<u32> = from_source(raw);
         let v: Option<u64> = from_source(raw);
         assert!(u.is_none() && v.is_none());
+    });
+
+    crate::rstest!(toml_unknown_key_and_required_str, [] {
+        let table: Table = parse(r#"name = "probe""#).expect("valid toml");
+        assert!(reject_unknown(&table, &["name"], "probe").is_ok());
+        assert!(reject_unknown(&table, &["other"], "probe").is_err());
+        assert_eq!(
+            required_str(&table, "name", "probe").expect("required"),
+            "probe"
+        );
+        assert!(required_str(&table, "missing", "probe").is_err());
+    });
+
+    crate::rstest!(toml_enum_opt_and_list_reject_unknown, [] {
+        let table: Table = parse(
+            r#"mode = "a"
+    tags = ["a", "b"]"#,
+        )
+        .expect("valid toml");
+        let parse = |s: &str| match s {
+            "a" | "b" => Some(s.to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            enum_opt(&table, "mode", "probe", parse).expect("enum opt"),
+            Some("a".to_owned())
+        );
+        assert!(enum_opt(&table, "absent", "probe", parse)
+            .expect("absent")
+            .is_none());
+        assert_eq!(
+            enum_list(&table, "tags", "probe", "tag", parse).expect("enum list"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
     });
 }

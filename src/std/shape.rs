@@ -91,6 +91,30 @@ mod tests {
             .expect("coordinate offset");
         assert_eq!(offset, 12 + 2 * 4 + 3);
     });
+
+    crate::rstest!(memory_layout_name_roundtrip, [] {
+        for layout in [MemoryLayout::RowMajor, MemoryLayout::ColMajor] {
+            let name = layout.as_str();
+            assert_eq!(MemoryLayout::from_name(name), Some(layout));
+        }
+        // Blocked 不参与档案解析；未知串回 None。
+        assert!(MemoryLayout::from_name("blocked").is_none());
+        assert!(MemoryLayout::from_name("column_major").is_none());
+    });
+
+    crate::rstest!(shape_dim_checked_rejects_out_of_range, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        assert_eq!(shape.dim_checked(0).expect("axis in range"), 2);
+        assert!(shape.dim_checked(shape.rank()).is_err());
+    });
+
+    crate::rstest!(strides_validate_rank_match, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        let strides = Strides::row_major_checked(&shape).expect("row major strides");
+        assert!(strides.validate(&shape).is_ok());
+        let wrong = Strides::from_vec(vec![1, 3]);
+        assert!(wrong.validate(&shape).is_err());
+    });
 }
 
 impl fmt::Display for Shape {
