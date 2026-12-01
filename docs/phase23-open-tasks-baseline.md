@@ -38,6 +38,20 @@
 - **档案值 ↔ 代码枚举对账**：算子族 `OpKind`（`prof/operator.rs:53-77`）25 族与 `operators.toml` 的 `kind` 去重 25 个双向一致，无悬空值、无缺登；策略 `KernelStrategy`（`strategy.rs:27-30`）档案 3 值（reference/vectorized/vendor）均落枚举内，`blas` 仅代码侧使用；dtype 档案 `f16/f32/i8` 均在 `DType`（`dtype.rs:9-41`）名表内；容器 `FormatKind`（`weight/mod.rs:103-143`）5 个 short 名与档案 `format` 5 容器（l2mf/safetensors/gguf/torch/numpy）一一对应。
 - **i18n 文案键对账**：`en.toml`/`zh.toml` 各 23 键，zh 为 en 严格子集，无缺译、无越界；全 workspace `render` 调用键全命中字典（`no.such.key` 为缺键回退负向测试）。10 个暂未被生产调用的字典键：9 个 `error.*` 与 `FrameError` 变体一一对应（`std/error.rs:79-112` 的 `Display` 现硬编码英文，国际化接线留 P2），`xtask.reserved` 为预留阶段提示槽位（`CATEGORIES` 白名单当前无 reserved 类）；二者译文成对齐备、有明确对应结构，按 P2 预留锚点保留，非 `diagnostic` 式孤立残骸。
 
+### 2.2 模块依赖方向与减量面复核（本轮只读核查，无生产改动）
+
+- **生产依赖边无分层倒置环**：逐文件提取 `crate::` 引用边复核。`contract.rs:13` 代码依赖 `prof::operator`（`Adjoint`/`OpDef`/`OpKind`）是契约引用算子值类型的单向耦合；`prof→contract` 仅文档链接、无代码 use，不成环。`device/driver.rs` 6 处 `pipeline::assemble_dispatcher` 全在 `#[cfg(test)]` 模块内；`reference.rs:1992` → `train::autodiff` 在 tests 块；`weight→format`、`strategy→registry` 仅文档链接。`engine/mod.rs:18,:37` `Engine.pipeline: DevicePipeline` 为 P2 执行边界预留字段（`#[allow(dead_code)]`，不可去）。
+- **预留锚点清单（P2，带测试自洽，保留非残骸）**：
+  - `tile/`（887 行：config/desc/dsl/primitives）：外部零代码引用，仅 lib.rs 文档提及；config/desc 有 rstest 锁定秩 / 网格 / 量化不变量；dsl 自述 lowering / 发射 / 执行属 P2。
+  - `train/autodiff.rs`（250）：仅 reference 测试块用 `GradGraph`；生产反向图未接。
+  - `train/checkpoint.rs`（60）：`Checkpoint` + `CheckpointIo` trait 无生产实现与注册方，1 条内存往返测试锁字段结构。
+  - `train/optimizer.rs`（645）：testkit `OptimizerStep` 夹具消费（AdamW/Sgd/Optimizer），属活代码。
+  - 既有锚点：`TypedTensor`/`BackendTensor`/`LayerCore`/Context 句柄字段，维持前轮裁定。
+- **休眠件结论**：未再发现 `diagnostic` 式零调用孤立方法；clippy 0 dead_code 告警，pub 候选前轮已逐一定性（见 §2.1）。
+- **抽象泛型减量评估**：多态已用 trait 对象注册表收敛——`QuantCodec`（`dtype/codec.rs:119`）、`FormatCodec`（`format/container.rs`）、`LayerFactory`、`FrameworkAdapter`、`Kernel`；B1 已把栈分支收为查表。剩余大文件为不可压缩面：`reference.rs` 数值内核（冻结）、`profile.rs` 档案文本、`codec/container` 格式协议语义分支、`driver.rs` FFI 桩。nn 工厂闭包各层参数提取不同（weight/bias/eps/children 数），强抽表驱动会引入反射式匹配样板，Net 不减反增；当前闭包式工厂即策略模式落点。**骨架期无可净减的纯结构重复样板。**
+- **计数基线 schema 裁决（维持 YAGNI）**：`testkit/baseline.rs` 仅 lat/thr 两类归档 + 容差回归裁决，纯函数测试锁定；计数 bin 输出 `[id] rounds=.. allocs=.. frees=.. bytes=..`，xtask 门禁（`.cargo/testkit/gate.toml` `[bench]`）无计数档位，D1/D4 阻塞 P2 无消费方，本轮不建对称计数归档模块。未来 D1 动工改造点留档：`BenchKind` 增 Allocs/Bytes、`parse_line` 认 `allocs=`/`bytes=`、gate 加 count 段、归档列扩展。
+
+
 ## 3. 五条开放待办逐条拆解
 
 ### 3.1 A1 真实句柄与端到端对拍
