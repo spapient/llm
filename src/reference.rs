@@ -41,6 +41,27 @@ pub(crate) mod host {
 
         /// 以小端序追加到输出字节块。
         fn encode(self, out: &mut Vec<u8>);
+
+        /// 连续批量解码（连续视图快速路径）：默认逐元素 `decode`，具体类型可覆盖为块拷贝，
+        /// 跳过逐元素坐标展开 / 步长换算 / 单元素边界检查。
+        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>>
+        where
+            Self: Sized,
+        {
+            let mut v = Vec::with_capacity(numel);
+            for i in 0..numel {
+                v.push(Self::decode(bytes, offset + i)?);
+            }
+            Ok(v)
+        }
+
+        /// 连续批量编码：默认逐元素 `encode`。
+        fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
+            out.reserve(elems.len() * Self::scalar_bytes());
+            for e in elems {
+                e.encode(out);
+            }
+        }
     }
 
     /// 取元素 `elem_at` 对应的 `N` 字节小端块；越界返回格式错误，不在切片上 `unwrap`。
@@ -72,6 +93,58 @@ pub(crate) mod host {
         fn encode(self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.to_le_bytes());
         }
+
+        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>> {
+            let start = offset
+                .checked_mul(4)
+                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
+            let end = numel
+                .checked_mul(4)
+                .and_then(|n| start.checked_add(n))
+                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
+            let block = bytes
+                .get(start..end)
+                .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?;
+            #[cfg(target_endian = "little")]
+            {
+                let mut out = vec![0f32; numel];
+                // SAFETY: block 含 numel*4 有效字节；f32 为 Pod，小端主机字节布局与内存一致，源目的不重叠。
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        block.as_ptr(),
+                        out.as_mut_ptr() as *mut u8,
+                        numel * 4,
+                    );
+                }
+                Ok(out)
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                Ok(block
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
+            }
+        }
+
+        fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
+            #[cfg(target_endian = "little")]
+            {
+                // 小端主机：f32 内存布局即小端字节序，一次批量 memcpy 替代逐元素写入。
+                // SAFETY: f32 为 Pod，elems 为有效连续切片，字节长度恰为 len*4。
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(elems.as_ptr() as *const u8, elems.len() * 4)
+                };
+                out.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                out.reserve(elems.len() * 4);
+                for e in elems {
+                    out.extend_from_slice(&e.to_le_bytes());
+                }
+            }
+        }
     }
 
     impl HostScalar for f64 {
@@ -87,6 +160,58 @@ pub(crate) mod host {
 
         fn encode(self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.to_le_bytes());
+        }
+
+        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>> {
+            let start = offset
+                .checked_mul(8)
+                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
+            let end = numel
+                .checked_mul(8)
+                .and_then(|n| start.checked_add(n))
+                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
+            let block = bytes
+                .get(start..end)
+                .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?;
+            #[cfg(target_endian = "little")]
+            {
+                let mut out = vec![0f64; numel];
+                // SAFETY: block 含 numel*8 有效字节；f64 为 Pod，小端主机字节布局与内存一致，源目的不重叠。
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        block.as_ptr(),
+                        out.as_mut_ptr() as *mut u8,
+                        numel * 8,
+                    );
+                }
+                Ok(out)
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                Ok(block
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect())
+            }
+        }
+
+        fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
+            #[cfg(target_endian = "little")]
+            {
+                // 小端主机：f64 内存布局即小端字节序，一次批量 memcpy 替代逐元素写入。
+                // SAFETY: f64 为 Pod，elems 为有效连续切片，字节长度恰为 len*8。
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(elems.as_ptr() as *const u8, elems.len() * 8)
+                };
+                out.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                out.reserve(elems.len() * 8);
+                for e in elems {
+                    out.extend_from_slice(&e.to_le_bytes());
+                }
+            }
         }
     }
 
@@ -129,8 +254,16 @@ pub(crate) mod host {
         })?;
         let numel = view.numel_checked()?;
         let dims = view.shape().dims().to_vec();
-        let strides = view.strides();
         let offset = view.elem_offset();
+        // 行主序连续快速路径：批量解码，跳过逐元素坐标展开 / 步长换算 / 单元素边界检查。
+        // 仅限行主序：列主序连续的物理顺序不同，须走下方通用坐标路径以保持行主序物化。
+        if view.layout() == crate::std::shape::MemoryLayout::RowMajor && view.is_contiguous() {
+            return Ok(Slice {
+                dims,
+                elems: E::decode_run(bytes, offset, numel)?,
+            });
+        }
+        let strides = view.strides();
         let mut coord = vec![0usize; dims.len()];
         let mut elems = Vec::with_capacity(numel);
         for flat in 0..numel {
@@ -150,9 +283,7 @@ pub(crate) mod host {
         device: DeviceId,
     ) -> Result<TensorView> {
         let mut bytes = Vec::with_capacity(elems.len() * E::scalar_bytes());
-        for e in elems {
-            e.encode(&mut bytes);
-        }
+        E::encode_run(elems, &mut bytes);
         let storage = Storage::from_host(bytes, E::HOST_DTYPE, device);
         TensorView::contiguous(storage, Shape::new(dims))
     }

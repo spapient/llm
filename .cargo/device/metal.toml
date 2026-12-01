@@ -14,6 +14,18 @@ source = '''
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <cstring>
+#include <mutex>
+
+// 设备 / 命令队列进程级复用：每次前向重建 device/queue 是主要固定开销。
+// 均为线程安全的只读共享对象（magic static 一次性初始化，多线程可共用）。
+static id<MTLDevice> shared_device() {
+    static id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+    return d;
+}
+static id<MTLCommandQueue> shared_queue() {
+    static id<MTLCommandQueue> q = [shared_device() newCommandQueue];
+    return q;
+}
 
 extern "C" int llm_dev_count() {
     @autoreleasepool {
@@ -57,19 +69,32 @@ extern "C" int llm_sgemm(int m, int n, int k,
                          const float *a, const float *b, float *c) {
     @autoreleasepool {
         if (m <= 0 || n <= 0 || k <= 0) return 0;
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        // 整个前向在互斥锁内执行：GPU 调用本就同步，串行化开销可忽略，
+        // 换来 buffer / MPS 对象按 shape 复用，消除每次分配与内核准备。
+        static std::mutex mtx;
+        std::lock_guard<std::mutex> lock(mtx);
+        id<MTLDevice> dev = shared_device();
         if (!dev) return -1;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        id<MTLBuffer> ab = [dev newBufferWithBytes:a length:(NSUInteger)m * k * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb = [dev newBufferWithBytes:b length:(NSUInteger)k * n * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> cb = [dev newBufferWithLength:(NSUInteger)m * n * 4 options:MTLResourceStorageModeShared];
-        MPSMatrixDescriptor *ad = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:k rowBytes:k * 4 dataType:MPSDataTypeFloat32];
-        MPSMatrixDescriptor *bd = [MPSMatrixDescriptor matrixDescriptorWithRows:k columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
-        MPSMatrixDescriptor *cd = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
-        MPSMatrix *am = [[MPSMatrix alloc] initWithBuffer:ab descriptor:ad];
-        MPSMatrix *bm = [[MPSMatrix alloc] initWithBuffer:bb descriptor:bd];
-        MPSMatrix *cm = [[MPSMatrix alloc] initWithBuffer:cb descriptor:cd];
-        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:m resultColumns:n interiorColumns:k];
+        id<MTLCommandQueue> q = shared_queue();
+        static id<MTLBuffer> ab = nil, bb = nil, cb = nil;
+        static MPSMatrix *am = nil, *bm = nil, *cm = nil;
+        static MPSMatrixMultiplication *mm = nil;
+        static int pm = 0, pn = 0, pk = 0;
+        if (mm == nil || pm != m || pn != n || pk != k) {
+            ab = [dev newBufferWithLength:(NSUInteger)m * k * 4 options:MTLResourceStorageModeShared];
+            bb = [dev newBufferWithLength:(NSUInteger)k * n * 4 options:MTLResourceStorageModeShared];
+            cb = [dev newBufferWithLength:(NSUInteger)m * n * 4 options:MTLResourceStorageModeShared];
+            MPSMatrixDescriptor *ad = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:k rowBytes:k * 4 dataType:MPSDataTypeFloat32];
+            MPSMatrixDescriptor *bd = [MPSMatrixDescriptor matrixDescriptorWithRows:k columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
+            MPSMatrixDescriptor *cd = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
+            am = [[MPSMatrix alloc] initWithBuffer:ab descriptor:ad];
+            bm = [[MPSMatrix alloc] initWithBuffer:bb descriptor:bd];
+            cm = [[MPSMatrix alloc] initWithBuffer:cb descriptor:cd];
+            mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:m resultColumns:n interiorColumns:k];
+            pm = m; pn = n; pk = k;
+        }
+        std::memcpy(ab.contents, a, (size_t)m * k * 4);
+        std::memcpy(bb.contents, b, (size_t)k * n * 4);
         id<MTLCommandBuffer> cmd = [q commandBuffer];
         [mm encodeToCommandBuffer:cmd leftMatrix:am rightMatrix:bm resultMatrix:cm];
         [cmd commit];
@@ -83,16 +108,26 @@ extern "C" int llm_sgemm(int m, int n, int k,
 extern "C" int llm_softmax(int rows, int d, const float *x, float *y) {
     @autoreleasepool {
         if (rows <= 0 || d <= 0) return 0;
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        static std::mutex mtx;
+        std::lock_guard<std::mutex> lock(mtx);
+        id<MTLDevice> dev = shared_device();
         if (!dev) return -1;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        id<MTLBuffer> xb = [dev newBufferWithBytes:x length:(NSUInteger)rows * d * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> yb = [dev newBufferWithLength:(NSUInteger)rows * d * 4 options:MTLResourceStorageModeShared];
-        MPSMatrixDescriptor *xd = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:d rowBytes:d * 4 dataType:MPSDataTypeFloat32];
-        MPSMatrixDescriptor *yd = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:d rowBytes:d * 4 dataType:MPSDataTypeFloat32];
-        MPSMatrix *xm = [[MPSMatrix alloc] initWithBuffer:xb descriptor:xd];
-        MPSMatrix *ym = [[MPSMatrix alloc] initWithBuffer:yb descriptor:yd];
-        MPSMatrixSoftMax *sm = [[MPSMatrixSoftMax alloc] initWithDevice:dev];
+        id<MTLCommandQueue> q = shared_queue();
+        static id<MTLBuffer> xb = nil, yb = nil;
+        static MPSMatrix *xm = nil, *ym = nil;
+        static MPSMatrixSoftMax *sm = nil;
+        static int pr = 0, pd = 0;
+        if (sm == nil || pr != rows || pd != d) {
+            xb = [dev newBufferWithLength:(NSUInteger)rows * d * 4 options:MTLResourceStorageModeShared];
+            yb = [dev newBufferWithLength:(NSUInteger)rows * d * 4 options:MTLResourceStorageModeShared];
+            MPSMatrixDescriptor *xd = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:d rowBytes:d * 4 dataType:MPSDataTypeFloat32];
+            MPSMatrixDescriptor *yd = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:d rowBytes:d * 4 dataType:MPSDataTypeFloat32];
+            xm = [[MPSMatrix alloc] initWithBuffer:xb descriptor:xd];
+            ym = [[MPSMatrix alloc] initWithBuffer:yb descriptor:yd];
+            sm = [[MPSMatrixSoftMax alloc] initWithDevice:dev];
+            pr = rows; pd = d;
+        }
+        std::memcpy(xb.contents, x, (size_t)rows * d * 4);
         id<MTLCommandBuffer> cmd = [q commandBuffer];
         [sm encodeToCommandBuffer:cmd inputMatrix:xm resultMatrix:ym];
         [cmd commit];

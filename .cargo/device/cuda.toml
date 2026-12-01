@@ -8,15 +8,22 @@ source = '''
 #include <cublas_v2.h>
 #include <cstring>
 
+// Windows 动态库需显式导出统一 C ABI 符号；其他平台默认可见。
+#ifdef _WIN32
+#define LLM_EXPORT extern "C" __declspec(dllexport)
+#else
+#define LLM_EXPORT extern "C"
+#endif
+
 static int dev_count() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
     return n;
 }
 
-extern "C" int llm_dev_count() { return dev_count(); }
+LLM_EXPORT int llm_dev_count() { return dev_count(); }
 
-extern "C" int llm_dev_name(int idx, char* out, int cap) {
+LLM_EXPORT int llm_dev_name(int idx, char* out, int cap) {
     if (!out || cap <= 0 || idx < 0 || idx >= dev_count()) return -1;
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, idx) != cudaSuccess) return -2;
@@ -25,12 +32,12 @@ extern "C" int llm_dev_name(int idx, char* out, int cap) {
     return 0;
 }
 
-extern "C" unsigned long long llm_dev_handle(int idx) {
+LLM_EXPORT unsigned long long llm_dev_handle(int idx) {
     if (idx < 0 || idx >= dev_count()) return 0;
     return (unsigned long long)(idx + 1);
 }
 
-extern "C" int llm_cap_flags(int idx) {
+LLM_EXPORT int llm_cap_flags(int idx) {
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, idx) != cudaSuccess) return 0;
     int flags = 1;
@@ -49,7 +56,7 @@ static cublasHandle_t blas() {
 
 // 行主序 C(m×n)=A(m×k)·B(k×n)。cuBLAS 列主序：C_col(n×m)=B_col(n×k)·A_col(k×m)，
 // 故对换 m/n、a/b，lda=n、ldb=k、ldc=n，alpha=1、beta=0，OP_N。
-extern "C" int llm_sgemm(int m, int n, int k, const float* a, const float* b, float* c) {
+LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, float* c) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
     cublasHandle_t h = blas();
     if (!h) return -1;
@@ -82,7 +89,7 @@ aperture_class = "gpu"
 [build.windows]
 compiler = "nvcc"
 flags = ["-shared", "-O2", "-x", "cu"]
-libs = ["cublas.lib", "cudart.lib", "cuda.lib"]
+libs = ["-lcublas", "-lcudart", "-lcuda"]
 output = "cuda_bridge.dll"
 
 [build.linux]

@@ -1124,7 +1124,7 @@ pub struct KernelEntry {
     /// 厂商预置内核函数名（如 `cublasSgemm`）：声明式指定 CUDA 厂商库内核，
     /// 无需手写 CUDA C++/PTX；仅 cudarc 绑定族（cuda 等）使用，缺省为 `None`。
     pub cublas: Option<String>,
-    /// 厂商预置内核函数名（muBLAS 兼容 cuBLAS 命名，如 `cublasSgemm`）：声明式指定
+    /// 厂商预置内核函数名（真机 MUSA SDK 为 mublas 前缀，如 `mublasSgemm`）：声明式指定
     /// MUSA 厂商库内核，无需手写 MUSA C++；仅 musa 后端使用，缺省为 `None`。
     pub musa: Option<String>,
 }
@@ -1642,7 +1642,7 @@ mod tests {
             assert_eq!(entry.dtypes, vec![DType::F32]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：musa 精确键必须指定 muBLAS 内核函数名（兼容 cuBLAS 命名）。
-            assert!(entry.musa.as_deref().is_some_and(|c| c.starts_with("cublas")));
+            assert!(entry.musa.as_deref().is_some_and(|c| c.starts_with("mublas")));
         }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);

@@ -503,18 +503,28 @@ mod native {
         } else {
             "cpp"
         };
-        let src = cache.join(format!("bridge.{ext}"));
-        std::fs::write(&src, source).ok()?;
+        let src_name = format!("bridge.{ext}");
+        std::fs::write(cache.join(&src_name), source).ok()?;
 
         let windows = cfg!(target_os = "windows");
         let mut tokens: Vec<String> = vec![cfg.compiler.clone()];
         tokens.extend(cfg.flags.iter().cloned());
-        tokens.push(format!("\"{}\"", src.display()));
-        if windows {
-            tokens.push(format!("/Fe:\"{}\"", artifact.display()));
+        // 源文件用相对文件名（下方 current_dir 已切到 cache）：Windows 上把带引号的绝对源
+        // 路径交给 nvcc/cl 会被二次拼接成「目录+绝对路径」而编译失败；产物仍用绝对路径。
+        tokens.push(src_name);
+        // 输出参数按编译器驱动风格区分：MSVC 驱动（cl / clang-cl / icx-cl）用 /Fe，
+        // GNU/CUDA 驱动（nvcc / mcc / clang++ / g++）用 -o。/Fe 交给 nvcc 会被误当输入文件。
+        let msvc_style = {
+            let c = cfg.compiler.to_lowercase();
+            c == "cl" || c.ends_with("-cl") || c.contains("clang-cl")
+        };
+        // 输出同样用相对文件名（current_dir=cache）：Windows 上绝对路径经 nvcc 传给 linker
+        // 时引号会被转义成反斜杠（LNK1104）。artifact 仍按绝对路径返回与存在性检查。
+        if windows && msvc_style {
+            tokens.push(format!("/Fe:{}", cfg.output));
         } else {
             tokens.push("-o".to_string());
-            tokens.push(format!("\"{}\"", artifact.display()));
+            tokens.push(cfg.output.clone());
         }
         for l in &cfg.libs {
             tokens.push(if windows { l.clone() } else { format!("-l{l}") });
@@ -1400,12 +1410,133 @@ mod musa {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::contract::ExecutionContext;
+        use crate::device::{FrameworkArchive, KernelArchive, Vendor};
+        use crate::prof::operator::OpKind;
+        use crate::reference::host::{self, read_view, write_view};
+        use crate::registry::Dispatcher;
+        use crate::tensor::TensorView;
 
-        // 无摩尔线程真机：仅做配置驱动的编译级校验（数值对拍待 MTT 硬件）。
+        fn gpu() -> DeviceId {
+            DeviceId::gpu(Vendor::new("mthreads"), 0)
+        }
+
+        struct GpuCtx;
+        impl ExecutionContext for GpuCtx {
+            fn device(&self) -> DeviceId {
+                gpu()
+            }
+        }
+
+        fn shipped_frameworks() -> FrameworkArchive {
+            let paths = crate::meta::archive_paths();
+            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
+                .expect("framework archive parses");
+            FrameworkArchive::from_table(&table).expect("framework archive valid")
+        }
+
+        fn musa_archive() -> KernelArchive {
+            KernelArchive {
+                kernels: vec![KernelEntry {
+                    name: "musa-matmul".to_string(),
+                    kind: OpKind::Matmul,
+                    strategy: KernelStrategy::Vendor,
+                    backend: "musa".to_string(),
+                    fallback: false,
+                    dtypes: vec![DType::F32],
+                    mps: None,
+                    cublas: None,
+                    musa: Some("mublasSgemm".to_string()),
+                }],
+            }
+        }
+
+        fn musa_dispatcher() -> Dispatcher {
+            let mut dispatcher =
+                Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+            crate::reference::register_kernels(
+                &mut dispatcher,
+                &musa_archive(),
+                gpu(),
+                &shipped_frameworks(),
+                musa_factory,
+            );
+            dispatcher
+        }
+
+        fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
+            write_view(dims, elems, gpu()).expect("view")
+        }
+
+        fn run_musa(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
+            let kernel = dispatcher
+                .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
+                .expect("select musa kernel");
+            let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
+            read_view::<f32>(&outs[0]).expect("read output").elems
+        }
+
+        fn assert_close(actual: &[f32], expected: &[f32]) {
+            assert_eq!(actual.len(), expected.len(), "length mismatch");
+            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
+                    "index {i}: musa {a} vs reference {e}"
+                );
+            }
+        }
+
+        // 配置事实源：mublas 映射取自 registry.toml（真机 MUSA SDK 5.2 为 mublas 前缀）。
         crate::rstest!(musa_map_is_config_driven, [] {
             let map = musa_map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("cublasSgemm"));
+            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("mublasSgemm"));
             assert!(!map.contains_key("softmax"));
+        });
+
+        // 矩阵乘：真机 muBLAS 厂商内核 vs 主机 oracle（摩尔线程 GPU 真机对拍）。
+        crate::rstest!(musa_matmul_matches_reference, [] {
+            if context().is_none() {
+                return; // 无摩尔线程设备跳过
+            }
+            let d = musa_dispatcher();
+            let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+            let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+            let expected =
+                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                    .unwrap();
+            let actual = run_musa(&d, OpKind::Matmul, &[a, b]);
+            assert_close(&actual, &expected);
+        });
+
+        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
+        crate::rstest!(musa_production_assembly_wires_gpu_and_cpu, [] {
+            if context().is_none() {
+                return;
+            }
+            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+            let d = crate::pipeline::assemble_dispatcher(&profile);
+            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+            let gpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    gpu(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("gpu select");
+            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
+            let cpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    DeviceId::cpu(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a, b],
+                )
+                .expect("cpu select");
+            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
         });
     }
 }
