@@ -177,6 +177,7 @@ pub(crate) struct VendorDriver<C> {
     pub(crate) ownership: Ownership,
     pub(crate) ctx: Option<Arc<C>>,
     pub(crate) handle: fn(&C) -> usize,
+    destroy: Option<fn(&C) -> i32>,
 }
 
 #[cfg(any(
@@ -209,6 +210,20 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
         Ok(NativeHandle {
             raw: (self.handle)(ctx),
         })
+    }
+
+    fn close(&self, device: &DeviceId) -> Result<()> {
+        let Some(destroy) = self.destroy else {
+            return Ok(());
+        };
+        let Some(ctx) = self.ctx.as_ref() else {
+            return Err(FrameError::UnsupportedDevice(device.to_string()));
+        };
+        let rc = destroy(ctx);
+        if rc != 0 {
+            return Err(FrameError::InvalidState(format!("native destroy rc={rc}")));
+        }
+        Ok(())
     }
 }
 
@@ -277,12 +292,14 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     feature = "sycl",
     feature = "musa"
 ))]
+#[allow(clippy::too_many_arguments)] // 端口工厂差异点注入，同 codec/engine 构造惯例
 pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
     ownership: &Ownership,
     ctx: Option<Arc<C>>,
     context: fn() -> Option<Arc<C>>,
     enumerate: fn(&C) -> Vec<DetectedDevice>,
     handle: fn(&C) -> usize,
+    destroy: Option<fn(&C) -> i32>,
     version: &'static str,
     measure: fn(&C, &Capability) -> Capability,
 ) -> Ports {
@@ -292,6 +309,7 @@ pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
             ownership: ownership.clone(),
             ctx: ctx.clone(),
             handle,
+            destroy,
         })),
         Some(Arc::new(VendorFirmware {
             ownership: ownership.clone(),
@@ -449,6 +467,8 @@ mod native {
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
     /// host 释放联动：注销桥内持久页锁定注册表中被 [ptr, ptr+len) 包含的注册项。
     pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
+    /// 常驻静态缓存复位：device/queue 留进程退出析构；幂等，rc!=0 记错误。
+    pub(crate) type FnDestroy = unsafe extern "C" fn() -> i32;
 
     /// 能力位（与 `llm_cap_flags` 对应）。
     /// opencl 仅用 L4 契约，L3 能力实测走 libloading 族，故这些项可能未引用。
@@ -473,6 +493,9 @@ mod native {
         #[allow(dead_code)]
         pub softmax: Option<FnSoftmax>,
         pub host_unregister: Option<FnHostUnregister>,
+        #[allow(dead_code)]
+        // 仅 native 族经 native::destroy 注入读取；libloading 族单栈编译时未引用
+        pub destroy: Option<FnDestroy>,
     }
     // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
     unsafe impl Send for Bridge {}
@@ -648,6 +671,7 @@ mod native {
                 .get::<FnHostUnregister>(b"llm_host_unregister\0")
                 .ok()
                 .map(|s| *s);
+            let destroy = lib.get::<FnDestroy>(b"llm_destroy\0").ok().map(|s| *s);
             Some(Bridge {
                 _lib: lib,
                 count,
@@ -658,6 +682,7 @@ mod native {
                 hgemm,
                 softmax,
                 host_unregister,
+                destroy,
             })
         }
     }
@@ -757,6 +782,13 @@ mod native {
     #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) fn measure(ctx: &Ctx, fallback: &Capability) -> Capability {
         ctx.bridge.measure(fallback)
+    }
+
+    /// 桥静态缓存复位回调；缺符号返回 0（幂等降级，进程退出析构兜底）。
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
+    pub(crate) fn destroy(ctx: &Ctx) -> i32 {
+        // SAFETY: 可选桥符号，缺失回退 0。
+        ctx.bridge.destroy.map(|d| unsafe { d() }).unwrap_or(0)
     }
 
     // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/hgemm/softmax），五端共享 ──
@@ -1157,7 +1189,14 @@ macro_rules! native_l3 {
             let _ = (driver, firmware);
             let ctx = context();
             vendor_ports(
-                ownership, ctx, context, enumerate, handle, $version, measure,
+                ownership,
+                ctx,
+                context,
+                enumerate,
+                handle,
+                Some(destroy),
+                $version,
+                measure,
             )
         }
     };
@@ -1192,7 +1231,7 @@ macro_rules! native_l4 {
 
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 mod metal {
-    use super::native::{self, handle, measure, Ctx};
+    use super::native::{self, destroy, handle, measure, Ctx};
     use super::*;
 
     native_l3! { backend = "metal", vendor = "apple", version = "Metal" }
@@ -1466,6 +1505,7 @@ mod metal {
                 ownership: apple_ownership(),
                 ctx: Some(ctx_or_skip()),
                 handle,
+                destroy: None,
             };
             assert!(driver.supports(&gpu()));
             let handle = driver.handle(&gpu()).expect("handle");
@@ -1495,7 +1535,7 @@ mod metal {
 
 #[cfg(feature = "cuda")]
 mod cuda {
-    use super::native::{self, handle, measure, Ctx};
+    use super::native::{self, destroy, handle, measure, Ctx};
     use super::*;
     use crate::contract::Kernel;
     use crate::device::registry::KernelEntry;
@@ -1609,6 +1649,7 @@ mod cuda {
                 ownership,
                 ctx: Some(ctx),
                 handle,
+                destroy: None,
             };
             assert!(driver.supports(&gpu()));
             assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
@@ -1679,7 +1720,7 @@ mod cuda {
 
 #[cfg(feature = "musa")]
 mod musa {
-    use super::native::{self, handle, measure, Ctx};
+    use super::native::{self, destroy, handle, measure, Ctx};
     use super::*;
     use crate::contract::Kernel;
     use crate::device::registry::KernelEntry;
@@ -2007,6 +2048,7 @@ mod opencl {
             context,
             list_devices,
             handle,
+            None,
             "OpenCL",
             measure,
         )
@@ -2075,7 +2117,7 @@ mod opencl {
             if !ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
                 return;
             }
-            let driver = VendorDriver { ownership: intel_ownership(), ctx: Some(ctx), handle };
+            let driver = VendorDriver { ownership: intel_ownership(), ctx: Some(ctx), handle, destroy: None };
             assert!(driver.supports(&intel_gpu()));
             assert_ne!(driver.handle(&intel_gpu()).expect("handle").raw, 0);
             let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
@@ -2424,6 +2466,7 @@ mod rocm {
             context,
             list_devices,
             handle,
+            None,
             "ROCm",
             measure,
         )
@@ -2638,6 +2681,7 @@ mod vulkan {
             context,
             list_devices,
             handle,
+            None,
             "Vulkan",
             measure,
         )
@@ -2885,7 +2929,9 @@ mod sycl {
     ) -> Ports {
         let _ = (driver, firmware);
         let ctx = context();
-        vendor_ports(ownership, ctx, context, enumerate, handle, "SYCL", measure)
+        vendor_ports(
+            ownership, ctx, context, enumerate, handle, None, "SYCL", measure,
+        )
     }
 
     #[cfg(test)]
@@ -3125,5 +3171,55 @@ mod tests {
         assert!(!driver.supports(&gpu));
         assert!(driver.open(&gpu).is_err());
         assert!(driver.handle(&gpu).is_err());
+    });
+
+    #[cfg(any(
+        feature = "metal",
+        feature = "cuda",
+        feature = "opencl",
+        feature = "rocm",
+        feature = "vulkan",
+        feature = "sycl",
+        feature = "musa"
+    ))]
+    crate::rstest!(vendor_driver_close_invokes_destroy_or_degrades, [] {
+        struct Stub;
+        let dev = DeviceId::gpu(Vendor::new("nvidia"), 0);
+
+        // 未注入 destroy：close 走默认幂等降级，返回 Ok。
+        let none = VendorDriver {
+            ownership: Ownership::default(),
+            ctx: Some(Arc::new(Stub)),
+            handle: |_| 0,
+            destroy: None,
+        };
+        assert!(none.close(&dev).is_ok());
+
+        // destroy 返回 0：回调成功，Ok。
+        let ok = VendorDriver {
+            ownership: Ownership::default(),
+            ctx: Some(Arc::new(Stub)),
+            handle: |_| 0,
+            destroy: Some(|_| 0),
+        };
+        assert!(ok.close(&dev).is_ok());
+
+        // destroy 返回非 0：回 InvalidState，不吞错误码。
+        let err = VendorDriver {
+            ownership: Ownership::default(),
+            ctx: Some(Arc::new(Stub)),
+            handle: |_| 0,
+            destroy: Some(|_| 7),
+        };
+        assert!(err.close(&dev).is_err());
+
+        // 注入了 destroy 但上下文缺失：回 UnsupportedDevice，不触达空 ctx。
+        let orphan = VendorDriver::<Stub> {
+            ownership: Ownership::default(),
+            ctx: None,
+            handle: |_: &Stub| 0,
+            destroy: Some(|_: &Stub| 0),
+        };
+        assert!(orphan.close(&dev).is_err());
     });
 }
