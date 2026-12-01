@@ -392,7 +392,7 @@ impl Dispatcher {
             }
         }
         let dispatch = FrameError::Dispatch {
-            op: "kernel".into(),
+            op: OpLabel::name_only("kernel").to_string(),
             device: ctx.device().to_string(),
             reason: "all candidates failed".into(),
         };
