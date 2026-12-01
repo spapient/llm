@@ -386,6 +386,7 @@ mod libload {
 //                                  const uint16_t* a,const uint16_t* b,uint16_t* c);
 //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
 //                                    const float* x,float* y);
+//   int                  llm_host_unregister(void* p,size_t n); // 可选，持久 pin 释放联动
 
 /// native 桥持久页锁定联动入口：host 存储释放前按区间注销（供 `Storage::drop` 调用）。
 #[cfg(any(
@@ -478,6 +479,20 @@ mod native {
         pub fn caps_of(&self, idx: i32) -> i32 {
             // SAFETY: 可选桥符号，缺失回退 0（能力回退档案）。
             self.cap_flags.map(|f| unsafe { f(idx) }).unwrap_or(0)
+        }
+
+        /// 能力实测：`cap_flags` → fp16/bf16，余量回退档案；metal/cuda/musa/sycl 共用。
+        pub fn measure(&self, fallback: &Capability) -> Capability {
+            use crate::device::framework::CapabilityFlag;
+            let mut cap = *fallback;
+            let flags = self.caps_of(0);
+            if flags & CAP_FP16 != 0 {
+                cap = cap.with(CapabilityFlag::Fp16);
+            }
+            if flags & CAP_BF16 != 0 {
+                cap = cap.with(CapabilityFlag::Bf16);
+            }
+            cap
         }
     }
 
@@ -713,19 +728,10 @@ mod native {
     /// 能力实测：`llm_cap_flags` → fp16/bf16，余量回退档案。
     #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) fn measure(ctx: &Ctx, fallback: &Capability) -> Capability {
-        use crate::device::framework::CapabilityFlag;
-        let mut cap = *fallback;
-        let flags = ctx.bridge.caps_of(0);
-        if flags & CAP_FP16 != 0 {
-            cap = cap.with(CapabilityFlag::Fp16);
-        }
-        if flags & CAP_BF16 != 0 {
-            cap = cap.with(CapabilityFlag::Bf16);
-        }
-        cap
+        ctx.bridge.measure(fallback)
     }
 
-    // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/softmax），五端共享 ──
+    // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/hgemm/softmax），五端共享 ──
 
     #[cfg(any(
         feature = "metal-mps",
@@ -2574,7 +2580,6 @@ mod sycl {
     use super::native::{self, Bridge};
     use super::*;
     use crate::contract::Kernel;
-    use crate::device::framework::CapabilityFlag;
     use crate::device::registry::KernelEntry;
     use crate::device::DeviceId;
     use crate::dtype::DType;
@@ -2623,15 +2628,7 @@ mod sycl {
     }
 
     fn measure(ctx: &SyclCtx, fallback: &Capability) -> Capability {
-        let mut cap = *fallback;
-        let flags = ctx.bridge.caps_of(0);
-        if flags & native::CAP_FP16 != 0 {
-            cap = cap.with(CapabilityFlag::Fp16);
-        }
-        if flags & native::CAP_BF16 != 0 {
-            cap = cap.with(CapabilityFlag::Bf16);
-        }
-        cap
+        ctx.bridge.measure(fallback)
     }
 
     pub(crate) fn ports(
