@@ -10,7 +10,8 @@
 use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
-    byte_extent, le_u16, le_u32, le_u64, materialize, payload, plan, Body, DTypeTable, Record,
+    byte_extent, check_rank, le_u16, le_u32, le_u64, materialize, payload, plan, Body, DTypeTable,
+    Record,
 };
 use crate::format::{limits, spec, WeightCodec};
 use crate::std::error::{FrameError, Result};
@@ -512,9 +513,7 @@ fn dtype_of(typestring: &str) -> Result<DType> {
 
 /// 装配单个 `.npy` 成员：v1.0 头字典按 64 字节边界空格补齐并以换行收尾。
 fn encode_member(dtype: DType, shape: &[usize], data: &[u8]) -> Result<Vec<u8>> {
-    if shape.len() > limits().max_rank {
-        return Err(bad!("npy: shape rank"));
-    }
+    check_rank(shape.len())?;
     let expected = byte_extent(dtype, shape)?;
     if data.len() != expected {
         return Err(bad!("npy: data length {} != {expected}", data.len()));
@@ -626,9 +625,7 @@ fn header_fields(header: &str) -> Result<(DType, Vec<usize>)> {
         .map(Json::as_usize)
         .collect::<Option<_>>()
         .ok_or_else(|| missing("shape"))?;
-    if shape.len() > limits().max_rank {
-        return Err(bad!("npy: shape rank"));
-    }
+    check_rank(shape.len())?;
     let dtype = dtype_of(
         dict.get("descr")
             .and_then(Json::as_str)
@@ -649,7 +646,7 @@ mod stackvm {
 
     use super::bad;
     use crate::dtype::DType;
-    use crate::format::wire::{shape_product, Cursor, DTypeTable};
+    use crate::format::wire::{check_rank, shape_product, Cursor, DTypeTable};
     use crate::std::error::{FrameError, Result};
 
     /// 栈上中间值：容器、全局句柄、持久化存储与重建占位。
@@ -1044,10 +1041,12 @@ mod stackvm {
             .ok()
             .and_then(|n| n.checked_mul(dtype.scalar_bytes().max(1)))
             .ok_or_else(|| bad!("pickle: offset overflow"))?;
+        let shape = layout(items)?;
+        check_rank(shape.len())?;
         Ok(Rebuilt {
             name: String::new(),
             dtype,
-            shape: layout(items)?,
+            shape,
             storage_key: key.clone(),
             offset,
         })
@@ -1523,5 +1522,17 @@ mod tests {
         assert!(ArrayContainer
             .read(&build_stored(&[("readme.txt", b"nothing")]))
             .is_err());
+    });
+
+    crate::rstest!(torch_rejects_rank_over_archive_limit, [] {
+        use crate::test::fixture_f32;
+        let rank = limits().max_rank + 1;
+        let shape = vec![1usize; rank];
+        let mut bag = WeightBag::new(FormatKind::Torch);
+        bag.insert("deep", WeightEntry::new(fixture_f32(&shape, &[0.5])))
+            .expect("valid name");
+        let mut out = Vec::new();
+        crate::format::write(FormatKind::Torch, &bag, &mut out).expect("write");
+        assert!(crate::format::read_as(FormatKind::Torch, &out).is_err());
     });
 }

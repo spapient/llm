@@ -15,8 +15,8 @@ use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
     align_up, check_ranges, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
-    prefixed_text, str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout, Planned, Record,
-    Writer,
+    prefixed_text, quant_or_zero, str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout,
+    Planned, Record, Writer,
 };
 use crate::format::WeightCodec;
 use crate::format::{limits, spec};
@@ -338,10 +338,6 @@ mod kv {
     fn read_tensor(cur: &mut Cursor<'_>) -> Result<Record> {
         let name = cur.text_len_u64()?;
         let rank = cur.u32()?;
-        let max_rank = limits().max_rank as u32;
-        if rank > max_rank {
-            return Err(bad!("gguf: rank {rank} exceeds {max_rank}"));
-        }
         let shape = cur.dims(rank as usize)?;
         let code = cur.u32()?;
         let dtype = spec()
@@ -673,12 +669,7 @@ mod manifest {
                     .text(&text)
                     .u64(records.len() as u64);
                 for record in records {
-                    let quant = record.quant.clone().unwrap_or(QuantMeta {
-                        dtype: record.dtype,
-                        block_len: 0,
-                        block_bytes: 0,
-                        group_size: 0,
-                    });
+                    let quant = quant_or_zero(record.dtype, record.quant.clone());
                     w.text_len_u64(&record.name)
                         .u8(record.dtype as u8)
                         .u8(record.shape.len() as u8)

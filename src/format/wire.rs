@@ -15,6 +15,7 @@ macro_rules! bad {
 }
 pub(crate) use bad;
 
+use crate::format::limits;
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
 use crate::std::shape::Shape;
@@ -228,6 +229,7 @@ impl<'a> Cursor<'a> {
 
     /// `rank` 个 `u64` 维度（GGUF / L2MF 形状线序；与 [`Writer::dims`] 对称）。
     pub(crate) fn dims(&mut self, rank: usize) -> Result<Vec<usize>> {
+        check_rank(rank)?;
         (0..rank).map(|_| self.usize()).collect()
     }
 
@@ -470,15 +472,7 @@ pub(crate) struct Planned<'a> {
 impl Planned<'_> {
     /// 需随条目持久化的量化元信息：条目自带优先，否则按精度从 codec 注册表派生； 非量化精度归全零块字段。
     pub(crate) fn quant_meta(&self) -> QuantMeta {
-        self.quant
-            .clone()
-            .or_else(|| QuantMeta::for_dtype(self.dtype, 0))
-            .unwrap_or(QuantMeta {
-                dtype: self.dtype,
-                block_len: 0,
-                block_bytes: 0,
-                group_size: 0,
-            })
+        quant_or_zero(self.dtype, self.quant.clone())
     }
 }
 
@@ -553,6 +547,27 @@ impl Record {
         self.checksum = Some(checksum);
         self
     }
+}
+
+/// 秩上限单源：线格式声明的秩与档案限额在此一处比对，五种格式共用。
+pub(crate) fn check_rank(rank: usize) -> Result<()> {
+    let max_rank = limits().max_rank;
+    if rank > max_rank {
+        return Err(bad!("format: rank {rank} exceeds {max_rank}"));
+    }
+    Ok(())
+}
+
+/// 量化块字段单源：条目自带优先，否则按精度派生，非量化精度归全零块字段。
+pub(crate) fn quant_or_zero(dtype: DType, quant: Option<QuantMeta>) -> QuantMeta {
+    quant
+        .or_else(|| QuantMeta::for_dtype(dtype, 0))
+        .unwrap_or(QuantMeta {
+            dtype,
+            block_len: 0,
+            block_bytes: 0,
+            group_size: 0,
+        })
 }
 
 /// 形状各维乘积，溢出归格式错误；各格式数据段长度校验共用同一判据。
