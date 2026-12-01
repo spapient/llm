@@ -171,7 +171,9 @@ output = "musa_bridge.dll"
 
 [build.linux]
 compiler = "mcc"
-flags = ["-shared", "-Xcompiler", "-fPIC", "-O2", "-x", "musa"]
+# `-x musa` 激活 mcc 的 MUSA 工具链上下文（内置 include / 库搜索路径），不可省；
+# `-Xcompiler` 是 nvcc 风格前缀，mcc 为 clang 封装不认，故 `-fPIC` 直传。
+flags = ["-shared", "-fPIC", "-O2", "-x", "musa"]
 libs = ["mublas", "musart"]
 output = "libmusa_bridge.so"
 
