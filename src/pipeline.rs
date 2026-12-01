@@ -102,6 +102,18 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         &profile.frameworks,
         crate::device::driver::opencl_factory,
     );
+    // Vulkan compute shader GPU 精确键挂 gpu:intel:0：vulkan_factory 只认 vulkan-* 键，
+    // 内核符号由 registry.toml 的 vulkan 字段声明（vulkan.toml 内嵌桥离线 SPIR-V
+    // compute GEMM）。桥取枚举首块带 compute 队列的设备，当前真机为 Intel 核显；
+    // 未命中时由 native 参考兜底。
+    #[cfg(feature = "vulkan")]
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        crate::device::DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+        &profile.frameworks,
+        crate::device::driver::vulkan_factory,
+    );
     dispatcher
 }
 

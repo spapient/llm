@@ -334,6 +334,30 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
   - F32 表 opencl 行与 §3 搁置项「f16 网格对齐口径待真机复核」→ 经读码确认内核 `nt=(N+XE_BN-1)/XE_BN` 自算列块数，host 对齐判定 `m%128/n%32/k%16` 与 `XE_BM/BN/BK` 一致；真机 f16 对齐形状对拍 MATCH，该搁置项关闭。
 - **范围边界（不回浸，仅登记）**：SYCL 桥无 hgemm，registry `sycl-matmul` 仅 f32，sycl f16 不属本轮闭环（P2）；OpenCL f16 已真机对拍；rocm / vulkan 本轮未触及（仍无 L4 工厂 / 内核桥）；其余算子族与 bf16 / i8 设备内核维持 native reference 兜底。
 
+#### F35 Vulkan L4 闭环：离线 SPIR-V compute shader 桥编译装载 → 设备探测 → f32 内核对拍 MATCH
+
+- **目标**：解冻 F34 遗留的 vulkan 站。标准 Vulkan 生态无 cuBLAS 式通用 BLAS C ABI，GEMM 只能手写 compute shader；按 OpenCL 双轨模式落地——L3 保留现有 libloading 直读系统 loader 的 instance→物理设备枚举不动，L4 叠加 native 内嵌桥。在 Win 对拍机把桥现场编译装载、设备探测、compute GEMM 与主机 oracle 对拍跑到非 skip 的 MATCH。本机 macOS aarch64 无 MoltenVK / Vulkan 头与 shaderc，桥段 `[build.macos]` 省略 → `build_cfg` 取平台段 None → bridge None → 测试 skip，本机仅过编译闸。
+- **架构决策（相对 SYCL/OpenCL 桥的异同）**：
+  1. **内核形态**：无厂商 BLAS 库可调，桥内为手写 GLSL compute shader（`local_size 16×16`，push constant `{M,N,K}` 12B，binding 0=A / 1=B / 2=C，std430，行主序）。GLSL 离线经 `glslangValidator -V` 编成 SPIR-V，673 words / 2692 字节以 `static const uint32_t GEMM_SPV[]` 字节数组内嵌桥 source；运行期 `vkCreateShaderModule` 装载，桥**不链接 shaderc / glslang 运行期库**，仅依赖系统 `vulkan-1` loader。
+  2. **接口口径**：桥走官方头 `<vulkan/vulkan.h>` 并静态链 `vulkan-1.lib`；**不手写 Vulkan 结构体 / 函数指针镜像**（Vulkan 层级深、原型庞杂，随 SDK 漂移易错）——这与 OpenCL 能手写扁平 C ABI 镜像的前提不同。
+  3. **精度与符号**：桥仅导出 `llm_dev_count / llm_dev_name / llm_dev_handle / llm_cap_flags / llm_sgemm`；不导出 `llm_hgemm / llm_softmax`，`cap_flags` 返 0（无 fp16 位），f16 / softmax 走 native reference 兜底。
+  4. **生命周期**：进程级 Engine 单例 + `std::mutex`；instance / physical device / device / queue / shader module / pipeline / descriptor pool / command pool 只建一次；A/B/C 缓冲 `Buf{buffer, memory, cap}` 按需扩容复用；host visible coherent 缓冲直通 A/B/C，每帧重录 command buffer、submit、`vkQueueWaitIdle` 同步读回。
+- **环境事实更正（相对旧归档记录）**：
+  1. **VulkanSDK 实际已装**：旧偏好记录称「无 VulkanSDK」；实测 Win 已装 `C:\VulkanSDK\1.4.363.1`，`Include`（`vulkan/vulkan.h`、`vulkan_core.h`、`shaderc/shaderc.h`）、`Lib`（`vulkan-1.lib` 66KB 导入库、shaderc 系列）、`Bin`（`glslangValidator.exe`）齐全，`VULKAN_SDK` 环境变量已设。
+  2. **cl 忽略 `/LIBPATH:`**：MSVC 驱动把 `/LIBPATH:<dir>` 报 D9002 未知选项忽略（库目录属 link 阶段，未透传）；导入库不能靠 LIBPATH 解析，须在 `libs` 写绝对路径 `"C:\VulkanSDK\1.4.363.1\Lib\vulkan-1.lib"` 直交链接器输入。
+  3. **桥编译缓存陷阱同 F34**：缓存键仅 `fnv1a(source)` 哈希，不含 build cfg；本轮两次改编译配置（变量重定义、库路径）后均手动清 `%TEMP%\llm-native\vulkan\` 强制重编。
+- **探针踩坑（仓内桥已规避）**：MSVC 对 Vulkan 聚合初始化极严，结构体一律 `memset` 置零后逐字段赋值，不用花括号聚合初始化；`vkUpdateDescriptorSets` 是 5 参数 `(device, writeCount, pWrites, copyCount, pCopies)`，漏 copyCount 报 C2660；buffer 句柄须同时保存 `VkBuffer` 与 `VkDeviceMemory`，map/unmap 用 memory 而非 buffer；`VkCommandBufferAllocateInfo.level` 须显式 `VK_COMMAND_BUFFER_LEVEL_PRIMARY`；descriptor pool `maxSets / poolSizeCount / pPoolSizes` 字段顺序勿反；compute pipeline 与 command pool 的 create info 变量名不得复用（`cpci` 重定义报 C2371）。
+- **Rust 接线处置**：`KernelEntry` 新增 `vulkan: Option<String>` 字段，`parse_kernel` 抽取并传入，`KERNEL_ENTRY_KEYS` 白名单加 `"vulkan"`；五处既有 `KernelEntry` 构造点（metal / cuda / musa / opencl / sycl）补 `vulkan: None`；`Op::from_label` 白名单加 `"vkSgemm" => MatMul`；`native` mod 与 `native::vendor` mod 的 `cfg(any(...))` 门控补 `feature = "vulkan"`；vulkan mod 内叠加 L4 `native_l4!` 段（`backend="vulkan"`, `prefix="vulkan-"`, factory `vulkan_factory`, map `vulkan_map`）；factory 公开导出补 `vulkan_factory`；`pipeline::assemble_dispatcher` 补 vulkan `register_kernels` 段（挂 `gpu:intel:0`，与桥枚举首块 compute 设备一致）。档案：`registry.toml` 加 `vulkan-matmul` 精确键（vendor / f32 / `vulkan="vkSgemm"`）；`framework.toml` vulkan `placeholder → preview`；`vulkan.toml` 写 source 桥 + `[build.windows]`（cl + vcvars + `/I` SDK Include + 绝对 `vulkan-1.lib`）+ `[build.linux]`（g++ `-shared -fPIC` + `-lvulkan`），保留原 `[driver]` L3 段。
+- **真机实测（Win UHD750，VulkanSDK 1.4.363.1）**：桥日志 `vulkan bridge: dev=Intel(R) UHD Graphics 750`。
+
+  | 栈 | 命令 | 全量 lib | 过滤用例 | 真机对拍 |
+  | --- | --- | --- | --- | --- |
+  | vulkan | `cargo test --features vulkan --lib` | 406 passed / 0 failed / 6 ignored | vulkan 过滤 3 passed | f32 四形状（2×2×2、3×5×7、127×129×33、128×64×64）compute shader GEMM MATCH；装配线 gpu Vendor + cpu Reference 双跑命中，非 early-return skip |
+
+- **本机门禁**：`cargo check --features vulkan` 0 error（仅既有 `host_unregister` dead_code 警告）；`clippy --features vulkan` 0 新增 warning；`fmt` 本轮文件干净；默认 `cargo test --lib` 429 passed / 0 failed，`--features vulkan --lib` 432 passed / 0 failed / 6 ignored。
+- **状态变迁（推翻 F34 范围边界）**：F34「rocm / vulkan 本轮未触及（仍无 L4 工厂 / 内核桥）」→ vulkan f32 L4 桥本轮真机编译链接成功、compute GEMM 四形状对拍 MATCH、生产装配 Vendor 档命中。
+- **范围边界（不回浸，仅登记）**：当前为朴素 16×16 每线程单元素累加 shader，tile 分块、向量化、`SPV_KHR_cooperative_matrix` / coopmat2 张量核路径、f16 / bf16 / i8 精度、softmax / 其余算子族、独显 A3000 的 staging buffer（当前 host-visible coherent 直通两台设备均 MATCH）均属 P2；rocm 本轮未动工——rocBLAS 有 C99 ABI（`rocblas_sgemm / hgemm`，`librocblas.so`），可照搬 cuda / musa 同构 native 桥调厂商 BLAS，模式近 sycl 而非 vulkan 手写 shader。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。

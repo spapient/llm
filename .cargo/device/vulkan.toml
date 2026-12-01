@@ -1,9 +1,489 @@
-# Vulkan 后端驱动档案 —— libloading 直接 dlopen Vulkan loader（C ABI 枚举层）。
-# 多层对象链 instance→device→queue；macOS 实际走 MoltenVK ICD。
-# L4 不接：Vulkan 生态无 cuBLAS 式通用 BLAS C ABI，GEMM 须手写 GLSL/Slang→SPIR-V
-# compute shader；零着色器约束下不伪接通。真机（Win/Apexly）SDK 1.4.363.1 工具链齐全，
-# 枚举到 UHD750（Xe-LP，无 cooperative_matrix / 无 XMX）与 A3000（NV coopmat2）。
-# 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
+# Vulkan 后端驱动档案 —— L3 libloading 探测 + L4 native 内嵌桥 compute shader。
+#
+# 两部分能力共用本文件：
+#   1) L3 探测 / 驱动：Rust 侧 libloading 直读系统 Vulkan loader（instance→物理设备→
+#      属性枚举），配方见下方 [driver] 段，全平台可用。
+#   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
+#      运行期 dlopen 按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_dev_handle /
+#      llm_cap_flags / llm_sgemm）。标准 Vulkan 生态无厂商 BLAS C ABI，GEMM 为手写
+#      compute shader：GLSL 离线编成 SPIR-V 字节内嵌，运行期 vkCreateShaderModule 装载；
+#      桥仅依赖 vulkan-1 loader，不链接 shaderc / glslang 运行期库。仅 f32。
+#
+# 真机（Win）SDK 1.4.363.1：枚举到 UHD750（Xe-LP）与 A3000（NV），朴素 16x16
+# f32 GEMM 双设备对拍 MATCH；大形状 tile / coopmat 优化属后续 P2。
+
+source = '''
+// Vulkan 后端桥 —— 原生 Vulkan C API → 统一 C ABI 契约，配置驱动、多平台复用。
+//
+// L4 算子：native 引擎把本 source 编译为动态库，运行期 dlopen 按统一契约 dlsym
+// （llm_dev_count / llm_dev_name / llm_dev_handle / llm_cap_flags / llm_sgemm）。
+// 标准 Vulkan 生态无 cuBLAS 式通用 BLAS C ABI，GEMM 为手写 compute shader：GLSL
+// 离线编成 SPIR-V 字节数组内嵌（GEMM_SPV），运行期 vkCreateShaderModule 装载；桥不
+// 链接 shaderc / glslang 运行期库，仅依赖系统 vulkan-1 loader。仅 f32，无 hgemm /
+// softmax 符号。
+//
+// 性能口径（进程级单例 + 互斥，与 opencl / sycl 桥同策略）：
+//   - instance / physical device / device / queue / shader module / pipeline /
+//     descriptor pool / command pool 只建一次；
+//   - A/B/C 缓冲按需扩容复用，不随调用反复分配；
+//   - host visible coherent 缓冲直通 A/B/C（核显共享内存；独显 staging 路径属后续优化）。
+
+#ifdef _WIN32
+#define LLM_EXPORT extern "C" __declspec(dllexport)
+#else
+#define LLM_EXPORT extern "C"
+#endif
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <mutex>
+#include <vector>
+#include <vulkan/vulkan.h>
+
+// GEMM_SPV：离线 glslangValidator -V 编译 gemm.comp（行主序 f32 GEMM，16x16 workgroup，
+// push constant {M,N,K}，binding 0=A / 1=B / 2=C，std430）。
+static const uint32_t GEMM_SPV[673] = {
+    0x07230203, 0x00010000, 0x0008000B, 0x00000068, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
+    0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
+    0x0006000F, 0x00000005, 0x00000004, 0x6E69616D, 0x00000000, 0x0000000C, 0x00060010, 0x00000004,
+    0x00000011, 0x00000010, 0x00000010, 0x00000001, 0x00030003, 0x00000002, 0x000001C2, 0x00040005,
+    0x00000004, 0x6E69616D, 0x00000000, 0x00030005, 0x00000008, 0x0000006D, 0x00080005, 0x0000000C,
+    0x475F6C67, 0x61626F6C, 0x766E496C, 0x7461636F, 0x496E6F69, 0x00000044, 0x00030005, 0x00000012,
+    0x0000006E, 0x00040005, 0x00000019, 0x61726150, 0x0000736D, 0x00040006, 0x00000019, 0x00000000,
+    0x0000004D, 0x00040006, 0x00000019, 0x00000001, 0x0000004E, 0x00040006, 0x00000019, 0x00000002,
+    0x0000004B, 0x00040005, 0x0000001B, 0x61726170, 0x0000736D, 0x00030005, 0x0000002F, 0x00636361,
+    0x00030005, 0x00000031, 0x0000006B, 0x00030005, 0x0000003D, 0x00000041, 0x00040006, 0x0000003D,
+    0x00000000, 0x00000061, 0x00030005, 0x0000003F, 0x00000000, 0x00030005, 0x0000004A, 0x00000042,
+    0x00040006, 0x0000004A, 0x00000000, 0x00000062, 0x00030005, 0x0000004C, 0x00000000, 0x00030005,
+    0x0000005B, 0x00000043, 0x00040006, 0x0000005B, 0x00000000, 0x00000063, 0x00030005, 0x0000005D,
+    0x00000000, 0x00040047, 0x0000000C, 0x0000000B, 0x0000001C, 0x00030047, 0x00000019, 0x00000002,
+    0x00050048, 0x00000019, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000019, 0x00000001,
+    0x00000023, 0x00000004, 0x00050048, 0x00000019, 0x00000002, 0x00000023, 0x00000008, 0x00040047,
+    0x0000003C, 0x00000006, 0x00000004, 0x00030047, 0x0000003D, 0x00000003, 0x00040048, 0x0000003D,
+    0x00000000, 0x00000018, 0x00050048, 0x0000003D, 0x00000000, 0x00000023, 0x00000000, 0x00030047,
+    0x0000003F, 0x00000018, 0x00040047, 0x0000003F, 0x00000021, 0x00000000, 0x00040047, 0x0000003F,
+    0x00000022, 0x00000000, 0x00040047, 0x00000049, 0x00000006, 0x00000004, 0x00030047, 0x0000004A,
+    0x00000003, 0x00040048, 0x0000004A, 0x00000000, 0x00000018, 0x00050048, 0x0000004A, 0x00000000,
+    0x00000023, 0x00000000, 0x00030047, 0x0000004C, 0x00000018, 0x00040047, 0x0000004C, 0x00000021,
+    0x00000001, 0x00040047, 0x0000004C, 0x00000022, 0x00000000, 0x00040047, 0x0000005A, 0x00000006,
+    0x00000004, 0x00030047, 0x0000005B, 0x00000003, 0x00040048, 0x0000005B, 0x00000000, 0x00000019,
+    0x00050048, 0x0000005B, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000005D, 0x00000019,
+    0x00040047, 0x0000005D, 0x00000021, 0x00000002, 0x00040047, 0x0000005D, 0x00000022, 0x00000000,
+    0x00040047, 0x00000067, 0x0000000B, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+    0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000001, 0x00040020, 0x00000007, 0x00000007,
+    0x00000006, 0x00040015, 0x00000009, 0x00000020, 0x00000000, 0x00040017, 0x0000000A, 0x00000009,
+    0x00000003, 0x00040020, 0x0000000B, 0x00000001, 0x0000000A, 0x0004003B, 0x0000000B, 0x0000000C,
+    0x00000001, 0x0004002B, 0x00000009, 0x0000000D, 0x00000000, 0x00040020, 0x0000000E, 0x00000001,
+    0x00000009, 0x0004002B, 0x00000009, 0x00000013, 0x00000001, 0x00020014, 0x00000017, 0x0005001E,
+    0x00000019, 0x00000006, 0x00000006, 0x00000006, 0x00040020, 0x0000001A, 0x00000009, 0x00000019,
+    0x0004003B, 0x0000001A, 0x0000001B, 0x00000009, 0x0004002B, 0x00000006, 0x0000001C, 0x00000000,
+    0x00040020, 0x0000001D, 0x00000009, 0x00000006, 0x0004002B, 0x00000006, 0x00000025, 0x00000001,
+    0x00030016, 0x0000002D, 0x00000020, 0x00040020, 0x0000002E, 0x00000007, 0x0000002D, 0x0004002B,
+    0x0000002D, 0x00000030, 0x00000000, 0x0004002B, 0x00000006, 0x00000038, 0x00000002, 0x0003001D,
+    0x0000003C, 0x0000002D, 0x0003001E, 0x0000003D, 0x0000003C, 0x00040020, 0x0000003E, 0x00000002,
+    0x0000003D, 0x0004003B, 0x0000003E, 0x0000003F, 0x00000002, 0x00040020, 0x00000046, 0x00000002,
+    0x0000002D, 0x0003001D, 0x00000049, 0x0000002D, 0x0003001E, 0x0000004A, 0x00000049, 0x00040020,
+    0x0000004B, 0x00000002, 0x0000004A, 0x0004003B, 0x0000004B, 0x0000004C, 0x00000002, 0x0003001D,
+    0x0000005A, 0x0000002D, 0x0003001E, 0x0000005B, 0x0000005A, 0x00040020, 0x0000005C, 0x00000002,
+    0x0000005B, 0x0004003B, 0x0000005C, 0x0000005D, 0x00000002, 0x0004002B, 0x00000009, 0x00000066,
+    0x00000010, 0x0006002C, 0x0000000A, 0x00000067, 0x00000066, 0x00000066, 0x00000013, 0x00050036,
+    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200F8, 0x00000005, 0x0004003B, 0x00000007,
+    0x00000008, 0x00000007, 0x0004003B, 0x00000007, 0x00000012, 0x00000007, 0x0004003B, 0x0000002E,
+    0x0000002F, 0x00000007, 0x0004003B, 0x00000007, 0x00000031, 0x00000007, 0x00050041, 0x0000000E,
+    0x0000000F, 0x0000000C, 0x0000000D, 0x0004003D, 0x00000009, 0x00000010, 0x0000000F, 0x0004007C,
+    0x00000006, 0x00000011, 0x00000010, 0x0003003E, 0x00000008, 0x00000011, 0x00050041, 0x0000000E,
+    0x00000014, 0x0000000C, 0x00000013, 0x0004003D, 0x00000009, 0x00000015, 0x00000014, 0x0004007C,
+    0x00000006, 0x00000016, 0x00000015, 0x0003003E, 0x00000012, 0x00000016, 0x0004003D, 0x00000006,
+    0x00000018, 0x00000008, 0x00050041, 0x0000001D, 0x0000001E, 0x0000001B, 0x0000001C, 0x0004003D,
+    0x00000006, 0x0000001F, 0x0000001E, 0x000500AF, 0x00000017, 0x00000020, 0x00000018, 0x0000001F,
+    0x000400A8, 0x00000017, 0x00000021, 0x00000020, 0x000300F7, 0x00000023, 0x00000000, 0x000400FA,
+    0x00000021, 0x00000022, 0x00000023, 0x000200F8, 0x00000022, 0x0004003D, 0x00000006, 0x00000024,
+    0x00000012, 0x00050041, 0x0000001D, 0x00000026, 0x0000001B, 0x00000025, 0x0004003D, 0x00000006,
+    0x00000027, 0x00000026, 0x000500AF, 0x00000017, 0x00000028, 0x00000024, 0x00000027, 0x000200F9,
+    0x00000023, 0x000200F8, 0x00000023, 0x000700F5, 0x00000017, 0x00000029, 0x00000020, 0x00000005,
+    0x00000028, 0x00000022, 0x000300F7, 0x0000002B, 0x00000000, 0x000400FA, 0x00000029, 0x0000002A,
+    0x0000002B, 0x000200F8, 0x0000002A, 0x000100FD, 0x000200F8, 0x0000002B, 0x0003003E, 0x0000002F,
+    0x00000030, 0x0003003E, 0x00000031, 0x0000001C, 0x000200F9, 0x00000032, 0x000200F8, 0x00000032,
+    0x000400F6, 0x00000034, 0x00000035, 0x00000000, 0x000200F9, 0x00000036, 0x000200F8, 0x00000036,
+    0x0004003D, 0x00000006, 0x00000037, 0x00000031, 0x00050041, 0x0000001D, 0x00000039, 0x0000001B,
+    0x00000038, 0x0004003D, 0x00000006, 0x0000003A, 0x00000039, 0x000500B1, 0x00000017, 0x0000003B,
+    0x00000037, 0x0000003A, 0x000400FA, 0x0000003B, 0x00000033, 0x00000034, 0x000200F8, 0x00000033,
+    0x0004003D, 0x00000006, 0x00000040, 0x00000008, 0x00050041, 0x0000001D, 0x00000041, 0x0000001B,
+    0x00000038, 0x0004003D, 0x00000006, 0x00000042, 0x00000041, 0x00050084, 0x00000006, 0x00000043,
+    0x00000040, 0x00000042, 0x0004003D, 0x00000006, 0x00000044, 0x00000031, 0x00050080, 0x00000006,
+    0x00000045, 0x00000043, 0x00000044, 0x00060041, 0x00000046, 0x00000047, 0x0000003F, 0x0000001C,
+    0x00000045, 0x0004003D, 0x0000002D, 0x00000048, 0x00000047, 0x0004003D, 0x00000006, 0x0000004D,
+    0x00000031, 0x00050041, 0x0000001D, 0x0000004E, 0x0000001B, 0x00000025, 0x0004003D, 0x00000006,
+    0x0000004F, 0x0000004E, 0x00050084, 0x00000006, 0x00000050, 0x0000004D, 0x0000004F, 0x0004003D,
+    0x00000006, 0x00000051, 0x00000012, 0x00050080, 0x00000006, 0x00000052, 0x00000050, 0x00000051,
+    0x00060041, 0x00000046, 0x00000053, 0x0000004C, 0x0000001C, 0x00000052, 0x0004003D, 0x0000002D,
+    0x00000054, 0x00000053, 0x00050085, 0x0000002D, 0x00000055, 0x00000048, 0x00000054, 0x0004003D,
+    0x0000002D, 0x00000056, 0x0000002F, 0x00050081, 0x0000002D, 0x00000057, 0x00000056, 0x00000055,
+    0x0003003E, 0x0000002F, 0x00000057, 0x000200F9, 0x00000035, 0x000200F8, 0x00000035, 0x0004003D,
+    0x00000006, 0x00000058, 0x00000031, 0x00050080, 0x00000006, 0x00000059, 0x00000058, 0x00000025,
+    0x0003003E, 0x00000031, 0x00000059, 0x000200F9, 0x00000032, 0x000200F8, 0x00000034, 0x0004003D,
+    0x00000006, 0x0000005E, 0x00000008, 0x00050041, 0x0000001D, 0x0000005F, 0x0000001B, 0x00000025,
+    0x0004003D, 0x00000006, 0x00000060, 0x0000005F, 0x00050084, 0x00000006, 0x00000061, 0x0000005E,
+    0x00000060, 0x0004003D, 0x00000006, 0x00000062, 0x00000012, 0x00050080, 0x00000006, 0x00000063,
+    0x00000061, 0x00000062, 0x0004003D, 0x0000002D, 0x00000064, 0x0000002F, 0x00060041, 0x00000046,
+    0x00000065, 0x0000005D, 0x0000001C, 0x00000063, 0x0003003E, 0x00000065, 0x00000064, 0x000100FD,
+    0x00010038,
+};
+
+struct Buf {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    size_t cap; // 已分配 float 元素数
+};
+
+struct Engine {
+    VkInstance instance;
+    VkPhysicalDevice phys;
+    VkDevice dev;
+    VkQueue queue;
+    uint32_t queue_family;
+    VkShaderModule shader;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkDescriptorPool dp;
+    VkDescriptorSet ds;
+    VkCommandPool cp;
+    char name[256];
+    Buf a, b, c;
+};
+
+static std::mutex g_engine_mtx;
+static Engine *g_engine = NULL;
+
+static uint32_t mem_type(VkPhysicalDevice phys, VkMemoryRequirements req, VkMemoryPropertyFlags want) {
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static void buf_release(VkDevice dev, Buf *buf) {
+    if (buf->mem) vkFreeMemory(dev, buf->mem, nullptr);
+    if (buf->buf) vkDestroyBuffer(dev, buf->buf, nullptr);
+    buf->buf = VK_NULL_HANDLE;
+    buf->mem = VK_NULL_HANDLE;
+    buf->cap = 0;
+}
+
+static int buf_ensure(Engine *e, Buf *buf, size_t elems) {
+    if (elems <= buf->cap) return 0;
+    buf_release(e->dev, buf);
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = (VkDeviceSize)elems * 4;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(e->dev, &bci, nullptr, &buf->buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(e->dev, buf->buf, &mr);
+    uint32_t mt = mem_type(e->phys, mr,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt == UINT32_MAX) { buf_release(e->dev, buf); return -1; }
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mt;
+    if (vkAllocateMemory(e->dev, &mai, nullptr, &buf->mem) != VK_SUCCESS) {
+        buf_release(e->dev, buf);
+        return -1;
+    }
+    vkBindBufferMemory(e->dev, buf->buf, buf->mem, 0);
+    buf->cap = elems;
+    return 0;
+}
+
+static int buf_write(VkDevice dev, Buf *buf, const float *data, size_t elems) {
+    void *p = nullptr;
+    if (vkMapMemory(dev, buf->mem, 0, elems * 4, 0, &p) != VK_SUCCESS || !p) return -1;
+    memcpy(p, data, elems * 4);
+    vkUnmapMemory(dev, buf->mem);
+    return 0;
+}
+
+static int buf_read(VkDevice dev, Buf *buf, float *data, size_t elems) {
+    void *p = nullptr;
+    if (vkMapMemory(dev, buf->mem, 0, elems * 4, 0, &p) != VK_SUCCESS || !p) return -1;
+    memcpy(data, p, elems * 4);
+    vkUnmapMemory(dev, buf->mem);
+    return 0;
+}
+
+static Engine *engine_create() {
+    Engine *e = new Engine();
+    memset(e, 0, sizeof(*e));
+
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof(app));
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    if (vkCreateInstance(&ici, nullptr, &e->instance) != VK_SUCCESS) { delete e; return NULL; }
+
+    uint32_t ndev = 0;
+    vkEnumeratePhysicalDevices(e->instance, &ndev, nullptr);
+    std::vector<VkPhysicalDevice> phys(ndev);
+    vkEnumeratePhysicalDevices(e->instance, &ndev, phys.data());
+
+    int found = -1;
+    uint32_t qf = 0;
+    for (uint32_t i = 0; i < ndev; i++) {
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys[i], &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> q(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys[i], &qn, q.data());
+        for (uint32_t j = 0; j < qn; j++) {
+            if (q[j].queueFlags & VK_QUEUE_COMPUTE_BIT) { found = (int)i; qf = j; break; }
+        }
+        if (found >= 0) break;
+    }
+    if (found < 0) { vkDestroyInstance(e->instance, nullptr); delete e; return NULL; }
+    e->phys = phys[found];
+    e->queue_family = qf;
+
+    VkPhysicalDeviceProperties prop;
+    vkGetPhysicalDeviceProperties(e->phys, &prop);
+    snprintf(e->name, sizeof(e->name), "%s", prop.deviceName);
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci;
+    memset(&qci, 0, sizeof(qci));
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = qf;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci;
+    memset(&dci, 0, sizeof(dci));
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    if (vkCreateDevice(e->phys, &dci, nullptr, &e->dev) != VK_SUCCESS) {
+        vkDestroyInstance(e->instance, nullptr);
+        delete e;
+        return NULL;
+    }
+    vkGetDeviceQueue(e->dev, qf, 0, &e->queue);
+
+    VkShaderModuleCreateInfo smci;
+    memset(&smci, 0, sizeof(smci));
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = sizeof(GEMM_SPV);
+    smci.pCode = GEMM_SPV;
+    if (vkCreateShaderModule(e->dev, &smci, nullptr, &e->shader) != VK_SUCCESS) { delete e; return NULL; }
+
+    VkDescriptorSetLayoutBinding b[3];
+    for (int i = 0; i < 3; i++) {
+        memset(&b[i], 0, sizeof(b[i]));
+        b[i].binding = (uint32_t)i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dlci;
+    memset(&dlci, 0, sizeof(dlci));
+    dlci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dlci.bindingCount = 3;
+    dlci.pBindings = b;
+    if (vkCreateDescriptorSetLayout(e->dev, &dlci, nullptr, &e->dsl) != VK_SUCCESS) { delete e; return NULL; }
+
+    VkPushConstantRange pcr;
+    memset(&pcr, 0, sizeof(pcr));
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = 12;
+    VkPipelineLayoutCreateInfo plci;
+    memset(&plci, 0, sizeof(plci));
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &e->dsl;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(e->dev, &plci, nullptr, &e->pl) != VK_SUCCESS) { delete e; return NULL; }
+
+    VkPipelineShaderStageCreateInfo pss;
+    memset(&pss, 0, sizeof(pss));
+    pss.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pss.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pss.module = e->shader;
+    pss.pName = "main";
+    VkComputePipelineCreateInfo cpci;
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage = pss;
+    cpci.layout = e->pl;
+    if (vkCreateComputePipelines(e->dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &e->pipe) != VK_SUCCESS) {
+        delete e;
+        return NULL;
+    }
+
+    VkDescriptorPoolSize dps;
+    memset(&dps, 0, sizeof(dps));
+    dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    dps.descriptorCount = 3;
+    VkDescriptorPoolCreateInfo dpci;
+    memset(&dpci, 0, sizeof(dpci));
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &dps;
+    if (vkCreateDescriptorPool(e->dev, &dpci, nullptr, &e->dp) != VK_SUCCESS) { delete e; return NULL; }
+    VkDescriptorSetAllocateInfo dsai;
+    memset(&dsai, 0, sizeof(dsai));
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = e->dp;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &e->dsl;
+    if (vkAllocateDescriptorSets(e->dev, &dsai, &e->ds) != VK_SUCCESS) { delete e; return NULL; }
+
+    VkCommandPoolCreateInfo pool_ci;
+    memset(&pool_ci, 0, sizeof(pool_ci));
+    pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_ci.queueFamilyIndex = qf;
+    if (vkCreateCommandPool(e->dev, &pool_ci, nullptr, &e->cp) != VK_SUCCESS) { delete e; return NULL; }
+
+    if (getenv("LLM_VK_DEBUG")) fprintf(stderr, "vulkan bridge: dev=%s\n", e->name);
+    return e;
+}
+
+static Engine *get_engine() {
+    if (!g_engine) g_engine = engine_create();
+    return g_engine;
+}
+
+LLM_EXPORT int llm_dev_count() {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    std::lock_guard<std::mutex> lock2(g_engine_mtx);
+    return get_engine() ? 1 : 0;
+}
+
+LLM_EXPORT int llm_dev_name(int idx, char *out, int cap) {
+    if (idx != 0 || cap <= 0) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+    strncpy(out, e->name, (size_t)cap);
+    out[cap - 1] = '\0';
+    return 0;
+}
+
+LLM_EXPORT uint64_t llm_dev_handle(int idx) {
+    if (idx != 0) return 0;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return 0;
+    return (uint64_t)(uintptr_t)e->phys;
+}
+
+LLM_EXPORT int llm_cap_flags(int idx) {
+    (void)idx;
+    return 0; // 仅 f32，无 fp16 能力位
+}
+
+LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, float *c) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+
+    size_t na = (size_t)m * (size_t)k;
+    size_t nb = (size_t)k * (size_t)n;
+    size_t nc = (size_t)m * (size_t)n;
+    if (buf_ensure(e, &e->a, na) != 0) return -1;
+    if (buf_ensure(e, &e->b, nb) != 0) return -1;
+    if (buf_ensure(e, &e->c, nc) != 0) return -1;
+    if (buf_write(e->dev, &e->a, a, na) != 0) return -1;
+    if (buf_write(e->dev, &e->b, b, nb) != 0) return -1;
+
+    VkDescriptorBufferInfo bi[3];
+    VkWriteDescriptorSet w[3];
+    VkBuffer bufs[3] = { e->a.buf, e->b.buf, e->c.buf };
+    for (int i = 0; i < 3; i++) {
+        memset(&bi[i], 0, sizeof(bi[i]));
+        bi[i].buffer = bufs[i];
+        bi[i].offset = 0;
+        bi[i].range = VK_WHOLE_SIZE;
+        memset(&w[i], 0, sizeof(w[i]));
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = e->ds;
+        w[i].dstBinding = (uint32_t)i;
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[i].pBufferInfo = &bi[i];
+    }
+    vkUpdateDescriptorSets(e->dev, 3, w, 0, nullptr);
+
+    VkCommandBufferAllocateInfo cbai;
+    memset(&cbai, 0, sizeof(cbai));
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = e->cp;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cb;
+    if (vkAllocateCommandBuffers(e->dev, &cbai, &cb) != VK_SUCCESS) return -1;
+
+    VkCommandBufferBeginInfo cbbi;
+    memset(&cbbi, 0, sizeof(cbbi));
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) return -1;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->pl, 0, 1, &e->ds, 0, nullptr);
+    int pc[3] = { m, n, k };
+    vkCmdPushConstants(cb, e->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
+    vkCmdDispatch(cb, (uint32_t)((m + 15) / 16), (uint32_t)((n + 15) / 16), 1);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) return -1;
+
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    if (vkQueueSubmit(e->queue, 1, &si, nullptr) != VK_SUCCESS) return -1;
+    if (vkQueueWaitIdle(e->queue) != VK_SUCCESS) return -1;
+
+    int rc = buf_read(e->dev, &e->c, c, nc);
+    vkFreeCommandBuffers(e->dev, e->cp, 1, &cb);
+    return rc;
+}
+
+'''
+
+[meta]
+name = "vulkan"
+api = "Vulkan-Compute"       # 原生 Vulkan C API + 离线 SPIR-V compute shader，非 ggml
+
+[build.windows]
+compiler = "cl"
+env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\""
+flags = ["/nologo", "/EHsc", "/LD", "/O2", "/I\"C:\\VulkanSDK\\1.4.363.1\\Include\""]
+libs = ["\"C:\\VulkanSDK\\1.4.363.1\\Lib\\vulkan-1.lib\""]
+output = "vulkan_bridge.dll"
+
+[build.linux]
+compiler = "g++"
+flags = ["-shared", "-fPIC", "-O2", "-std=c++11"]
+libs = ["vulkan"]
+output = "libvulkan_bridge.so"
+
+# 无 [build.macos]：本机无 MoltenVK / Vulkan 头，平台段缺失 → bridge None → 测试 skip。
+
+# ── 驱动 / 探测端口档案（L3，libloading 直读系统 loader）─────────────────────
 
 [driver]
 name = "vulkan"

@@ -405,7 +405,8 @@ pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
     feature = "sycl",
     feature = "cuda",
     feature = "musa",
-    feature = "opencl"
+    feature = "opencl",
+    feature = "vulkan"
 ))]
 mod native {
     use super::*;
@@ -738,7 +739,8 @@ mod native {
         feature = "cuda",
         feature = "musa",
         feature = "sycl",
-        feature = "opencl"
+        feature = "opencl",
+        feature = "vulkan"
     ))]
     pub(crate) mod vendor {
         use super::{ctx, Ctx};
@@ -769,11 +771,13 @@ mod native {
                     // mklSgemm 为 oneMKL SYCL GEMM 预置内核（Intel GPU）；
                     // sgemmXe 为 opencl.toml 内嵌桥的 OpenCL C GEMM（Intel 核显走
                     // sgemm_xe 实测最优形状，小矩阵 / 其他厂商由桥内降级）。
+                    // vkSgemm 为 vulkan.toml 内嵌桥的 compute shader GEMM（离线 SPIR-V）。
                     "MPSMatrixMultiplication"
                     | "cublasSgemm"
                     | "mublasSgemm"
                     | "mklSgemm"
-                    | "sgemmXe" => Some(Self::MatMul),
+                    | "sgemmXe"
+                    | "vkSgemm" => Some(Self::MatMul),
                     "MPSMatrixSoftMax" => Some(Self::SoftMax),
                     _ => None,
                 }
@@ -1254,6 +1258,7 @@ mod metal {
                             musa: None,
                             sycl: None,
                             opencl: None,
+                            vulkan: None,
                         })
                         .collect(),
                 }
@@ -1522,6 +1527,7 @@ mod cuda {
                     musa: None,
                     sycl: None,
                     opencl: None,
+                    vulkan: None,
                 }],
             }
         }
@@ -1704,6 +1710,7 @@ mod musa {
                     musa: Some("mublasSgemm".to_string()),
                     sycl: None,
                     opencl: None,
+                    vulkan: None,
                 }],
             }
         }
@@ -2108,6 +2115,7 @@ mod opencl {
                     musa: None,
                     sycl: None,
                     opencl: Some("sgemmXe".to_string()),
+                    vulkan: None,
                 }],
             }
         }
@@ -2607,6 +2615,178 @@ mod vulkan {
             measure,
         )
     }
+
+    // ── L4：vulkan.toml 内嵌桥 → native 通用工厂 ──────────────────────────
+    //
+    // L3 仍走上方 libloading 直读系统 Vulkan loader（instance→物理设备→属性枚举）；
+    // L4 由 native 引擎编译并装载 vulkan.toml 内嵌桥。桥内为 compute shader GEMM
+    // （离线编译 SPIR-V 字节内嵌，运行期 vkCreateShaderModule），A/B/C 经 host
+    // visible coherent 缓冲直通；无 hgemm / softmax 符号，f16 不接。
+
+    use super::native;
+    use crate::contract::Kernel;
+    use crate::device::registry::KernelEntry;
+    use crate::dtype::DType;
+    use crate::std::shape::MemoryLayout;
+    use crate::strategy::KernelStrategy;
+    use std::collections::HashMap;
+
+    native_l4! { backend = "vulkan", field = vulkan, prefix = "vulkan-", factory = vulkan_factory, map = vulkan_map, cache = VULKAN_MAP }
+
+    #[cfg(test)]
+    mod tests {
+        use super::libload::vendor_name;
+        use super::*;
+        use crate::contract::ExecutionContext;
+        use crate::device::{FrameworkArchive, KernelArchive};
+        use crate::prof::operator::OpKind;
+        use crate::reference::host::{self, read_view, write_view};
+        use crate::registry::Dispatcher;
+        use crate::tensor::TensorView;
+
+        struct GpuCtx(DeviceId);
+        impl ExecutionContext for GpuCtx {
+            fn device(&self) -> DeviceId {
+                self.0.clone()
+            }
+        }
+
+        fn shipped_frameworks() -> FrameworkArchive {
+            let paths = crate::meta::archive_paths();
+            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
+                .expect("framework archive parses");
+            FrameworkArchive::from_table(&table).expect("framework archive valid")
+        }
+
+        /// 桥内首块 GPU；无 Vulkan 设备或本机无 C++ 编译器时为 None（测试跳过）。
+        fn bridge_gpu() -> Option<DeviceId> {
+            let ctx = native::ctx("vulkan")?;
+            native::enumerate(&ctx.bridge, vendor_name)
+                .first()
+                .map(|d| d.id.clone())
+        }
+
+        fn vk_archive() -> KernelArchive {
+            KernelArchive {
+                kernels: vec![KernelEntry {
+                    name: "vulkan-matmul".to_string(),
+                    kind: OpKind::Matmul,
+                    strategy: KernelStrategy::Vendor,
+                    backend: "vulkan".to_string(),
+                    fallback: false,
+                    dtypes: vec![DType::F32],
+                    mps: None,
+                    cublas: None,
+                    musa: None,
+                    sycl: None,
+                    opencl: None,
+                    vulkan: Some("vkSgemm".to_string()),
+                }],
+            }
+        }
+
+        fn vk_dispatcher(device: &DeviceId) -> Dispatcher {
+            let mut dispatcher =
+                Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+            crate::reference::register_kernels(
+                &mut dispatcher,
+                &vk_archive(),
+                device.clone(),
+                &shipped_frameworks(),
+                vulkan_factory,
+            );
+            dispatcher
+        }
+
+        fn f32_view(device: &DeviceId, dims: &[usize], elems: &[f32]) -> TensorView {
+            write_view(dims, elems, device.clone()).expect("view")
+        }
+
+        fn run_vk(
+            dispatcher: &Dispatcher,
+            device: &DeviceId,
+            kind: OpKind,
+            inputs: &[TensorView],
+        ) -> Vec<f32> {
+            let kernel = dispatcher
+                .select(
+                    kind,
+                    device.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    inputs,
+                )
+                .expect("select vulkan kernel");
+            let outs = kernel
+                .forward(&GpuCtx(device.clone()), inputs)
+                .expect("forward");
+            read_view::<f32>(&outs[0]).expect("read output").elems
+        }
+
+        fn assert_close(actual: &[f32], expected: &[f32]) {
+            crate::test::assert_close(actual, expected, 1e-3, "vulkan");
+        }
+
+        // 配置事实源：vkSgemm 映射取自 registry.toml（compute shader GEMM 预置内核）。
+        crate::rstest!(vulkan_map_is_config_driven, [] {
+            let map = vulkan_map();
+            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("vkSgemm"));
+            assert!(!map.contains_key("softmax"));
+        });
+
+        // 矩阵乘：真机 Vulkan compute shader GEMM vs 主机 oracle（双厂商 GPU 对拍）。
+        crate::rstest!(vulkan_matmul_matches_reference, [] {
+            let Some(device) = bridge_gpu() else { return };
+            let d = vk_dispatcher(&device);
+            for (m, k, n) in [(2usize, 2usize, 2usize), (3, 5, 7), (127, 129, 33), (128, 64, 64)] {
+                let a = f32_view(&device, &[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let b = f32_view(&device, &[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
+                let actual = run_vk(&d, &device, OpKind::Matmul, &[a, b]);
+                assert_close(&actual, &expected);
+            }
+        });
+
+        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
+        crate::rstest!(vulkan_production_assembly_wires_gpu_and_cpu, [] {
+            let Some(device) = bridge_gpu() else { return };
+            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+            let d = crate::pipeline::assemble_dispatcher(&profile);
+            let a = f32_view(&device, &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+            let b = f32_view(&device, &[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+            let gpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    device.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("gpu select");
+            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
+            let cpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    DeviceId::cpu(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("cpu select");
+            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
+            let expected =
+                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                    .unwrap();
+            let actual = read_view::<f32>(
+                &gpu_kernel
+                    .forward(&GpuCtx(device.clone()), &[a.clone(), b.clone()])
+                    .expect("gpu forward")[0],
+            )
+            .expect("read gpu out")
+            .elems;
+            assert_close(&actual, &expected);
+        });
+    }
 }
 
 // ── SYCL 绑定族：native 引擎（sycl.toml 内嵌 oneMKL 桥）→ L3 套件 ─────────────
@@ -2723,6 +2903,7 @@ mod sycl {
                     musa: None,
                     sycl: Some("mklSgemm".to_string()),
                     opencl: None,
+                    vulkan: None,
                 }],
             }
         }
@@ -2892,6 +3073,8 @@ pub use musa::musa_factory;
 pub use opencl::opencl_factory;
 #[cfg(feature = "sycl")]
 pub use sycl::sycl_factory;
+#[cfg(feature = "vulkan")]
+pub use vulkan::vulkan_factory;
 
 #[cfg(test)]
 mod tests {

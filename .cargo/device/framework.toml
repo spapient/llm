@@ -167,7 +167,7 @@ features = []
 [[frameworks]]
 name = "vulkan"
 feature = "vulkan"
-status = "placeholder"
+status = "preview"
 platform = ["linux", "windows", "android", "macos"]
 link = "dynamic-loading"
 requires = []

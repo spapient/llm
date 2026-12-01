@@ -207,3 +207,17 @@ backend = "opencl"
 fallback = false
 dtypes = ["f32", "f16"]
 opencl = "sgemmXe"
+
+# ── Vulkan 精确键（native 内嵌桥 compute shader，离线 SPIR-V 字节内嵌）─────────
+# 仅 vulkan feature 编译期登记。标准 Vulkan 生态无厂商 BLAS C ABI，GEMM 为手写
+# compute shader：GLSL 离线经 glslangValidator 编成 SPIR-V 字节数组内嵌桥 source，
+# 运行期 vkCreateShaderModule 装载（桥不链接 shaderc/glslang 运行期库）。vulkan
+# 字段声明桥内 compute GEMM 内核符号 vkSgemm；仅 f32，无 hgemm / softmax。
+[[kernels]]
+name = "vulkan-matmul"
+kind = "matmul"
+strategy = "vendor"
+backend = "vulkan"
+fallback = false
+dtypes = ["f32"]
+vulkan = "vkSgemm"

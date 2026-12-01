@@ -1133,6 +1133,9 @@ pub struct KernelEntry {
     /// OpenCL 内核名（如 `sgemmXe`）：声明式指定 opencl.toml 内嵌桥中的 OpenCL C
     /// 内核（Intel 核显走 sgemm_xe 实测最优形状）；仅 opencl 后端使用，缺省为 `None`。
     pub opencl: Option<String>,
+    /// Vulkan 内核名（如 `vkSgemm`）：声明式指定 vulkan.toml 内嵌桥中的 compute
+    /// shader（离线编译 SPIR-V 内嵌）；仅 vulkan 后端使用，缺省为 `None`。
+    pub vulkan: Option<String>,
 }
 
 /// 内核档案：一条内核一条登记条目。
@@ -1215,6 +1218,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     let musa = extract::<String>(table, "musa");
     let sycl = extract::<String>(table, "sycl");
     let opencl = extract::<String>(table, "opencl");
+    let vulkan = extract::<String>(table, "vulkan");
     Ok(KernelEntry {
         name,
         kind,
@@ -1227,6 +1231,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
         musa,
         sycl,
         opencl,
+        vulkan,
     })
 }
 
@@ -1263,7 +1268,7 @@ const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
 /// 内核条目允许的键。
 const KERNEL_ENTRY_KEYS: &[&str] = &[
     "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas", "musa", "sycl",
-    "opencl",
+    "opencl", "vulkan",
 ];
 
 #[cfg(test)]
@@ -1623,8 +1628,8 @@ mod tests {
         let frameworks = shipped_framework_archive();
         // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
         // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）
-        // + 1 个 OpenCL sgemm_xe 精确键（opencl）。
-        assert_eq!(kernels.kernels.len(), 20);
+        // + 1 个 OpenCL sgemm_xe 精确键（opencl）+ 1 个 Vulkan compute shader 精确键（vulkan）。
+        assert_eq!(kernels.kernels.len(), 21);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
         assert_eq!(native.len(), 14);
         for entry in &native {
@@ -1684,6 +1689,15 @@ mod tests {
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式内核：opencl 精确键必须指定内嵌桥的 sgemm_xe 内核族。
             assert_eq!(entry.opencl.as_deref(), Some("sgemmXe"));
+        }
+        let vulkan: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "vulkan").collect();
+        assert_eq!(vulkan.len(), 1);
+        for entry in &vulkan {
+            assert!(!entry.fallback);
+            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert!(frameworks.get(&entry.backend).is_some());
+            // 声明式内核：vulkan 精确键必须指定内嵌桥的 compute shader GEMM 符号。
+            assert_eq!(entry.vulkan.as_deref(), Some("vkSgemm"));
         }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);

@@ -1956,6 +1956,7 @@ mod tests {
             musa: None,
             sycl: None,
             opencl: None,
+            vulkan: None,
         }
     }
 
