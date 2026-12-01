@@ -1,0 +1,152 @@
+# P2 动工前置清单：五条开放待办的环境 · 接线 · 基线解锁条件
+
+> 范围：台账开放待办 A1 / A3 / E1 / D1 / D4 的动工前置项，配合 `phase23-open-tasks-baseline.md` 的源码锚点与验收口径使用。
+> 证据等级（沿用 r20 口径）：
+> - `confirmed`：本轮源码 / 配置 / 日志可回链；
+> - `memory`：来自历史环境记录，动工前必须在目标机复测确认，不得当作已验证；
+> - `unknown`：未测量、缺设备 / 库 / 链路证据，不外推为真机可用、数值正确或性能达标。
+> 红线：不加依赖；测试只走自研 rstest；不改 reference 数值语义与测试断言；逐批独立 ship 可回滚。
+
+## 1. 环境事实表（动工前复测）
+
+### 1.1 本机 macOS aarch64（M5 Pro，macOS 27.0.1 / SDK 27.2）
+
+| 项 | 现状 | 等级 |
+| --- | --- | --- |
+| Metal 运行时 | Metal 4；`Metal.framework` / `MPS`(blas) / `MPSCNN`(dnn) / `MPSGraph` 系统在位；metal 编译器在 cryptex MetalToolchain 27.2.47 | memory |
+| Metal 探针 | 探针 / 固件 / 句柄测试本机通过；基础 `metal` 与 `metal-mps` 为两个子能力档，MPS 工厂受 `metal-mps` 约束 | confirmed（r20 §2.1） |
+| Metal 缺口 | `framework-metal` 为空门控位；真实 Backend、MPS 句柄、`.metal`/`.air` 内核注册属 P2 | confirmed |
+| OpenCL | 库加载 / 探针 / 句柄 / 固件 / 生产装配 / SGEMM·HGEMM 对拍用例在日志中通过 | confirmed（r20 §2.1，条件观测） |
+
+### 1.2 region41：V100-SXM2-32GB（sm70）
+
+| 项 | 现状 | 等级 |
+| --- | --- | --- |
+| 驱动 | 580.105.08 | memory |
+| 运行库版本 | **必须 CUDA 12.6**（cuBLAS 12.6.4.1 / cudart 12.6.77）；CUDA 13.0 cuBLAS 13.1.1.3 在 sm70 上 `cublasCreate` 直接返回 status=8 `NOT_SUPPORTED`、句柄空 | memory |
+| 版本教训 | 编译器版本无关，链接 / 运行库须 12.6；远端 `/usr/local/cuda` alternatives 已手动切到 cuda-12.6（13.0 保留） | memory |
+| 桥诊断 | 句柄空回传 `-(3000 + cuBLAS status)` | memory |
+
+### 1.3 Win 对拍机：`ssh win`（192.168.0.65，fei）
+
+| 栈 | 现状 | 等级 |
+| --- | --- | --- |
+| 独显 / 核显 | RTX A3000 sm86 12GB + Intel UHD750；i7-11700 | memory |
+| CUDA | v13.3（nvcc 13.3.33）；`lib\x64` 在位 cublas / cublasLt / cusparse / cusolver / cufft / curand；**缺 cudnn、nccl** | memory |
+| OpenCL | 加载器在；Intel NEO ICD，设备 UHD750 GPU + i7-11700 CPU×2；无 NVIDIA OpenCL；clblast / clblas 未装 | memory |
+| SYCL | oneAPI 2026.0 base kit（compiler / runtime / TBB / UMF / DPL）；`sycl-ls` 枚举 Level-Zero UHD750 + OpenCL 后端；**oneMKL / oneDNN 未装** | memory |
+| Vulkan | loader 在位、无 VulkanSDK；设备 UHD750 1.4.323 + A3000 1.4.357 | memory |
+| 工具链 | rust / cargo 固定 1.100.0；2026-11-28 同步仓后 843 passed / 0 failed、clippy 干净；仓内无各栈 Backend/FFI，feature 为空门控位 | memory |
+
+### 1.4 旧仓参考件（仅作接入参照，不直接拷贝运行库假设）
+
+| 来源 | 可复用参考 | 教训 |
+| --- | --- | --- |
+| `/Users/fei/code/llm.u` | `backend/intel/sycl.rs`（Sycl 结构 + Intel OpenCL↔oneMKL 择优）、`ffi.rs`（typed 符号 `sycl_init/destroy/upload/gemm/download`，库解析 env>配置>平台默认）、`c/vitis.cc`（`-DLLM_BACKEND_SYCL` 段：`sycl::queue` gpu_selector + resident USM 三块，oneMKL `blas::gemm` 列主序 `C^T=B^T·A^T`，`q.wait` 同步）；feature `sycl` 隐含 `opencl`；配置 `[intel.gemm] prefer=auto min_gain=0.03`；仅 f32 SGEMM | 旧仓 `mkl_sycl_blas.dll` 缺失回退 OpenCL 时仍挂 Sycl 标签，易误记已验证；运行库手工放置未固化 |
+| `/Users/fei/code/llm`（较新副本） | 实现已移除，仅剩 `shard/platform.rs` 归类 `("sycl", Gpu)` 与 testkit `e2e.rs` 厂商清单 | — |
+
+## 2. 后端激活分层现状（L1–L5，r20 口径）
+
+| 层级 | 口径 | 主仓现状 |
+| --- | --- | --- |
+| L1 编译接入 | feature / 依赖可编译；只证明源码分支可达 | 七主栈 feature 声明、`backends-all` 可编译（confirmed） |
+| L2 档案 / 桥源码 | TOML 档案、FFI 类型、工厂、内核映射、桥实现静态在位 | 六栈工厂静态导出；ROCm 仅 HIP 探测 / 端口档案，无 L4 工厂（confirmed） |
+| L3 本机上下文 | 测试 / 探针建立到设备 / 库的句柄 | Metal 探针通过；OpenCL 库加载通过；CUDA/MUSA/SYCL/Vulkan 测试 `context().is_none() → return` 跳过（conditional） |
+| L4 内核回读 | 厂商内核实际执行并回传 Host 对拍通过 | 除 Metal/OpenCL 条件观测外，其余栈 unknown |
+| L5 常驻设备 / 队列 | 常驻张量、队列生命周期、异步依赖、跨后端内存语义与一致性 / 性能证据 | 全部 unknown |
+
+## 3. 五条待办解锁前置清单
+
+### 3.1 A1 真实句柄与端到端对拍（phase2/wire · impact5/risk5 · blocking）
+
+**环境前提**
+- [ ] 首条贯通栈选定：优先 CPU 参考栈（native reference）先把链路跑通对拍，不依赖真机；真机栈作为第二步回读句柄。
+- [ ] 真机候选复测：region41 V100（CUDA 12.6 库，禁止 13.0 运行库上 sm70）；或本机 Metal（MPS 句柄 + `.metal` 注册）。Win 机栈库不齐（缺 cudnn/nccl、oneMKL/oneDNN、clblast），仅作对照不作为首条闭环。
+
+**接线前提**
+- [ ] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。
+- [ ] 句柄打开 / 懒初始化 / 关闭 / Drop 释放路径完整，线程安全与早释护栏齐备。
+- [ ] `StorageKind::Foreign { opaque }`（`storage.rs:131`）登记真实不透明句柄，替换 `opaque: 0` 占位（`:201`）；设备侧结果可回拷主机进 `TensorView`。
+- [ ] `Context`（`context.rs:13`）持有真实上下文 / 队列句柄。
+
+**对拍基线前提**
+- [ ] 复用 `testkit/verify.rs`：`reference_dispatcher:22` / `dual_run:29` / `compare_outputs:42` / `all_matched:62` 作为 e2e 对拍 harness。
+
+**解除标志（验收打勾）**
+- [ ] `native_handle` 返回非 NULL 真实句柄；打开 / 关闭 / 析构完整。
+- [ ] 至少一条链路 Context → Dispatcher → Kernel → TensorView 贯通并对拍通过。
+- [ ] 占位命中清零（placeholder / NULL / Foreign 不透明存储退出生产路径）。
+
+### 3.2 A3 单态轨 ↔ 擦除视图装配桥（phase2/wire · impact4/risk4）
+
+**环境前提**
+- [ ] 不依赖真机；可先在 CPU 参考栈验证类型装配（`CpuTensor` 桩在位，`tensor.rs:293`）。
+
+**接线前提**
+- [ ] 桥接适配器：`KernelOp<B,E>`（`prof/operator.rs:234`，`forward:239`）适配成擦除 `Operator`（`contract.rs:97`，`forward:110`）；`LayerCore<B,E>`（`nn/layer.rs:66`）适配成 `Layer`（`:24`，`forward_one:50`）入注册表。
+- [ ] 张量双向成套：`B::Tensor<E>` 经 `BackendTensorLike`（`tensor.rs:154`）上抬为 `TensorView`；补下沉构造 `TensorView → B::Tensor<E>` 成套路径。
+- [ ] 桥边界挂形状 / dtype 断言；装配在唯一入口 `assemble_dispatcher`（`pipeline.rs:44`）登记。
+
+**解除标志**
+- [ ] 单态轨经桥适配成擦除 Operator/Layer 入注册表；调用方不再手写视图转换。
+- [ ] `Backend::Tensor<E>` 转 TensorView 成套且带形状 / 精度断言。
+
+### 3.3 E1 归一化 eps 下沉（phase2/wire · impact2/risk1）
+
+**依赖前提**
+- [ ] A3 属性通道贯通：eps 经 OpKey / 层字段穿过装配桥到达内核。
+
+**接线前提**
+- [ ] 类型口径在桥层统一：层字段 f32（`nn/layers.rs:579/587`）与 reference f64 常量（`reference.rs:454` `DEFAULT_NORM_EPS`）之间的转换在桥层裁决，不 `as f32` 直转（clippy `cast_precision_loss` 禁 allow），不改 reference 数值语义。
+- [ ] 层 `eps` 字段（`layers.rs:85`）写进前向到达内核；属性表可观测面（`:94`）已就位，缺的是传输通道。
+
+**解除标志**
+- [ ] 缺省 ε 收口单一常量；eps 由 OpKey / 层字段传入装配桥；层 eps 到达内核。
+
+### 3.4 D1 消除每跳双物化（phase3/perf · impact5/risk4）
+
+**基线前提**
+- [ ] 计数分配器独立 testkit bin 基线通道已通（9 夹具 200 轮分配计数在档）；池化 / 跨块分配属 P2 接线边界（`storage.rs:3` 注释：骨架期不经池中转）。
+
+**接线前提**
+- [ ] `Context` 持有按形状 / dtype 缓存的 Storage 池；同形状同 dtype 输出复用上游 / 池缓冲。
+- [ ] 输出算子支持 `&mut [E]` 原地写出；新增路径与分配路径对拍一致。
+
+**解除标志（须取证）**
+- [ ] 不再每跳新建 Storage / Arc；单跳分配次数 counting allocator 实测下降 ≥50%。
+- [ ] 原地写出对拍结果与基线一致；复用缓冲别名 / 生命周期 / 跨跳形状失配 / 线程安全护栏齐备。
+
+### 3.5 D4 热路径去重与缓冲复用（phase3/perf · impact3/risk2）
+
+**基线前提**
+- [ ] bench lat/thr 归档（32 条）与独立 bin 计数基线通道已通；骨架期每 OpKey 候选稀少，重排无可测收益，不提前优化。
+
+**接线前提**
+- [ ] 选核 `ordered`（`registry.rs:479`）：策略位次与输入无关，可按 OpKey 派生一次复用；`autotune_cost(inputs)` 依赖输入，不可整体缓存。
+- [ ] 调度器 `running.drain(..)`（`engine/scheduler.rs:86`）原地分区替代重建；`waiting` 策略排序（`:102/:109`）为策略必需，保留。
+- [ ] top-p `nucleus_mask`（`engine/sampler.rs:200`）排序是累计概率的语义必需，保留幸存集排序。
+
+**解除标志（须取证）**
+- [ ] 选核有序候选按 OpKey 复用、不每次 run 重排；原地分区替代 drain 重建。
+- [ ] 每条改动附计数 / bench 取证；基线接通前不报提速倍数。
+
+## 4. 动工顺序与依赖
+
+```text
+A1 真机/参考栈句柄与执行链路贯通
+   └─→ A3 单态轨 ↔ 擦除视图装配桥（需真实 Context / 句柄 / 后端张量）
+          └─→ E1 eps 属性下沉（属性通道走 A3 的桥）
+
+D1 缓冲池 / 原地写出 ──┐
+                       ├─ 共享缓冲池设计，待 phase2 链路贯通 + 计数/bench 基线取证
+D4 热路径去重复用 ─────┘
+```
+
+- 建议顺序：**A1 → A3 → E1 → D1 / D4**。
+- A1 可先在 CPU 参考栈闭合对拍，再上真机；A3 可在参考栈先行验证类型接缝；E1 随 A3 属性通道落地；D1/D4 等链路可跑、基线可测后再动热路径。
+
+## 5. 不臆断声明
+
+- 除 r20 已观测的 Metal / OpenCL 条件路径外，各栈 L4 内核回读、L5 常驻队列、异步同步、数值边界与性能均为 `unknown`，动工前须在目标机复测并留日志。
+- 环境表中标 `memory` 的库版本 / 设备能力可能已漂移，不得作为已验证结论引用；接入前以目标机 `sycl-ls` / `clinfo` / `nvidia-smi` / Vulkan 枚举与实际加载结果为准。
+- 本清单是动工前置核对表，不替代台账 `agent.toml` 的 accept / touches / gate 定义；条目口径冲突以台账为准。
