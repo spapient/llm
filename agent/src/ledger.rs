@@ -93,13 +93,20 @@ impl Ledger {
         Ok(())
     }
 
-    /// 追加一条代码量测量；同时更新内存序列。
+    /// 追加一条代码量测量；与上一条同值时不重复入列，避免同值收工记录把开工基线挤出对账窗口。
     pub fn record_measure(
         &mut self,
         path: &Path,
         ncloc: usize,
         files: usize,
     ) -> Result<(), String> {
+        if self
+            .measures
+            .last()
+            .is_some_and(|m| m.ncloc == ncloc && m.files == files)
+        {
+            return Ok(());
+        }
         let stamp = now();
         append(
             path,

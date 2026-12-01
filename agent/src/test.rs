@@ -137,6 +137,21 @@ rstest!(ledger_drops_measure_without_both_fields, [] {
     assert!(ledger.measures().is_empty());
 });
 
+rstest!(record_measure_dedupes_consecutive_same_value, [] {
+    let path = std::env::temp_dir().join("agent-ledger-measure-dedup.tsv");
+    let _ = std::fs::remove_file(&path);
+    let mut ledger = Ledger::load(&path);
+    ledger.record_measure(&path, 30_000, 81).expect("first measure");
+    ledger
+        .record_measure(&path, 30_000, 81)
+        .expect("duplicate measure stays silent");
+    ledger
+        .record_measure(&path, 29_900, 81)
+        .expect("changed measure recorded");
+    assert_eq!(ledger.measures().len(), 2);
+    let _ = std::fs::remove_file(&path);
+});
+
 rstest!(reduction_needs_pledged_delta, [] {
     let sink_task = sink("C1", -800, 2);
     let empty = Ledger::from_text("");
