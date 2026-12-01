@@ -106,7 +106,7 @@ mod tests {
     use super::format::assemble;
     use super::*;
     use crate::dtype::DType;
-    use crate::weight::{REGISTRY, WeightEntry};
+    use crate::weight::{WeightEntry, REGISTRY};
 
     // ── 线格式档案 ──
 
@@ -237,16 +237,17 @@ mod tests {
     crate::rstest!(read_file_maps_every_format_zero_copy, [] {
         use crate::storage::StorageKind;
         use crate::test::{fixture_f32, read_f32};
-        for kind in format::FORMAT_KINDS {
-            let mut bag = WeightBag::new(*kind);
+        for descriptor in REGISTRY {
+            let kind = descriptor.kind;
+            let mut bag = WeightBag::new(kind);
             bag.insert("head", WeightEntry::new(fixture_f32(&[2], &[0.25, -0.25])))
                 .expect("valid name");
             let mut archive = Vec::new();
-            write(*kind, &bag, &mut archive).expect("write");
+            write(kind, &bag, &mut archive).expect("write");
             let path = std::env::temp_dir().join(format!("llm-format-{}.bin", kind.short_name()));
             std::fs::write(&path, &archive).expect("write fixture");
             let back = read_file(&path).expect("mmap read");
-            assert_eq!(back.format(), *kind);
+            assert_eq!(back.format(), kind);
             // 单数组 .npy 会把成员名归一为 "array"，按唯一条目取。
             let (_, entry) = back.entries().next().expect("entry");
             let view = &entry.tensor;
