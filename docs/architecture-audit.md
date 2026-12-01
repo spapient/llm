@@ -248,6 +248,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **数据**：`rans.rs` +11（helper）、`frame.rs` 2 增 5 删、`parallel.rs` 2 增 6 删；本机 lib 406 / bin 12 / testkit 93 / xtask 19 全绿，clippy 0 warning、fmt 干净；熵编码/原样存储判定与帧体字节不变。
 - **搁置**：`compress/wire.rs` 轻量切片游标与 `std/wire.rs` `Cursor` 有意分层（错误标签前缀、状态机能力不同），不强行合并；`crc`/`sha2` 一次性入口已委托增量结构体；`zip` 查找经 `entry_where → data` 单份委托；`rans` 频率表/重归一化/车道编码本体各异，无同构样板。
 
+#### F29 std 装载/配置样板收敛：整数源 impl 宏化 + 并行配置构造委托
+
+- **现象**：`std/toml.rs` 的 `u32/u64/usize` 三个 `FromSource` impl 各 5 行同构委托 `integer()`；`parallel.rs::CompressParallelConfig::new` 与 `from_fields` 各写一遍 `validate` + 字段装配，仅 `enabled` 取值不同。
+- **处置**：toml 抽 `int_source!` 宏展开三个整数 impl，i64 保留恒等 `as_integer` 直连；parallel `new` 委托 `from_fields(true, …)`，校验与装配单一入口留在 `from_fields`（profile 装配侧仍传 `enabled`）。
+- **数据**：`toml.rs` 9 增 15 删、`parallel.rs` 1 增 7 删；本机 lib 406 / bin 12 / testkit 93 / xtask 19 全绿，clippy 0 warning、fmt 干净；整数越界/缺失判定、并行边界校验口径不变。
+- **搁置**：`f32/f64` 经 `as` 收窄且无统一 `From` 边界，不泛型合并；`shape` 行/列主序步长循环方向相反，抽方向参数会引入分支选择，两实现各 4 行可读，保留；ZIP 局部头/中央目录定长字段偏移属格式固有双份，不抽偏移 helper；`rans` 频率表位图读写为编解码对偶，不跨向合并。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
