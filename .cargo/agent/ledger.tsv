@@ -18,3 +18,5 @@ M3	1796152418	testkit 独立 bin 根部安装 CountingAlloc 并 mark_active；me
 M4	1796152787	bench/iai 阶段补 --workspace（裸 cargo test 仅测根包，testkit ignored 用例此前不被收集、measure.tsv 仅表头）；command_line 拆分 -- 前后，cargo 选项 -p/--lib 固定在分隔符前、过滤器留后；补两条拼装 rstest；xtask bench 实测归档 32 条 lat/thr 记录；633 passed/8 skipped/0 failed，clippy 零告警，fmt 干净，all-features 编译过 · 8d86ff4
 #measure	1796155040	ncloc=24970 files=82
 C5	1796155078	移除 reference.rs CompareReport::diagnostic（全仓零调用、未进 re-export、无文案断言）及其空 impl 块；compare/allclose/CompareReport/Mismatch 判定链路与 testkit verify.rs 字段消费不变。gate: fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；measure 24995→24970 净减 25 NCLOC（承诺 ≥20） · 27db099
+#measure	1796157090	ncloc=24980 files=82
+B3	1796157090	全 12 feature 矩阵 cargo check 0 error（vulkan/rocm 修复前 E0425 host_unregister）；fmt --check 干净；clippy --workspace --all-targets 0 warning；nextest --workspace 633 passed/8 skipped/0 failed；driver.rs 门控对齐 Storage Drop 七栈，native 转发不含 rocm（无桥 no-op） · 87f50e8
