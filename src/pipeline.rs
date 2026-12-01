@@ -71,6 +71,16 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         &profile.frameworks,
         crate::device::driver::cuda_factory,
     );
+    // MUSA muBLAS GPU 精确键挂 gpu:mthreads:0：musa_factory 只认 musa-* 键，内核函数名由
+    // registry.toml 的 musa 字段声明（muBLAS 兼容 cuBLAS 命名，零手写 MUSA C++）。cpu 走参考兜底。
+    #[cfg(feature = "musa")]
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        crate::device::DeviceId::gpu(crate::device::Vendor::new("mthreads"), 0),
+        &profile.frameworks,
+        crate::device::driver::musa_factory,
+    );
     dispatcher
 }
 

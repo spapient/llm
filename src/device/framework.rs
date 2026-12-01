@@ -496,6 +496,7 @@ const GATED_FEATURES: &[(&str, bool)] = &[
     ("sycl", cfg!(feature = "sycl")),
     ("vulkan", cfg!(feature = "vulkan")),
     ("rocm", cfg!(feature = "rocm")),
+    ("musa", cfg!(feature = "musa")),
 ];
 
 /// 注册表：启动时把各平台装入，运行时按设备解析适配 / 端口。强引用持有全部平台，取用时克隆 `Arc`。

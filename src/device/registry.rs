@@ -1124,6 +1124,9 @@ pub struct KernelEntry {
     /// 厂商预置内核函数名（如 `cublasSgemm`）：声明式指定 CUDA 厂商库内核，
     /// 无需手写 CUDA C++/PTX；仅 cudarc 绑定族（cuda 等）使用，缺省为 `None`。
     pub cublas: Option<String>,
+    /// 厂商预置内核函数名（muBLAS 兼容 cuBLAS 命名，如 `cublasSgemm`）：声明式指定
+    /// MUSA 厂商库内核，无需手写 MUSA C++；仅 musa 后端使用，缺省为 `None`。
+    pub musa: Option<String>,
 }
 
 /// 内核档案：一条内核一条登记条目。
@@ -1203,6 +1206,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     let dtypes = toml::enum_list(table, "dtypes", &name, "dtype", DType::from_name)?;
     let mps = extract::<String>(table, "mps");
     let cublas = extract::<String>(table, "cublas");
+    let musa = extract::<String>(table, "musa");
     Ok(KernelEntry {
         name,
         kind,
@@ -1212,6 +1216,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
         dtypes,
         mps,
         cublas,
+        musa,
     })
 }
 
@@ -1247,7 +1252,7 @@ const ARCH_FLAG_KEYS: &[&str] = &["min", "flags"];
 const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
 /// 内核条目允许的键。
 const KERNEL_ENTRY_KEYS: &[&str] = &[
-    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas",
+    "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas", "musa",
 ];
 
 #[cfg(test)]
@@ -1602,8 +1607,9 @@ mod tests {
     crate::rstest!(kernel_archive_loads_reference_kernels, [] {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
-        // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）。
-        assert_eq!(kernels.kernels.len(), 17);
+        // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
+        // + 1 个 MUSA muBLAS 精确键（musa）。
+        assert_eq!(kernels.kernels.len(), 18);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
         assert_eq!(native.len(), 14);
         for entry in &native {
@@ -1628,6 +1634,15 @@ mod tests {
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：每条 cuda 精确键必须指定 cuBLAS 内核函数名。
             assert!(entry.cublas.as_deref().is_some_and(|c| c.starts_with("cublas")));
+        }
+        let musa: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "musa").collect();
+        assert_eq!(musa.len(), 1);
+        for entry in &musa {
+            assert!(!entry.fallback);
+            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert!(frameworks.get(&entry.backend).is_some());
+            // 声明式厂商内核：musa 精确键必须指定 muBLAS 内核函数名（兼容 cuBLAS 命名）。
+            assert!(entry.musa.as_deref().is_some_and(|c| c.starts_with("cublas")));
         }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);

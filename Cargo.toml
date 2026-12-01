@@ -49,6 +49,7 @@ opencl = ["dep:libloading"]
 sycl = ["dep:libloading"]
 vulkan = ["dep:libloading"]
 rocm = ["dep:libloading"]
+musa = ["dep:libloading"]
 
 # ── 子能力轴：先有主栈再开对应绑定库子能力；从属关系同档案 `requires`。 ──
 cuda-cudnn = ["cuda", "cudarc/cudnn"]
@@ -57,7 +58,7 @@ metal-mps = ["metal", "dep:libloading"]
 metal-mpsgraph = ["metal", "dep:objc2-metal-performance-shaders-graph"]
 
 # ── 聚合轴：一次选齐六条原生栈；全量构建 / 对拍用。 ──
-backends-all = ["cuda", "metal", "opencl", "sycl", "vulkan", "rocm"]
+backends-all = ["cuda", "metal", "opencl", "sycl", "vulkan", "rocm", "musa"]
 
 [workspace]
 members = ["xtask", "testkit"]

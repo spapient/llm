@@ -11,7 +11,8 @@ use crate::device::framework::NativeHandle;
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::device::framework::{owned, Capability};
 #[cfg(any(
@@ -20,7 +21,8 @@ use crate::device::framework::{owned, Capability};
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::device::framework::{Ownership, Ports};
 #[cfg(any(
@@ -29,7 +31,8 @@ use crate::device::framework::{Ownership, Ports};
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::device::hardware::{DetectedDevice, DeviceProbe};
 #[cfg(any(
@@ -38,7 +41,8 @@ use crate::device::hardware::{DetectedDevice, DeviceProbe};
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::device::registry::{DriverEntry, FirmwareEntry};
 use crate::device::DeviceId;
@@ -48,7 +52,8 @@ use crate::device::DeviceId;
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::device::{FirmwareInfo, FirmwareReport, Health};
 #[cfg(any(
@@ -57,7 +62,8 @@ use crate::device::{FirmwareInfo, FirmwareReport, Health};
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::std::error::FrameError;
 use crate::std::error::Result;
@@ -67,7 +73,8 @@ use crate::std::error::Result;
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use std::sync::Arc;
 
@@ -127,7 +134,8 @@ impl NativeDriver for CpuDriver {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 pub(crate) struct VendorProbe<C> {
     pub(crate) context: fn() -> Option<Arc<C>>,
@@ -140,7 +148,8 @@ pub(crate) struct VendorProbe<C> {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
     fn probe(&self) -> Result<Vec<DetectedDevice>> {
@@ -155,7 +164,8 @@ impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 pub(crate) struct VendorDriver<C> {
     pub(crate) ownership: Ownership,
@@ -169,7 +179,8 @@ pub(crate) struct VendorDriver<C> {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     fn supports(&self, device: &DeviceId) -> bool {
@@ -201,7 +212,8 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 pub(crate) struct VendorFirmware<C> {
     pub(crate) ownership: Ownership,
@@ -216,7 +228,8 @@ pub(crate) struct VendorFirmware<C> {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
@@ -255,7 +268,8 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
     ownership: &Ownership,
@@ -371,7 +385,12 @@ mod libload {
 //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
 //                                    const float* x,float* y);
 
-#[cfg(any(feature = "metal", feature = "sycl", feature = "cuda"))]
+#[cfg(any(
+    feature = "metal",
+    feature = "sycl",
+    feature = "cuda",
+    feature = "musa"
+))]
 mod native {
     use super::*;
     use crate::std::toml::{extract, extract_array, parse, Table};
@@ -589,17 +608,17 @@ mod native {
     // ── 通用 L3 适配：metal / cuda 共享（上下文 + 句柄 + 能力实测）────────────────
 
     /// 通用 native 后端上下文：持桥句柄。metal / cuda 共用，替代各自的 XxxContext。
-    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) struct Ctx {
         pub bridge: Arc<Bridge>,
     }
-    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     unsafe impl Send for Ctx {}
-    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     unsafe impl Sync for Ctx {}
 
     /// 进程级后端上下文（按名缓存）：桥装载成功且有设备才接通，否则 `None` 降级。
-    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) fn ctx(name: &'static str) -> Option<Arc<Ctx>> {
         type CtxCache = OnceLock<Mutex<HashMap<&'static str, Option<Arc<Ctx>>>>>;
         static CTXS: CtxCache = OnceLock::new();
@@ -618,13 +637,13 @@ mod native {
     }
 
     /// 句柄取设备 0 的稳定非零句柄（Metal registryID / CUDA 序号+1）。
-    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) fn handle(ctx: &Ctx) -> usize {
         ctx.bridge.handle_of(0) as usize
     }
 
     /// 能力实测：`llm_cap_flags` → fp16/bf16，余量回退档案。
-    #[cfg(any(feature = "metal", feature = "cuda"))]
+    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) fn measure(ctx: &Ctx, fallback: &Capability) -> Capability {
         use crate::device::framework::CapabilityFlag;
         let mut cap = *fallback;
@@ -640,7 +659,7 @@ mod native {
 
     // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/softmax），metal/cuda 共享 ──
 
-    #[cfg(any(feature = "metal-mps", feature = "cuda"))]
+    #[cfg(any(feature = "metal-mps", feature = "cuda", feature = "musa"))]
     pub(crate) mod vendor {
         use super::{ctx, Ctx};
         use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
@@ -666,7 +685,8 @@ mod native {
         impl Op {
             fn from_label(label: &str) -> Option<Self> {
                 match label {
-                    "MPSMatrixMultiplication" | "cublasSgemm" => Some(Self::MatMul),
+                    // muBLAS 兼容 cuBLAS 命名（cublasSgemm），亦接受独立 mublasSgemm 别名。
+                    "MPSMatrixMultiplication" | "cublasSgemm" | "mublasSgemm" => Some(Self::MatMul),
                     "MPSMatrixSoftMax" => Some(Self::SoftMax),
                     _ => None,
                 }
@@ -679,7 +699,10 @@ mod native {
         ) -> HashMap<String, (String, KernelStrategy)> {
             let paths = crate::meta::archive_paths();
             let table = crate::std::toml::load_table(
-                paths.registry.to_str().expect("registry archive path utf-8"),
+                paths
+                    .registry
+                    .to_str()
+                    .expect("registry archive path utf-8"),
             )
             .expect("registry archive parses");
             let archive = KernelArchive::from_table(&table).expect("registry archive valid");
@@ -702,19 +725,32 @@ mod native {
         }
 
         impl VendorKernel {
-            fn sgemm(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+            fn sgemm(
+                &self,
+                a: &[f32],
+                b: &[f32],
+                m: usize,
+                k: usize,
+                n: usize,
+            ) -> Result<Vec<f32>> {
                 if m * n == 0 {
                     return Ok(Vec::new());
                 }
-                let f = self
-                    .ctx
-                    .bridge
-                    .sgemm
-                    .ok_or_else(|| FrameError::InvalidState("native: llm_sgemm absent".into()))?;
+                let f =
+                    self.ctx.bridge.sgemm.ok_or_else(|| {
+                        FrameError::InvalidState("native: llm_sgemm absent".into())
+                    })?;
                 let mut out = vec![0f32; m * n];
                 // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
                 let rc = unsafe {
-                    f(m as i32, n as i32, k as i32, a.as_ptr(), b.as_ptr(), out.as_mut_ptr())
+                    f(
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        a.as_ptr(),
+                        b.as_ptr(),
+                        out.as_mut_ptr(),
+                    )
                 };
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!("native sgemm rc={rc}")));
@@ -726,11 +762,10 @@ mod native {
                 if rows == 0 {
                     return Ok(Vec::new());
                 }
-                let f = self
-                    .ctx
-                    .bridge
-                    .softmax
-                    .ok_or_else(|| FrameError::InvalidState("native: llm_softmax absent".into()))?;
+                let f =
+                    self.ctx.bridge.softmax.ok_or_else(|| {
+                        FrameError::InvalidState("native: llm_softmax absent".into())
+                    })?;
                 let mut out = vec![0f32; x.len()];
                 // SAFETY: 桥 C ABI，行 softmax；输入 / 输出长度 rows·d 一致。
                 let rc = unsafe { f(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
@@ -746,7 +781,11 @@ mod native {
                 &self.def
             }
 
-            fn forward(&self, ctx: &dyn ExecutionContext, inputs: &[TensorView]) -> Result<Vec<TensorView>> {
+            fn forward(
+                &self,
+                ctx: &dyn ExecutionContext,
+                inputs: &[TensorView],
+            ) -> Result<Vec<TensorView>> {
                 let dev = ctx.device();
                 let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
                 if dt != DType::F32 {
@@ -763,7 +802,10 @@ mod native {
                         let a = read_view::<f32>(a)?;
                         let b = read_view::<f32>(b)?;
                         if a.dims.len() != 2 || b.dims.len() != 2 {
-                            return Err(FrameError::shape_mismatch(&[2, 2], &[a.dims.len(), b.dims.len()]));
+                            return Err(FrameError::shape_mismatch(
+                                &[2, 2],
+                                &[a.dims.len(), b.dims.len()],
+                            ));
                         }
                         let (m, k) = (a.dims[0], a.dims[1]);
                         let (k2, n) = (b.dims[0], b.dims[1]);
@@ -781,7 +823,10 @@ mod native {
                             )));
                         };
                         let a = read_view::<f32>(x)?;
-                        let d = *a.dims.last().ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
+                        let d = *a
+                            .dims
+                            .last()
+                            .ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
                         let rows = a.elems.len() / d;
                         let out = self.softmax(&a.elems, rows, d)?;
                         Ok(vec![write_view(&a.dims, &out, dev)?])
@@ -835,41 +880,80 @@ mod native {
     }
 }
 
+/// 声明式 native 后端 L3 薄壳：上下文 / 枚举 / 端口全由通用引擎（`native`）驱动，
+/// 仅绑定后端名、厂商与版本串，展开为可放进后端模块的一组条目。L4 标签映射与工厂
+/// 见各端对 `native::vendor` 的一行委托。新增后端 = 调一次本宏 + 一行 L4 委托 + 一份
+/// `<name>.toml` 配置，无需再写 L3 适配代码。调用处需 `use super::native::{self, handle,
+/// measure, Ctx}` 与 `use super::*`（与原薄壳一致，故现有导入与测试不受影响）。
+macro_rules! native_l3 {
+    (backend = $backend:literal, vendor = $vendor:literal, version = $version:literal) => {
+        fn vendor_name(_name: &str) -> &'static str {
+            $vendor
+        }
+
+        /// 进程级上下文（native 桥：`<backend>.toml` 内嵌源码）。
+        pub(crate) fn context() -> Option<Arc<Ctx>> {
+            native::ctx($backend)
+        }
+
+        /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机该后端全部 GPU。
+        fn enumerate(ctx: &Ctx) -> Vec<DetectedDevice> {
+            native::enumerate(&ctx.bridge, vendor_name)
+        }
+
+        /// 端口工厂入口（`framework::ports_for` 按绑定族分派至此）。
+        pub(crate) fn ports(
+            driver: &DriverEntry,
+            firmware: Option<&FirmwareEntry>,
+            ownership: &Ownership,
+        ) -> Ports {
+            let _ = (driver, firmware);
+            let ctx = context();
+            vendor_ports(
+                ownership, ctx, context, enumerate, handle, $version, measure,
+            )
+        }
+    };
+}
+
+/// 声明式 native 后端 L4 薄壳：标签映射（`OnceLock` 缓存）与厂商内核工厂全由
+/// `native::vendor` 通用引擎驱动，仅绑定后端名、registry 标签字段与工厂键前缀。
+/// 与 `native_l3!` 组合即得完整后端；调用处需提供 `native`、`OnceLock`、`HashMap`、
+/// `KernelStrategy`、`KernelEntry`、`DeviceId`、`DType`、`MemoryLayout`、`Arc`、`Kernel` 导入。
+macro_rules! native_l4 {
+    (backend = $backend:literal, field = $field:ident, prefix = $prefix:literal,
+     factory = $factory:ident, map = $map:ident, cache = $CACHE:ident) => {
+        /// 标签映射缓存：registry.toml 的 `<field>` 字段 → 算子名 → (厂商标签, 策略)。
+        static $CACHE: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
+
+        fn $map() -> &'static HashMap<String, (String, KernelStrategy)> {
+            $CACHE.get_or_init(|| native::vendor::kernel_map(|e: &KernelEntry| e.$field.clone()))
+        }
+
+        /// 厂商内核工厂（`KernelFactoryFn` 契约）：`<prefix><算子名>` → native 通用工厂。
+        pub fn $factory(
+            name: &str,
+            device: DeviceId,
+            dtype: DType,
+            layout: MemoryLayout,
+        ) -> Option<Arc<dyn Kernel>> {
+            native::vendor::factory($backend, name, device, dtype, layout, $prefix, $map())
+        }
+    };
+}
+
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 mod metal {
     use super::native::{self, handle, measure, Ctx};
     use super::*;
 
-    fn apple_vendor(_name: &str) -> &'static str {
-        "apple"
-    }
-
-    /// 进程级 Metal 上下文（native 桥：metal.toml 内嵌 MPS ObjC++）。
-    pub(crate) fn context() -> Option<Arc<Ctx>> {
-        native::ctx("metal")
-    }
-
-    /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 Metal GPU。
-    fn enumerate(ctx: &Ctx) -> Vec<DetectedDevice> {
-        native::enumerate(&ctx.bridge, apple_vendor)
-    }
-
-    /// 端口工厂入口（`framework::ports_for` 按 `Objc2Metal` 绑定族分派至此）。
-    pub(crate) fn ports(
-        driver: &DriverEntry,
-        firmware: Option<&FirmwareEntry>,
-        ownership: &Ownership,
-    ) -> Ports {
-        let _ = (driver, firmware);
-        let ctx = context();
-        vendor_ports(ownership, ctx, context, enumerate, handle, "Metal", measure)
-    }
+    native_l3! { backend = "metal", vendor = "apple", version = "Metal" }
 
     // ── L4 厂商预置内核：MPS 经 native 通用工厂（registry.mps → 统一契约）─────────
 
     #[cfg(feature = "metal-mps")]
     mod mps {
-        use super::super::native::vendor;
+        use super::super::native;
         use crate::contract::Kernel;
         use crate::device::registry::KernelEntry;
         use crate::device::DeviceId;
@@ -879,30 +963,14 @@ mod metal {
         use std::collections::HashMap;
         use std::sync::{Arc, OnceLock};
 
-        /// 配置事实源：registry.toml 的 `mps` 字段 → 算子名 → (MPS 类名, 策略)。
-        static MPS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
-
-        fn mps_map() -> &'static HashMap<String, (String, KernelStrategy)> {
-            MPS_MAP.get_or_init(|| vendor::kernel_map(|e: &KernelEntry| e.mps.clone()))
-        }
-
-        /// 厂商内核工厂（`KernelFactoryFn` 契约）：`metal-<算子名>` → MPS 预置内核（native 通用工厂）。
-        /// 类名 / 策略由 `registry.toml` 驱动；MPS 调用由 `metal.toml` 内嵌桥承载。
-        pub fn metal_factory(
-            name: &str,
-            device: DeviceId,
-            dtype: DType,
-            layout: MemoryLayout,
-        ) -> Option<Arc<dyn Kernel>> {
-            vendor::factory("metal", name, device, dtype, layout, "metal-", mps_map())
-        }
+        native_l4! { backend = "metal", field = mps, prefix = "metal-", factory = metal_factory, map = mps_map, cache = MPS_MAP }
 
         #[cfg(test)]
         mod tests {
             use super::super::super::native::{self, Ctx};
             use super::super::context;
-            use super::{metal_factory, mps_map};
             use super::*;
+            use super::{metal_factory, mps_map};
             use crate::contract::ExecutionContext;
             use crate::device::{FrameworkArchive, KernelArchive, KernelEntry, Vendor};
             use crate::prof::operator::OpKind;
@@ -936,8 +1004,18 @@ mod metal {
 
             fn mps_archive() -> KernelArchive {
                 let entries: &[(&str, OpKind, KernelStrategy, &str)] = &[
-                    ("metal-matmul", OpKind::Matmul, KernelStrategy::Vendor, "MPSMatrixMultiplication"),
-                    ("metal-softmax", OpKind::Softmax, KernelStrategy::Vectorized, "MPSMatrixSoftMax"),
+                    (
+                        "metal-matmul",
+                        OpKind::Matmul,
+                        KernelStrategy::Vendor,
+                        "MPSMatrixMultiplication",
+                    ),
+                    (
+                        "metal-softmax",
+                        OpKind::Softmax,
+                        KernelStrategy::Vectorized,
+                        "MPSMatrixSoftMax",
+                    ),
                 ];
                 KernelArchive {
                     kernels: entries
@@ -951,14 +1029,22 @@ mod metal {
                             dtypes: vec![DType::F32],
                             mps: Some((*mps).to_string()),
                             cublas: None,
+                            musa: None,
                         })
                         .collect(),
                 }
             }
 
             fn mps_dispatcher() -> Dispatcher {
-                let mut dispatcher = Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
-                crate::reference::register_kernels(&mut dispatcher, &mps_archive(), gpu(), &shipped_frameworks(), metal_factory);
+                let mut dispatcher =
+                    Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+                crate::reference::register_kernels(
+                    &mut dispatcher,
+                    &mps_archive(),
+                    gpu(),
+                    &shipped_frameworks(),
+                    metal_factory,
+                );
                 dispatcher
             }
 
@@ -977,7 +1063,10 @@ mod metal {
             fn assert_close(actual: &[f32], expected: &[f32]) {
                 assert_eq!(actual.len(), expected.len(), "length mismatch");
                 for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                    assert!((a - e).abs() <= 1e-4 + 1e-4 * e.abs(), "index {i}: metal {a} vs reference {e}");
+                    assert!(
+                        (a - e).abs() <= 1e-4 + 1e-4 * e.abs(),
+                        "index {i}: metal {a} vs reference {e}"
+                    );
                 }
             }
 
@@ -1115,50 +1204,11 @@ mod cuda {
     use std::collections::HashMap;
     use std::sync::OnceLock;
 
-    fn nvidia_vendor(_name: &str) -> &'static str {
-        "nvidia"
-    }
-
-    /// 进程级 CUDA 上下文（native 桥：cuda.toml 内嵌 CUDA+cuBLAS 源码）。
-    pub(crate) fn context() -> Option<Arc<Ctx>> {
-        native::ctx("cuda")
-    }
-
-    /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 NVIDIA GPU。
-    fn enumerate(ctx: &Ctx) -> Vec<DetectedDevice> {
-        native::enumerate(&ctx.bridge, nvidia_vendor)
-    }
-
-    /// 端口工厂入口（`framework::ports_for` 按 `Cudarc` 绑定族分派至此）。
-    pub(crate) fn ports(
-        driver: &DriverEntry,
-        firmware: Option<&FirmwareEntry>,
-        ownership: &Ownership,
-    ) -> Ports {
-        let _ = (driver, firmware);
-        let ctx = context();
-        vendor_ports(ownership, ctx, context, enumerate, handle, "CUDA", measure)
-    }
+    native_l3! { backend = "cuda", vendor = "nvidia", version = "CUDA" }
 
     // ── L4 厂商预置内核：cuBLAS 经 native 通用工厂（registry.cublas → 统一契约）─────
 
-    /// 配置事实源：registry.toml 的 `cublas` 字段 → 算子名 → (cuBLAS 函数名, 策略)。
-    static CUBLAS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
-
-    fn cublas_map() -> &'static HashMap<String, (String, KernelStrategy)> {
-        CUBLAS_MAP.get_or_init(|| native::vendor::kernel_map(|e: &KernelEntry| e.cublas.clone()))
-    }
-
-    /// 厂商内核工厂（`KernelFactoryFn` 契约）：`cuda-<算子名>` → cuBLAS 预置内核（native 通用工厂）。
-    /// 函数名 / 策略由 `registry.toml` 驱动；cuBLAS 调用由 `cuda.toml` 内嵌桥承载。
-    pub fn cuda_factory(
-        name: &str,
-        device: DeviceId,
-        dtype: DType,
-        layout: MemoryLayout,
-    ) -> Option<Arc<dyn Kernel>> {
-        native::vendor::factory("cuda", name, device, dtype, layout, "cuda-", cublas_map())
-    }
+    native_l4! { backend = "cuda", field = cublas, prefix = "cuda-", factory = cuda_factory, map = cublas_map, cache = CUBLAS_MAP }
 
     #[cfg(test)]
     mod tests {
@@ -1200,13 +1250,21 @@ mod cuda {
                     dtypes: vec![DType::F32],
                     mps: None,
                     cublas: Some("cublasSgemm".to_string()),
+                    musa: None,
                 }],
             }
         }
 
         fn cuda_dispatcher() -> Dispatcher {
-            let mut dispatcher = Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
-            crate::reference::register_kernels(&mut dispatcher, &cuda_archive(), gpu(), &shipped_frameworks(), cuda_factory);
+            let mut dispatcher =
+                Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+            crate::reference::register_kernels(
+                &mut dispatcher,
+                &cuda_archive(),
+                gpu(),
+                &shipped_frameworks(),
+                cuda_factory,
+            );
             dispatcher
         }
 
@@ -1225,7 +1283,10 @@ mod cuda {
         fn assert_close(actual: &[f32], expected: &[f32]) {
             assert_eq!(actual.len(), expected.len(), "length mismatch");
             for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!((a - e).abs() <= 1e-3 + 1e-3 * e.abs(), "index {i}: cuda {a} vs reference {e}");
+                assert!(
+                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
+                    "index {i}: cuda {a} vs reference {e}"
+                );
             }
         }
 
@@ -1310,6 +1371,39 @@ mod cuda {
         // 配置事实源：cublas 映射取自 registry.toml。
         crate::rstest!(cuda_map_is_config_driven, [] {
             let map = cublas_map();
+            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("cublasSgemm"));
+            assert!(!map.contains_key("softmax"));
+        });
+    }
+}
+
+// ── 摩尔线程 MUSA / muBLAS 绑定族（native 桥：musa.toml 内嵌 MUSA+muBLAS 源码）──────
+
+#[cfg(feature = "musa")]
+mod musa {
+    use super::native::{self, handle, measure, Ctx};
+    use super::*;
+    use crate::contract::Kernel;
+    use crate::device::registry::KernelEntry;
+    use crate::dtype::DType;
+    use crate::std::shape::MemoryLayout;
+    use crate::strategy::KernelStrategy;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    native_l3! { backend = "musa", vendor = "mthreads", version = "MUSA" }
+
+    // ── L4 厂商预置内核：muBLAS 经 native 通用工厂（registry.musa → 统一契约）─────
+
+    native_l4! { backend = "musa", field = musa, prefix = "musa-", factory = musa_factory, map = musa_map, cache = MUSA_MAP }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // 无摩尔线程真机：仅做配置驱动的编译级校验（数值对拍待 MTT 硬件）。
+        crate::rstest!(musa_map_is_config_driven, [] {
+            let map = musa_map();
             assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("cublasSgemm"));
             assert!(!map.contains_key("softmax"));
         });
@@ -1971,7 +2065,8 @@ mod sycl {
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 use crate::device::registry::DriverBinding;
 
@@ -1982,7 +2077,8 @@ use crate::device::registry::DriverBinding;
     feature = "opencl",
     feature = "rocm",
     feature = "vulkan",
-    feature = "sycl"
+    feature = "sycl",
+    feature = "musa"
 ))]
 pub(crate) fn ports(
     driver: &DriverEntry,
@@ -1994,8 +2090,12 @@ pub(crate) fn ports(
         return metal::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "cuda")]
-    if driver.binding == DriverBinding::Cudarc {
+    if driver.binding == DriverBinding::Cudarc && driver.name == "cuda" {
         return cuda::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "musa")]
+    if driver.binding == DriverBinding::Cudarc && driver.name == "musa" {
+        return musa::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "opencl")]
     if driver.binding == DriverBinding::Libloading && driver.name == "opencl" {
@@ -2021,6 +2121,8 @@ pub(crate) fn ports(
 pub use cuda::cuda_factory;
 #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
 pub use metal::metal_factory;
+#[cfg(feature = "musa")]
+pub use musa::musa_factory;
 
 #[cfg(test)]
 mod tests {

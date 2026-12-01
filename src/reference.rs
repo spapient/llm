@@ -1908,6 +1908,7 @@ mod tests {
             dtypes: vec![DType::F32],
             mps: None,
             cublas: None,
+            musa: None,
         }
     }
 

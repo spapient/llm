@@ -1343,7 +1343,7 @@ mod tests {
         assert!(models.contains(&"Ascend 910B"));
         assert!(models.contains(&"Dimensity 9300 APU"));
         assert!(models.contains(&"Hygon DCU3"));
-        assert_eq!(profile.archive.devices.len(), 22);
+        assert_eq!(profile.archive.devices.len(), 23);
         let t600 = profile.archive.devices.iter().find(|d| d.model == "T600").unwrap();
         assert_eq!(t600.optimal_framework, Some("cuda".to_string()));
         assert_eq!(t600.optimal_isa, Some(IsaPreference::Vendor));

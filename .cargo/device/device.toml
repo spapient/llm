@@ -133,6 +133,17 @@ isas = ["vendor"]
 optimal_dtype = "f16"
 
 [[devices]]
+kind = "gpu"
+vendor = "mthreads"
+model = "MTT S80"
+frameworks = ["musa"]
+optimal_framework = "musa"
+arch = "musa"
+dtypes = ["f32", "f16", "bf16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
 kind = "npu"
 vendor = "apple"
 model = "Apple Neural Engine"

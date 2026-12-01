@@ -167,3 +167,16 @@ backend = "cuda"
 fallback = false
 dtypes = ["f32"]
 cublas = "cublasSgemm"
+
+# ── MUSA muBLAS 精确键（musa 绑定族，配置驱动厂商库内核）─────────────────────
+# 仅 musa feature 编译期登记。不手写任何 MUSA C++：musa 字段声明 muBLAS 预置内核
+# 函数名（muBLAS 兼容 cuBLAS 命名，故为 cublasSgemm），执行器经 native 桥调用
+# 摩尔线程已编译优化的 GPU 内核（类比 CUDA cuBLAS）。未覆盖算子由 native 参考兜底。
+[[kernels]]
+name = "musa-matmul"
+kind = "matmul"
+strategy = "vendor"
+backend = "musa"
+fallback = false
+dtypes = ["f32"]
+musa = "cublasSgemm"
