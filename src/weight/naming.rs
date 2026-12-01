@@ -4,7 +4,7 @@
 //! 前缀替换；不引入正则引擎，也不设外部插件回调链。配置只在导入期内存生效，不进容器线序。
 
 use crate::std::error::{FrameError, Result};
-use crate::weight::{validate_name, WeightBag, WeightEntry};
+use crate::weight::{validate_name, WeightBag};
 use std::collections::HashSet;
 
 /// 过滤规则闭集：当前仅后代前缀匹配。
@@ -65,24 +65,23 @@ pub enum RemapRule {
 }
 
 impl RemapRule {
-    /// 精确改名规则；两侧路径非法透传 [`validate_name`] 校验错误。
-    pub fn exact(from: &str, to: &str) -> Result<Self> {
+    /// 校验两侧路径并转 owned；构造器共用同一校验口径。
+    fn validated(from: &str, to: &str) -> Result<(String, String)> {
         validate_name(from)?;
         validate_name(to)?;
-        Ok(Self::Exact {
-            from: from.to_string(),
-            to: to.to_string(),
-        })
+        Ok((from.to_string(), to.to_string()))
+    }
+
+    /// 精确改名规则；两侧路径非法透传 [`validate_name`] 校验错误。
+    pub fn exact(from: &str, to: &str) -> Result<Self> {
+        let (from, to) = Self::validated(from, to)?;
+        Ok(Self::Exact { from, to })
     }
 
     /// 前缀替换规则；两侧路径非法透传 [`validate_name`] 校验错误。
     pub fn prefix(from: &str, to: &str) -> Result<Self> {
-        validate_name(from)?;
-        validate_name(to)?;
-        Ok(Self::Prefix {
-            from: from.to_string(),
-            to: to.to_string(),
-        })
+        let (from, to) = Self::validated(from, to)?;
+        Ok(Self::Prefix { from, to })
     }
 
     /// 规则命中时给出目标路径；未命中返回 `None`。
@@ -150,12 +149,7 @@ impl NamingConfig {
                     "weight: naming collision on '{target}'"
                 )));
             }
-            let restored = WeightEntry {
-                tensor: entry.tensor.clone(),
-                quant: entry.quant.clone(),
-                shard: entry.shard,
-            };
-            out.insert(target, restored)?;
+            out.insert(target, entry.clone())?;
         }
         Ok(out)
     }
