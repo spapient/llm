@@ -121,6 +121,47 @@ extern "C" int llm_sgemm(int m, int n, int k,
     }
 }
 
+// fp16 GEMM：a/b/c 为 IEEE754 binary16 位模式（2 字节/元素），MPS 内部 fp16 内核
+// （Apple GPU fp16 算力为 fp32 两倍；M5 Pro 实测纯内核 ~28.7 TFLOPS @4096³）。
+extern "C" int llm_hgemm(int m, int n, int k,
+                         const unsigned short *a, const unsigned short *b,
+                         unsigned short *c) {
+    @autoreleasepool {
+        if (m <= 0 || n <= 0 || k <= 0) return 0;
+        static std::mutex mtx;
+        std::lock_guard<std::mutex> lock(mtx);
+        id<MTLDevice> dev = shared_device();
+        if (!dev) return -1;
+        id<MTLCommandQueue> q = shared_queue();
+        static id<MTLBuffer> hab = nil, hbb = nil, hcb = nil;
+        static MPSMatrix *ham = nil, *hbm = nil, *hcm = nil;
+        static MPSMatrixMultiplication *hmm = nil;
+        static int hpm = 0, hpn = 0, hpk = 0;
+        if (hmm == nil || hpm != m || hpn != n || hpk != k) {
+            hab = [dev newBufferWithLength:(NSUInteger)m * k * 2 options:MTLResourceStorageModeShared];
+            hbb = [dev newBufferWithLength:(NSUInteger)k * n * 2 options:MTLResourceStorageModeShared];
+            hcb = [dev newBufferWithLength:(NSUInteger)m * n * 2 options:MTLResourceStorageModeShared];
+            MPSMatrixDescriptor *ad = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:k rowBytes:k * 2 dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *bd = [MPSMatrixDescriptor matrixDescriptorWithRows:k columns:n rowBytes:n * 2 dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *cd = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n rowBytes:n * 2 dataType:MPSDataTypeFloat16];
+            ham = [[MPSMatrix alloc] initWithBuffer:hab descriptor:ad];
+            hbm = [[MPSMatrix alloc] initWithBuffer:hbb descriptor:bd];
+            hcm = [[MPSMatrix alloc] initWithBuffer:hcb descriptor:cd];
+            hmm = [[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:m resultColumns:n interiorColumns:k];
+            hpm = m; hpn = n; hpk = k;
+        }
+        pmemcpy(hab.contents, a, (size_t)m * k * 2);
+        pmemcpy(hbb.contents, b, (size_t)k * n * 2);
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        [hmm encodeToCommandBuffer:cmd leftMatrix:ham rightMatrix:hbm resultMatrix:hcm];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status == MTLCommandBufferStatusError) return -2;
+        pmemcpy(c, hcb.contents, (size_t)m * n * 2);
+        return 0;
+    }
+}
+
 extern "C" int llm_softmax(int rows, int d, const float *x, float *y) {
     @autoreleasepool {
         if (rows <= 0 || d <= 0) return 0;

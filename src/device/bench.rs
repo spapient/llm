@@ -26,24 +26,41 @@ impl ExecutionContext for GpuCtx {
 }
 
 /// 测某厂商 GPU matmul 在 (m,k,n) 下每次 forward 的平均延迟与有效 GFLOP/s。
-fn bench_matmul(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
+/// f16 档输入在准备阶段 cast（真实推理中权重/激活本就 fp16），forward 内零转换。
+fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters: usize) {
     let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
     let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
     let gpu = DeviceId::gpu(Vendor::new(vendor), 0);
-    let a = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("a view");
-    let b = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("b view");
+    let (a, b) = match dtype {
+        DType::F16 => {
+            let ah = crate::dtype::float::f32_to_f16(0.5f32);
+            let bh = crate::dtype::float::f32_to_f16(0.25f32);
+            let sa = crate::storage::Storage::from_host_u16(vec![ah; m * k], gpu.clone());
+            let sb = crate::storage::Storage::from_host_u16(vec![bh; k * n], gpu.clone());
+            let a = crate::tensor::TensorView::contiguous(sa, crate::std::shape::Shape::new(&[m, k]))
+                .expect("a view");
+            let b = crate::tensor::TensorView::contiguous(sb, crate::std::shape::Shape::new(&[k, n]))
+                .expect("b view");
+            (a, b)
+        }
+        _ => {
+            let a = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("a view");
+            let b = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("b view");
+            (a, b)
+        }
+    };
     let Ok(kernel) = dispatcher.select(
         OpKind::Matmul,
         gpu.clone(),
-        DType::F32,
+        dtype,
         MemoryLayout::RowMajor,
         &[a.clone(), b.clone()],
     ) else {
-        eprintln!("[bench] {vendor}: 无可用内核，跳过");
+        eprintln!("[bench] {vendor} {dtype:?}: 无可用内核，跳过");
         return;
     };
     if kernel.strategy() != KernelStrategy::Vendor {
-        eprintln!("[bench] {vendor}: 未命中厂商 GPU 内核（strategy={:?}），跳过", kernel.strategy());
+        eprintln!("[bench] {vendor} {dtype:?}: 未命中厂商 GPU 内核（strategy={:?}），跳过", kernel.strategy());
         return;
     }
     let ctx = GpuCtx(gpu);
@@ -58,19 +75,23 @@ fn bench_matmul(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
     let per = el / iters as u32;
     let gflops = 2.0 * (m * k * n) as f64 / per.as_secs_f64() / 1e9;
     eprintln!(
-        "[bench] {vendor} matmul {m}×{k}×{n}: {:>10.1?}/iter  (~{gflops:.1} GFLOP/s, {iters} iters)",
+        "[bench] {vendor} {dtype:?} matmul {m}×{k}×{n}: {:>10.1?}/iter  (~{gflops:.1} GFLOP/s, {iters} iters)",
         per
     );
 }
 
 fn run(vendor: &str) {
     // 小矩阵暴露固定开销，大矩阵暴露有效算力。
-    bench_matmul(vendor, 64, 64, 64, 200);
-    bench_matmul(vendor, 256, 256, 256, 100);
-    bench_matmul(vendor, 512, 512, 512, 50);
-    bench_matmul(vendor, 1024, 1024, 1024, 20);
-    bench_matmul(vendor, 2048, 2048, 2048, 10);
-    bench_matmul(vendor, 4096, 4096, 4096, 5);
+    bench_matmul(vendor, DType::F32, 64, 64, 64, 200);
+    bench_matmul(vendor, DType::F32, 256, 256, 256, 100);
+    bench_matmul(vendor, DType::F32, 512, 512, 512, 50);
+    bench_matmul(vendor, DType::F32, 1024, 1024, 1024, 20);
+    bench_matmul(vendor, DType::F32, 2048, 2048, 2048, 10);
+    bench_matmul(vendor, DType::F32, 4096, 4096, 4096, 5);
+    // fp16：厂商 fp16 内核（Apple GPU fp16 算力为 fp32 两倍）。
+    bench_matmul(vendor, DType::F16, 1024, 1024, 1024, 20);
+    bench_matmul(vendor, DType::F16, 2048, 2048, 2048, 10);
+    bench_matmul(vendor, DType::F16, 4096, 4096, 4096, 5);
 }
 
 #[test]

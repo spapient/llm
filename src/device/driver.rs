@@ -382,6 +382,8 @@ mod libload {
 //   int                  llm_cap_flags(int idx);             // 可选，bit0=fp16 bit1=bf16
 //   int                  llm_sgemm(int m,int n,int k,        // 可选，C=A·B 行主序
 //                                  const float* a,const float* b,float* c);
+//   int                  llm_hgemm(int m,int n,int k,        // 可选，fp16（binary16 位模式）
+//                                  const uint16_t* a,const uint16_t* b,uint16_t* c);
 //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
 //                                    const float* x,float* y);
 
@@ -406,6 +408,9 @@ mod native {
     pub(crate) type FnCapFlags = unsafe extern "C" fn(i32) -> i32;
     pub(crate) type FnSgemm =
         unsafe extern "C" fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> i32;
+    /// fp16 GEMM：指针为 IEEE754 binary16 位模式（2 字节/元素）。
+    pub(crate) type FnHgemm =
+        unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
 
     /// 能力位（与 `llm_cap_flags` 对应）。
@@ -420,6 +425,8 @@ mod native {
         pub cap_flags: Option<FnCapFlags>,
         #[allow(dead_code)] // L4 契约入口：metal/cuda 等算子工厂使用，sycl 仅用 L3
         pub sgemm: Option<FnSgemm>,
+        #[allow(dead_code)]
+        pub hgemm: Option<FnHgemm>,
         #[allow(dead_code)]
         pub softmax: Option<FnSoftmax>,
     }
@@ -571,6 +578,7 @@ mod native {
             let handle = lib.get::<FnDevHandle>(b"llm_dev_handle\0").ok().map(|s| *s);
             let cap_flags = lib.get::<FnCapFlags>(b"llm_cap_flags\0").ok().map(|s| *s);
             let sgemm = lib.get::<FnSgemm>(b"llm_sgemm\0").ok().map(|s| *s);
+            let hgemm = lib.get::<FnHgemm>(b"llm_hgemm\0").ok().map(|s| *s);
             let softmax = lib.get::<FnSoftmax>(b"llm_softmax\0").ok().map(|s| *s);
             Some(Bridge {
                 _lib: lib,
@@ -579,6 +587,7 @@ mod native {
                 handle,
                 cap_flags,
                 sgemm,
+                hgemm,
                 softmax,
             })
         }
@@ -757,6 +766,28 @@ mod native {
                 Some((slice, view.shape().dims().to_vec()))
             }
 
+            /// 行主序连续 f16 主机视图 → 零拷贝 `&[u16]`（binary16 位模式）+ 形状；
+            /// 不可借用时返回 `None`（f16 目前无通用解码回退，调用方报错）。
+            fn f16_slice(view: &crate::tensor::TensorView) -> Option<(&[u16], Vec<usize>)> {
+                if view.dtype() != DType::F16
+                    || view.layout() != crate::std::shape::MemoryLayout::RowMajor
+                    || !view.is_contiguous()
+                {
+                    return None;
+                }
+                let bytes = view.storage().host_bytes()?;
+                let off = view.elem_offset().checked_mul(2)?;
+                let numel = view.numel_checked().ok()?;
+                let end = off.checked_add(numel.checked_mul(2)?)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                // SAFETY: f16 主机存储 2 字节无 padding；偏移按元素对齐；范围已按字节校验。
+                let ptr = unsafe { bytes.as_ptr().add(off) } as *const u16;
+                let slice = unsafe { std::slice::from_raw_parts(ptr, numel) };
+                Some((slice, view.shape().dims().to_vec()))
+            }
+
             fn sgemm(
                 &self,
                 a: &[f32],
@@ -786,6 +817,38 @@ mod native {
                 };
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!("native sgemm rc={rc}")));
+                }
+                Ok(out)
+            }
+
+            fn hgemm(
+                &self,
+                a: &[u16],
+                b: &[u16],
+                m: usize,
+                k: usize,
+                n: usize,
+            ) -> Result<Vec<u16>> {
+                if m * n == 0 {
+                    return Ok(Vec::new());
+                }
+                let f = self.ctx.bridge.hgemm.ok_or_else(|| {
+                    FrameError::InvalidState("native: llm_hgemm absent".into())
+                })?;
+                let mut out = vec![0u16; m * n];
+                // SAFETY: 桥 C ABI，行主序 C=A·B（binary16 位模式）；缓冲长度 m·k / k·n / m·n 一致。
+                let rc = unsafe {
+                    f(
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        a.as_ptr(),
+                        b.as_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("native hgemm rc={rc}")));
                 }
                 Ok(out)
             }
@@ -820,7 +883,7 @@ mod native {
             ) -> Result<Vec<TensorView>> {
                 let dev = ctx.device();
                 let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
-                if dt != DType::F32 {
+                if dt != DType::F32 && dt != DType::F16 {
                     return Err(FrameError::UnsupportedDtype(dt.as_str()));
                 }
                 match self.op {
@@ -831,7 +894,36 @@ mod native {
                                 inputs.len()
                             )));
                         };
-                        // 行主序连续 f32 输入：零拷贝借用直接进桥，免 read_view 物化 memcpy。
+                        // fp16：零拷贝 u16 位模式直通桥 llm_hgemm（厂商 fp16 内核，无中间 cast）。
+                        if dt == DType::F16 {
+                            let (sa, da) = Self::f16_slice(a).ok_or_else(|| {
+                                FrameError::InvalidState(
+                                    "native f16 matmul: 输入须为行主序连续主机视图".into(),
+                                )
+                            })?;
+                            let (sb, db) = Self::f16_slice(b).ok_or_else(|| {
+                                FrameError::InvalidState(
+                                    "native f16 matmul: 输入须为行主序连续主机视图".into(),
+                                )
+                            })?;
+                            if da.len() != 2 || db.len() != 2 {
+                                return Err(FrameError::shape_mismatch(
+                                    &[2, 2],
+                                    &[da.len(), db.len()],
+                                ));
+                            }
+                            let (m, k) = (da[0], da[1]);
+                            let (k2, n) = (db[0], db[1]);
+                            if k != k2 {
+                                return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                            }
+                            let out = self.hgemm(sa, sb, m, k, n)?;
+                            return Ok(vec![crate::tensor::TensorView::contiguous(
+                                crate::storage::Storage::from_host_u16(out, dev),
+                                crate::std::shape::Shape::new(&[m, n]),
+                            )?]);
+                        }
+                        // f32：行主序连续输入零拷贝借用直接进桥，免 read_view 物化 memcpy。
                         let (m, n, out) =
                             if let (Some((sa, da)), Some((sb, db))) = (Self::f32_slice(a), Self::f32_slice(b))
                             {
@@ -910,7 +1002,7 @@ mod native {
             prefix: &str,
             map: &HashMap<String, (String, KernelStrategy)>,
         ) -> Option<Arc<dyn Kernel>> {
-            if dtype != DType::F32 {
+            if dtype != DType::F32 && dtype != DType::F16 {
                 return None;
             }
             let op_name = name.strip_prefix(prefix)?.replace('-', "_");
@@ -1080,7 +1172,12 @@ mod metal {
                             strategy: *strategy,
                             backend: "metal-mps".to_string(),
                             fallback: false,
-                            dtypes: vec![DType::F32],
+                            // matmul 登记 f32+f16（MPS fp16 内核），softmax 仅 f32。
+                            dtypes: if *kind == OpKind::Matmul {
+                                vec![DType::F32, DType::F16]
+                            } else {
+                                vec![DType::F32]
+                            },
                             mps: Some((*mps).to_string()),
                             cublas: None,
                             musa: None,
@@ -1129,6 +1226,7 @@ mod metal {
                 let _ = ctx_or_skip();
                 let b = native::bridge("metal").expect("native bridge");
                 assert!(b.sgemm.is_some(), "桥应导出 llm_sgemm");
+                assert!(b.hgemm.is_some(), "桥应导出 llm_hgemm");
                 assert!(b.softmax.is_some(), "桥应导出 llm_softmax");
             });
 
@@ -1141,6 +1239,54 @@ mod metal {
                 let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
                 let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
                 assert_close(&actual, &expected);
+            });
+
+            // fp16 矩阵乘：桥 llm_hgemm（MPS fp16 内核）vs 主机 f32 oracle（fp16 精度容差）。
+            crate::rstest!(metal_mps_hgemm_matches_reference, [] {
+                use crate::dtype::float::{f16_to_f32, f32_to_f16};
+                let _ = ctx_or_skip();
+                let d = mps_dispatcher();
+                let (m, k, n) = (64usize, 64, 64);
+                // 确定性伪随机输入（幅值 ≤1，避免 fp16 溢出；不依赖 rand crate）。
+                let a32: Vec<f32> = (0..m * k)
+                    .map(|i| ((i as f32 * 0.371).sin() * 0.8) as f32)
+                    .collect();
+                let b32: Vec<f32> = (0..k * n)
+                    .map(|i| ((i as f32 * 0.523).cos() * 0.7) as f32)
+                    .collect();
+                let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+                let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+                let a = crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(ah, gpu()),
+                    crate::std::shape::Shape::new(&[m, k]),
+                )
+                .expect("a view");
+                let b = crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(bh, gpu()),
+                    crate::std::shape::Shape::new(&[k, n]),
+                )
+                .expect("b view");
+                let af = f32_view(&[m, k], &a32);
+                let bf = f32_view(&[k, n], &b32);
+                let expected =
+                    host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
+                        .unwrap();
+                let kernel = d
+                    .select(OpKind::Matmul, gpu(), DType::F16, MemoryLayout::RowMajor, &[a.clone(), b.clone()])
+                    .expect("select metal f16 kernel");
+                let outs = kernel.forward(&GpuCtx, &[a, b]).expect("forward");
+                let bytes = outs[0].storage().host_bytes().expect("host output");
+                let actual: Vec<f32> = bytes
+                    .chunks_exact(2)
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (a - e).abs() <= 5e-2 * e.abs().max(1.0),
+                        "index {i}: metal f16 {a} vs reference {e}"
+                    );
+                }
             });
 
             // 行 softmax：配置驱动厂商内核 vs 主机 oracle。

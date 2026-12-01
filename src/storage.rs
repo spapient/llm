@@ -210,6 +210,19 @@ impl Storage {
         })
     }
 
+    /// 由 f16 位模式（u16 元素）向量零拷贝装配；元素数 ×2 恰为字节长度。
+    pub fn from_host_u16(elems: Vec<u16>, device: DeviceId) -> Arc<Self> {
+        let byte_len = elems.len() * 2;
+        let bytes = vec_u16_into_bytes(elems);
+        Arc::new(Self {
+            kind: StorageKind::Owned { bytes },
+            dtype: DType::F16,
+            device,
+            align: 1,
+            byte_len,
+        })
+    }
+
     pub fn from_block(
         base: Arc<dyn MemoryBlock>,
         byte_offset: usize,
@@ -295,6 +308,15 @@ fn vec_f32_into_bytes(v: Vec<f32>) -> Vec<u8> {
     let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
     // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×4 换算。
     unsafe { Vec::from_raw_parts(ptr as *mut u8, len * 4, cap * 4) }
+}
+
+/// `Vec<u16>`（f16 位模式）重解释为 `Vec<u8>`，长度 / 容量按 ×2 换算。
+fn vec_u16_into_bytes(v: Vec<u16>) -> Vec<u8> {
+    assert!(v.len() <= isize::MAX as usize / 2, "u16 vec byte length overflow");
+    let mut v = std::mem::ManuallyDrop::new(v);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×2 换算。
+    unsafe { Vec::from_raw_parts(ptr as *mut u8, len * 2, cap * 2) }
 }
 
 #[cfg(test)]

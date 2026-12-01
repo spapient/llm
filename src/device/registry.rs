@@ -1621,7 +1621,13 @@ mod tests {
         assert_eq!(metal.len(), 2);
         for entry in &metal {
             assert!(!entry.fallback);
-            assert_eq!(entry.dtypes, vec![DType::F32]);
+            // matmul 登记 f32+f16（MPS fp16 内核），其余算子仅 f32。
+            let expected = if entry.kind == OpKind::Matmul {
+                vec![DType::F32, DType::F16]
+            } else {
+                vec![DType::F32]
+            };
+            assert_eq!(entry.dtypes, expected);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：每条 metal-mps 精确键必须指定 MPS 内核类名。
             assert!(entry.mps.as_deref().is_some_and(|m| m.starts_with("MPS")));
