@@ -274,6 +274,34 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：沿用 `leaf_bag!` 宏驱动传统，抽 `stateless_layer!`（族 / 算子 / 标签作参，单入前向）与 `norm_layer!`（袋持单权重、`eps` 进属性表、前向 `(x, weight)`）；四层迁入宏，公开 `new` / `eps` / `attrs` 签名与档案装配调用保持不变。
 - **数据**：`layers.rs` 128 增 180 删、净减 52 行；exact 重复 115 → 110 groups；本机 530 passed / 8 skipped / 0 failed，clippy 0 warning、fmt 干净；远端 musa lib 409 passed / 6 ignored、bin 12 passed / 0 failed，真机对拍 ok；层前向数值、参数收集与 `eps` 属性对账不变。
 
+#### F32 后端七站接入盘点：L3 设备层 / L4 内核桥分层对账（只读，不改动接线）
+
+- **口径**：`native` 为常驻主机参考回退（无 feature、无原生依赖）。七张原生栈各一条 Cargo feature，接入分两层——**L3 设备层**（`context` 探测枚举 / `handle` 句柄 / `measure` 能力 / `ports` 固件端口）；**L4 内核桥**（`native_l4!` 标签映射缓存 + 厂商内核工厂，`registry.toml` 精确键，真机对拍用例）。两条通用引擎只写一次：`libload`（`driver.rs` 310）负责读档案 → dlopen → 按符号名取原语；`native`（410）负责把 `<backend>.toml` 内嵌源码运行期编译 → 哈希缓存 → dlopen → 统一 C ABI（`llm_dev_count/name/handle/cap_flags/sgemm/hgemm/softmax/host_unregister`）。装载/编译桥各站零专属加载码。
+
+- **七站矩阵**（行号基于当前工作区 `src/device/driver.rs`；登记状态取 `.cargo/device/framework.toml`）：
+
+| 栈 | feature / 登记 | 绑定族 · 依赖 | 桥源码归档 | L3 设备层 | L4 内核桥 | registry 精确键 | factory 导出 | 对拍实测 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cuda | `cuda` / preview / linux·windows | libloading；cudarc 0.19.10 optional（**Rust 侧零 use**，P2 预留） | `cuda.toml` 113 行；符号 `cap/dev/sgemm`（无 hgemm/softmax） | `native_l3!`（1480）桥 ctx | `native_l4!` cublas（1484） | `cuda-matmul` f32 | `cuda_factory`（2852） | region41 V100 sm70：CUDA 12.6 sgemm 对拍 MATCH；13.x cuBLAS 创建即 `NOT_SUPPORTED(8)`（F22） |
+| metal | `metal` / preview；`metal-mps` / preview；`metal-mpsgraph` / placeholder / apple | system-framework；objc2·foundation·metal·block2 optional（零 use）+ libloading | `metal.toml` 221 行；符号 `cap/dev/hgemm/sgemm/softmax`（最全） | `native_l3!`（1167）桥 ctx | `native_l4!` mps（1183，仅 `metal-mps`） | `metal-matmul` f32·f16；`metal-softmax` f32 | `metal_factory`（2854，需 metal-mps + apple） | 本机 Apple Silicon：桥七符号齐备断言 + matmul 对拍 |
+| musa | `musa` / preview / linux·windows | libloading（不依赖 cudarc） | `musa.toml` 197 行；符号 `cap/dev/hgemm/host_unregister/sgemm` | `native_l3!`（1669）桥 ctx | `native_l4!` musa（1673） | `musa-matmul` f32·f16 | `musa_factory`（2856） | S4000 SDK 5.2：sgemm/hgemm 对拍 MATCH，bf16 `mublasGemmEx` 小矩阵 MATCH；4096³ 性能分段已测（F19–F21） |
+| opencl | `opencl` / preview / linux·win·android·macos | libloading | `opencl.toml` 956 行（最大；内嵌 xe/block/baseline OpenCL C 内核）；符号 `cap/dev/hgemm/sgemm` | 手写 libloading 枚举（`clGetPlatformIDs/DeviceIDs/DeviceInfo`，1892）；`measure` 回退档案不实测 | `native_l4!` opencl（2012） | `opencl-matmul` f32·f16 | `opencl_factory`（2858） | Win UHD750 f32 `sgemm_xe`；f16 网格对齐口径搁置待真机复核（290） |
+| sycl | `sycl` / **登记 placeholder** / linux·win·macos | libloading | `sycl.toml` 146 行；符号 `cap/dev/sgemm`（无 hgemm/softmax） | native 桥 `count/enumerate/handle/measure`（2604） | `native_l4!` sycl（2593） | `sycl-matmul` f32 | `sycl_factory`（2860） | 无 oneAPI/icpx，桥 `.cpp` 未本机构建；仅静态符号核对，编译验证留真机 P2 |
+| rocm | `rocm` / placeholder / linux | libloading | 无桥源码；`hipGetDeviceCount/hipDeviceGetName` 探针符号 | 手写 libloading 枚举（2288）；`measure` 回退档案 | **无** | **无** | **无导出** | 无 |
+| vulkan | `vulkan` / placeholder / linux·win·android·macos | libloading | 无桥源码；`vkEnumeratePhysicalDevices/vkGetPhysicalDeviceProperties` 探针符号 | 手写 libloading 实例→物理设备→属性枚举（2453）；`measure` 回退档案 | **无**（注释 2360：生态无 BLAS C ABI，须手写 SPIR-V，违背零手写约束） | **无** | **无导出** | 无 |
+
+- **装配对账**：ports 分派（2819–2848）七栈全在位，未匹配回 `Ports::new(None,None,None)`；factory 公开导出仅五站——cuda / metal-mps / musa / opencl / sycl，**rocm、vulkan 无工厂**（与 L4 缺席一致：设备可被枚举命中，但内核工厂缺席，算子回退 native reference）。子能力位 `cuda-cudnn` / `cuda-nccl` / `metal-mpsgraph` 全部 placeholder，`src/` 仅 `registry.rs` 档案对账引用 `requires`，无真实接线；唯一已接线子能力是 `metal-mps`。
+
+- **门禁实测（本轮只读盘点，未改代码）**：本机 `cargo check --workspace` 0 error；`cargo check --features backends-all` 0 error；默认 `cargo test --workspace --all-targets` lib 406 passed / 6 ignored、bin 12、testkit 93 / 2 ignored、xtask 19，0 failed；clippy 默认与 `backends-all` 双闸 0 warning，`fmt --check` 干净。
+
+- **落差与风险（不回浸，仅登记）**：
+  1. **sycl 登记口径偏保守**：`framework.toml` 标 `placeholder`（仅门控/绑定声明），代码骨架实际已到 L3 桥 + L4 工厂 + registry 键 + 对拍用例；缺的是真机编译/运行库验证，而非代码空壳。建议阶段口径细分「代码骨架 preview / 运行库 placeholder」，避免重演旧仓教训——mkl_sycl_blas 缺失回退 OpenCL 仍挂 Sycl 标签被误记已验证。
+  2. **L3 完备度不齐**：cuda / metal / opencl 有 probe + real_handle + firmware 三类独立用例；musa / sycl 仅经桥 `context()` 判定，无独立枚举/句柄/固件用例；rocm / vulkan 仅枚举轨，能力 `measure` 直接回退档案，不实测 fp16/bf16。
+  3. **预留绑定 crate 未直连**：cudarc、objc2 系在 Rust 侧零 `use`（`cargo-machete` 与 `unused_dependencies` 已 ignore）；当前后端全部经 libloading + 配置内嵌源码运行期编译 dlopen，真实 crate 直连 / 设备侧内核注册属 P2 冻结边界。
+  4. **文档漂移**：`src/device/README.md` 386 段仍描述 CUDA 经 `cudarc` 直连 FFI（`CudaProbe`/`cuDeviceGetCount`），与当前 native 桥实现不一致，待接线层回浸时一并改正。
+  5. **算子 / 精度覆盖**：L4 精确键仅 matmul（metal 另加 softmax），其余算子族由 native reference 兜底；设备内核精度 cuda / sycl 仅 f32，musa / metal / opencl f32 + f16；设备侧 bf16 / i8 内核未接（musa bf16 `llm_bgemm` 桥入口留 P2）。
+  6. **画像预留标签**：`device.toml` 中 `odnn/zdnn/qdnn/ov/coreml/cann/ethos/neuware/qnn/ttnn/neuron/mtia/openexplorer/hip` 等无对应 feature 与代码，仅画像目录条目，不在七主栈接线轴内。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
