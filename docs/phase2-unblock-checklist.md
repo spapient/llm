@@ -74,7 +74,7 @@
 
 **环境前提**
 - [x] 首条贯通栈选定：优先 CPU 参考栈（native reference）先把链路跑通对拍，不依赖真机；真机栈作为第二步回读句柄。A2（`bcb02d0`）已把 e2e 回路参考档回退从形状校验升级为 oracle 容差对账，主机参考栈对拍闭环。
-- [ ] 真机候选复测：region41 V100（CUDA 12.6 库，禁止 13.0 运行库上 sm70）；或本机 Metal（MPS 句柄 + `.metal` 注册）。Win 机栈库不齐（缺 cudnn/nccl、oneMKL/oneDNN、clblast），仅作对照不作为首条闭环。
+- [x] 真机候选复测：本机 Metal（`--features metal-mps` 10 项 driver 测试全过：probe 枚举、real_handle registryID 非零、firmware Healthy、matmul/hgemm/softmax 对拍 reference 一致，本轮复测）。region41 V100（CUDA 12.6 库，禁止 13.0 运行库上 sm70）待同步仓后复测；Win 机栈库不齐（缺 cudnn/nccl、oneMKL/oneDNN、clblast），仅作对照不作为首条闭环。
 
 **接线前提**
 - [ ] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。接缝拆解与 ADR 见 `phase2-a1-handle-lifecycle-design.md` §3（ADR-A1-001 委托 driver 端口）。
