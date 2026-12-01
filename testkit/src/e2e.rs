@@ -7,16 +7,20 @@
 use llm::context::Context;
 use llm::contract::ExecutionContext;
 use llm::contract::{Kernel, OpKey, Operator};
+use llm::dtype::DType;
 use llm::format::{read_as, write, FormatKind};
 use llm::graph::{Executable, VMExecutor, VMInstruction};
 use llm::pipeline::assemble_dispatcher;
 use llm::prof::operator::{OpDef, OpKind};
 use llm::registry::Dispatcher;
 use llm::std::error::{FrameError, Result};
-use llm::std::shape::MemoryLayout;
+use llm::std::shape::{MemoryLayout, Shape};
+use llm::storage::Storage;
 use llm::tensor::TensorView;
 use llm::weight::{WeightBag, WeightEntry};
 use std::sync::Arc;
+
+use crate::verify;
 
 /// 回路阶段报告：阶段名、是否通过与失败原因（通过时为 `None`）。
 #[derive(Clone, Debug, Default)]
@@ -92,18 +96,39 @@ pub fn run() -> Result<Report> {
     Ok(report)
 }
 
-/// 参考档回退实跑：Silu 单元素族；校验输出数量与形状对账。
+/// 参考档回退实跑：Silu 单元素族；装配链输出与独立参考档 oracle 逐张量容差对账。
 fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> {
-    let input = crate::unit::fixture_view(&[2, 3])?;
-    let outs = dispatcher.run(
+    let elems = vec![1.0, 2.0, 3.0, -1.0, 0.5, 2.0];
+    let input = TensorView::contiguous(
+        Storage::from_host_f32(elems, ctx.device()),
+        Shape::new(&[2, 3]),
+    )?;
+
+    let actual = dispatcher.run(
         OpKind::Silu,
         ctx,
         std::slice::from_ref(&input),
         MemoryLayout::RowMajor,
     )?;
-    if outs.len() != 1 || outs[0].shape() != input.shape() {
+    if actual.len() != 1 || actual[0].shape() != input.shape() {
         return Err(FrameError::InvalidState(
             "reference fallback output shape mismatch".into(),
+        ));
+    }
+
+    // oracle：独立参考档调度器取同一 Silu 参考内核，与装配链候选逐张量容差对账。
+    let oracle = verify::reference_dispatcher().select(
+        OpKind::Silu,
+        ctx.device(),
+        DType::F32,
+        MemoryLayout::RowMajor,
+        std::slice::from_ref(&input),
+    )?;
+    let expected = oracle.forward(ctx, std::slice::from_ref(&input))?;
+    let reports = verify::compare_outputs(&expected, &actual, None)?;
+    if !verify::all_matched(&reports) {
+        return Err(FrameError::InvalidState(
+            "e2e reference fallback mismatches reference oracle".into(),
         ));
     }
     Ok(())
