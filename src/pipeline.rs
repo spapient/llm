@@ -6,10 +6,11 @@
 
 use crate::context::Context;
 use crate::contract::{ExecutionContext, KernelRegistry, KernelRunner, P2PCommunicator};
+use crate::device::DeviceId;
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
-use crate::reference::{reference_factory, register_kernels};
+use crate::reference::{reference_factory, register_kernels, KernelFactoryFn};
 use crate::registry::Dispatcher;
 use crate::std::error::{FrameError, Result};
 use crate::std::shape::MemoryLayout;
@@ -42,7 +43,7 @@ impl PipelineStage {
 /// 兜底轨均由内核注册表档案决定，按本机已编译 feature 门控登记。
 pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
     let mut dispatcher = Dispatcher::from_profile(profile);
-    // native 参考兜底：reference_factory 只认 ref-* 键，metal-* 条目返回 None 跳过。
+    // native 参考兜底：reference_factory 只认 ref-* 键，厂商条目返回 None 跳过。
     register_kernels(
         &mut dispatcher,
         &profile.kernels,
@@ -50,70 +51,49 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         &profile.frameworks,
         reference_factory,
     );
-    // Metal MPS GPU 精确键挂 gpu:apple:0：metal_factory 只认 metal-* 键，内核类名由 registry.toml
-    // 的 mps 字段声明、框架库由 driver.toml 的 library 字段 dlopen（配置驱动，零手写着色器）。
-    // cpu 查询无精确命中 → 参考兜底；gpu:apple:0 命中厂商预置内核。仅 apple + metal-mps 编译。
-    #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        crate::device::DeviceId::gpu(crate::device::Vendor::new("apple"), 0),
-        &profile.frameworks,
-        crate::device::driver::metal_factory,
-    );
-    // CUDA cuBLAS GPU 精确键挂 gpu:nvidia:0：cuda_factory 只认 cuda-* 键，内核函数名由
-    // registry.toml 的 cublas 字段声明（配置驱动，零手写 CUDA C++/PTX）。cpu 查询走参考兜底。
-    #[cfg(feature = "cuda")]
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        crate::device::DeviceId::gpu(crate::device::Vendor::new("nvidia"), 0),
-        &profile.frameworks,
-        crate::device::driver::cuda_factory,
-    );
-    // MUSA muBLAS GPU 精确键挂 gpu:mthreads:0：musa_factory 只认 musa-* 键，内核函数名由
-    // registry.toml 的 musa 字段声明（muBLAS 兼容 cuBLAS 命名，零手写 MUSA C++）。cpu 走参考兜底。
-    #[cfg(feature = "musa")]
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        crate::device::DeviceId::gpu(crate::device::Vendor::new("mthreads"), 0),
-        &profile.frameworks,
-        crate::device::driver::musa_factory,
-    );
-    // SYCL oneMKL GPU 精确键挂 gpu:intel:0：sycl_factory 只认 sycl-* 键，内核函数名由
-    // registry.toml 的 sycl 字段声明（oneMKL SYCL GEMM，Intel 厂商内核，零手写 kernel）。
-    #[cfg(feature = "sycl")]
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        crate::device::DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
-        &profile.frameworks,
-        crate::device::driver::sycl_factory,
-    );
-    // OpenCL GPU 精确键挂 gpu:intel:0：opencl_factory 只认 opencl-* 键，内核名由
-    // registry.toml 的 opencl 字段声明（opencl.toml 内嵌桥的 sgemm_xe，Intel 核显
-    // 实测最优形状）。与 sycl 同为 vendor 档，未命中时由 native 参考兜底。
-    #[cfg(feature = "opencl")]
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        crate::device::DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
-        &profile.frameworks,
-        crate::device::driver::opencl_factory,
-    );
-    // Vulkan compute shader GPU 精确键挂 gpu:intel:0：vulkan_factory 只认 vulkan-* 键，
-    // 内核符号由 registry.toml 的 vulkan 字段声明（vulkan.toml 内嵌桥离线 SPIR-V
-    // compute GEMM）。桥取枚举首块带 compute 队列的设备，当前真机为 Intel 核显；
-    // 未命中时由 native 参考兜底。
-    #[cfg(feature = "vulkan")]
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        crate::device::DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
-        &profile.frameworks,
-        crate::device::driver::vulkan_factory,
-    );
+    // 已编译后端栈：设备档 + 厂商工厂一次遍历登记；栈名 / 标签前缀 / 内核符号由档案与
+    // factory 自身声明，装配侧不写按栈分支。未启用 feature 的表项不参与编译。
+    let backends: &[(DeviceId, KernelFactoryFn)] = &[
+        #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
+        (
+            DeviceId::gpu(crate::device::Vendor::new("apple"), 0),
+            crate::device::driver::metal_factory,
+        ),
+        #[cfg(feature = "cuda")]
+        (
+            DeviceId::gpu(crate::device::Vendor::new("nvidia"), 0),
+            crate::device::driver::cuda_factory,
+        ),
+        #[cfg(feature = "musa")]
+        (
+            DeviceId::gpu(crate::device::Vendor::new("mthreads"), 0),
+            crate::device::driver::musa_factory,
+        ),
+        #[cfg(feature = "sycl")]
+        (
+            DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+            crate::device::driver::sycl_factory,
+        ),
+        #[cfg(feature = "opencl")]
+        (
+            DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+            crate::device::driver::opencl_factory,
+        ),
+        #[cfg(feature = "vulkan")]
+        (
+            DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+            crate::device::driver::vulkan_factory,
+        ),
+    ];
+    for (device, factory) in backends {
+        register_kernels(
+            &mut dispatcher,
+            &profile.kernels,
+            device.clone(),
+            &profile.frameworks,
+            *factory,
+        );
+    }
     dispatcher
 }
 

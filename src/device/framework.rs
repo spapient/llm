@@ -8,6 +8,16 @@
 use crate::device::driver::{CpuDriver, NativeDriver};
 use crate::device::firmware::{CpuFirmware, FirmwareInfo, FirmwareReport, Health};
 use crate::device::hardware::{CpuProbe, DetectedDevice, DeviceProbe};
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl",
+    feature = "musa"
+))]
+use crate::device::registry::DriverBinding;
 use crate::device::registry::{
     DeviceArchive, DeviceEntry, DriverArchive, DriverEntry, FirmwareArchive, FirmwareEntry,
     FrameworkArchive, FrameworkStatus,
@@ -259,6 +269,22 @@ impl FirmwareReport for ConfigFirmware {
     }
 }
 
+/// 已编译后端族的端口匹配规则：绑定族 + 可选档案栈名；命中后交
+/// [`crate::device::driver::ports`] 分族装配，未命中回退骨架占位端口。
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl",
+    feature = "musa"
+))]
+struct PortRule {
+    binding: DriverBinding,
+    name: Option<&'static str>,
+}
+
 /// 配置驱动端口工厂：骨架期占位（probe 空 / driver 占位句柄 / report 回退档案）；
 /// P2 按 `driver.binding` 分族填真实 FFI（cudarc / objc2-metal / libloading），
 /// 并按 `firmware` 配置填版本 / 健康 / 能力实测。
@@ -267,41 +293,60 @@ fn ports_for(
     firmware: Option<&FirmwareEntry>,
     ownership: &Ownership,
 ) -> Ports {
-    // 真实 FFI 按 binding 分族落地：通用厂商库执行器（配置驱动，零手写着色器）。
-    #[cfg(all(feature = "metal", target_vendor = "apple"))]
-    if driver.binding == crate::device::registry::DriverBinding::Objc2Metal {
-        return crate::device::driver::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "cuda")]
-    if driver.binding == crate::device::registry::DriverBinding::Cudarc && driver.name == "cuda" {
-        return crate::device::driver::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "opencl")]
-    if driver.binding == crate::device::registry::DriverBinding::Libloading
-        && driver.name == "opencl"
+    #[cfg(any(
+        feature = "metal",
+        feature = "cuda",
+        feature = "opencl",
+        feature = "rocm",
+        feature = "vulkan",
+        feature = "sycl",
+        feature = "musa"
+    ))]
     {
-        return crate::device::driver::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "rocm")]
-    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "rocm"
-    {
-        return crate::device::driver::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "vulkan")]
-    if driver.binding == crate::device::registry::DriverBinding::Libloading
-        && driver.name == "vulkan"
-    {
-        return crate::device::driver::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "sycl")]
-    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "sycl"
-    {
-        return crate::device::driver::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "musa")]
-    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "musa"
-    {
-        return crate::device::driver::ports(driver, firmware, ownership);
+        // 真实 FFI 按 binding 分族落地：匹配规则来自设备档案，装配侧不写按栈 if 分支。
+        let rules: &[PortRule] = &[
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            PortRule {
+                binding: DriverBinding::Objc2Metal,
+                name: None,
+            },
+            #[cfg(feature = "cuda")]
+            PortRule {
+                binding: DriverBinding::Cudarc,
+                name: Some("cuda"),
+            },
+            #[cfg(feature = "musa")]
+            PortRule {
+                binding: DriverBinding::Libloading,
+                name: Some("musa"),
+            },
+            #[cfg(feature = "opencl")]
+            PortRule {
+                binding: DriverBinding::Libloading,
+                name: Some("opencl"),
+            },
+            #[cfg(feature = "rocm")]
+            PortRule {
+                binding: DriverBinding::Libloading,
+                name: Some("rocm"),
+            },
+            #[cfg(feature = "vulkan")]
+            PortRule {
+                binding: DriverBinding::Libloading,
+                name: Some("vulkan"),
+            },
+            #[cfg(feature = "sycl")]
+            PortRule {
+                binding: DriverBinding::Libloading,
+                name: Some("sycl"),
+            },
+        ];
+        let matched = rules.iter().any(|rule| {
+            rule.binding == driver.binding && rule.name.is_none_or(|name| driver.name == name)
+        });
+        if matched {
+            return crate::device::driver::ports(driver, firmware, ownership);
+        }
     }
     let _ = (driver, firmware); // 其余族真实 FFI 待落地，骨架期占位
     Ports {
