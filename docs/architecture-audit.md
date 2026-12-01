@@ -203,6 +203,14 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **代码质量**：`native` mod 内 4 处与父 mod 同集（metal/cuda/musa/sycl/opencl）的重复 `cfg(any(...))` 删除，父 mod 门控已覆盖；校正两处过时「metal/cuda 共享」注释；`libloading` 依赖从 `metal-mps` 子能力上提到 `metal` 主栈（依赖归属修正）。
 - **验证**：门禁十阶段全绿，529 passed / 8 skipped；default / musa / backends-all 三配置 check 与 clippy 干净；单开 musa 的 dead_code 警告为既有骨架占位（基线同 12 行，非本轮引入）。
 
+#### F22 CUDA V100 真机闭环：sm70 须走 CUDA12.6，13.x cuBLAS 创建即 NOT_SUPPORTED
+
+- **现象**：region41（Tesla V100-SXM2-32GB，sm70，80 SM，驱动 580.105.08）`cargo test --features cuda` 编译干净，但 410 passed / 1 failed：`cuda_matmul_matches_reference` 报 `native sgemm rc=-1`。设备枚举/属性用例（count/name/handle/cap_flags）全过，仅 GEMM 段失败。
+- **裸探针定位**：独立 `probe.cu`（`cudaGetDeviceCount → cublasCreate → cudaMalloc → cublasSgemm`）复现 `cublasCreate status=8 handle=(nil)`，未进入 malloc/sgemm；`ldd` 解析到 `libcublas.so.13`/`libcudart.so.13`/`libcublasLt.so.13` 均在位、无 not found，排除缺库。status=8 为 `CUBLAS_STATUS_NOT_SUPPORTED`。
+- **根因（对照实验）**：环境双装 CUDA 12.6（cuBLAS 12.6.4.1 / cudart 12.6.77）与 13.0（cuBLAS 13.1.1.3 / cudart 13.0.88）。13.0 库 `cublasCreate` 即返回 8；换 12.6 库后 `cublasCreate=0`、`cublasSgemm=0`、数值正确；13.0 nvcc + 12.6 库同样通过——**编译器版本无关，运行/链接的 cuBLAS/cudart 库必须为 12.6**，13.1.1.3 不支持 sm70。
+- **处置**：① 远端默认 CUDA alternatives 切到 `/usr/local/cuda-12.6`（manual mode，13.0 保留未删）。② `cuda.toml` 桥句柄改为模块级静态：首次 `cublasCreate` 保留原始 `cublasStatus_t`，句柄为空时回传 `-(3000+status)`，替代原先抹平一切的 `-1`，失败可直接反推 cuBLAS 错误码。
+- **验证**：远端 cuda 配置 411 passed / 0 failed（含 `cuda_matmul_matches_reference` 真机 MATCH）；默认配置 529 passed / 8 ignored / 0 failed；本机 check / clippy / fmt 干净。多 CUDA 版本选库路径（lib dir / rpath）属 P2 真机后端配置扩展，骨架期不预埋。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
