@@ -1,0 +1,202 @@
+# 骨架期收口基线：phase2/3 五条开放待办动工依据
+
+> 范围：单 crate `llm`（生产 lib `src/`）+ workspace 成员 `xtask` / `testkit` / `agent`。
+> 方法：逐条回链台账 `.cargo/agent/agent.toml` 条目与源码 `文件:行号`；阻塞边界以源码现状为准，不凭设计稿旧名推断。
+> 立场：骨架期不引新依赖；测试只走自研 rstest/bench/iai 宏；生产改动以台账 accept 为准，docs 文档不计入 NCLOC 净减口径。
+> 口径：行号为快照锚点（`src/` 当前版本）；落地状态以台账条目与附录验收口径为准。
+
+## 1. 基线实测（本轮核验）
+
+| 项 | 实测 | 取证命令 |
+| --- | --- | --- |
+| NCLOC / 文件数 | 24995 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
+| 测试 | 633 passed / 8 skipped / 0 failed | `cargo nextest run --workspace` |
+| `cargo fmt --all --check` | 通过（无差异输出） | — |
+| `cargo clippy --workspace --all-targets` | 0 warning / 0 error | — |
+| 台账已记账批次 | B1 B2 C1 C2 C3 C4 M1 M3 M4 | `ledger.tsv` 完成行 |
+| 开放待办 | A1 A3 E1 D1 D4（无完成行） | `ledger.tsv` grep 命中为空 |
+
+> 注：覆盖率 74.99% 行 / 74.75% 指令 / 77.88% 分支、audit 53 crate 无漏洞、machete 无未用依赖、orphans 无孤儿模块，为上一轮四轮审计口径，本轮未重跑。
+
+## 2. 骨架期可达性终态
+
+四轮基建审计（依赖 / feature / 档案 / 测试纪律 / 阶段表 / 配置键 / 覆盖率 / allow / 用例契约 / dupes）均确认自洽，骨架期内已无独立可 ship 的生产改动：
+
+- 依赖：仅 `toml`（std/parse/serde，无 derive）+ optional 后端绑定，全部必需无冗余。
+- feature：12 条栈 feature 与 `framework.toml` 对称、无环。
+- 用例契约：`test.toml` 36 条用例 executor 键全命中三个注册表，无悬空用例。
+- 测试纪律：生产路径无裸 `#[test]`，命中的 `#[test]` 全在自研宏展开层。
+- allow：26 处分门控 / 命名 / feature 门控 / P2 预留四类；Engine `dead_code` 实测不可去（`pipeline`/`sampler` 为 P2 执行边界预留）。
+- dupes：8.3% exact 全为单行字段访问器 / trait 委托 / 单行登记迭代样板，Rust 无属性委托，不可抽公共 helper。
+
+## 3. 五条开放待办逐条拆解
+
+### 3.1 A1 真实句柄与端到端对拍
+
+| 元数据 | 值 |
+| --- | --- |
+| phase / kind | 2 / wire |
+| impact / risk | 5 / 5（blocking） |
+| gate | fmt, clippy, test |
+| touches | `src/device/framework.rs`, `src/storage.rs`, `src/context.rs` |
+
+**现状锚点（占位态）**
+
+- `device/framework.rs:124-132` `NativeHandle { raw: usize }`；`:131` `NULL { raw: 0 }` 零值占位，注释明写骨架期不解引用。
+- `:135-146` `FrameworkAdapter::native_handle` 契约；`:236-237` `Platform::handle` → `placeholder_handle`。
+- `:391-392` ReferencePlatform、`:489-490` BundlePlatform 两个实现均回退 `placeholder_handle`。
+- `:514-520` `placeholder_handle`：归属内 `Ok(NativeHandle::NULL)`，归属外 `Err(UnsupportedDevice)`，不静默发零句柄。
+- `storage.rs:131` `Foreign { opaque: usize }` 不透明存储；`:201` 设备侧 alloc 仅登记 `opaque: 0`；`:321` Foreign 无 host 注册。
+- `context.rs:13` `Context` 仅持 device/framework/adapter/capability，无真实上下文 / 队列句柄。
+- 既有测试 `:794` / `:796` / `:876` 只验证占位语义与归属错误，不是 e2e 对拍。
+
+**阻塞根因**：驱动层七栈 FFI 句柄构造 / 打开 / 关闭 / 析构路径未落地，`raw` 无真实指针 / queue 可填；执行链路 Context → Dispatcher → Kernel → TensorView 尚无一条真机贯通。
+
+**解锁前置**：
+1. 先选 CPU 参考栈把链路 e2e 跑通（纯主机 oracle 可自对拍），再接真机栈；
+2. 驱动补齐句柄生命周期：创建 / 懒初始化 / 关闭 / Drop 释放，线程安全与早释护栏；
+3. 占位命中清零：`NULL` / `Foreign opaque: 0` 退出生产路径。
+
+**验收口径**：`native_handle` 返回非 NULL 真实句柄；打开 / 关闭 / 析构路径完整；至少一条后端链路贯通并对拍通过；placeholder / NULL / Foreign 不透明存储命中清零。
+
+**风险（risk5）**：句柄生命周期、跨线程共享、析构早释是最高危项；FFI 边界必须配安全校验。
+
+### 3.2 A3 单态泛型轨 ↔ 擦除视图装配桥
+
+| 元数据 | 值 |
+| --- | --- |
+| phase / kind | 2 / wire |
+| impact / risk | 4 / 4 |
+| gate | fmt, clippy, test |
+| touches | `src/tensor.rs`, `src/contract.rs`, `src/prof/operator.rs`, `src/nn/layer.rs` |
+
+**现状锚点（两端就位，桥缺失）**
+
+- 单态轨：`prof/operator.rs:234` `KernelOp<B: Backend, E: Scalar>`；`:239` `forward(backend: &B, inputs: &[B::Tensor<E>]) -> Vec<B::Tensor<E>>`。
+- 层单态预留轨：`nn/layer.rs:66` `LayerCore<B, E>`，无内置实现、禁生产引用。
+- 擦除轨：`contract.rs:97` `Operator`；`:110` `forward(ctx: &dyn ExecutionContext, inputs: &[TensorView]) -> Vec<TensorView>`；`:132` `Kernel: Operator + …`。
+- 层擦除轨：`nn/layer.rs:24` `Layer`；`:50` `forward_one`；`:72` `LayerFactory`。
+- 张量关联：`tensor.rs:154` `BackendTensorLike<E>`（view / into_view 上抬出口）；`:169` `Backend`；`:174` `type Tensor<E>: BackendTensorLike<E>`；`:206` `TypedTensor`、`:243` `BackendTensor` 为 P2 预留包装；`:293` CpuTensor 桩已实现关联类型。
+- 唯一装配入口：`pipeline.rs:44` `assemble_dispatcher`（Composition Root）。
+
+**缺口（接缝所在）**
+
+1. 无适配器把 `TensorView` 下沉为 `B::Tensor<E>`、调单态 `forward`、再把结果上抬为 `TensorView`；上抬出口 `into_view` 在，下沉成套构造缺失；
+2. 形状 / dtype 断言未挂到桥边界；
+3. 装配入注册表的桥接层未写。
+
+**阻塞根因**：对象安全 dyn 边界与后端单态泛型的双向转换；依赖 A1 给出真实 Context / 句柄 / 后端张量，否则桥两端无真实对象可装配。
+
+**解锁前置**：① 定义桥接适配器（包 `KernelOp` / `LayerCore` 成 `Operator` / `Layer`）；② 下沉构造 View → `B::Tensor` 成套路径 + 形状 / 精度断言；③ 上抬 `into_view` 成套；④ 在 Composition Root 登记入注册表。
+
+**验收口径**：单态轨经桥适配成擦除 Operator / Layer 入注册表；`Backend::Tensor<E>` 经 `BackendTensorLike` 转 TensorView 成套且带形状 / 精度断言；调用方不再手写视图转换。
+
+**风险（risk4）**：dyn 不能直接吃泛型（对象安全）；擦除后精度回退；断言漏检会让形状 / dtype 错配溜进执行。
+
+### 3.3 E1 归一化 eps 下沉去硬编码
+
+| 元数据 | 值 |
+| --- | --- |
+| phase / kind | 2 / wire |
+| impact / risk | 2 / 1 |
+| gate | fmt, clippy, test |
+| touches | `src/reference.rs`, `src/nn/layers.rs` |
+
+**现状锚点**
+
+- `reference.rs:454` `DEFAULT_NORM_EPS: f64 = 1e-5`，`pub(crate)`，数值语义冻结。
+- `nn/layers.rs:579` / `:587` 工厂两处 `spec.attrs.f32("eps").unwrap_or(1e-5)`，字段为 f32。
+- `:85` 层持 `eps: f32`；`:94` 已写进 `AttrMap`（可观测）；`:121-134` `forward_one` 输入仅 `[x, weight]`，eps 未进算子通道。
+- 测试 `:780` `assert_eq!(…Some(1e-5))` 断言不可改。
+
+**已实测否决的子步（不要再走）**
+
+- 两处 f32 字面量收口到 f64 常量：`as f32` 触发 clippy `cast_precision_loss`，仓规禁 `#[allow]` 压告警；改常量类型又会动 reference 冻结数值语义。
+- `operator.rs:249` 的 1e-5 在 `#[cfg(test)]` 模块内不动；`profile.rs:1762` 是 TOML 档案文本常量，无法入串。
+
+**阻塞根因**：P2 擦除态属性通道——eps 要从层字段 / OpKey 经 A3 的桥传进内核；前向属性透传尚未接通。属性表可观测性已就位，缺的是传输通道。
+
+**解锁前置**：A3 属性通道贯通后，eps 进 OpKey / 属性表 → 内核读取；f32 / f64 口径在桥层统一，不碰 reference 常量语义。
+
+**验收口径**：缺省 ε 收口单一常量；eps 由 OpKey / 层字段传入装配桥；层 eps 写进前向到达内核。
+
+**风险（risk1）**：低危；唯一要裁决的是 f32 / f64 口径，避免桥层隐式精度转换。
+
+### 3.4 D1 消除每跳双物化：原地写回与缓冲复用
+
+| 元数据 | 值 |
+| --- | --- |
+| phase / kind | 3 / perf |
+| impact / risk | 5 / 4 |
+| gate | fmt, clippy, test, bench |
+| touches | `src/reference.rs`, `src/storage.rs`, `src/context.rs` |
+
+**现状锚点（每跳新建，无复用）**
+
+- `storage.rs:180` `alloc`：CPU 侧 `vec!` + `Arc::new`，设备侧 `Foreign opaque: 0` 占位；`:211 from_host`、`:224 from_host_f32`、`:237 from_host_u16`、`:249 from_block` 全部新建 Vec + `Arc::new`，无 pool / reuse 接口。
+- `reference.rs:287-288`、`:1370-1371`、`:1896-1917` 等内核输出每跳 `Storage::from_host` + `TensorView::contiguous` 新建 Arc。
+- `context.rs` 无缓冲池 / 复用槽；算子签名吃 `&[TensorView]`，无 `&mut [E]` 原地写出。
+
+**阻塞根因**：① 池化 / 跨块分配属 P2 接线边界（`storage.rs:3` 注释：骨架期不经池中转）；② 原地写出需算子改 `&mut [E]` 并配对拍；③ 计数基线通道虽已通（独立 testkit bin），但尚无优化动作消费它。
+
+**解锁前置**：① Context 持有按形状 / dtype 缓存的 Storage 池；② 输出算子支持 `&mut [E]` 写出；③ counting allocator 实测单跳分配次数降 ≥50% 才认可；④ 复用后对拍与基线一致。
+
+**验收口径**：同形状同 dtype 输出复用上游 / 池缓冲，不再每跳新建 Storage / Arc；单跳分配实测降 ≥50%；算子 `&mut [E]` 写出对拍一致。
+
+**风险（risk4）**：复用缓冲的别名 / 生命周期、跨跳形状失配、线程安全；复用实现一旦出错会直接污染对拍数值，必须基线锁死。
+
+### 3.5 D4 热路径去重与缓冲复用
+
+| 元数据 | 值 |
+| --- | --- |
+| phase / kind | 3 / perf |
+| impact / risk | 3 / 2 |
+| gate | fmt, clippy, test, bench |
+| touches | `src/registry.rs`, `src/engine/sampler.rs`, `src/engine/scheduler.rs`, `src/std/shape.rs` |
+
+**现状锚点**
+
+- `registry.rs:479-495` `ordered`：`:484` `candidates.to_vec()` 克隆整段 Arc；`:485` `sort_by` 按策略位次 + `autotune_cost(inputs)`；`:187` / `:359` 另有 `strategy_chain.to_vec()`。策略位次与输入无关、可按 OpKey 缓存，但 cost 项依赖 inputs，每 run 变。
+- `sampler.rs:200` `nucleus_mask`：top-p 累计概率依赖降序幸存集，排序是语义必需，不可去除。
+- `scheduler.rs:48` `waiting: Vec<Request>`；`:84` `decode = Vec::new()`；`:86` `running.drain(..)` 重建 `kept_running`；`:102` / `:109` waiting 策略排序（Priority / CacheAware，必需排序）。
+
+**阻塞根因**：台账 accept 明确门槛——骨架期每 OpKey 候选稀少，重排无可测收益，不提前优化。bench lat/thr 归档已通（32 条）、计数基线已通，但热路径改动须先在计数 / bench 上取证收益；top-p 排序与策略排序属语义必需，不在去重范围内。
+
+**解锁前置**：① 候选规模上来后，计数 / bench 取证重排收益；② running 原地分区替代 drain 重建，先给分配计数对比；③ 基线接通前不报提速倍数。
+
+**验收口径**：选核有序候选按 OpKey 复用、不每次 run 重排；waiting / running 原地分区替代 drain 重建；两条改动均附计数或 bench 取证。
+
+**风险（risk2）**：缓存有序表在候选注册变更后失效；原地分区必须保持原顺序语义。
+
+## 4. 依赖图谱与动工顺序
+
+```text
+A1 真机 FFI 句柄 / 执行链路贯通
+   └─→ A3 单态轨 ↔ 擦除视图装配桥（桥需要真实 Context/句柄/后端张量）
+          └─→ E1 eps 属性下沉（属性透传通道走 A3 的桥）
+
+D1 缓冲池 / 原地写出 ──┐
+                       ├─ 共享缓冲池设计，待 phase2 链路贯通 + 计数/bench 基线取证
+D4 热路径去重复用 ─────┘
+```
+
+- A1 是底层地基；A3 是中间接缝；E1 搭 A3 的属性通道。
+- D1 / D4 属 phase3，必须等链路可跑、基线可测后才允许动热路径；D1 池化与 D4 复用共享缓冲池设计。
+- 建议动工顺序：**A1 → A3 → E1 → D1 / D4**。
+
+## 5. 可达性裁决矩阵
+
+| 条目 | 骨架期可达生产改动 | 解锁外部条件 | 前置依赖 | gate |
+| --- | --- | --- | --- | --- |
+| A1 | 0（占位语义已测，非 e2e） | 真机 / 参考栈 FFI 句柄生命周期落地 | — | fmt/clippy/test |
+| A3 | 0（两端签名就位，桥未写） | 真实后端张量 + Context | A1 | fmt/clippy/test |
+| E1 | 0（f32/f64 收口被 lint + 冻结边界双堵） | 擦除态属性通道 | A3 | fmt/clippy/test |
+| D1 | 0（无池接线、无原地写出签名） | 缓冲池 + `&mut [E]` + 计数基线 | A 链贯通 | fmt/clippy/test/bench |
+| D4 | 0（候选稀少，重排无可测收益） | 计数 / bench 基线取证收益 | A 链贯通 | fmt/clippy/test/bench |
+
+## 6. 存档边界与铁律约束
+
+- 本文档为动工前存档凭证，不替代台账 `.cargo/agent/agent.toml` 的 accept / touches / gate 定义；条目口径冲突时以台账为准。
+- 生产改动须逐批独立 ship、可回滚；wire / perf 任务 `net_lines = 0`，clean / sink 须净减。
+- 禁止：加新依赖、裸 `#[test]`、`#[allow]` 压告警、改测试断言、改 `reference.rs` 数值语义。
+- 计数归档当前无优化动作消费，YAGNI；是否补对称计数归档模块待 D1 / D4 动工前再裁决。
