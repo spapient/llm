@@ -146,6 +146,20 @@
 - `reference.rs:287-288`、`:1370-1371`、`:1896-1917` 等内核输出每跳 `Storage::from_host` + `TensorView::contiguous` 新建 Arc。
 - `context.rs` 无缓冲池 / 复用槽；算子签名吃 `&[TensorView]`，无 `&mut [E]` 原地写出。
 
+**计数取证观测（本机 macOS debug 构建，100 / 1000 rounds，计数 bin `testkit <boundary>`）**
+
+| 夹具 | allocs/轮 | bytes/轮 | 归属域 |
+| --- | --- | --- | --- |
+| `optimizer_step` | 293.0 | ≈5.45 KB | **D1 首要目标**：参考内核每步新建参数 / 中间态 |
+| `format_roundtrip` | ≈104–114 | 8.6–11.5 KB | D1 编解码往返新建 Vec / 读回结构；L2m↔SafeTensors 双格式交替致轮间波动 |
+| `weight_shard` | 9.0 | 939 B | D1 权重切片簿籍 |
+| `paged_kv_cycle` | 2.02 | 66.5 B | KV 块簿籍，近零分配 |
+| `archive_parse` | 1125 | ≈336.6 KB | TOML 文本解析，**非张量物化**，不纳入 D1 池化目标 |
+| `shape_arithmetic` / `format_detect` | 2.00 / 0.34 | 48 B / 7.1 B | 近零簿籍 |
+
+- frees ≈ allocs；轮末存活中间态 2–86 项，**不随轮次增长**，未见累积泄漏趋势。
+- 调试构建绝对值含无优化开销，不可跨机 / 跨优化级别比较；本表仅作分配结构定性与归属域划分，**非入库回归基线**。计数对称 TSV 归档模块按 YAGNI 暂不建，待 D1 / D4 动工有消费方再补。
+
 **阻塞根因**：① 池化 / 跨块分配属 P2 接线边界（`storage.rs:3` 注释：骨架期不经池中转）；② 原地写出需算子改 `&mut [E]` 并配对拍；③ 计数基线通道虽已通（独立 testkit bin），但尚无优化动作消费它。
 
 **解锁前置**：① Context 持有按形状 / dtype 缓存的 Storage 池；② 输出算子支持 `&mut [E]` 写出；③ counting allocator 实测单跳分配次数降 ≥50% 才认可；④ 复用后对拍与基线一致。
@@ -168,6 +182,8 @@
 - `registry.rs:479-495` `ordered`：`:484` `candidates.to_vec()` 克隆整段 Arc；`:485` `sort_by` 按策略位次 + `autotune_cost(inputs)`；`:187` / `:359` 另有 `strategy_chain.to_vec()`。策略位次与输入无关、可按 OpKey 缓存，但 cost 项依赖 inputs，每 run 变。
 - `sampler.rs:200` `nucleus_mask`：top-p 累计概率依赖降序幸存集，排序是语义必需，不可去除。
 - `scheduler.rs:48` `waiting: Vec<Request>`；`:84` `decode = Vec::new()`；`:86` `running.drain(..)` 重建 `kept_running`；`:102` / `:109` waiting 策略排序（Priority / CacheAware，必需排序）。
+
+**计数取证观测**：选核 `dispatch_select` 10.0 allocs/轮 / 81 B，采样 `sampler_sample` 4.0 allocs/轮 / 180 B，为 D4 热路径唯二有分配量的主机夹具；逐轮计数线性、无累积增长（完整归属表见 §3.4）。骨架期候选稀少，以上仅为归属定位，重排 / 复用收益待候选规模上来后再取证。
 
 **阻塞根因**：台账 accept 明确门槛——骨架期每 OpKey 候选稀少，重排无可测收益，不提前优化。bench lat/thr 归档已通（32 条）、计数基线已通，但热路径改动须先在计数 / bench 上取证收益；top-p 排序与策略排序属语义必需，不在去重范围内。
 
