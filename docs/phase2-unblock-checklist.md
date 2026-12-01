@@ -28,7 +28,8 @@
 | 版本教训 | sm70 上运行库必须链 12.6；13.0 cuBLAS `13.1.1.3` `cublasCreate` 返回 status=8 `NOT_SUPPORTED`、句柄空；编译器版本无关，链接 / 运行库须 12.6 | memory（历史实测，本轮未重跑 `cublasCreate`） |
 | cudnn / nccl | 系统 `/usr/lib/x86_64-linux-gnu` 在位 cuDNN 9 全套（`libcudnn.so.9` + cnn/adv/graph/engines/ops/heuristic）与 `libnccl.so.2`；**非** CUDA 目录内，ldconfig 可见 | confirmed（本轮 `ldconfig` 实测） |
 | Rust | rustc 1.100.0 / cargo 1.100.1，装在 `~/.cargo/bin`（默认 PATH 需 source） | confirmed（本轮实测） |
-| 仓快照 | `/root/llm` 为解压快照（含 src/testkit/xtask/Cargo.lock/target），无 `.git` | confirmed |
+| 仓快照 | `/root/llm` 为解压快照（含 src/testkit/xtask/Cargo.lock/target），无 `.git`；driver.rs 3096 行 / destroy 6 处，落后本机 A6 之前快照 | confirmed |
+| 仓内测试（旧快照） | `export PATH=/usr/local/cuda/bin:$PATH` + `cargo test --features cuda --offline --lib device::driver` **7 passed**：probe 枚举 / real_handle / firmware / production assembly / `cuda_matmul_matches_reference` 对拍一致；桥现场编译（nvcc+cuBLAS 12.6）成功，离线依赖解析 OK；13.0 运行库 status=8 问题在 12.6 下不复现 | confirmed（本轮 SSH 实测） |
 | 桥诊断 | 句柄空回传 `-(3000 + cuBLAS status)` | memory（历史约定，动工接线时复核） |
 
 ### 1.3 Win 对拍机：`ssh win`（192.168.0.65，fei，cmd 壳）
@@ -40,7 +41,8 @@
 | OpenCL | `OpenCL.dll` 在位；Intel NEO ICD：UHD750 GPU（OpenCL 3.0 NEO 32.0.101.7088）+ i7-11700 CPU×2；无 NVIDIA OpenCL 设备；clblast / clblas 未装 | confirmed（本轮 `sycl-ls` OpenCL 后端枚举） |
 | SYCL | oneAPI 2026.0（compiler / dpl / tbb / umf / common / ocloc / mkl）；`sycl-ls` 枚举 Level-Zero UHD750 + OpenCL 后端；**oneMKL 库在位**（`mkl_blas95_lp64/ilp64`、`mkl_sycl_blas_dll.lib`）；**oneDNN 缺失**（无 dnnl 目录） | confirmed（本轮目录 + sycl-ls 实测；修正旧记“oneMKL 未装”） |
 | Vulkan | loader / `vulkaninfo.exe` 在位；双设备 UHD750 + A3000；无 VulkanSDK | confirmed（本轮 `vulkaninfo --summary` 枚举） |
-| 工具链 | rustc / cargo **1.100.0-nightly**（非 stable；rustc 0dfb098f3、cargo e8cb624d5）；仓为多份解压快照（`llm`/`llm-sync`/`llm-cuda` 等），无 `.git`，本轮未重跑全量测试 | confirmed（本轮实测；修正旧记“固定 1.100.0 stable”） |
+| 工具链 | rustc / cargo **1.100.0-nightly**（非 stable；rustc 0dfb098f3、cargo e8cb624d5）；仓为多份解压快照（`llm`/`llm-sync`/`llm-cuda`/`llm-verify` 等），无 `.git`；`llm-verify` 为当前最新快照（driver.rs 2870 行 / destroy 6，落后本机），`llm` 主目录近乎空 | confirmed（本轮实测；修正旧记“固定 1.100.0 stable”） |
+| 仓内测试（旧快照 llm-verify） | `cargo check/test --features opencl --offline`：**8 passed**（UHD750 NEO 枚举 + `opencl_matmul_matches_reference` 对拍）；`--features cuda`：**7 passed**（A3000 sm86 枚举 + `cuda_matmul_matches_reference` 对拍，nvcc 13.3 在 sm86 正常）；均离线、0 error。`sycl`/`vulkan` 未跑（oneAPI 环境未激活、无 VulkanSDK）；旧快照有 1 处既有 `unused variable: path` 告警 | confirmed（本轮 SSH 实测） |
 
 ### 1.4 sha1：Moore Threads MUSA（MTT S4000）
 
@@ -50,6 +52,7 @@
 | MUSA 工具链 | MUSA toolkit 5.2.0（2026-06-02）/ mcc 5.2.0，clang/LLVM 工具链在 `/usr/local/musa/bin`；runtime `libmusa.so.1` 在位 | confirmed（本轮 `version.json` + 目录实测） |
 | BLAS / DNN / 集合通信 | `libmublas.so.1.13.0` + `libmublasLt.so.1.13.0`；`libmudnn.so.3.4.0.0`；`libmccl.so.2.11.4`（MUSA 集合通信，对应 nccl） | confirmed（本轮库目录实测） |
 | Rust / 仓 | rustc 1.100.0（`~/.cargo/bin`）；`/root/llm` 解压快照，无 `.git`；无独立 CUDA 目录，OpenCL 仅见 CL 兼容头 | confirmed（本轮实测） |
+| 仓内测试（旧快照） | `export PATH=/usr/local/musa/bin:$PATH` + `cargo test --features musa --offline --lib device::driver` **4 passed**：`musa_map_is_config_driven` / `musa_production_assembly_wires_gpu_and_cpu` / `musa_matmul_matches_reference` 对拍一致；**缺** probe / real_handle / firmware / hgemm 测试项（旧快照未补 L3 探测与 f16 用例） | confirmed（本轮 SSH 实测） |
 
 ### 1.5 旧仓参考件（仅作接入参照，不直接拷贝运行库假设）
 
@@ -74,7 +77,7 @@
 
 **环境前提**
 - [x] 首条贯通栈选定：优先 CPU 参考栈（native reference）先把链路跑通对拍，不依赖真机；真机栈作为第二步回读句柄。A2（`bcb02d0`）已把 e2e 回路参考档回退从形状校验升级为 oracle 容差对账，主机参考栈对拍闭环。
-- [x] 真机候选复测：本机 Metal（`--features metal-mps` 11 项 driver 测试全过：probe 枚举、real_handle registryID 非零、firmware Healthy、matmul/hgemm/softmax 对拍 reference 一致 + A6 close 四分支；本轮复测 `nextest` 633/8/0、default clippy 0、clang++ 21 在位、桥缓存命中）。region41 V100（CUDA 12.6 库，禁止 13.0 运行库上 sm70）待同步仓后复测；Win 机栈库不齐（缺 cudnn/nccl、oneMKL/oneDNN、clblast），仅作对照不作为首条闭环。
+- [x] 真机候选复测：本机 Metal（`--features metal-mps` 11 项 driver 测试全过：probe 枚举、real_handle registryID 非零、firmware Healthy、matmul/hgemm/softmax 对拍 reference 一致 + A6 close 四分支；本轮复测 `nextest` 633/8/0、default clippy 0、clang++ 21 在位、桥缓存命中）。远端三机**旧快照** L3/L4 已本轮 SSH 实测：region41 V100 CUDA 7 passed（12.6 库，对拍一致）、sha1 S4000 MUSA 4 passed（对拍一致）、Win A3000 CUDA 7 passed + UHD750 OpenCL 8 passed（对拍一致）；远端仓均落后本机 A6，**当前仓同步后须复测无回归**；Win SYCL/Vulkan、sha1 hgemm 尚未验证。
 
 **接线前提**（在位能力与 G1–G9 缺口、S1–S5 子切片见 `phase2-a1-x2-metal-gap.md`；Rust↔桥 FFI 签名 / 所有权 / 待定裁决见 `phase2-a1-s1s3-ffi-contract.md`；行号级落码步骤 / 签名 / 门禁 / 回滚见 `phase2-a1-build-execution.md`）
 - [~] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。A4（`b237b41`）已打通 adapter→driver 委托接缝；真机设备 / 队列对象句柄上提仍待 X2-G1（桥 `llm_queue` 导出 + 内核缓存队列位）。
@@ -160,7 +163,7 @@ D4 热路径去重复用 ─────┘
 
 ## 5. 不臆断声明
 
-- 除 r20 已观测的 Metal / OpenCL 条件路径外，各栈 L4 内核回读、L5 常驻队列、异步同步、数值边界与性能均为 `unknown`，动工前须在目标机复测并留日志。
-- 本轮 region41 / sha1 / Win 复测仅为**环境在位探测**（驱动 / 运行库 / 编译器 / 设备枚举 / Rust），未在这些机器上编译本仓、未跑设备内核回读；库在位不代表仓内对应 feature 可编译或后端接线通过，L3/L4 仍以仓内探针与对拍实测为准。
+- region41 / sha1 / Win 本轮已在**旧快照**上离线编译本仓并跑通 L3 探针 + L4 matmul 回读对拍（见 §1.2–1.4 实测行）；但这些快照落后本机 A6 之前，**不代表当前仓接线状态**，且 L5 设备缓冲（alloc/free/upload/download/Foreign 登记）在所有远端栈均未落地。接入当前代码前须先备份旧快照并同步 src/.cargo/device/Cargo.toml/Cargo.lock/成员目录，同步后在目标机复测无回归。
+- 除 r20 与本轮旧快照已观测的 Metal / OpenCL / CUDA / MUSA L4 条件路径外，各栈 L4 f16 回读、L5 常驻队列与缓冲、异步同步、数值边界与性能均为 `unknown`，动工前须在目标机复测并留日志。
 - 环境表中标 `memory` 的库版本 / 设备能力可能已漂移，不得作为已验证结论引用；接入前以目标机 `sycl-ls` / `clinfo` / `nvidia-smi` / Vulkan 枚举与实际加载结果为准。
 - 本清单是动工前置核对表，不替代台账 `agent.toml` 的 accept / touches / gate 定义；条目口径冲突以台账为准。
