@@ -461,6 +461,8 @@ mod native {
     pub(crate) type FnCapFlags = unsafe extern "C" fn(i32) -> i32;
     pub(crate) type FnSgemm =
         unsafe extern "C" fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> i32;
+    /// 设备索引 GEMM：a/b/c 为登记表索引（i64），行主序 C=A·B；数据已在 Shared 缓冲内。
+    pub(crate) type FnSgemmIdx = unsafe extern "C" fn(i32, i32, i32, i64, i64, i64) -> i32;
     /// fp16 GEMM：指针为 IEEE754 binary16 位模式（2 字节/元素）。
     pub(crate) type FnHgemm =
         unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
@@ -496,6 +498,8 @@ mod native {
         pub cap_flags: Option<FnCapFlags>,
         #[allow(dead_code)] // L4 契约入口：metal/cuda 等算子工厂使用，sycl 仅用 L3
         pub sgemm: Option<FnSgemm>,
+        #[allow(dead_code)] // 设备索引 GEMM：仅 Metal 索引链路装配时读取，其余栈 None 降级
+        pub sgemm_idx: Option<FnSgemmIdx>,
         #[allow(dead_code)]
         pub hgemm: Option<FnHgemm>,
         #[allow(dead_code)]
@@ -682,6 +686,7 @@ mod native {
             let handle = lib.get::<FnDevHandle>(b"llm_dev_handle\0").ok().map(|s| *s);
             let cap_flags = lib.get::<FnCapFlags>(b"llm_cap_flags\0").ok().map(|s| *s);
             let sgemm = lib.get::<FnSgemm>(b"llm_sgemm\0").ok().map(|s| *s);
+            let sgemm_idx = lib.get::<FnSgemmIdx>(b"llm_sgemm_idx\0").ok().map(|s| *s);
             let hgemm = lib.get::<FnHgemm>(b"llm_hgemm\0").ok().map(|s| *s);
             let softmax = lib.get::<FnSoftmax>(b"llm_softmax\0").ok().map(|s| *s);
             let host_unregister = lib
@@ -700,6 +705,7 @@ mod native {
                 handle,
                 cap_flags,
                 sgemm,
+                sgemm_idx,
                 hgemm,
                 softmax,
                 host_unregister,
@@ -977,6 +983,77 @@ mod native {
                 Ok(out)
             }
 
+            /// 设备索引 GEMM：输入 host 向量 upload 到登记表缓冲，桥按索引计算，结果 download 回 host。
+            /// 缺任一缓冲 / 计算符号返回 `Ok(None)`，由调用方回退主机指针 `sgemm`；分配失败 / rc!=0 回 `InvalidState`。
+            fn sgemm_idx(
+                &self,
+                a: &[f32],
+                b: &[f32],
+                m: usize,
+                k: usize,
+                n: usize,
+            ) -> Result<Option<Vec<f32>>> {
+                let bridge = &self.ctx.bridge;
+                let (Some(f), Some(alloc), Some(upload), Some(download), Some(free)) = (
+                    bridge.sgemm_idx,
+                    bridge.alloc,
+                    bridge.upload,
+                    bridge.download,
+                    bridge.free,
+                ) else {
+                    return Ok(None);
+                };
+                if m * n == 0 {
+                    return Ok(Some(Vec::new()));
+                }
+                let ab = m * k * 4;
+                let bb = k * n * 4;
+                let cb = m * n * 4;
+                // SAFETY: C ABI；字节数按 f32 精度派生，dtype 标签首版保留 0。
+                let ai = unsafe { alloc(ab, 0) };
+                let bi = unsafe { alloc(bb, 0) };
+                let ci = unsafe { alloc(cb, 0) };
+                let idxs = [ai, bi, ci];
+                if ai < 0 || bi < 0 || ci < 0 {
+                    for i in idxs {
+                        if i >= 0 {
+                            let _ = unsafe { free(i) };
+                        }
+                    }
+                    return Err(FrameError::InvalidState("device alloc failed".into()));
+                }
+                let rc1 = unsafe { upload(ai, a.as_ptr() as *const u8, ab) };
+                let rc2 = unsafe { upload(bi, b.as_ptr() as *const u8, bb) };
+                if rc1 != 0 || rc2 != 0 {
+                    for i in idxs {
+                        let _ = unsafe { free(i) };
+                    }
+                    return Err(FrameError::InvalidState(format!(
+                        "native idx upload rc={rc1}/{rc2}"
+                    )));
+                }
+                let rc = unsafe { f(m as i32, n as i32, k as i32, ai, bi, ci) };
+                if rc != 0 {
+                    for i in idxs {
+                        let _ = unsafe { free(i) };
+                    }
+                    return Err(FrameError::InvalidState(format!(
+                        "native sgemm_idx rc={rc}"
+                    )));
+                }
+                let mut out = vec![0f32; m * n];
+                let rc3 = unsafe { download(ci, out.as_mut_ptr() as *mut u8, cb) };
+                for i in idxs {
+                    let _ = unsafe { free(i) };
+                }
+                if rc3 != 0 {
+                    return Err(FrameError::InvalidState(format!(
+                        "native idx download rc={rc3}"
+                    )));
+                }
+                Ok(Some(out))
+            }
+
             fn hgemm(
                 &self,
                 a: &[u16],
@@ -1118,40 +1195,47 @@ mod native {
                                 crate::std::shape::Shape::new(&[m, n]),
                             )?]);
                         }
-                        // f32：行主序连续输入零拷贝借用直接进桥，免 read_view 物化 memcpy。
-                        let (m, n, out) = if let (Some((sa, da)), Some((sb, db))) =
-                            (Self::f32_slice(a), Self::f32_slice(b))
-                        {
-                            if da.len() != 2 || db.len() != 2 {
-                                return Err(FrameError::shape_mismatch(
-                                    &[2, 2],
-                                    &[da.len(), db.len()],
-                                ));
+                        // f32：行主序连续输入零拷贝借用；不可借用时 read_view 物化。
+                        let (m, k, n, a_elems, b_elems): (usize, usize, usize, Vec<f32>, Vec<f32>) =
+                            if let (Some((sa, da)), Some((sb, db))) =
+                                (Self::f32_slice(a), Self::f32_slice(b))
+                            {
+                                if da.len() != 2 || db.len() != 2 {
+                                    return Err(FrameError::shape_mismatch(
+                                        &[2, 2],
+                                        &[da.len(), db.len()],
+                                    ));
+                                }
+                                let (ma, ka) = (da[0], da[1]);
+                                let (kb, nb) = (db[0], db[1]);
+                                if ka != kb {
+                                    return Err(FrameError::shape_mismatch(&[ka, nb], &[kb, nb]));
+                                }
+                                (ma, ka, nb, sa.to_vec(), sb.to_vec())
+                            } else {
+                                let av = read_view::<f32>(a)?;
+                                let bv = read_view::<f32>(b)?;
+                                if av.dims.len() != 2 || bv.dims.len() != 2 {
+                                    return Err(FrameError::shape_mismatch(
+                                        &[2, 2],
+                                        &[av.dims.len(), bv.dims.len()],
+                                    ));
+                                }
+                                let (ma, ka) = (av.dims[0], av.dims[1]);
+                                let (kb, nb) = (bv.dims[0], bv.dims[1]);
+                                if ka != kb {
+                                    return Err(FrameError::shape_mismatch(&[ka, nb], &[kb, nb]));
+                                }
+                                (ma, ka, nb, av.elems, bv.elems)
+                            };
+                        // 优先设备索引链路（upload→索引计算→download）；缺符号回退主机指针 sgemm，
+                        // 回退路径再过一次缓冲上下行回环贯通原语。
+                        let out = match self.sgemm_idx(&a_elems, &b_elems, m, k, n)? {
+                            Some(v) => v,
+                            None => {
+                                self.buffer_roundtrip(self.sgemm(&a_elems, &b_elems, m, k, n)?)?
                             }
-                            let (m, k) = (da[0], da[1]);
-                            let (k2, n) = (db[0], db[1]);
-                            if k != k2 {
-                                return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                            }
-                            (m, n, self.sgemm(sa, sb, m, k, n)?)
-                        } else {
-                            let a = read_view::<f32>(a)?;
-                            let b = read_view::<f32>(b)?;
-                            if a.dims.len() != 2 || b.dims.len() != 2 {
-                                return Err(FrameError::shape_mismatch(
-                                    &[2, 2],
-                                    &[a.dims.len(), b.dims.len()],
-                                ));
-                            }
-                            let (m, k) = (a.dims[0], a.dims[1]);
-                            let (k2, n) = (b.dims[0], b.dims[1]);
-                            if k != k2 {
-                                return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                            }
-                            (m, n, self.sgemm(&a.elems, &b.elems, m, k, n)?)
                         };
-                        // 设备缓冲上下行回环（首版过渡）：计算结果经 alloc→upload→download 贯通。
-                        let out = self.buffer_roundtrip(out)?;
                         // 输出零拷贝入存储：f32 向量重解释为字节，免 encode_run 全量拷贝。
                         Ok(vec![crate::tensor::TensorView::contiguous(
                             crate::storage::Storage::from_host_f32(out, dev),
@@ -1435,6 +1519,7 @@ mod metal {
                 assert!(b.free.is_some(), "桥应导出 llm_free");
                 assert!(b.upload.is_some(), "桥应导出 llm_upload");
                 assert!(b.download.is_some(), "桥应导出 llm_download");
+                assert!(b.sgemm_idx.is_some(), "桥应导出 llm_sgemm_idx");
             });
 
             // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
@@ -1457,6 +1542,41 @@ mod metal {
                 assert_eq!(rc2, 0);
                 assert_eq!(back, src);
                 let _ = unsafe { free(idx) };
+            });
+
+            // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
+            crate::rstest!(metal_mps_sgemm_idx_matches_reference, [] {
+                let _ = ctx_or_skip();
+                let b = native::bridge("metal").expect("native bridge");
+                let alloc = b.alloc.expect("llm_alloc");
+                let free = b.free.expect("llm_free");
+                let upload = b.upload.expect("llm_upload");
+                let download = b.download.expect("llm_download");
+                let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
+                let (m, k, n) = (3usize, 4, 2);
+                let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
+                let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
+                let a_bytes = m * k * 4;
+                let b_bytes = k * n * 4;
+                let c_bytes = m * n * 4;
+                // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
+                let ai = unsafe { alloc(a_bytes, 0) };
+                let bi = unsafe { alloc(b_bytes, 0) };
+                let ci = unsafe { alloc(c_bytes, 0) };
+                assert!(ai >= 0 && bi >= 0 && ci >= 0);
+                assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
+                assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
+                let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
+                assert_eq!(rc, 0, "indexed GEMM failed");
+                let mut out = vec![0f32; m * n];
+                assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
+                for i in [ai, bi, ci] {
+                    let _ = unsafe { free(i) };
+                }
+                let av = f32_view(&[m, k], &a);
+                let bv = f32_view(&[k, n], &bb);
+                let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
+                assert_close(&out, &expected);
             });
 
             // 护栏：未知 / 越界索引 free、upload、download 返非零，不解引用登记表外项。
