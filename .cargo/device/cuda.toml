@@ -45,13 +45,17 @@ LLM_EXPORT int llm_cap_flags(int idx) {
     return flags;
 }
 
+// 句柄与创建状态只初始化一次；创建失败时保留 cuBLAS 原始 status，避免被统一 -1 抹平后无法定位。
+static cublasHandle_t g_h = nullptr;
+static cublasStatus_t g_create = CUBLAS_STATUS_SUCCESS;
+static bool g_init = false;
+
 static cublasHandle_t blas() {
-    static cublasHandle_t h = [] {
-        cublasHandle_t t = nullptr;
-        cublasCreate(&t);
-        return t;
-    }();
-    return h;
+    if (!g_init) {
+        g_create = cublasCreate(&g_h);
+        g_init = true;
+    }
+    return g_h;
 }
 
 // 行主序 C(m×n)=A(m×k)·B(k×n)。cuBLAS 列主序：C_col(n×m)=B_col(n×k)·A_col(k×m)，
@@ -59,7 +63,7 @@ static cublasHandle_t blas() {
 LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, float* c) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
     cublasHandle_t h = blas();
-    if (!h) return -1;
+    if (!h) return -(3000 + (int)g_create);
     size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
     float *da = nullptr, *db = nullptr, *dc = nullptr;
     if (cudaMalloc(&da, na * 4) != cudaSuccess) return -2;
