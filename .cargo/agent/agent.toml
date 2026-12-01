@@ -61,6 +61,24 @@ touches = ["src/nn/mod.rs", "src/nn/layers.rs", "src/nn/layer.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "B3"
+phase = 1
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 2
+title = "补齐 vulkan/rocm host_unregister 门控，对齐 Storage Drop 七栈"
+accept = [
+  "vulkan / rocm 单 feature cargo check 不再 E0425：driver::host_unregister 符号在 Drop 门控七栈下均存在",
+  "顶层门控与 Storage::Drop 一致覆盖 metal/sycl/cuda/musa/opencl/vulkan/rocm；native 转发门控不含 rocm（未接桥注册表，空操作）",
+  "全 feature 矩阵 check 0 error；default fmt/clippy/test 门禁绿，参考数值与测试断言不变",
+]
+touches = ["src/device/driver.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "M1"
 phase = 1
 kind = "wire"
