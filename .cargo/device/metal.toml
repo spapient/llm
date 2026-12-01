@@ -1,0 +1,118 @@
+# Metal 后端桥 —— Apple MPS（Metal Performance Shaders）→ 统一 C ABI 契约。
+#
+# native 引擎加载流程（driver.rs 内通用引擎，无后端专属加载码 / 无 build.rs）：
+#   1) 按目标平台取 [build.<platform>]；
+#   2) 把 source 写为临时 .mm，按 source 哈希做磁盘缓存；
+#   3) 用 clang++ + flags（含 -framework）编译出 output；
+#   4) 运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_dev_handle /
+#      llm_cap_flags / llm_sgemm / llm_softmax）。
+#
+# 内核本体是 Apple 预编译 MPS 框架（厂商二进制、按芯片架构调优），本文件只做
+# Objective-C → 统一 C ABI 的薄翻译，不含任何手写着色器。
+
+source = '''
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <cstring>
+
+extern "C" int llm_dev_count() {
+    @autoreleasepool {
+        return (int)[MTLCopyAllDevices() count];
+    }
+}
+
+extern "C" int llm_dev_name(int idx, char *out, int cap) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        if (idx < 0 || idx >= (int)devs.count || cap <= 0) return -1;
+        const char *name = [devs[(NSUInteger)idx].name UTF8String];
+        std::strncpy(out, name, (size_t)cap);
+        out[cap - 1] = '\0';
+        return 0;
+    }
+}
+
+extern "C" unsigned long long llm_dev_handle(int idx) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        if (idx < 0 || idx >= (int)devs.count) return 0;
+        return (unsigned long long)[devs[(NSUInteger)idx] registryID];
+    }
+}
+
+extern "C" int llm_cap_flags(int idx) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        if (idx < 0 || idx >= (int)devs.count) return 0;
+        id<MTLDevice> dev = devs[(NSUInteger)idx];
+        int flags = 1;  // CAP_FP16：Apple GPU 全系支持 fp16
+        if (@available(macOS 14.0, *)) {
+            if ([dev supportsFamily:MTLGPUFamilyApple9]) flags |= 2;  // CAP_BF16
+        }
+        return flags;
+    }
+}
+
+extern "C" int llm_sgemm(int m, int n, int k,
+                         const float *a, const float *b, float *c) {
+    @autoreleasepool {
+        if (m <= 0 || n <= 0 || k <= 0) return 0;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return -1;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLBuffer> ab = [dev newBufferWithBytes:a length:(NSUInteger)m * k * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [dev newBufferWithBytes:b length:(NSUInteger)k * n * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> cb = [dev newBufferWithLength:(NSUInteger)m * n * 4 options:MTLResourceStorageModeShared];
+        MPSMatrixDescriptor *ad = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:k rowBytes:k * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *bd = [MPSMatrixDescriptor matrixDescriptorWithRows:k columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *cd = [MPSMatrixDescriptor matrixDescriptorWithRows:m columns:n rowBytes:n * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrix *am = [[MPSMatrix alloc] initWithBuffer:ab descriptor:ad];
+        MPSMatrix *bm = [[MPSMatrix alloc] initWithBuffer:bb descriptor:bd];
+        MPSMatrix *cm = [[MPSMatrix alloc] initWithBuffer:cb descriptor:cd];
+        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:m resultColumns:n interiorColumns:k];
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        [mm encodeToCommandBuffer:cmd leftMatrix:am rightMatrix:bm resultMatrix:cm];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status == MTLCommandBufferStatusError) return -2;
+        std::memcpy(c, cb.contents, (size_t)m * n * 4);
+        return 0;
+    }
+}
+
+extern "C" int llm_softmax(int rows, int d, const float *x, float *y) {
+    @autoreleasepool {
+        if (rows <= 0 || d <= 0) return 0;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return -1;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLBuffer> xb = [dev newBufferWithBytes:x length:(NSUInteger)rows * d * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> yb = [dev newBufferWithLength:(NSUInteger)rows * d * 4 options:MTLResourceStorageModeShared];
+        MPSMatrixDescriptor *xd = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:d rowBytes:d * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *yd = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:d rowBytes:d * 4 dataType:MPSDataTypeFloat32];
+        MPSMatrix *xm = [[MPSMatrix alloc] initWithBuffer:xb descriptor:xd];
+        MPSMatrix *ym = [[MPSMatrix alloc] initWithBuffer:yb descriptor:yd];
+        MPSMatrixSoftMax *sm = [[MPSMatrixSoftMax alloc] initWithDevice:dev];
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        [sm encodeToCommandBuffer:cmd inputMatrix:xm resultMatrix:ym];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status == MTLCommandBufferStatusError) return -2;
+        std::memcpy(y, yb.contents, (size_t)rows * d * 4);
+        return 0;
+    }
+}
+'''
+
+[meta]
+name = "metal"
+api = "MPS"                # Apple Metal Performance Shaders，厂商预置内核
+
+# Objective-C++ 源，仅在 Apple 平台编译。
+
+[build.macos]
+compiler = "clang++"
+env = ""
+flags = ["-fobjc-arc", "-std=c++17", "-shared", "-fPIC", "-O2", "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalPerformanceShaders"]
+libs = []
+output = "libmetal_bridge.dylib"

@@ -1,17 +1,16 @@
-# SYCL 后端桥 —— 原生 oneMKL SYCL → C ABI，配置驱动、多平台复用。
+# SYCL 后端桥 —— 原生 oneMKL SYCL → 统一 C ABI 契约，配置驱动、多平台复用。
 #
-# 加载流程（loader 读本文件，无需在仓库里另存 .cpp）：
+# native 引擎加载流程（driver.rs 内通用引擎，无后端专属加载码 / 无 build.rs）：
 #   1) 按目标平台取 [build.<platform>]；
-#   2) 把 source 写为临时 .cpp；
+#   2) 把 source 写为临时 .cpp，按 source 哈希做磁盘缓存；
 #   3) 用该平台 compiler + env + flags + libs 编译出 output；
-#   4) driver.toml 的 sycl.library 指向 output；Rust 运行时 dlopen 并 dlsym symbols。
+#   4) 运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_cap_flags / llm_sgemm …）。
 #
-# 内核本体是 Intel oneMKL 二进制，本文件只做 C++ 模板 → C ABI 的薄翻译。
+# 内核本体是 Intel oneMKL 二进制，本文件只做 C++ 模板 → 统一 C ABI 的薄翻译。
 
 [meta]
 name = "sycl"
 api = "oneMKL-SYCL"        # 原生 oneMKL，非 ggml；GPU 内核为 Intel 厂商二进制
-symbols = ["sycl_sgemm", "sycl_device_count", "sycl_device_name"]   # 导出的 C 符号，Rust 按名 dlsym
 
 # SYCL 源在同平台可移植，一份 source 跨 linux/windows。
 source = '''
@@ -20,10 +19,41 @@ source = '''
 #include <cstring>
 #include <string>
 
-extern "C" int sycl_sgemm(int m, int n, int k,
-                          float alpha, const float *a, int lda,
-                          const float *b, int ldb,
-                          float beta, float *c, int ldc) {
+extern "C" int llm_dev_count() {
+    try {
+        return (int)sycl::device::get_devices(sycl::info::device_type::gpu).size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" int llm_dev_name(int idx, char *out, int cap) {
+    try {
+        auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+        if (idx < 0 || idx >= (int)devs.size() || cap <= 0) return -1;
+        std::string name = devs[idx].get_info<sycl::info::device::name>();
+        std::strncpy(out, name.c_str(), (size_t)cap);
+        out[cap - 1] = '\0';
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int llm_cap_flags(int idx) {
+    try {
+        auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+        if (idx < 0 || idx >= (int)devs.size()) return 0;
+        int flags = 0;
+        if (devs[idx].has(sycl::aspect::fp16)) flags |= 1;  // CAP_FP16
+        return flags;
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" int llm_sgemm(int m, int n, int k,
+                         const float *a, const float *b, float *c) {
     try {
         sycl::queue q(sycl::gpu_selector_v, {});
         float *da = sycl::malloc_device<float>((size_t)m * (size_t)k, q);
@@ -35,31 +65,10 @@ extern "C" int sycl_sgemm(int m, int n, int k,
             q,
             oneapi::mkl::transpose::nontrans,
             oneapi::mkl::transpose::nontrans,
-            m, n, k, alpha, da, lda, db, ldb, beta, dc, ldc);
+            m, n, k, 1.0f, da, k, db, n, 0.0f, dc, n);
         q.wait();
         q.memcpy(c, dc, (size_t)m * (size_t)n * sizeof(float)).wait();
         sycl::free(da, q); sycl::free(db, q); sycl::free(dc, q);
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-extern "C" int sycl_device_count() {
-    try {
-        return (int)sycl::device::get_devices(sycl::info::device_type::gpu).size();
-    } catch (...) {
-        return 0;
-    }
-}
-
-extern "C" int sycl_device_name(int idx, char *out, int cap) {
-    try {
-        auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
-        if (idx < 0 || idx >= (int)devs.size() || cap <= 0) return -1;
-        std::string name = devs[idx].get_info<sycl::info::device::name>();
-        std::strncpy(out, name.c_str(), (size_t)cap);
-        out[cap - 1] = '\0';
         return 0;
     } catch (...) {
         return -1;

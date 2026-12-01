@@ -362,72 +362,295 @@ mod libload {
     }
 }
 
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
-mod metal {
+// ── 原生桥通用引擎：配置内嵌源码 → 运行期编译 → dlopen → 统一 C ABI 契约 ──────
+//
+// Metal(MPS) / SYCL(oneMKL) 这类「厂商库没有 C ABI」的后端，把厂商调用写进各自
+// `<name>.toml` 的 `source`（ObjC++ / C++），运行期按 `[build.<platform>]` 用 clang /
+// icpx 编译出桥动态库，dlopen 后走**统一 C ABI 契约**。引擎只写一次，后端零专属加载码。
+//
+// 统一契约（每个桥按需导出，L3 必需 count/name，其余可选）：
+//   int                  llm_dev_count();
+//   int                  llm_dev_name(int idx, char* out, int cap);
+//   unsigned long long   llm_dev_handle(int idx);            // 可选，0=无
+//   int                  llm_cap_flags(int idx);             // 可选，bit0=fp16 bit1=bf16
+//   int                  llm_sgemm(int m,int n,int k,        // 可选，C=A·B 行主序
+//                                  const float* a,const float* b,float* c);
+//   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
+//                                    const float* x,float* y);
+
+#[cfg(any(feature = "metal", feature = "sycl", feature = "cuda"))]
+mod native {
     use super::*;
-    use crate::device::framework::CapabilityFlag;
-    use crate::device::Vendor;
-    use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
-    use objc2_metal::{MTLCommandQueue, MTLCopyAllDevices, MTLDevice, MTLGPUFamily};
-    use std::sync::OnceLock;
+    use crate::std::toml::{extract, extract_array, parse, Table};
+    use std::collections::HashMap;
+    use std::ffi::c_char;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::{Mutex, OnceLock};
 
-    // ── 共享上下文（设备 + 命令队列）────────────────────────────────────────────
+    pub(crate) type FnDevCount = unsafe extern "C" fn() -> i32;
+    pub(crate) type FnDevName = unsafe extern "C" fn(i32, *mut c_char, i32) -> i32;
+    pub(crate) type FnDevHandle = unsafe extern "C" fn(i32) -> u64;
+    pub(crate) type FnCapFlags = unsafe extern "C" fn(i32) -> i32;
+    pub(crate) type FnSgemm =
+        unsafe extern "C" fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> i32;
+    pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
 
-    /// 进程级 Metal 上下文：首块设备 + 命令队列。无设备时为 `None`。
-    pub(crate) struct MetalContext {
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-        #[cfg_attr(not(feature = "metal-mps"), allow(dead_code))]
-        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// 能力位（与 `llm_cap_flags` 对应）。
+    pub(crate) const CAP_FP16: i32 = 1;
+    pub(crate) const CAP_BF16: i32 = 2;
+
+    pub(crate) struct Bridge {
+        _lib: libloading::Library,
+        pub count: FnDevCount,
+        pub name: FnDevName,
+        pub handle: Option<FnDevHandle>,
+        pub cap_flags: Option<FnCapFlags>,
+        #[allow(dead_code)] // L4 契约入口：metal/cuda 等算子工厂使用，sycl 仅用 L3
+        pub sgemm: Option<FnSgemm>,
+        #[allow(dead_code)]
+        pub softmax: Option<FnSoftmax>,
     }
+    // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
+    unsafe impl Send for Bridge {}
+    unsafe impl Sync for Bridge {}
 
-    impl MetalContext {
-        fn new() -> Result<Self> {
-            let devices = MTLCopyAllDevices();
-            let device = devices
-                .firstObject()
-                .ok_or_else(|| FrameError::InvalidState("metal: no device".into()))?;
-            let queue = device
-                .newCommandQueue()
-                .ok_or_else(|| FrameError::InvalidState("metal: newCommandQueue failed".into()))?;
-            Ok(Self { device, queue })
+    impl Bridge {
+        /// 设备名（两段式：固定缓冲，失败给空串）。
+        pub fn device_name(&self, idx: i32) -> String {
+            let mut buf = [0i8; 256];
+            // SAFETY: 桥符号为 C ABI，缓冲长度固定 256。
+            if unsafe { (self.name)(idx, buf.as_mut_ptr(), buf.len() as i32) } != 0 {
+                return String::new();
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        pub fn handle_of(&self, idx: i32) -> u64 {
+            // SAFETY: 可选桥符号，缺失回退 0。
+            self.handle.map(|h| unsafe { h(idx) }).unwrap_or(0)
+        }
+
+        pub fn caps_of(&self, idx: i32) -> i32 {
+            // SAFETY: 可选桥符号，缺失回退 0（能力回退档案）。
+            self.cap_flags.map(|f| unsafe { f(idx) }).unwrap_or(0)
         }
     }
+
+    struct BuildCfg {
+        compiler: String,
+        env: String,
+        flags: Vec<String>,
+        libs: Vec<String>,
+        output: String,
+    }
+
+    fn spec_path(name: &str) -> PathBuf {
+        crate::meta::archive_paths()
+            .driver
+            .parent()
+            .expect("driver archive has parent dir")
+            .join(format!("{name}.toml"))
+    }
+
+    fn build_cfg(table: &Table, platform: &str) -> Option<BuildCfg> {
+        let builds = extract::<&Table>(table, "build")?;
+        let b = extract::<&Table>(builds, platform)?;
+        Some(BuildCfg {
+            compiler: extract(b, "compiler")?,
+            env: extract::<String>(b, "env").unwrap_or_default(),
+            flags: extract_array::<String>(b, "flags"),
+            libs: extract_array::<String>(b, "libs"),
+            output: extract(b, "output")?,
+        })
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+
+    fn compile(name: &str, source: &str, cfg: &BuildCfg) -> Option<PathBuf> {
+        let cache = std::env::temp_dir()
+            .join("llm2-native")
+            .join(name)
+            .join(format!("{:016x}", fnv1a(source.as_bytes())));
+        let artifact = cache.join(&cfg.output);
+        if artifact.is_file() {
+            return Some(artifact);
+        }
+        std::fs::create_dir_all(&cache).ok()?;
+        let ext = if cfg!(target_vendor = "apple") {
+            "mm"
+        } else {
+            "cpp"
+        };
+        let src = cache.join(format!("bridge.{ext}"));
+        std::fs::write(&src, source).ok()?;
+
+        let windows = cfg!(target_os = "windows");
+        let mut tokens: Vec<String> = vec![cfg.compiler.clone()];
+        tokens.extend(cfg.flags.iter().cloned());
+        tokens.push(format!("\"{}\"", src.display()));
+        if windows {
+            tokens.push(format!("/Fe:\"{}\"", artifact.display()));
+        } else {
+            tokens.push("-o".to_string());
+            tokens.push(format!("\"{}\"", artifact.display()));
+        }
+        for l in &cfg.libs {
+            tokens.push(if windows { l.clone() } else { format!("-l{l}") });
+        }
+        let cmdline = tokens.join(" ");
+        let full = if cfg.env.is_empty() {
+            cmdline
+        } else {
+            format!("{} && {}", cfg.env, cmdline)
+        };
+        let mut cmd = if windows {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(&full);
+            c
+        } else {
+            let mut c = Command::new("bash");
+            c.arg("-c").arg(&full);
+            c
+        };
+        let status = cmd.current_dir(&cache).status().ok()?;
+        (status.success() && artifact.is_file()).then_some(artifact)
+    }
+
+    fn load(name: &str) -> Option<Bridge> {
+        let text = std::fs::read_to_string(spec_path(name)).ok()?;
+        let table: Table = parse(&text).ok()?;
+        let source: String = extract(&table, "source")?;
+        let platform = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            return None;
+        };
+        let cfg = build_cfg(&table, platform)?;
+        let artifact = compile(name, &source, &cfg)?;
+        // SAFETY: 自编译的桥动态库，符号为统一 C ABI 契约；可选符号缺失按 None 降级。
+        unsafe {
+            let lib = libloading::Library::new(&artifact).ok()?;
+            let count: FnDevCount = *lib.get(b"llm_dev_count\0").ok()?;
+            let name_fn: FnDevName = *lib.get(b"llm_dev_name\0").ok()?;
+            let handle = lib.get::<FnDevHandle>(b"llm_dev_handle\0").ok().map(|s| *s);
+            let cap_flags = lib.get::<FnCapFlags>(b"llm_cap_flags\0").ok().map(|s| *s);
+            let sgemm = lib.get::<FnSgemm>(b"llm_sgemm\0").ok().map(|s| *s);
+            let softmax = lib.get::<FnSoftmax>(b"llm_softmax\0").ok().map(|s| *s);
+            Some(Bridge {
+                _lib: lib,
+                count,
+                name: name_fn,
+                handle,
+                cap_flags,
+                sgemm,
+                softmax,
+            })
+        }
+    }
+
+    /// 按后端名取桥（进程级缓存；首次触发编译，后续进程命中磁盘缓存）。
+    pub(crate) fn bridge(name: &str) -> Option<Arc<Bridge>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Bridge>>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().ok()?;
+        if let Some(b) = map.get(name) {
+            return b.clone();
+        }
+        let loaded = load(name).map(Arc::new);
+        map.insert(name.to_string(), loaded.clone());
+        loaded
+    }
+
+    /// 通用设备枚举：`llm_dev_count` + `llm_dev_name`，vendor 由调用方给定。
+    pub(crate) fn enumerate(b: &Bridge, vendor: fn(&str) -> &'static str) -> Vec<DetectedDevice> {
+        // SAFETY: 桥符号为 C ABI。
+        let n = unsafe { (b.count)() };
+        if n <= 0 {
+            return Vec::new();
+        }
+        (0..n)
+            .map(|i| {
+                let name = b.device_name(i);
+                DetectedDevice {
+                    id: DeviceId::gpu(crate::device::Vendor::new(vendor(&name)), i as u32),
+                    model: Some(name),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+mod metal {
+    use super::native::{self, Bridge};
+    use super::*;
+    use crate::device::framework::CapabilityFlag;
+    use std::sync::OnceLock;
+
+    // ── 共享上下文（native 桥：metal.toml 内嵌 MPS ObjC++）──────────────────────
+
+    /// 进程级 Metal 上下文：native 桥句柄。无设备时为 `None`。
+    pub(crate) struct MetalContext {
+        bridge: Arc<Bridge>,
+    }
+    // SAFETY: Bridge 为只读共享的 dlopen 句柄 + 函数指针。
+    unsafe impl Send for MetalContext {}
+    unsafe impl Sync for MetalContext {}
 
     static CONTEXT: OnceLock<Option<Arc<MetalContext>>> = OnceLock::new();
 
     /// 进程级上下文懒初始化；无 Metal 设备返回 `None`（端口 / 工厂据此降级，不伪接通）。
     pub(crate) fn context() -> Option<Arc<MetalContext>> {
         CONTEXT
-            .get_or_init(|| MetalContext::new().ok().map(Arc::new))
+            .get_or_init(|| {
+                let bridge = native::bridge("metal")?;
+                // SAFETY: 桥符号为 C ABI；无设备则不接通。
+                if unsafe { (bridge.count)() } <= 0 {
+                    return None;
+                }
+                Some(Arc::new(MetalContext { bridge }))
+            })
             .clone()
     }
 
-    // ── L3 端口：探测 / 驱动 / 固件 ─────────────────────────────────────────────
+    // ── L3 端口：探测 / 驱动 / 固件（全部经 native 统一 C ABI 契约）──────────────
 
-    /// 探测枚举：`MTLCopyAllDevices` 列本机全部 GPU，型号取设备名。
-    fn enumerate(_ctx: &MetalContext) -> Vec<DetectedDevice> {
-        let devices = MTLCopyAllDevices();
-        (0..devices.count())
-            .map(|i| {
-                let dev = devices.objectAtIndex(i);
-                DetectedDevice {
-                    id: DeviceId::gpu(Vendor::new("apple"), i as u32),
-                    model: Some(dev.name().to_string()),
-                }
-            })
-            .collect()
+    fn apple_vendor(_name: &str) -> &'static str {
+        "apple"
+    }
+
+    /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 GPU，型号取设备名。
+    fn enumerate(ctx: &MetalContext) -> Vec<DetectedDevice> {
+        native::enumerate(&ctx.bridge, apple_vendor)
     }
 
     /// 句柄取设备 `registryID`（真实非零）。
     fn handle(ctx: &MetalContext) -> usize {
-        ctx.device.registryID() as usize
+        ctx.bridge.handle_of(0) as usize
     }
 
-    /// 实测 fp16（Apple GPU 全系支持），Apple9 起 bf16，余量回退档案。
+    /// 能力实测：`llm_cap_flags`（fp16 全系、Apple9 起 bf16），余量回退档案。
     fn measure(ctx: &MetalContext, fallback: &Capability) -> Capability {
-        let mut cap = fallback.with(CapabilityFlag::Fp16);
-        if ctx.device.supportsFamily(MTLGPUFamily::Apple9) {
+        let mut cap = *fallback;
+        let flags = ctx.bridge.caps_of(0);
+        if flags & native::CAP_FP16 != 0 {
+            cap = cap.with(CapabilityFlag::Fp16);
+        }
+        if flags & native::CAP_BF16 != 0 {
             cap = cap.with(CapabilityFlag::Bf16);
         }
         cap
@@ -444,13 +667,13 @@ mod metal {
         vendor_ports(ownership, ctx, context, enumerate, handle, "Metal", measure)
     }
 
-    // ── L4 厂商预置内核：配置读 Lib（dlopen）+ 配置读类名（AnyClass）─────────────────
+    // ── L4 厂商预置内核：MPS 经 native 桥（llm_sgemm / llm_softmax）─────────────
 
     #[cfg(feature = "metal-mps")]
     mod mps {
         use super::{context, MetalContext};
         use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
-        use crate::device::registry::{DriverArchive, KernelArchive};
+        use crate::device::registry::KernelArchive;
         use crate::device::DeviceId;
         use crate::dtype::DType;
         use crate::prof::operator::{OpDef, OpKind};
@@ -459,30 +682,10 @@ mod metal {
         use crate::std::shape::MemoryLayout;
         use crate::strategy::KernelStrategy;
         use crate::tensor::TensorView;
-        use objc2::msg_send;
-        use objc2::rc::Retained;
-        use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-        use objc2_metal::{
-            MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice,
-            MTLResourceOptions,
-        };
         use std::collections::HashMap;
-        use std::ffi::c_void;
-        use std::ptr::NonNull;
         use std::sync::{Arc, OnceLock};
 
-        /// `MPSDataTypeFloat32`（FloatBit 0x10000000 | 32）。
-        const MPS_FLOAT32: u32 = 0x1000_0020;
-
-        /// 按名查 Objective-C 类（配置声明的厂商内核类名 / MPS 矩阵类）。
-        fn lookup_class(name: &str) -> Result<&'static AnyClass> {
-            let cname = std::ffi::CString::new(name)
-                .map_err(|_| FrameError::InvalidState(format!("invalid class name {name}")))?;
-            AnyClass::get(&cname)
-                .ok_or_else(|| FrameError::InvalidState(format!("MPS class {name} absent")))
-        }
-
-        /// 声明式内核档位：配置类名 → 编码模式（薄分派，非着色器）。
+        /// 声明式内核档位：配置 MPS 类名 → 统一契约函数（薄分派，非着色器）。
         #[derive(Clone, Copy)]
         enum MpsOp {
             MatMul,
@@ -528,53 +731,13 @@ mod metal {
             })
         }
 
-        /// 配置读 Lib：从 `driver.toml` metal 条目 `library` 的当前平台分支取框架路径，
-        /// 运行期 `dlopen` 装载厂商框架（保持 `Library` 存活以维持类注册）。
-        static MPS_LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
-
-        fn mps_library() -> Option<&'static libloading::Library> {
-            MPS_LIB
-                .get_or_init(|| {
-                    let paths = crate::meta::archive_paths();
-                    let table = crate::std::toml::load_table(
-                        paths.driver.to_str().expect("driver archive path utf-8"),
-                    )
-                    .ok()?;
-                    let archive = DriverArchive::from_table(&table).ok()?;
-                    let entry = archive.get("metal")?;
-                    let branch = entry
-                        .library
-                        .iter()
-                        .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
-                    // SAFETY: 配置声明的系统框架路径，dlopen 装载系统库。
-                    unsafe { libloading::Library::new(&branch.path) }.ok()
-                })
-                .as_ref()
-        }
-
-        fn platform_matches(platform: &str) -> bool {
-            match platform {
-                "macos" => cfg!(target_os = "macos"),
-                "linux" => cfg!(target_os = "linux"),
-                "windows" => cfg!(target_os = "windows"),
-                "apple" => cfg!(target_vendor = "apple"),
-                _ => false,
-            }
-        }
-
-        /// 厂商预置内核：持上下文 + 配置类名 + 编码档位；前向经主机字节上下行 + 运行期调类。
+        /// 厂商预置内核：持 native 桥 + 编码档位；前向经统一 C ABI 调 MPS。
         struct MpsKernel {
             def: OpDef,
             key: OpKey,
             ctx: Arc<MetalContext>,
-            class: String,
             op: MpsOp,
             strategy: KernelStrategy,
-        }
-
-        fn f32_bytes(x: &[f32]) -> &[u8] {
-            // SAFETY: f32 为 Pod。
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) }
         }
 
         fn arity_err(op: &str, expected: usize, actual: usize) -> FrameError {
@@ -583,91 +746,8 @@ mod metal {
             ))
         }
 
-        fn upload(
-            ctx: &MetalContext,
-            bytes: &[u8],
-        ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
-            let ptr = NonNull::new(bytes.as_ptr() as *mut c_void)
-                .ok_or_else(|| FrameError::InvalidState("metal: null buffer ptr".into()))?;
-            // SAFETY: ptr 指向有效内存，长度匹配；Shared 存储主机可读写。
-            unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    ptr,
-                    bytes.len() as _,
-                    MTLResourceOptions::StorageModeShared,
-                )
-            }
-            .ok_or_else(|| FrameError::InvalidState("metal: newBufferWithBytes failed".into()))
-        }
-
-        fn alloc(
-            ctx: &MetalContext,
-            len: usize,
-        ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
-            ctx.device
-                .newBufferWithLength_options(len as _, MTLResourceOptions::StorageModeShared)
-                .ok_or_else(|| FrameError::InvalidState("metal: newBufferWithLength failed".into()))
-        }
-
-        /// 按名查 `MPSMatrixDescriptor` / `MPSMatrix` 类，把缓冲包装为行主序 f32 矩阵。
-        fn mps_matrix(
-            buf: &ProtocolObject<dyn MTLBuffer>,
-            rows: usize,
-            cols: usize,
-        ) -> Result<Retained<AnyObject>> {
-            let desc_cls = lookup_class("MPSMatrixDescriptor")?;
-            let mat_cls = lookup_class("MPSMatrix")?;
-            // SAFETY: 描述符 / 矩阵类已由配置 dlopen 注册；维度 / 行距与缓冲布局一致，dataType=f32。
-            unsafe {
-                let desc: *mut AnyObject = msg_send![
-                    desc_cls,
-                    matrixDescriptorWithRows: rows,
-                    columns: cols,
-                    rowBytes: cols * 4,
-                    dataType: MPS_FLOAT32
-                ];
-                let mat: *mut AnyObject = msg_send![mat_cls, alloc];
-                let mat: *mut AnyObject = msg_send![mat, initWithBuffer: buf, descriptor: desc];
-                Retained::from_raw(mat)
-                    .ok_or_else(|| FrameError::InvalidState("MPSMatrix init failed".into()))
-            }
-        }
-
-        fn submit(cmdbuf: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
-            cmdbuf.commit();
-            cmdbuf.waitUntilCompleted();
-            if cmdbuf.status() == MTLCommandBufferStatus::Error {
-                let msg = cmdbuf
-                    .error()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown".into());
-                return Err(FrameError::InvalidState(format!(
-                    "metal: dispatch error: {msg}"
-                )));
-            }
-            Ok(())
-        }
-
-        fn download(buf: &ProtocolObject<dyn MTLBuffer>, out: &mut [f32]) {
-            // SAFETY: Shared 存储 contents 主机可读，派发已完成。
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf.contents().as_ptr() as *const f32,
-                    out.as_mut_ptr(),
-                    out.len(),
-                );
-            }
-        }
-
         impl MpsKernel {
-            fn command_buffer(&self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-                self.ctx
-                    .queue
-                    .commandBuffer()
-                    .ok_or_else(|| FrameError::InvalidState("metal: commandBuffer failed".into()))
-            }
-
-            /// 矩阵乘：配置类名（`MPSMatrixMultiplication`）→ C = A·B。
+            /// 矩阵乘：`llm_sgemm`（MPSMatrixMultiplication）→ C = A·B（行主序）。
             fn run_matmul(
                 &self,
                 a: &[f32],
@@ -679,64 +759,43 @@ mod metal {
                 if m * n == 0 {
                     return Ok(Vec::new());
                 }
-                let ab = upload(&self.ctx, f32_bytes(a))?;
-                let bb = upload(&self.ctx, f32_bytes(b))?;
-                let cb = alloc(&self.ctx, m * n * 4)?;
-                let am = mps_matrix(&ab, m, k)?;
-                let bm = mps_matrix(&bb, k, n)?;
-                let cm = mps_matrix(&cb, m, n)?;
-                let cls = lookup_class(&self.class)?;
-                let cmdbuf = self.command_buffer()?;
-                // SAFETY: 类已注册；设备 / 缓冲 / 矩阵在编码执行期存活，维度 m×k·k×n→m×n 一致。
-                unsafe {
-                    let kernel: *mut AnyObject = msg_send![cls, alloc];
-                    let kernel: *mut AnyObject = msg_send![
-                        kernel,
-                        initWithDevice: &*self.ctx.device,
-                        resultRows: m,
-                        resultColumns: n,
-                        interiorColumns: k
-                    ];
-                    let _: () = msg_send![
-                        kernel,
-                        encodeToCommandBuffer: &*cmdbuf,
-                        leftMatrix: &*am,
-                        rightMatrix: &*bm,
-                        resultMatrix: &*cm
-                    ];
-                }
-                submit(&cmdbuf)?;
+                let sgemm =
+                    self.ctx.bridge.sgemm.ok_or_else(|| {
+                        FrameError::InvalidState("metal: llm_sgemm absent".into())
+                    })?;
                 let mut out = vec![0f32; m * n];
-                download(&cb, &mut out);
+                // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
+                let rc = unsafe {
+                    sgemm(
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        a.as_ptr(),
+                        b.as_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("metal sgemm rc={rc}")));
+                }
                 Ok(out)
             }
 
-            /// 行 softmax：配置类名（`MPSMatrixSoftMax`）→ 每行 cols 维归一。
+            /// 行 softmax：`llm_softmax`（MPSMatrixSoftMax）→ 每行 d 维归一。
             fn run_softmax(&self, x: &[f32], rows: usize, d: usize) -> Result<Vec<f32>> {
                 if rows == 0 {
                     return Ok(Vec::new());
                 }
-                let xb = upload(&self.ctx, f32_bytes(x))?;
-                let yb = alloc(&self.ctx, x.len() * 4)?;
-                let xm = mps_matrix(&xb, rows, d)?;
-                let ym = mps_matrix(&yb, rows, d)?;
-                let cls = lookup_class(&self.class)?;
-                let cmdbuf = self.command_buffer()?;
-                // SAFETY: 类已注册；输入 / 输出矩阵缓冲存活，维度 rows×d 一致。
-                unsafe {
-                    let kernel: *mut AnyObject = msg_send![cls, alloc];
-                    let kernel: *mut AnyObject =
-                        msg_send![kernel, initWithDevice: &*self.ctx.device];
-                    let _: () = msg_send![
-                        kernel,
-                        encodeToCommandBuffer: &*cmdbuf,
-                        inputMatrix: &*xm,
-                        resultMatrix: &*ym
-                    ];
-                }
-                submit(&cmdbuf)?;
+                let softmax =
+                    self.ctx.bridge.softmax.ok_or_else(|| {
+                        FrameError::InvalidState("metal: llm_softmax absent".into())
+                    })?;
                 let mut out = vec![0f32; x.len()];
-                download(&yb, &mut out);
+                // SAFETY: 桥 C ABI，行主序；输入 / 输出长度 rows·d 一致。
+                let rc = unsafe { softmax(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("metal softmax rc={rc}")));
+                }
                 Ok(out)
             }
         }
@@ -805,8 +864,8 @@ mod metal {
         }
 
         /// 厂商内核工厂（`KernelFactoryFn` 契约）：工厂键 `metal-<算子名>` → 配置声明的预置内核。
-        /// 类名 / 策略由 `registry.toml` 的 `mps` 字段驱动；框架库由 `driver.toml` 的 `library`
-        /// 驱动 dlopen。无设备 / 非 f32 / 未配置 / 框架装载失败返回 `None`（回退参考，不伪接通）。
+        /// 类名 / 策略由 `registry.toml` 的 `mps` 字段驱动；MPS 调用由 `metal.toml` 内嵌桥承载。
+        /// 无设备 / 非 f32 / 未配置 / 桥装载失败返回 `None`（回退参考，不伪接通）。
         pub fn metal_factory(
             name: &str,
             device: DeviceId,
@@ -820,7 +879,6 @@ mod metal {
             let (class, strategy) = mps_map().get(&op_name)?;
             let op = MpsOp::from_class(class)?;
             let ctx = context()?;
-            mps_library()?;
             let kind = OpKind::from_name(&op_name);
             Some(Arc::new(MpsKernel {
                 def: OpDef::new(kind.clone(), name),
@@ -831,7 +889,6 @@ mod metal {
                     layout,
                 },
                 ctx,
-                class: class.clone(),
                 op,
                 strategy: *strategy,
             }))
@@ -935,12 +992,12 @@ mod metal {
                 }
             }
 
-            // 配置读 Lib：driver.toml 声明的框架路径成功 dlopen，MPS 类按名可查。
-            crate::rstest!(metal_mps_library_loaded_from_config, [] {
+            // native 桥：metal.toml 内嵌 MPS 桥编译装载成功，契约函数齐备。
+            crate::rstest!(metal_mps_bridge_loaded_from_config, [] {
                 let _ = ctx_or_skip();
-                assert!(mps_library().is_some(), "配置声明的 MPS 框架应装载成功");
-                assert!(lookup_class("MPSMatrixMultiplication").is_ok());
-                assert!(lookup_class("MPSMatrixSoftMax").is_ok());
+                let b = super::super::native::bridge("metal").expect("native bridge");
+                assert!(b.sgemm.is_some(), "桥应导出 llm_sgemm");
+                assert!(b.softmax.is_some(), "桥应导出 llm_softmax");
             });
 
             // 矩阵乘：配置驱动厂商内核 vs 主机 oracle。
@@ -1019,7 +1076,7 @@ mod metal {
     mod tests {
         use super::*;
         use crate::device::framework::Capability;
-        use crate::device::{DeviceKind, Health};
+        use crate::device::{DeviceKind, Health, Vendor};
 
         fn ctx_or_skip() -> Arc<MetalContext> {
             context().expect("Apple Silicon 真机应有 Metal 设备")
@@ -2055,182 +2112,23 @@ mod vulkan {
     }
 }
 
-// ── SYCL 绑定族：读 SYCL.toml → 编译内嵌桥 → dlopen → L3 套件 ─────────────────
+// ── SYCL 绑定族：native 引擎（sycl.toml 内嵌 oneMKL 桥）→ L3 套件 ─────────────
 //
-// 不写 build.rs / 不写独立 .cpp：本模块只提供「一个方法」`load()`——运行期读
-// `.cargo/device/SYCL.toml`，取其内嵌 C++ 桥（原生 oneMKL SYCL，非 ggml），按
-// `[build.<platform>]` 用 icpx / icx-cl 编译出 .so/.dll（按 source 哈希磁盘缓存），
-// dlopen 后 dlsym `sycl_sgemm / sycl_device_count / sycl_device_name`。
-// L3 经桥枚举设备并复用通用套件；L4 的 sgemm 函数指针保留为后续算子工厂接入点。
+// 无后端专属加载码：枚举 / 句柄 / 能力实测全部经 native 引擎的统一 C ABI 契约。
+// 桥源码（原生 oneMKL SYCL，非 ggml）与编译配方都在 `.cargo/device/sycl.toml`。
 
 #[cfg(feature = "sycl")]
 mod sycl {
     use super::libload::vendor_name;
+    use super::native::{self, Bridge};
     use super::*;
-    use crate::device::Vendor;
-    use crate::std::toml::{extract, extract_array, parse, Table};
-    use std::ffi::c_char;
-    use std::path::PathBuf;
-    use std::process::Command;
+    use crate::device::framework::CapabilityFlag;
     use std::sync::OnceLock;
 
-    type FnSgemm = unsafe extern "C" fn(
-        i32,
-        i32,
-        i32,
-        f32,
-        *const f32,
-        i32,
-        *const f32,
-        i32,
-        f32,
-        *mut f32,
-        i32,
-    ) -> i32;
-    type FnDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
-    type FnDeviceName = unsafe extern "C" fn(i32, *mut c_char, i32) -> i32;
-
-    struct BuildCfg<'a> {
-        compiler: &'a str,
-        env: &'a str,
-        flags: Vec<String>,
-        libs: Vec<String>,
-        output: String,
-    }
-
-    /// 编译产物缓存：source 哈希分目录，跨进程复用（源码变更即换目录重编）。
-    struct Bridge {
-        _lib: libloading::Library,
-        #[allow(dead_code)] // L4 接入点：oneMKL sgemm，后续算子工厂复用
-        sgemm: FnSgemm,
-        device_count: FnDeviceCount,
-        device_name: FnDeviceName,
-    }
-    // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
-    unsafe impl Send for Bridge {}
-    unsafe impl Sync for Bridge {}
-
-    static BRIDGE: OnceLock<Option<Arc<Bridge>>> = OnceLock::new();
-
-    fn bridge() -> Option<Arc<Bridge>> {
-        BRIDGE.get_or_init(|| load().map(Arc::new)).clone()
-    }
-
-    fn config_path() -> PathBuf {
-        crate::meta::archive_paths()
-            .driver
-            .parent()
-            .expect("driver archive has parent dir")
-            .join("SYCL.toml")
-    }
-
-    fn build_cfg<'a>(table: &'a Table, platform: &str) -> Option<BuildCfg<'a>> {
-        let builds = extract::<&Table>(table, "build")?;
-        let b = extract::<&Table>(builds, platform)?;
-        Some(BuildCfg {
-            compiler: extract(b, "compiler")?,
-            env: extract(b, "env").unwrap_or(""),
-            flags: extract_array::<String>(b, "flags"),
-            libs: extract_array::<String>(b, "libs"),
-            output: extract(b, "output")?,
-        })
-    }
-
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
-        h
-    }
-
-    fn compile(source: &str, cfg: &BuildCfg) -> Option<PathBuf> {
-        let root = std::env::temp_dir().join("llm2-sycl");
-        let cache = root.join(format!("{:016x}", fnv1a(source.as_bytes())));
-        let artifact = cache.join(&cfg.output);
-        if artifact.is_file() {
-            return Some(artifact);
-        }
-        std::fs::create_dir_all(&cache).ok()?;
-        let cpp = cache.join("bridge.cpp");
-        std::fs::write(&cpp, source).ok()?;
-
-        let windows = cfg!(target_os = "windows");
-        let mut tokens: Vec<String> = vec![cfg.compiler.to_string()];
-        tokens.extend(cfg.flags.iter().cloned());
-        tokens.push(format!("\"{}\"", cpp.display()));
-        if windows {
-            tokens.push(format!("/Fe:\"{}\"", artifact.display()));
-        } else {
-            tokens.push("-o".to_string());
-            tokens.push(format!("\"{}\"", artifact.display()));
-        }
-        for l in &cfg.libs {
-            tokens.push(if windows { l.clone() } else { format!("-l{l}") });
-        }
-        let cmdline = tokens.join(" ");
-        let full = if cfg.env.is_empty() {
-            cmdline
-        } else {
-            format!("{} && {}", cfg.env, cmdline)
-        };
-        let status = if windows {
-            Command::new("cmd")
-                .arg("/C")
-                .arg(&full)
-                .current_dir(&cache)
-                .status()
-                .ok()?
-        } else {
-            Command::new("bash")
-                .arg("-c")
-                .arg(&full)
-                .current_dir(&cache)
-                .status()
-                .ok()?
-        };
-        (status.success() && artifact.is_file()).then_some(artifact)
-    }
-
-    /// 「一个方法」：读 SYCL.toml → 编译 → dlopen → dlsym（进程级缓存）。
-    fn load() -> Option<Bridge> {
-        let text = std::fs::read_to_string(config_path()).ok()?;
-        let table: Table = parse(&text).ok()?;
-        let source: String = extract(&table, "source")?;
-        let meta = extract::<&Table>(&table, "meta")?;
-        let symbols: Vec<String> = extract_array(meta, "symbols");
-        let sgemm_name = symbols.first()?;
-        let count_name = symbols.get(1)?;
-        let name_name = symbols.get(2)?;
-        let cfg = if cfg!(target_os = "linux") {
-            build_cfg(&table, "linux")?
-        } else if cfg!(target_os = "windows") {
-            build_cfg(&table, "windows")?
-        } else {
-            return None;
-        };
-        let artifact = compile(&source, &cfg)?;
-        // SAFETY: 自编译的桥 .so/.dll，符号为本文件导出的 C ABI。
-        unsafe {
-            let lib = libloading::Library::new(&artifact).ok()?;
-            let sgemm: FnSgemm = *lib.get(sgemm_name.as_bytes()).ok()?;
-            let device_count: FnDeviceCount = *lib.get(count_name.as_bytes()).ok()?;
-            let device_name: FnDeviceName = *lib.get(name_name.as_bytes()).ok()?;
-            Some(Bridge {
-                _lib: lib,
-                sgemm,
-                device_count,
-                device_name,
-            })
-        }
-    }
-
-    /// 进程级 SYCL GPU 设备快照：型号列表（ordinal = 下标）。
     pub(crate) struct SyclCtx {
-        names: Vec<String>,
+        bridge: Arc<Bridge>,
     }
-    // SAFETY: 纯字符串快照，跨线程只读共享安全。
+    // SAFETY: Bridge 为只读共享的 dlopen 句柄 + 函数指针。
     unsafe impl Send for SyclCtx {}
     unsafe impl Sync for SyclCtx {}
 
@@ -2238,53 +2136,40 @@ mod sycl {
 
     pub(crate) fn context() -> Option<Arc<SyclCtx>> {
         CONTEXT
-            .get_or_init(|| enumerate().map(|names| Arc::new(SyclCtx { names })))
+            .get_or_init(|| {
+                let bridge = native::bridge("sycl")?;
+                // SAFETY: 桥符号为 C ABI；无设备则不接通。
+                if unsafe { (bridge.count)() } <= 0 {
+                    return None;
+                }
+                Some(Arc::new(SyclCtx { bridge }))
+            })
             .clone()
     }
 
-    fn enumerate() -> Option<Vec<String>> {
-        let b = bridge()?;
-        let mut n = 0i32;
-        // SAFETY: 桥符号为 C ABI，名称缓冲长度固定 256。
-        unsafe {
-            if (b.device_count)(&mut n) != 0 || n <= 0 {
-                return None;
-            }
-            let mut names = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                let mut buf = [0i8; 256];
-                if (b.device_name)(i, buf.as_mut_ptr(), buf.len() as i32) != 0 {
-                    continue;
-                }
-                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
-                names.push(String::from_utf8_lossy(&bytes).into_owned());
-            }
-            (!names.is_empty()).then_some(names)
-        }
-    }
-
-    fn list_devices(ctx: &SyclCtx) -> Vec<DetectedDevice> {
-        ctx.names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| DetectedDevice {
-                id: DeviceId::gpu(Vendor::new(vendor_name(name)), i as u32),
-                model: Some(name.clone()),
-            })
-            .collect()
+    fn enumerate(ctx: &SyclCtx) -> Vec<DetectedDevice> {
+        native::enumerate(&ctx.bridge, vendor_name)
     }
 
     fn handle(ctx: &SyclCtx) -> usize {
-        if ctx.names.is_empty() {
-            0
-        } else {
+        let h = ctx.bridge.handle_of(0);
+        if h == 0 {
             1
+        } else {
+            h as usize
         }
     }
 
-    fn measure(_ctx: &SyclCtx, fallback: &Capability) -> Capability {
-        *fallback
+    fn measure(ctx: &SyclCtx, fallback: &Capability) -> Capability {
+        let mut cap = *fallback;
+        let flags = ctx.bridge.caps_of(0);
+        if flags & native::CAP_FP16 != 0 {
+            cap = cap.with(CapabilityFlag::Fp16);
+        }
+        if flags & native::CAP_BF16 != 0 {
+            cap = cap.with(CapabilityFlag::Bf16);
+        }
+        cap
     }
 
     pub(crate) fn ports(
@@ -2294,15 +2179,7 @@ mod sycl {
     ) -> Ports {
         let _ = (driver, firmware);
         let ctx = context();
-        vendor_ports(
-            ownership,
-            ctx,
-            context,
-            list_devices,
-            handle,
-            "SYCL",
-            measure,
-        )
+        vendor_ports(ownership, ctx, context, enumerate, handle, "SYCL", measure)
     }
 }
 
