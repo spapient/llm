@@ -235,3 +235,20 @@ accept = [
 ]
 touches = ["src/reference.rs", "src/storage.rs", "src/context.rs"]
 gate = ["fmt", "clippy", "test", "bench"]
+
+[[task]]
+id = "M3"
+phase = 3
+kind = "wire"
+net_lines = 0
+blocking = false
+impact = 3
+risk = 2
+title = "性能取证基建：独立 bin 安装计数分配器并输出夹具分配基线"
+accept = [
+  "testkit 独立 bin 根部安装 CountingAlloc 并激活；measure 窗口包裹夹具 step，输出 alloc_count / free_count / requested_bytes",
+  "复用 cases 既有 Boundary 注册表按执行体名构造；未知名退出码 2 并列出可用清单",
+  "lib 单测进程不替换全局分配器（is_active=false 语义保持）；不新增依赖、不改生产热路径",
+]
+touches = ["testkit/Cargo.toml", "testkit/src/main.rs", "testkit/src/cases.rs"]
+gate = ["fmt", "clippy", "test"]
