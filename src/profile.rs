@@ -903,11 +903,7 @@ impl ProfileConfig {
         let framework_table = crate::std::toml::load_table(framework_path)?;
         let frameworks = FrameworkArchive::from_table(&framework_table)?;
 
-        let driver_path = paths
-            .driver
-            .to_str()
-            .ok_or_else(|| FrameError::Format("driver archive path is not utf-8".into()))?;
-        let drivers = DriverArchive::from_table(&crate::std::toml::load_table(driver_path)?)?;
+        let drivers = DriverArchive::load(paths)?;
 
         let firmware_path = paths
             .firmware

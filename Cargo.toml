@@ -43,7 +43,7 @@ lto = "thin"
 default = []
 
 # ── 后端存在轴：一条栈一个 feature；default 零后端，参考路径 native 常驻编译。 ──
-cuda = ["dep:cudarc"]
+cuda = ["dep:cudarc", "dep:libloading"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
 opencl = ["dep:libloading"]
 sycl = ["dep:libloading"]

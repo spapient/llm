@@ -30,7 +30,7 @@ link = "none"
 requires = []
 deps = []
 
-# ── CUDA：动态装载 cudarc（构建机无需 CUDA SDK，缺库运行期回带 UnsupportedDevice） ──
+# ── CUDA：native 配置桥（cuda.toml 内嵌 CUDA+cuBLAS 源码，nvcc 运行期编译 + dlopen） ──
 [[frameworks]]
 name = "cuda"
 feature = "cuda"
@@ -42,6 +42,10 @@ requires = []
 crate = "cudarc"
 version = "0.19.10"
 features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-13000"]
+[[frameworks.deps]]
+crate = "libloading"
+version = "0.9.1"
+features = []
 
 # CUDA 深度学习原语：从属主栈，再开 cudnn 子库。
 [[frameworks]]

@@ -335,14 +335,7 @@ mod libload {
 
     fn archive() -> Option<&'static DriverArchive> {
         ARCHIVE
-            .get_or_init(|| {
-                let paths = crate::meta::archive_paths();
-                let table = crate::std::toml::load_table(
-                    paths.driver.to_str().expect("driver archive path utf-8"),
-                )
-                .ok()?;
-                DriverArchive::from_table(&table).ok()
-            })
+            .get_or_init(|| DriverArchive::load(crate::meta::archive_paths()).ok())
             .as_ref()
     }
 
@@ -1132,74 +1125,73 @@ mod metal {
     }
 }
 
-// ── NVIDIA CUDA / cuBLAS 绑定族（cudarc，配置驱动厂商库内核）─────────────────────
+// ── NVIDIA CUDA / cuBLAS 绑定族（native 桥：cuda.toml 内嵌 CUDA+cuBLAS 源码）──────
 
 #[cfg(feature = "cuda")]
 mod cuda {
+    use super::native::{self, Bridge};
     use super::*;
     use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
     use crate::device::framework::CapabilityFlag;
     use crate::device::registry::KernelArchive;
-    use crate::device::Vendor;
     use crate::dtype::DType;
     use crate::prof::operator::{OpDef, OpKind};
     use crate::reference::host::{read_view, write_view};
     use crate::std::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use crate::tensor::TensorView;
-    use cudarc::driver::{CudaContext, CudaStream};
     use std::collections::HashMap;
     use std::sync::OnceLock;
 
-    fn cuda_err(e: impl std::fmt::Display) -> FrameError {
-        FrameError::InvalidState(format!("cuda: {e}"))
-    }
-
-    /// 进程级 CUDA 上下文：首块设备 + 独立流。无 NVIDIA 设备时为 `None`。
+    /// 进程级 CUDA 上下文：native 桥句柄。无 NVIDIA 设备时为 `None`。
     pub(crate) struct CudaCtx {
-        device: Arc<CudaContext>,
-        stream: Arc<CudaStream>,
+        bridge: Arc<Bridge>,
     }
-
-    impl CudaCtx {
-        fn new() -> Result<Self> {
-            let device = CudaContext::new(0).map_err(cuda_err)?;
-            let stream = device.new_stream().map_err(cuda_err)?;
-            Ok(Self { device, stream })
-        }
-    }
+    // SAFETY: Bridge 为只读共享的 dlopen 句柄 + 函数指针。
+    unsafe impl Send for CudaCtx {}
+    unsafe impl Sync for CudaCtx {}
 
     static CONTEXT: OnceLock<Option<Arc<CudaCtx>>> = OnceLock::new();
 
     /// 进程级上下文懒初始化；无 CUDA 设备返回 `None`（端口 / 工厂据此降级，不伪接通）。
     pub(crate) fn context() -> Option<Arc<CudaCtx>> {
         CONTEXT
-            .get_or_init(|| CudaCtx::new().ok().map(Arc::new))
+            .get_or_init(|| {
+                let bridge = native::bridge("cuda")?;
+                // SAFETY: 桥符号为 C ABI；无设备则不接通。
+                if unsafe { (bridge.count)() } <= 0 {
+                    return None;
+                }
+                Some(Arc::new(CudaCtx { bridge }))
+            })
             .clone()
     }
 
-    /// 探测枚举：`cuDeviceGetCount` 列本机全部 NVIDIA GPU，型号取设备名。
-    fn enumerate(_ctx: &CudaCtx) -> Vec<DetectedDevice> {
-        let count = CudaContext::device_count().unwrap_or(0).max(0) as usize;
-        (0..count)
-            .filter_map(|ordinal| {
-                let dev = CudaContext::new(ordinal).ok()?;
-                Some(DetectedDevice {
-                    id: DeviceId::gpu(Vendor::new("nvidia"), ordinal as u32),
-                    model: Some(dev.name().ok()?),
-                })
-            })
-            .collect()
+    fn nvidia_vendor(_name: &str) -> &'static str {
+        "nvidia"
+    }
+
+    /// 探测枚举：`llm_dev_count` + `llm_dev_name` 列本机全部 NVIDIA GPU。
+    fn enumerate(ctx: &CudaCtx) -> Vec<DetectedDevice> {
+        native::enumerate(&ctx.bridge, nvidia_vendor)
     }
 
     /// 句柄取设备序号 +1（真实非零）。
     fn handle(ctx: &CudaCtx) -> usize {
-        ctx.device.ordinal() + 1
+        ctx.bridge.handle_of(0) as usize
     }
 
-    /// 实测 fp16（NVIDIA GPU 全系支持），余量回退档案。
-    fn measure(_ctx: &CudaCtx, fallback: &Capability) -> Capability {
-        fallback.with(CapabilityFlag::Fp16)
+    /// 能力实测：`llm_cap_flags`（fp16 全系、SM8.0 起 bf16），余量回退档案。
+    fn measure(ctx: &CudaCtx, fallback: &Capability) -> Capability {
+        let mut cap = *fallback;
+        let flags = ctx.bridge.caps_of(0);
+        if flags & native::CAP_FP16 != 0 {
+            cap = cap.with(CapabilityFlag::Fp16);
+        }
+        if flags & native::CAP_BF16 != 0 {
+            cap = cap.with(CapabilityFlag::Bf16);
+        }
+        cap
     }
 
     /// 端口工厂入口（`framework::ports_for` 按 `Cudarc` 绑定族分派至此）。
@@ -1213,7 +1205,7 @@ mod cuda {
         vendor_ports(ownership, ctx, context, enumerate, handle, "CUDA", measure)
     }
 
-    // ── L4 厂商预置内核：配置读函数名（registry.cublas）→ cudarc 调 cuBLAS ──────────
+    // ── L4 厂商预置内核：配置读函数名（registry.cublas）→ native 桥调 cuBLAS ──────
 
     static CUBLAS_MAP: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
 
@@ -1244,7 +1236,7 @@ mod cuda {
         })
     }
 
-    /// 厂商预置内核：持上下文 + 配置函数名；前向经主机缓冲上下行 + cudarc 调 cuBLAS。
+    /// 厂商预置内核：持 native 桥 + 配置函数名；前向经 `llm_sgemm` 调 cuBLAS。
     struct CudaKernel {
         def: OpDef,
         key: OpKey,
@@ -1254,7 +1246,7 @@ mod cuda {
     }
 
     impl CudaKernel {
-        /// 矩阵乘：配置函数名（`cublasSgemm`）→ C = A·B。行主序经列主序转置等价式落地。
+        /// 矩阵乘：`llm_sgemm`（cuBLAS）→ C = A·B（行主序经列主序转置等价式落地）。
         fn run_matmul(
             &self,
             a: &[f32],
@@ -1263,30 +1255,30 @@ mod cuda {
             k: usize,
             n: usize,
         ) -> Result<Vec<f32>> {
-            use cudarc::cublas::{sys::cublasOperation_t, CudaBlas, Gemm, GemmConfig};
-            let stream = &self.ctx.stream;
-            let blas = CudaBlas::new(stream.clone()).map_err(cuda_err)?;
-            let a_dev = stream.clone_htod(a).map_err(cuda_err)?;
-            let b_dev = stream.clone_htod(b).map_err(cuda_err)?;
-            let mut c_dev = stream.alloc_zeros::<f32>(m * n).map_err(cuda_err)?;
-            // cuBLAS 列主序：C_row(m×n)=A_row(m×k)·B_row(k×n) 等价于
-            // C_col(n×m)=B_col(n×k)·A_col(k×m)，故 a=B、b=A、m/n 互换、lda=n/ldb=k/ldc=n。
-            let cfg = GemmConfig {
-                transa: cublasOperation_t::CUBLAS_OP_N,
-                transb: cublasOperation_t::CUBLAS_OP_N,
-                m: n as i32,
-                n: m as i32,
-                k: k as i32,
-                alpha: 1.0,
-                lda: n as i32,
-                ldb: k as i32,
-                beta: 0.0,
-                ldc: n as i32,
+            if m * n == 0 {
+                return Ok(Vec::new());
+            }
+            let sgemm = self
+                .ctx
+                .bridge
+                .sgemm
+                .ok_or_else(|| FrameError::InvalidState("cuda: llm_sgemm absent".into()))?;
+            let mut out = vec![0f32; m * n];
+            // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
+            let rc = unsafe {
+                sgemm(
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    out.as_mut_ptr(),
+                )
             };
-            // SAFETY: 维度 / 行距与缓冲布局一致，设备指针由 cudarc 校验生命周期。
-            unsafe { blas.gemm(cfg, &b_dev, &a_dev, &mut c_dev) }.map_err(cuda_err)?;
-            stream.synchronize().map_err(cuda_err)?;
-            stream.clone_dtoh(&c_dev).map_err(cuda_err)
+            if rc != 0 {
+                return Err(FrameError::InvalidState(format!("cuda sgemm rc={rc}")));
+            }
+            Ok(out)
         }
     }
 
@@ -1341,8 +1333,8 @@ mod cuda {
     }
 
     /// 厂商内核工厂（`KernelFactoryFn` 契约）：工厂键 `cuda-<算子名>` → 配置声明的预置内核。
-    /// 函数名 / 策略由 `registry.toml` 的 `cublas` 字段驱动。无设备 / 非 f32 / 未配置返回
-    /// `None`（回退参考，不伪接通）。
+    /// 函数名 / 策略由 `registry.toml` 的 `cublas` 字段驱动；cuBLAS 调用由 `cuda.toml` 内嵌桥承载。
+    /// 无设备 / 非 f32 / 未配置 / 桥装载失败返回 `None`（回退参考，不伪接通）。
     pub fn cuda_factory(
         name: &str,
         device: DeviceId,
@@ -1452,7 +1444,7 @@ mod cuda {
         }
 
         crate::rstest!(cuda_probe_enumerates_real_device, [] {
-            if CudaContext::device_count().unwrap_or(0) <= 0 {
+            if context().is_none() {
                 return; // 无 NVIDIA 设备跳过
             }
             let devices = VendorProbe { context, enumerate }.probe().expect("probe");
@@ -1760,7 +1752,11 @@ mod opencl {
             assert!(!ctx.devices.is_empty(), "本机应枚举到 OpenCL GPU");
             let devices = VendorProbe { context, enumerate: list_devices }.probe().expect("probe");
             assert!(!devices.is_empty());
-            assert!(devices.iter().any(|d| d.id.vendor.as_str() == "intel"), "应含 Intel 核显");
+            // 厂商断言按本机实际硬件门控（与 opencl_driver_real_handle 同款守卫）：
+            // 仅当 OpenCL 枚举到 Intel 设备时校验其入列；Apple 等其他平台无 Intel，跳过。
+            if ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
+                assert!(devices.iter().any(|d| d.id.vendor.as_str() == "intel"), "应含 Intel 核显");
+            }
         });
 
         crate::rstest!(opencl_driver_real_handle, [] {

@@ -71,7 +71,7 @@ pub(crate) fn fixture_archives() -> Result<(
     Ok((
         DeviceArchive::from_table(&load(&paths.device)?)?,
         FrameworkArchive::from_table(&load(&paths.framework)?)?,
-        DriverArchive::from_table(&load(&paths.driver)?)?,
+        DriverArchive::load(paths)?,
         FirmwareArchive::from_table(&load(&paths.firmware)?)?,
     ))
 }

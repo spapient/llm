@@ -757,6 +757,52 @@ impl DriverArchive {
         self.drivers.iter().find(|entry| entry.name == name)
     }
 
+    /// 聚合装载随仓驱动档案：`driver.toml`（`[meta]` + 可选 `[[drivers]]`）+ 同目录各后端
+    /// `<name>.toml` 的 `[driver]` 表（按文件名排序，确定性合并，同名重复由 `validate` 拦截）。
+    /// 六端各自 owns 驱动档案；`driver.toml` 仅余元信息。自定义目录无后端文件时降级为 base。
+    pub fn load(paths: &crate::meta::ArchivePaths) -> Result<Self> {
+        let driver_path = paths
+            .driver
+            .to_str()
+            .ok_or_else(|| FrameError::Format("driver archive path is not utf-8".into()))?;
+        let base = Self::from_table(&crate::std::toml::load_table(driver_path)?)?;
+        let mut drivers = base.drivers;
+        let dir = paths
+            .driver
+            .parent()
+            .ok_or_else(|| FrameError::Format("driver archive path has no parent dir".into()))?;
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|d| d.path()))
+                    .filter(|p| {
+                        // 仅非隐藏 .toml：跳过 `._*` AppleDouble / `.DS_Store` 等垃圾文件。
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !n.starts_with('.'))
+                            && p.extension().is_some_and(|ext| ext == "toml")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        for path in files {
+            if path == paths.driver {
+                continue;
+            }
+            let Some(text) = path.to_str() else { continue };
+            // 不可解析的文件视为非后端档案跳过；含 [driver] 的合法文件做 schema 校验并上抛错误。
+            let Ok(table) = crate::std::toml::load_table(text) else {
+                continue;
+            };
+            if let Some(spec) = extract::<&Table>(&table, "driver") {
+                drivers.push(parse_driver(spec)?);
+            }
+        }
+        let archive = Self { drivers };
+        archive.validate()?;
+        Ok(archive)
+    }
+
     /// 按名合并 overlay：同名单条整条覆盖，新条目并入。
     pub fn merge(base: &Self, overlay: &Self) -> Self {
         Self {
@@ -1489,7 +1535,7 @@ mod tests {
             load_table(path.to_str().expect("archive path utf-8")).expect("archive parses")
         };
         (
-            DriverArchive::from_table(&load(&paths.driver)).expect("driver archive valid"),
+            DriverArchive::load(paths).expect("driver archive valid"),
             FirmwareArchive::from_table(&load(&paths.firmware)).expect("firmware archive valid"),
             KernelArchive::from_table(&load(&paths.registry)).expect("kernel archive valid"),
         )

@@ -1,0 +1,14 @@
+# OpenCL 后端驱动档案 —— libloading 直接 dlopen 系统 OpenCL ICD（C ABI，无需编译桥）。
+# 库名按平台分表；探测一次枚举全设备（含 Intel 核显），句柄即命令队列。
+# 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
+
+[driver]
+name = "opencl"
+binding = "libloading"
+library = { linux = "libOpenCL.so.1", windows = "OpenCL.dll", macos = "/System/Library/Frameworks/OpenCL.framework/OpenCL", android = "libOpenCL.so.1" }
+probe = "enumerate"
+probe_symbols = { ids = "clGetDeviceIDs", info = "clGetDeviceInfo" }
+driver = "opencl-queue"
+driver_symbols = { platform = "clGetPlatformIDs", context = "clCreateContext", queue = "clCreateCommandQueue" }
+handle = "queue"
+sync = true

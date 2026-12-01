@@ -1,0 +1,15 @@
+# Vulkan 后端驱动档案 —— libloading 直接 dlopen Vulkan loader（C ABI 枚举层）。
+# 多层对象链 instance→device→queue；macOS 实际走 MoltenVK ICD。
+# L4 不接：Vulkan 生态无 cuBLAS 式通用 BLAS C ABI，零着色器约束下不伪接通。
+# 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
+
+[driver]
+name = "vulkan"
+binding = "libloading"
+library = { linux = "libvulkan.so.1", windows = "vulkan-1.dll", macos = "libvulkan.1.dylib", android = "libvulkan.so.1" }
+probe = "enumerate"
+probe_symbols = { ids = "vkEnumeratePhysicalDevices", props = "vkGetPhysicalDeviceProperties" }
+driver = "vulkan-chain"
+driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue", destroy = "vkDestroyInstance" }
+handle = "queue"
+sync = true

@@ -89,3 +89,14 @@ env = "call \"%ProgramFiles(x86)%\\Intel\\oneAPI\\setvars.bat\""
 flags = ["/fsycl", "/LD", "/O2"]
 libs = ["mkl_sycl_blas.lib", "mkl_sycl.lib", "mkl_core.lib", "mkl_tbb_thread.lib", "tbb.lib", "sycl.lib"]
 output = "sycl_bridge.dll"
+
+# ── 驱动 / 探测端口档案（原 driver.toml [[drivers]]，本端 owns）──────────
+
+[driver]
+name = "sycl"
+binding = "libloading"
+library = { linux = "libsycl.so" }
+probe = "none"
+driver = "none"
+handle = "opaque"
+sync = true

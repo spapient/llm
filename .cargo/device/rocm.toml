@@ -1,0 +1,17 @@
+# ROCm 后端驱动档案 —— libloading 直接 dlopen HIP 运行库（C ABI）。
+# AMD 与海光 DCU 库名不同，按 vendor 分支；探测 indexed（count→逐 index 取名）。
+# 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
+
+[driver]
+name = "rocm"
+binding = "libloading"
+library = [
+    { vendor = "amd",   path = "libamdhip64.so" },
+    { vendor = "hygon", path = "libhygonhip64.so" },
+]
+probe = "indexed"
+probe_symbols = { count = "hipGetDeviceCount", name = "hipGetDeviceName" }
+driver = "init-context"
+driver_symbols = { init = "hipInit", open = "hipCtxCreate" }
+handle = "opaque"
+sync = true
