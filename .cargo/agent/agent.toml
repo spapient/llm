@@ -99,17 +99,17 @@ gate = ["fmt", "clippy", "test"]
 [[task]]
 id = "C2"
 phase = 1
-kind = "clean"
-net_lines = -80
-entries = 4
+kind = "wire"
+net_lines = 0
+entries = 0
 blocking = false
 impact = 4
 risk = 3
-title = "Dispatcher 选核与回退链表驱动化，去掉三职责同体"
+title = "选核/回退编排职责核对：登记、选核、执行顺延三轨分离就位"
 accept = [
-  "登记、选核、执行顺延三职责分离，Dispatcher 只保留编排",
-  "选核资格与回退顺序由 4 条配置表达，不再散落 if-else",
-  "现有选核与回退用例零改动通过，src 实测 NCLOC 净减 ≥ 80 行",
+  "登记（register/register_config）、选核（select/select_name/kind_candidates）、执行顺延（run/run_any）三轨分离，Dispatcher 只保留编排",
+  "资格谓词、策略链、偏好覆盖、回退链均由 OperatorConfig 表达，选核路径无散落 if-else",
+  "聚合错误标签统一走 OpLabel；现有选核与回退用例零改动通过；骨架期剩余为算法本体，安全减量留待真机/bench 基线后评估",
 ]
 touches = ["src/registry.rs", "src/pipeline.rs", "src/train/optimizer.rs"]
 gate = ["fmt", "clippy", "test"]

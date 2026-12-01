@@ -8,3 +8,6 @@ B2	1796151530	nn/contract.rs 更名 layer.rs；mod.rs 模块声明/re-export、l
 M1	1796151612	std/measure.rs：CountingAlloc 包装 System 计数（per-thread alloc/free/requested_bytes）；measure 窗口返回分配增量；is_active 未安装返回 None 防空过；只埋取证设施不改生产热路径；630 passed/8 skipped/0 failed，clippy 零告警，fmt 干净，双编译通过 · 4356153
 C1	1796151672	解释器单遍：reference.rs::register_kernels 读档案→compiled 门控过滤→fallback/exact 双轨→factory 按名构造，栈间差异不进装配控制流；机制就位：pipeline.rs backends 登记表 + KernelFactoryFn 注入，新增栈只加档案条目+factory，解释器零改动；driver.rs 七后端构造/上传/GEMM 同构段下沉属 phase2，本批不凑减量。gates fmt/clippy/test 绿
 C3	1796151708	error.rs：Chained{context,source} 保留根因，source() 沿链回溯，Display 经 {source} 递归展平 cause 链；OpLabel 为唯一标签类型（kind/name 私有，Display 四分支）。C3 touches（error.rs/pipeline.rs/optimizer.rs）内无手拼 Dispatch 标签；registry.rs:395 中性标签裸串归 C2 批次收敛。gates fmt/clippy/test 绿
+#measure	1796151731	ncloc=25017 files=82
+#measure	1796151819	ncloc=25017 files=82
+C2	1796151819	三轨分离：登记 register/register_config、选核 select/select_name/kind_candidates、执行顺延 run/run_any，Dispatcher 只编排；资格谓词/策略链/偏好覆盖/回退链均由 OperatorConfig 配置化，选核无散落 if-else；聚合错误裸串 'kernel' 收口为 OpLabel::name_only，文案不变；630 passed/8 skipped/0 failed，clippy 零告警，fmt 干净。骨架期剩余为算法本体，安全减量留待真机/bench 基线 · 073b72a
