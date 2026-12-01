@@ -389,14 +389,25 @@ mod libload {
 //   int                  llm_host_unregister(void* p,size_t n); // 可选，持久 pin 释放联动
 
 /// native 桥持久页锁定联动入口：host 存储释放前按区间注销（供 `Storage::drop` 调用）。
+/// 门控与 `Storage::Drop` 一致覆盖七条栈；`rocm` 未接 native 桥注册表，体内为空操作。
 #[cfg(any(
     feature = "metal",
     feature = "sycl",
     feature = "cuda",
     feature = "musa",
-    feature = "opencl"
+    feature = "opencl",
+    feature = "vulkan",
+    feature = "rocm"
 ))]
 pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
+    #[cfg(any(
+        feature = "metal",
+        feature = "sycl",
+        feature = "cuda",
+        feature = "musa",
+        feature = "opencl",
+        feature = "vulkan"
+    ))]
     native::host_unregister(ptr, len);
 }
 
