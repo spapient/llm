@@ -64,12 +64,13 @@ static mublasHandle_t blas() {
     return h;
 }
 
-// paged host 内存 H2D/D2H 实测仅 ~3.7GB/s 且高负载下剧烈波动，musaHostRegister 页锁定后
-// 稳定达 ~47GB/s。持久注册：pin 只注册一次并存表，Rust Storage Drop 经 llm_host_unregister
-// 按区间注销；权重等长生命周期 buffer 全程零注册开销，仅每轮新输出承担一次 pin/unpin。
+// paged host 内存 H2D/D2H 实测 ~15/~18 GB/s，musaHostRegister 页锁定后 ~51–53 GB/s。
+// 持久注册：pin 只注册一次并存表，Rust Storage Drop 经 llm_host_unregister 按区间注销；
+// 权重等长生命周期 buffer 全程零注册开销，仅每轮新输出承担一次 pin/unpin。
 // 阈值 256KB：微型矩阵（64³ 档）paged 直拷更快，其余全走稳定 pin 路径。
-// 实测否决：TF32 math mode（无收益）；pinned staging+CPU 拷贝（CPU 写 WC 仅 ~3GB/s）；
-//           非默认 stream 异步流水（paged async 劣化 10x，注册与 GEMM 重叠引发驱动竞争）。
+// 实测否决：TF32 math mode（纯 kernel 略慢、无收益）；staging 中转 + CPU memcpy 到新 paged
+// 输出（回程 64MB ~59ms/~1.1GB/s，分段对照反慢 ~10×，普通 warmed memcpy 12.7GB/s 排除代码生成）；
+//           非默认 stream 异步流水（paged async 劣化，注册与 GEMM 重叠引发驱动竞争）。
 static const size_t REGISTER_MIN_BYTES = 256 * 1024;
 
 struct Pin { void* p; size_t n; };

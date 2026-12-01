@@ -176,6 +176,15 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：Linux flags 去掉 nvcc 风格 `-Xcompiler`（mcc/clang-14 不认，触发 unused-command-line-argument 告警），`-fPIC` 直传；保留 `-x musa`（去掉后内置头路径失效、`musa_runtime.h` not found）；档案头注释补真机校准结论与库目录事实；hgemm 注释 100T 标注为官方理论峰值；bf16 能力位澄清为硬件能力声明、桥算子路径属 P2。
 - **验证**：门禁十阶段全绿，529 passed / 8 skipped；本轮未增删 Rust 用例。
 
+#### F20 MUSA 真机性能路径定位：带宽/注册开销实测与 staging 回程否决
+
+- **现象**：F19 桥 native 闭环后，本轮在 sha1 真机定位端到端性能瓶颈。环境更正：远端其实已装 Rust 1.100.0（`~/.cargo/bin`，非交互 ssh 默认 PATH 不含，故初判"无工具链"），并有 `llm-verify`/`llm-vk` 等仓副本（落后 #112 前，仍含旧 `bench.rs`）与 `probe_musa1–6` 探针系列；本轮在裸 C 层补分段探针复核。
+- **探针实测（S4000，4096³）**：纯 kernel 基线 `sgemm` 15.5T、`hgemm` 74.5T（GEMM 异步提交，kernel 等待并入后续同步拷贝）。拷贝带宽（64MB）：paged H2D 14.9 / D2H 17.6 GB/s，pinned H2D 50.8 / D2H 52.6 GB/s；`HostRegister`×2 56.6ms、`HostUnregister`×2 23.2ms——注册/注销昂贵，不能进每轮热路径。
+- **输出路径分段对照**：staging 中转（`musaHostAlloc` 或普通 malloc）+ CPU `memcpy` 到每轮新建的 paged C，64MB memcpy 段 ~59ms（~1.1GB/s）；设备直拷 paged C 无此段。普通 warmed `memcpy` 12.7GB/s（gcc 与 mcc 生成持平，排除编译器代码生成）；慢在每轮新缓冲经 staging 的回程，而非源内存属性。
+- **端到端旧桥**（输出 C 每轮新建 free，贴近真实推理）：f32 2048³ 6.2T / 4096³ 10.0T；f16 2048³ 18.0T / 4096³ 38.8T。
+- **处置 / 否决**：① staging 回程路径分段实测反慢 ~10×，否决——初版曾依未拆段的裸探针均值误判为最优，分段计时后推翻，桥 C++ 回退到 HEAD 行为。② 输出 C 去注册改 paged 直拷：中小 f32 矩阵稳定回归（2048³ 6.2→3.0–4.4T，paged D2H 带宽低、小矩阵拷贝占比高），4096³ 持平；故保留旧桥 pin a/b/c + 直拷，不为小矩阵牺牲 pinned 输出。③ 桥逻辑相对 HEAD 无净改动，仅保留 F19 的 flags 修正。
+- **验证**：门禁十阶段全绿，529 passed / 8 skipped；新桥候选 sgemm/hgemm 对拍均 MATCH。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -188,7 +197,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`MemoryPool` 容量上限 / 释放记账**：`cap()` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`；真实指针 / VA 由 framework 适配托管，待设备侧存储落地再补。
 - **`Context::stream()` 锁中毒口径**：当前 `read().ok()?` 把 poison 静默降级为 `None`；与 `graph.rs` 显式报错口径不一致，但该访问器暂无生产调用方，待多流并发落地时一并改 `Result`。
 - **`config_by_kind` 索引化**：族选核反查配置当前线性扫描；骨架配置数极少，待算子清单增长后再建 kind→config 索引。
-- **MUSA 剩余真机与接线候选**：F19 已在 S4000 真机完成桥符号核对、`.so` 编译与 sgemm/hgemm 对拍；远端无 cargo/rustc 与仓源码副本，Rust 侧 libloading 装载链 + 端到端对拍/基准待装工具链同步源码后跑通。bf16 GEMM 走 `mublasGemmEx` 泛型入口、fp16 备选 muBLASLt（`mublasLtMatmul` + 工作区/算法选择调优）尚未接入；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
+- **MUSA 剩余真机与接线候选**：F19/F20 已在 S4000 真机完成桥符号核对、`.so` 编译、sgemm/hgemm 对拍与性能路径分段定位。远端 Rust 1.100.0 与 `llm-verify`/`llm-vk` 副本在位但落后本机（#112 前），同步当前仓后再走 Rust 侧 libloading 装载链 + 端到端对拍/基准。计算/拷贝异步重叠（pinned async 带宽与 sync 持平，旧否决基于 paged async，可在 pinned 路径再评估）、muBLASLt 算法/workspace 选择逼近内核峰值尚未接入；bf16 GEMM 走 `mublasGemmEx` 泛型入口；`DriverBinding` 枚举目前让 musa 复用 `Cudarc` 值，绑定族细化时再拆独立 MUSA 枚举值。
 - **OpenCL Xe f16 内核网格待真机复核**：`opencl.toml` 的 `sgemm_xe_f16` 常量 `XE_BN=32`，但 host 对齐判定 `n%64`、列组数 `ceil(n/64)`；内核 `nt` 取 `get_num_groups(1)`（一维压缩 grid 下恒为 1），与已真机验证的 f32 `sgemm_xe` 内核在内部按 `N/XE_BN` 自算 `nt` 的模式分歧，列维 SLM / 线程映射亦待核对。本机 macOS 无 Intel iGPU 与 OpenCL 编译器，未编译对拍；非整块对齐形状回退到主机侧 fp32 路径保证正确性。待 Win UHD750 真机编译并与 f32 结果对拍后再定块宽 / 网格。
 
 ### P2 — 本轮评估后搁置的 engine 候选（附取舍，不在骨架期预埋）
