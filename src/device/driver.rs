@@ -409,6 +409,9 @@ pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
         feature = "vulkan"
     ))]
     native::host_unregister(ptr, len);
+    // rocm 未接 native 桥注册表：空操作桩，显式占用入参以免单 feature 编译未用变量告警。
+    #[cfg(feature = "rocm")]
+    let _ = (ptr, len);
 }
 
 #[cfg(any(
