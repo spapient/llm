@@ -79,6 +79,24 @@ touches = ["src/device/driver.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "B4"
+phase = 1
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 1
+title = "rocm 空桩显式占用入参，消除单 feature clippy 未用变量告警"
+accept = [
+  "rocm 单 feature clippy 不再报 unused variable `ptr`/`len`；六栈路径仍走 `native::host_unregister`，函数签名与 rocm 空操作语义不变",
+  "未用参数经 `#[cfg(feature=\"rocm\")] let _ = (ptr, len)` 显式占用，不加 `#[allow]`、不改签名；default / 六栈 / all-features clippy 不新增告警",
+  "fmt --check 干净、nextest 全量测试 0 failed；参考数值与测试断言不变",
+]
+touches = ["src/device/driver.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "M1"
 phase = 1
 kind = "wire"
