@@ -11,7 +11,9 @@
 
 use std::time::Duration;
 
-use crate::cases::Boundary;
+use crate::archive::{CaseSpec, Defaults};
+use crate::cases as fixtures;
+use crate::cases::{Boundary, BoundaryOp};
 use crate::gate::GateConfig;
 use crate::measure::{self, fmt_duration, Summary, ThrReport, Workload};
 
@@ -31,11 +33,19 @@ pub struct BenchReport {
 }
 
 /// 跑一个基准：先暖身不计入，再防优化采集计时样本，产出分布与吞吐报告；报告同时打到 stderr。
+///
+/// 轮次 / 暖身取门禁口径并允许环境变量覆盖；用例名取执行体标签。
 pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
     let gate = GateConfig::resolved();
-    let warmup = measure::rounds("LLM2_BENCH_WARMUP", gate.bench.warmup) as usize;
-    let iterations = measure::rounds("LLM2_BENCH_ITERS", gate.bench.iterations) as usize;
+    let warmup = measure::rounds("LLM2_BENCH_WARMUP", gate.bench.warmup);
+    let iterations = measure::rounds("LLM2_BENCH_ITERS", gate.bench.iterations);
+    run_named(B::LABEL, case, iterations, warmup)
+}
 
+/// 按显式口径跑一个基准：用例名、轮次与暖身由调用方（用例档案）给定。
+pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64, warmup: u64) -> BenchReport {
+    let iterations = rounds.max(1) as usize;
+    let warmup = warmup as usize;
     let samples = measure::sample_step(|iter| case.step(iter), iterations, warmup);
 
     let summary = Summary::summarize_standard(&samples).expect("非空样本");
@@ -46,7 +56,7 @@ pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
         .then(|| measure::report_thr(Workload { ops, bytes }, iterations as u64, elapsed));
 
     let report = BenchReport {
-        name: B::LABEL.to_string(),
+        name: name.to_string(),
         iterations: iterations as u64,
         warmup: warmup as u64,
         summary,
@@ -54,6 +64,19 @@ pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
     };
     emit(&report);
     report
+}
+
+/// 跑一条档案用例：按执行体名构造夹具，套用档案的轮次 / 暖身与工作量口径。
+pub fn run_case(spec: &CaseSpec, defaults: &Defaults) -> BenchReport {
+    let inner = fixtures::boundary(&spec.executor, spec)
+        .unwrap_or_else(|| panic!("unknown bench executor {:?}", spec.executor));
+    let mut case = fixtures::Metered::new(inner, spec);
+    run_named(
+        &spec.name,
+        &mut case,
+        spec.rounds(defaults),
+        spec.warmup(defaults),
+    )
 }
 
 /// 基准用例登记宏：生成 `#[ignore]` 测试函数；常规 `cargo test` 跳过，
@@ -90,15 +113,18 @@ fn emit(report: &BenchReport) {
 
 #[cfg(test)]
 mod cases {
-    use crate::cases as boundary;
+    use crate::archive::{Layer, TestArchive};
 
-    crate::bench!(shape_arithmetic, boundary::ShapeArithmetic);
-    crate::bench!(archive_parse, boundary::ArchiveParse::load());
-    crate::bench!(dispatch_select, boundary::DispatchSelect::load());
-    crate::bench!(weight_shard, boundary::WeightShard::load());
-    crate::bench!(paged_kv_cycle, boundary::PagedKvCycle::load());
-    crate::bench!(format_detect, boundary::FormatDetect::load());
-    crate::bench!(sampler_sample, boundary::SamplerSample::load());
-    crate::bench!(format_roundtrip, boundary::FormatRoundtrip::load());
-    crate::bench!(optimizer_step, boundary::OptimizerStep::load());
+    /// 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "bench"` 的每条 `[[cases]]` 各计一次时，
+    /// 逐条透出标准报告行供基线建档。**加一条配置即加一个基准**，无需改本文件。
+    #[test]
+    #[ignore = "release benchmark: cargo test --release -- --ignored --nocapture bench"]
+    fn bench_archive() {
+        let archive = TestArchive::load().expect("test archive loads");
+        let specs = archive.layer(Layer::Bench);
+        assert!(!specs.is_empty(), "bench layer declares cases");
+        for spec in specs {
+            super::run_case(spec, &archive.defaults);
+        }
+    }
 }

@@ -10,7 +10,9 @@
 //! `cargo test --release -- --ignored --nocapture iai` 只跑本层用例，对齐 xtask `iai` 阶段。
 //! 用例只覆盖纯逻辑边界；设备侧内核时延依赖真实后端。
 
-use crate::cases::Boundary;
+use crate::archive::{CaseSpec, Defaults};
+use crate::cases as fixtures;
+use crate::cases::{Boundary, BoundaryOp};
 use crate::gate::GateConfig;
 use crate::measure::{self, fmt_duration, Summary};
 
@@ -28,13 +30,18 @@ pub struct IaiReport {
 /// 跑一个基准：固定轮次逐轮防优化计时（不做暖身），汇总分布档位并把报告打到 stderr。
 pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
     let gate = GateConfig::resolved();
-    let iterations = measure::rounds("LLM2_IAI_ITERS", gate.iai.iterations) as usize;
+    let iterations = measure::rounds("LLM2_IAI_ITERS", gate.iai.iterations);
+    run_named(B::LABEL, case, iterations)
+}
 
+/// 按显式口径跑一个确定性基准：用例名与轮次由调用方（用例档案）给定；恒不暖身。
+pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64) -> IaiReport {
+    let iterations = rounds.max(1) as usize;
     let samples = measure::sample_step(|iter| case.step(iter), iterations, 0);
 
     let summary = Summary::summarize_standard(&samples).expect("非空样本");
     let report = IaiReport {
-        name: B::LABEL.to_string(),
+        name: name.to_string(),
         iterations: iterations as u64,
         summary,
     };
@@ -56,6 +63,14 @@ macro_rules! iai {
     };
 }
 
+/// 跑一条档案用例：按执行体名构造夹具，套用档案轮次与工作量口径（确定性层不暖身）。
+pub fn run_case(spec: &CaseSpec, defaults: &Defaults) -> IaiReport {
+    let inner = fixtures::boundary(&spec.executor, spec)
+        .unwrap_or_else(|| panic!("unknown iai executor {:?}", spec.executor));
+    let mut case = fixtures::Metered::new(inner, spec);
+    run_named(&spec.name, &mut case, spec.rounds(defaults))
+}
+
 fn emit(report: &IaiReport) {
     let tail = measure::quantiles_tail(&report.summary);
     eprintln!(
@@ -71,12 +86,18 @@ fn emit(report: &IaiReport) {
 
 #[cfg(test)]
 mod cases {
-    use crate::cases as boundary;
+    use crate::archive::{Layer, TestArchive};
 
-    crate::iai!(iai_shape_arithmetic, boundary::ShapeArithmetic);
-    crate::iai!(iai_archive_parse, boundary::ArchiveParse::load());
-    crate::iai!(iai_dispatch_select, boundary::DispatchSelect::load());
-    crate::iai!(iai_format_detect, boundary::FormatDetect::load());
-    crate::iai!(iai_sampler_sample, boundary::SamplerSample::load());
-    crate::iai!(iai_format_roundtrip, boundary::FormatRoundtrip::load());
+    /// 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "iai"` 的每条 `[[cases]]` 各跑一次
+    /// 固定轮次确定性计时。**加一条配置即加一个用例**，无需改本文件。
+    #[test]
+    #[ignore = "release deterministic benchmark: cargo test --release -- --ignored --nocapture iai"]
+    fn iai_archive() {
+        let archive = TestArchive::load().expect("test archive loads");
+        let specs = archive.layer(Layer::Iai);
+        assert!(!specs.is_empty(), "iai layer declares cases");
+        for spec in specs {
+            super::run_case(spec, &archive.defaults);
+        }
+    }
 }

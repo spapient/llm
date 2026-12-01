@@ -1,0 +1,59 @@
+# testkit — 测试与门禁基座
+
+工作区成员 crate，**单向**路径依赖主 crate `llm2`；主 crate 不反向依赖本层，故无 dev-dep 循环。
+生产 lib 不含测试 / 门禁工具代码，跨层 harness 全部落在这里。
+
+## 加配置即加测试
+
+用例编排的单一事实源是随仓档案 **`.cargo/testkit/test.toml`**：执行体（夹具 / 不变量 / 模糊靶）在
+Rust 侧按名登记一次，**形状、格式、算子名、轮次、暖身、种子、抽样数与工作量口径全部写在档案**。
+新增一条 `[[cases]]` 就多一个测试，不改任何 Rust 代码；只有引入*新的待测边界*时才加执行体。
+
+```toml
+[[cases]]
+name = "format_roundtrip_gguf"   # 报告行与基线记录主键，须唯一
+area = "format"                  # 覆盖率场景与归档分组
+layer = "bench"                  # bench | iai | prop | fuzz
+executor = "format_roundtrip"    # 已登记的执行体名
+format = "gguf"                  # 参数化：格式
+rounds = 64                      # 参数化：采样轮次（缺省回退 [defaults]）
+```
+
+档案在**运行期**读取（改配置下一次运行即生效）；`LLM2_TEST_ARCHIVE` 可指向外部档案。
+解析走键白名单：未知键、重复用例名、非法层名一律报错，不静默忽略。
+
+| 层 | 入口 | 执行体登记处 | 触发方式 |
+|---|---|---|---|
+| `bench` | `bench::cases::bench_archive` | `cases::boundary(name, spec)` | `cargo test --release -- --ignored --nocapture bench` |
+| `iai` | `iai::cases::iai_archive` | 同上 | `cargo test --release -- --ignored --nocapture iai` |
+| `prop` | `prop::tests::prop_archive` | `prop::tests::property(name)` | 常规 `cargo test` |
+| `fuzz` | `fuzz::tests::fuzz_archive` | `fuzz::tests::target(name)` | 常规 `cargo test` |
+
+`bench` / `iai` 入口逐条产出标准报告行（`[name] n=… warmup=… min=… mean=… p50=…`），
+由 `baseline` 解析建档、按预登记容差裁决回归，xtask `bench` / `iai` / `gate` 阶段复用同一套纯函数。
+
+## 分层
+
+| 模块 | 职责 |
+|---|---|
+| `archive` | 用例编排档案解析与校验（`.cargo/testkit/test.toml`） |
+| `gate` | 门禁口径：轮次、归档目录、回归容差、覆盖下限（根清单 `[package.metadata.gate]`） |
+| `baseline` | 报告行解析、TSV 建档、容差比例回归裁决 |
+| `unit` | 主机 CPU 夹具：存储 / 连续视图构造、随仓档案装载 |
+| `cases` | 基准边界夹具（`Boundary` 契约）+ 执行体注册表 + 工作量口径覆写 |
+| `measure` | 防优化采样、分位汇总、吞吐换算、bootstrap 置信区间与 A/B 裁决 |
+| `rng` | 共享确定性 PRNG（属性 / 模糊 / bootstrap 同一可复现序列） |
+| `prop` | 属性引擎：确定性种子、有界生成器、不变量批量抽查 |
+| `fuzz` | 任意字节靶契约 + 种子语料回灌与确定性变异 |
+| `e2e` | 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路 |
+| `verify` | 参考内核与候选内核双跑对拍 |
+| `bench` / `iai` | wall-clock / 确定性计时 harness 与报告模型 |
+| `cov` | 覆盖率场景登记与阈值裁决（行覆盖统计本体走外部 llvm-cov） |
+
+## 约定
+
+- 用例登记统一走 `rstest!`（主 crate 导出）/ `bench!` / `iai!` 宏，**不裸写 `#[test]`**；
+  档案驱动入口本身是各层唯一的 harness 测试函数。
+- 共享夹具一律落主机 CPU 参考路径，不触设备侧句柄；设备侧真实执行属 P2。
+- 基准轮次允许环境变量临时覆写（`LLM2_BENCH_ITERS` / `LLM2_BENCH_WARMUP` / `LLM2_IAI_ITERS`），
+  env 优先于档案；档案优先于内置缺省。

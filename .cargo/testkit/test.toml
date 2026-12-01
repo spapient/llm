@@ -1,0 +1,267 @@
+# 用例编排档案：跨层测试的声明式单一事实源——**加一条 `[[cases]]` 即加一个测试**。
+#
+# 执行体（夹具 / 不变量 / 模糊靶）在 testkit 侧按名登记一次：
+#   bench / iai → `testkit/src/cases.rs` 的 `boundary(name, spec)`
+#   prop        → `testkit/src/prop.rs` 的 `property(name)`
+#   fuzz        → `testkit/src/fuzz.rs` 的 `target(name)`
+# 形状、格式、算子名、轮次、暖身、种子、抽样数与工作量口径全部写在本档案；
+# 新增用例不改 Rust 代码，只有引入**新的待测边界**时才加执行体。
+#
+# 层名闭集：bench（wall-clock，release + --ignored）/ iai（确定性，release + --ignored）
+#           / prop（属性抽查，常规 cargo test）/ fuzz（脏字节靶，常规 cargo test）。
+# `name` 即报告行与基线记录的主键，须唯一；`area` 供覆盖率场景与归档分组。
+# 运行期读取：改本文件下一次运行即生效；`LLM2_TEST_ARCHIVE` 可指向外部档案。
+
+[meta]
+schema_version = 1
+
+[defaults]
+warmup = 3
+rounds = 64
+seed = 24301
+samples = 24
+mutations = 8
+
+# ── bench：wall-clock 基准（报告名沿用既有基线主键，保持建档连续） ──
+
+[[cases]]
+name = "shape_numel_strides"
+area = "shape"
+layer = "bench"
+executor = "shape_arithmetic"
+ops = 1
+
+[[cases]]
+name = "operators_archive_parse"
+area = "archive"
+layer = "bench"
+executor = "archive_parse"
+
+[[cases]]
+name = "dispatch_select_by_name"
+area = "dispatch"
+layer = "bench"
+executor = "dispatch_select"
+op = "matmul"
+
+[[cases]]
+name = "weight_shard_split"
+area = "weight"
+layer = "bench"
+executor = "weight_shard"
+
+[[cases]]
+name = "paged_kv_alloc_free"
+area = "kv"
+layer = "bench"
+executor = "paged_kv_cycle"
+
+[[cases]]
+name = "format_detect"
+area = "format"
+layer = "bench"
+executor = "format_detect"
+
+[[cases]]
+name = "sampler_sample"
+area = "engine"
+layer = "bench"
+executor = "sampler_sample"
+
+[[cases]]
+name = "format_roundtrip"
+area = "format"
+layer = "bench"
+executor = "format_roundtrip"
+
+[[cases]]
+name = "optimizer_step"
+area = "train"
+layer = "bench"
+executor = "optimizer_step"
+
+# ── bench：参数化扩展（同一执行体，不同格式 / 形状；纯配置新增） ──
+
+[[cases]]
+name = "format_roundtrip_l2mf"
+area = "format"
+layer = "bench"
+executor = "format_roundtrip"
+format = "l2mf"
+
+[[cases]]
+name = "format_roundtrip_safetensors"
+area = "format"
+layer = "bench"
+executor = "format_roundtrip"
+format = "safetensors"
+
+[[cases]]
+name = "format_roundtrip_gguf"
+area = "format"
+layer = "bench"
+executor = "format_roundtrip"
+format = "gguf"
+
+[[cases]]
+name = "format_roundtrip_torch"
+area = "format"
+layer = "bench"
+executor = "format_roundtrip"
+format = "torch"
+
+[[cases]]
+name = "format_roundtrip_numpy"
+area = "format"
+layer = "bench"
+executor = "format_roundtrip"
+format = "numpy"
+
+[[cases]]
+name = "weight_shard_split_64x64"
+area = "weight"
+layer = "bench"
+executor = "weight_shard"
+shape = [64, 64]
+
+[[cases]]
+name = "weight_shard_split_1024x256"
+area = "weight"
+layer = "bench"
+executor = "weight_shard"
+shape = [1024, 256]
+rounds = 32
+
+# ── iai：确定性基准（固定轮次、不暖身） ──
+
+[[cases]]
+name = "iai_shape_numel_strides"
+area = "shape"
+layer = "iai"
+executor = "shape_arithmetic"
+ops = 1
+
+[[cases]]
+name = "iai_operators_archive_parse"
+area = "archive"
+layer = "iai"
+executor = "archive_parse"
+
+[[cases]]
+name = "iai_dispatch_select_by_name"
+area = "dispatch"
+layer = "iai"
+executor = "dispatch_select"
+
+[[cases]]
+name = "iai_format_detect"
+area = "format"
+layer = "iai"
+executor = "format_detect"
+
+[[cases]]
+name = "iai_sampler_sample"
+area = "engine"
+layer = "iai"
+executor = "sampler_sample"
+
+[[cases]]
+name = "iai_format_roundtrip"
+area = "format"
+layer = "iai"
+executor = "format_roundtrip"
+
+# ── prop：属性抽查（种子与抽样数按用例声明，失败可按种子复现） ──
+
+[[cases]]
+name = "shape_numel_product"
+area = "shape"
+layer = "prop"
+executor = "shape_numel_product"
+seed = 24301
+
+[[cases]]
+name = "row_major_contiguous"
+area = "shape"
+layer = "prop"
+executor = "row_major_contiguous"
+seed = 24302
+
+[[cases]]
+name = "col_major_contiguous"
+area = "shape"
+layer = "prop"
+executor = "col_major_contiguous"
+seed = 24303
+
+[[cases]]
+name = "dtype_name_roundtrip"
+area = "dtype"
+layer = "prop"
+executor = "dtype_name_roundtrip"
+seed = 24304
+samples = 1
+
+[[cases]]
+name = "view_reshape_numel"
+area = "tensor"
+layer = "prop"
+executor = "view_reshape_numel"
+seed = 24305
+
+[[cases]]
+name = "shard_partition"
+area = "weight"
+layer = "prop"
+executor = "shard_partition"
+seed = 24306
+
+[[cases]]
+name = "host_dtype_byte_len"
+area = "dtype"
+layer = "prop"
+executor = "host_dtype_byte_len"
+seed = 24307
+
+# 参数化扩展：同一不变量换种子加深抽样（纯配置新增）
+[[cases]]
+name = "shape_numel_product_extended"
+area = "shape"
+layer = "prop"
+executor = "shape_numel_product"
+seed = 98765
+samples = 96
+
+# ── fuzz：脏字节靶（种子语料回灌 + 确定性变异） ──
+
+[[cases]]
+name = "fuzz_detect_format"
+area = "format"
+layer = "fuzz"
+executor = "detect_format"
+
+[[cases]]
+name = "fuzz_operator_loader"
+area = "archive"
+layer = "fuzz"
+executor = "operator_loader"
+
+[[cases]]
+name = "fuzz_enum_names"
+area = "dtype"
+layer = "fuzz"
+executor = "enum_names"
+
+[[cases]]
+name = "fuzz_le_reader"
+area = "std"
+layer = "fuzz"
+executor = "le_reader"
+
+# 参数化扩展：加深变异轮数（纯配置新增）
+[[cases]]
+name = "fuzz_detect_format_deep"
+area = "format"
+layer = "fuzz"
+executor = "detect_format"
+mutations = 64

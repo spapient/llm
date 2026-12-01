@@ -4,6 +4,7 @@
 //! harness 经泛型 `B: Boundary` 装配报告，不为每个夹具各写一套 trait 实现。夹具一律落在
 //! 主机 CPU 参考路径，不触设备侧句柄。
 
+use crate::archive::CaseSpec;
 use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
 use llm2::context::Context;
 use llm2::device::framework::Framework;
@@ -41,6 +42,33 @@ pub trait Boundary {
     /// 每轮完成的操作数（MAC/元素/次）；0 表示该边界不登记 ops 口径，不推算 ops/s。
     fn ops_per_iter(&self) -> u64 {
         0
+    }
+}
+
+/// 对象安全的待测操作面：档案驱动入口按名取执行体后以 `dyn BoundaryOp` 持有。
+///
+/// [`Boundary`] 带关联常量（标签 / 区域）故非对象安全；本 trait 只暴露逐轮操作与
+/// 工作量口径，由 blanket impl 自动覆盖全部 `Boundary` 实现，夹具无需二次实现。
+pub trait BoundaryOp {
+    /// 跑一轮待测操作。
+    fn step(&mut self, iter: u64);
+    /// 每轮搬运字节数。
+    fn bytes_per_iter(&self) -> usize;
+    /// 每轮完成的操作数。
+    fn ops_per_iter(&self) -> u64;
+}
+
+impl<T: Boundary> BoundaryOp for T {
+    fn step(&mut self, iter: u64) {
+        Boundary::step(self, iter);
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        Boundary::bytes_per_iter(self)
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        Boundary::ops_per_iter(self)
     }
 }
 
@@ -140,13 +168,20 @@ impl Boundary for ArchiveParse {
 /// 按名选核：画像配置已灌入，每轮走偏好链匹配。
 pub struct DispatchSelect {
     dispatcher: Dispatcher,
+    op: String,
 }
 
 impl DispatchSelect {
     /// 装载随仓档案并灌入调度器。
     pub fn load() -> Self {
+        Self::with_op("matmul")
+    }
+
+    /// 按名选核的算子名由档案 `op` 键驱动。
+    pub fn with_op(op: &str) -> Self {
         Self {
             dispatcher: Dispatcher::from_profile(&fixture_profile()),
+            op: op.to_string(),
         }
     }
 }
@@ -157,7 +192,7 @@ impl Boundary for DispatchSelect {
 
     fn step(&mut self, _iter: u64) {
         let _ = self.dispatcher.select_name(
-            "matmul",
+            &self.op,
             DeviceId::cpu(),
             DType::F32,
             MemoryLayout::RowMajor,
@@ -178,7 +213,12 @@ pub struct WeightShard {
 impl WeightShard {
     /// 装载单条权重的权重包。
     pub fn load() -> Self {
-        let view = fixture_view(&[8, 4]).expect("fixture view");
+        Self::with_shape(&[8, 4])
+    }
+
+    /// 权重形状由档案 `shape` 键驱动。
+    pub fn with_shape(dims: &[usize]) -> Self {
+        let view = fixture_view(dims).expect("fixture view");
         let mut bag = WeightBag::new(FormatKind::L2m);
         bag.insert("w", WeightEntry::new(view)).expect("valid name");
         Self { bag }
@@ -312,11 +352,21 @@ impl Boundary for SamplerSample {
 /// 权重包编解码往返：逐轮在 L2MF 与 safetensors 间写出并读回。
 pub struct FormatRoundtrip {
     bag: WeightBag,
+    kind: Option<FormatKind>,
 }
 
 impl FormatRoundtrip {
     pub fn load() -> Self {
-        let mut bag = WeightBag::new(FormatKind::L2m);
+        Self::build(None)
+    }
+
+    /// 钉住单一格式的往返（档案 `format` 键驱动）；`None` 时逐轮交替两种格式。
+    pub fn with_format(kind: FormatKind) -> Self {
+        Self::build(Some(kind))
+    }
+
+    fn build(kind: Option<FormatKind>) -> Self {
+        let mut bag = WeightBag::new(kind.unwrap_or(FormatKind::L2m));
         bag.insert(
             "w.a",
             WeightEntry::new(fixture_view(&[8, 4]).expect("view")),
@@ -327,7 +377,7 @@ impl FormatRoundtrip {
             WeightEntry::new(fixture_view(&[4, 8]).expect("view")),
         )
         .expect("valid name");
-        Self { bag }
+        Self { bag, kind }
     }
 }
 
@@ -336,11 +386,11 @@ impl Boundary for FormatRoundtrip {
     const AREA: &'static str = "format";
 
     fn step(&mut self, iter: u64) {
-        let kind = if iter.is_multiple_of(2) {
+        let kind = self.kind.unwrap_or(if iter.is_multiple_of(2) {
             FormatKind::L2m
         } else {
             FormatKind::SafeTensors
-        };
+        });
         let mut out = Vec::new();
         if write(kind, &self.bag, &mut out).is_ok() {
             let _ = read(&out);
@@ -393,5 +443,72 @@ impl Boundary for OptimizerStep {
 
     fn ops_per_iter(&self) -> u64 {
         1
+    }
+}
+
+// ── 档案驱动的执行体注册表 ────────────────────────────────────────────
+
+/// 按登记名构造边界执行体；参数（格式 / 形状 / 算子名）来自用例档案。
+///
+/// 新增基准 / 确定性用例只需在 `.cargo/testkit/test.toml` 追加 `[[cases]]` 并指向这里已登记的
+/// 执行体名；只有引入**新的待测边界**时才需要在本文件加一个夹具。
+pub fn boundary(name: &str, spec: &CaseSpec) -> Option<Box<dyn BoundaryOp>> {
+    let case: Box<dyn BoundaryOp> = match name {
+        "shape_arithmetic" => Box::new(ShapeArithmetic),
+        "archive_parse" => Box::new(ArchiveParse::load()),
+        "dispatch_select" => Box::new(match &spec.op {
+            Some(op) => DispatchSelect::with_op(op),
+            None => DispatchSelect::load(),
+        }),
+        "weight_shard" => Box::new(match &spec.shape {
+            Some(dims) => WeightShard::with_shape(dims),
+            None => WeightShard::load(),
+        }),
+        "paged_kv_cycle" => Box::new(PagedKvCycle::load()),
+        "format_detect" => Box::new(FormatDetect::load()),
+        "sampler_sample" => Box::new(SamplerSample::load()),
+        "format_roundtrip" => Box::new(match spec.format {
+            Some(kind) => FormatRoundtrip::with_format(kind),
+            None => FormatRoundtrip::load(),
+        }),
+        "optimizer_step" => Box::new(OptimizerStep::load()),
+        _ => return None,
+    };
+    Some(case)
+}
+
+/// 工作量口径覆写：档案显式声明 `ops` / `bytes` 时压过执行体自报值。
+pub struct Metered {
+    inner: Box<dyn BoundaryOp>,
+    ops: u64,
+    bytes: usize,
+}
+
+impl Metered {
+    /// 包裹执行体并套用档案口径；未声明的口径沿用执行体自报值。
+    pub fn new(inner: Box<dyn BoundaryOp>, spec: &CaseSpec) -> Self {
+        let ops = spec.ops.unwrap_or_else(|| inner.ops_per_iter());
+        let bytes = spec
+            .bytes
+            .map(|b| b as usize)
+            .unwrap_or_else(|| inner.bytes_per_iter());
+        Self { inner, ops, bytes }
+    }
+}
+
+impl Boundary for Metered {
+    const LABEL: &'static str = "metered";
+    const AREA: &'static str = "metered";
+
+    fn step(&mut self, iter: u64) {
+        self.inner.step(iter);
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        self.bytes
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        self.ops
     }
 }

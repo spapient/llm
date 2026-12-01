@@ -26,6 +26,11 @@ pub trait Property {
 
 /// 按 `seed` 派生 `cases` 轮输入跑属性；任一轮失败即 panic，回带种子 / 轮次 / 用例数。
 pub fn run<P: Property>(prop: &P, seed: u64, cases: usize) {
+    run_dyn(prop, seed, cases);
+}
+
+/// 对象安全版属性驱动：执行体由档案按名选取（`&dyn Property`）。
+pub fn run_dyn(prop: &dyn Property, seed: u64, cases: usize) {
     for round in 0..cases {
         let mut rng = Rng::seed(seed.wrapping_add(round as u64));
         if let Err(reason) = prop.check(&mut rng) {
@@ -61,6 +66,20 @@ pub fn gen_dtype(rng: &mut Rng) -> DType {
 
 #[cfg(test)]
 mod tests {
+    /// 按登记名选取属性不变量；新增属性用例只需在 `.cargo/testkit/test.toml` 追加 `[[cases]]`。
+    fn property(name: &str) -> Option<&'static dyn Property> {
+        Some(match name {
+            "shape_numel_product" => &ShapeNumelProduct,
+            "row_major_contiguous" => &RowMajorLayout,
+            "col_major_contiguous" => &ColMajorLayout,
+            "dtype_name_roundtrip" => &DTypeNameRoundtrip,
+            "host_dtype_byte_len" => &HostDTypeByteLen,
+            "view_reshape_numel" => &ViewReshapePreservesNumel,
+            "shard_partition" => &ShardPartitionCoversDim,
+            _ => return None,
+        })
+    }
+
     use super::*;
     use crate::unit::fixture_view;
     use llm2::rstest;
@@ -208,33 +227,21 @@ mod tests {
         }
     }
 
-    const CASES: usize = 24;
-
-    rstest!(shape_numel_product, [] {
-        run(&ShapeNumelProduct, 0x5EED, CASES);
-    });
-
-    rstest!(row_major_contiguous, [] {
-        run(&RowMajorLayout, 0x5EED + 1, CASES);
-    });
-
-    rstest!(col_major_contiguous, [] {
-        run(&ColMajorLayout, 0x5EED + 2, CASES);
-    });
-
-    rstest!(dtype_name_roundtrip, [] {
-        run(&DTypeNameRoundtrip, 0x5EED + 3, 1);
-    });
-
-    rstest!(host_dtype_byte_len, [] {
-        run(&HostDTypeByteLen, 0x5EED + 6, CASES);
-    });
-
-    rstest!(view_reshape_numel, [] {
-        run(&ViewReshapePreservesNumel, 0x5EED + 4, CASES);
-    });
-
-    rstest!(shard_partition, [] {
-        run(&ShardPartitionCoversDim, 0x5EED + 5, CASES);
+    // 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "prop"` 的每条 `[[cases]]` 各按
+    // 档案种子与抽样数跑一轮不变量。**加一条配置即加一个属性用例**。
+    rstest!(prop_archive, [] {
+        use crate::archive::{Layer, TestArchive};
+        let archive = TestArchive::load().expect("test archive loads");
+        let specs = archive.layer(Layer::Prop);
+        assert!(!specs.is_empty(), "prop layer declares cases");
+        for spec in specs {
+            let prop = property(&spec.executor)
+                .unwrap_or_else(|| panic!("unknown prop executor {:?}", spec.executor));
+            super::run_dyn(
+                prop,
+                spec.seed(&archive.defaults),
+                spec.samples(&archive.defaults) as usize,
+            );
+        }
     });
 }

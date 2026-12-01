@@ -82,6 +82,17 @@ fn mutate(rng: &mut Rng, data: &mut Vec<u8>, round: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// 按登记名选取模糊靶；新增模糊用例只需在 `.cargo/testkit/test.toml` 追加 `[[cases]]`。
+    fn target(name: &str) -> Option<&'static dyn FuzzTarget> {
+        Some(match name {
+            "detect_format" => &DetectFormat,
+            "operator_loader" => &OperatorLoader,
+            "enum_names" => &EnumNames,
+            "le_reader" => &LeReader,
+            _ => return None,
+        })
+    }
+
     use super::*;
     use llm2::device::framework::Framework;
     use llm2::device::{DeviceKind, IsaPreference, Vendor};
@@ -166,23 +177,22 @@ mod tests {
         &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     ];
 
-    rstest!(fuzz_detect_format, [] {
-        let report = run_target(&DetectFormat, &SEEDS, 8);
-        assert!(report.ran());
-    });
-
-    rstest!(fuzz_operator_loader, [] {
-        let report = run_target(&OperatorLoader, &SEEDS, 8);
-        assert!(report.ran());
-    });
-
-    rstest!(fuzz_enum_names, [] {
-        let report = run_target(&EnumNames, &SEEDS, 8);
-        assert!(report.ran());
-    });
-
-    rstest!(fuzz_le_reader, [] {
-        let report = run_target(&LeReader, &SEEDS, 8);
-        assert!(report.ran());
+    // 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "fuzz"` 的每条 `[[cases]]` 各按
+    // 档案变异轮数回灌种子语料。**加一条配置即加一个模糊用例**。
+    rstest!(fuzz_archive, [] {
+        use crate::archive::{Layer, TestArchive};
+        let archive = TestArchive::load().expect("test archive loads");
+        let specs = archive.layer(Layer::Fuzz);
+        assert!(!specs.is_empty(), "fuzz layer declares cases");
+        for spec in specs {
+            let target = target(&spec.executor)
+                .unwrap_or_else(|| panic!("unknown fuzz executor {:?}", spec.executor));
+            let report = super::run_target(
+                target,
+                &SEEDS,
+                spec.mutations(&archive.defaults) as usize,
+            );
+            assert!(report.ran(), "fuzz case {} fed nothing", spec.name);
+        }
     });
 }
