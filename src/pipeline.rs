@@ -41,19 +41,10 @@ impl PipelineStage {
 /// [`Kernel`](crate::contract::Kernel) 后经 `register` 精确键登记，优先于
 /// 参考回退；未命中精确键时由参考内核兜底，保证同输入可复算。内核清单 / 后端门控 /
 /// 兜底轨均由内核注册表档案决定，按本机已编译 feature 门控登记。
-pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
-    let mut dispatcher = Dispatcher::from_profile(profile);
-    // native 参考兜底：reference_factory 只认 ref-* 键，厂商条目返回 None 跳过。
-    register_kernels(
-        &mut dispatcher,
-        &profile.kernels,
-        profile.device.device.clone(),
-        &profile.frameworks,
-        reference_factory,
-    );
-    // 已编译后端栈：设备档 + 厂商工厂一次遍历登记；栈名 / 标签前缀 / 内核符号由档案与
-    // factory 自身声明，装配侧不写按栈分支。未启用 feature 的表项不参与编译。
-    let backends: &[(DeviceId, KernelFactoryFn)] = &[
+/// 已编译后端栈：设备档 + 厂商工厂一次遍历登记；栈名 / 标签前缀 / 内核符号由档案与
+/// factory 自身声明，装配侧不写按栈分支。未启用 feature 的表项不参与编译。
+pub fn backend_factories() -> Vec<(DeviceId, KernelFactoryFn)> {
+    vec![
         #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
         (
             DeviceId::gpu(crate::device::Vendor::new("apple"), 0),
@@ -84,14 +75,28 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
             DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
             crate::device::driver::vulkan_factory,
         ),
-    ];
-    for (device, factory) in backends {
+    ]
+}
+
+pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
+    let mut dispatcher = Dispatcher::from_profile(profile);
+    // native 参考兜底：reference_factory 只认 ref-* 键，厂商条目返回 None 跳过。
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        profile.device.device.clone(),
+        &profile.frameworks,
+        reference_factory,
+    );
+    // 已编译后端栈：设备档 + 厂商工厂一次遍历登记；栈名 / 标签前缀 / 内核符号由档案与
+    // factory 自身声明，装配侧不写按栈分支。未启用 feature 的表项不参与编译。
+    for (device, factory) in backend_factories() {
         register_kernels(
             &mut dispatcher,
             &profile.kernels,
             device.clone(),
             &profile.frameworks,
-            *factory,
+            factory,
         );
     }
     dispatcher

@@ -7,10 +7,11 @@
 use llm::context::Context;
 use llm::contract::ExecutionContext;
 use llm::contract::{Kernel, OpKey, Operator};
+use llm::device::DeviceId;
 use llm::dtype::DType;
 use llm::format::{read_as, write, FormatKind};
 use llm::graph::{Executable, VMExecutor, VMInstruction};
-use llm::pipeline::assemble_dispatcher;
+use llm::pipeline::{assemble_dispatcher, backend_factories};
 use llm::prof::operator::{OpDef, OpKind};
 use llm::registry::Dispatcher;
 use llm::std::error::{FrameError, Result};
@@ -77,6 +78,17 @@ pub fn run() -> Result<Report> {
         Err(e) => report.stage("reference fallback kernel runs", false, Some(e.to_string())),
     }
 
+    // ④b 在位后端栈的厂商 MatMul 经生产装配链选核，与 oracle 容差对账；无厂商精确键时记 skip。
+    match run_gpu_matmul(&ctx, &dispatcher) {
+        Ok(None) => report.stage("gpu vendor matmul matches reference", true, None),
+        Ok(Some(reason)) => report.stage("gpu vendor matmul matches reference", true, Some(reason)),
+        Err(e) => report.stage(
+            "gpu vendor matmul matches reference",
+            false,
+            Some(e.to_string()),
+        ),
+    }
+
     // ⑤ 权重包自有权重格式往返。
     match weight_roundtrip() {
         Ok(()) => report.stage("weight bag l2mf roundtrip", true, None),
@@ -132,6 +144,55 @@ fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> 
         ));
     }
     Ok(())
+}
+
+/// 生产链在位后端栈的厂商 MatMul 对拍：遍历 `backend_factories` 设备选核，只有选中内核
+/// 的键设备非 cpu（命中厂商精确键）才跑候选；落到族参考回退（cpu）不计 gpu 命中。
+/// 无任何厂商精确键（default feature / 无在位设备）时返回 `Ok(Some(skip 原因))`，不报错。
+fn run_gpu_matmul(ctx: &Context, dispatcher: &Dispatcher) -> Result<Option<String>> {
+    let a: Vec<f32> = (0..12).map(|i| (i as f32 * 0.3).sin()).collect();
+    let b: Vec<f32> = (0..8).map(|i| (i as f32 * 0.5).cos()).collect();
+    let av = TensorView::contiguous(Storage::from_host_f32(a, ctx.device()), Shape::new(&[3, 4]))?;
+    let bv = TensorView::contiguous(Storage::from_host_f32(b, ctx.device()), Shape::new(&[4, 2]))?;
+    let inputs = [av, bv];
+
+    let mut vendor: Option<Arc<dyn Kernel>> = None;
+    for (device, _factory) in backend_factories() {
+        let selected = dispatcher.select(
+            OpKind::Matmul,
+            device.clone(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &inputs,
+        )?;
+        // 精确键命中的内核键设备为对应 gpu；族回退参考内核键设备为 cpu，二者区分防误记命中。
+        if !selected.key().device.is_cpu() {
+            vendor = Some(selected);
+            break;
+        }
+    }
+    let Some(candidate) = vendor else {
+        return Ok(Some(
+            "no gpu vendor matmul kernel registered; skipped".into(),
+        ));
+    };
+
+    let actual = candidate.forward(ctx, &inputs)?;
+    let oracle = verify::reference_dispatcher().select(
+        OpKind::Matmul,
+        DeviceId::cpu(),
+        DType::F32,
+        MemoryLayout::RowMajor,
+        &inputs,
+    )?;
+    let expected = oracle.forward(ctx, &inputs)?;
+    let reports = verify::compare_outputs(&expected, &actual, None)?;
+    if !verify::all_matched(&reports) {
+        return Err(FrameError::InvalidState(
+            "gpu vendor matmul mismatches reference oracle".into(),
+        ));
+    }
+    Ok(None)
 }
 
 fn weight_roundtrip() -> Result<()> {
