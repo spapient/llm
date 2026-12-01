@@ -4,7 +4,7 @@
 //! harness 经泛型 `B: Boundary` 装配报告，不为每个夹具各写一套 trait 实现。夹具一律落在
 //! 主机 CPU 参考路径，不触设备侧句柄。
 
-use crate::archive::CaseSpec;
+use crate::gate::CaseSpec;
 use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
 use llm2::context::Context;
 use llm2::device::framework::Framework;

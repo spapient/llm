@@ -1,0 +1,18 @@
+# 门禁 / 基准口径：bench/iai 轮次、归档目录、回归容差、覆盖下限。
+#
+# testkit `gate` 从本档案装配为 typed 结构：缺段 / 缺键回退内置默认，装载即校验不变量
+# （容差 (0,1)、覆盖下限 [0,100]、轮次与暖身 ≥ 1）。基准轮次仍允许环境变量临时覆写
+# （`LLM2_BENCH_WARMUP` / `LLM2_BENCH_ITERS` / `LLM2_IAI_ITERS`），env 优先于本档案。
+# 与同目录 `test.toml`（用例编排）共用同一套解析纪律：键白名单、缺省回退、启动期校验。
+
+[bench]
+archive_dir = "target/bench"
+regression_limit = 0.20
+warmup = 100
+iterations = 1000
+
+[iai]
+iterations = 100
+
+[cov]
+line_floor_pct = 55.0

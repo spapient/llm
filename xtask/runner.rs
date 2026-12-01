@@ -137,7 +137,7 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// 由选择结果构造执行器；门禁配置从根清单 `package.metadata.gate` 段装载一次，失败回退内置默认。
+    /// 由选择结果构造执行器；门禁配置经清单锚点 `gate_archive` 从 `.cargo/testkit/gate.toml` 装载一次，失败回退内置默认。
     pub fn new(dry_run: bool) -> Self {
         Self {
             dry_run,

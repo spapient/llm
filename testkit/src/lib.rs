@@ -3,8 +3,9 @@
 //! 依赖方向与 xtask 一致：本 crate 只消费 `llm2` 公共 API，主 crate 不反向依赖本 crate，
 //! 因此不存在 dev-dep 循环、也不会出现主 crate 副本重复。分层：
 //!
-//! - [`archive`]：用例编排档案——`.cargo/test.toml` 声明式登记跨层用例，加一条配置即加一个测试；
-//! - [`gate`]：门禁口径配置——bench/iai 轮次、归档目录、回归容差、覆盖下限，从根清单 `[package.metadata.gate]` 段装配；
+//! - [`gate`]：配置单源——门禁口径（`.cargo/testkit/gate.toml`：轮次、归档目录、回归容差、覆盖下限）
+//!   与用例编排档案（`.cargo/testkit/test.toml`：`[[cases]]` 声明四层用例，加一条配置即加一个测试）
+//!   在此装配为 typed 结构，共用键白名单 / 缺省回退 / 不变量校验同一套解析纪律；
 //! - [`baseline`]：基线归档——报告行解析、TSV 建档与按容差比例的回归裁决纯函数；
 //! - [`unit`]：主机 CPU 夹具——存储 / 连续视图构造与随仓档案装载入口；
 //! - [`cases`]：基准边界夹具——两个 harness 共用的纯逻辑待测入口与一次性装载；
@@ -23,7 +24,6 @@
 //! 真实 libfuzzer 进程与覆盖率反馈、设备侧内核执行、权重加载与采样落地属 P2；本层只固化
 //! 契约、统计口径与可离线复跑的回路。
 
-pub mod archive;
 pub mod baseline;
 pub mod bench;
 pub mod cases;

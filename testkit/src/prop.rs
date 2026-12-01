@@ -230,8 +230,8 @@ mod tests {
     // 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "prop"` 的每条 `[[cases]]` 各按
     // 档案种子与抽样数跑一轮不变量。**加一条配置即加一个属性用例**。
     rstest!(prop_archive, [] {
-        use crate::archive::{Layer, TestArchive};
-        let archive = TestArchive::load().expect("test archive loads");
+        use crate::gate::{CaseArchive, Layer};
+        let archive = CaseArchive::load().expect("test archive loads");
         let specs = archive.layer(Layer::Prop);
         assert!(!specs.is_empty(), "prop layer declares cases");
         for spec in specs {

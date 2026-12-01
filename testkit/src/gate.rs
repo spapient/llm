@@ -1,17 +1,20 @@
-//! 门禁与基准配置：测试轮次、基线归档、回归容差与覆盖下限的单一事实源。
+//! 测试门禁与用例编排的配置单源：两份随仓档案在这里装配为 typed 结构。
 //!
-//! 根清单 `[package.metadata.gate]` 段装配为 [`GateConfig`] typed 结构：缺失字段回退内置默认，
-//! 启动期 [`validate`](GateConfig::validate) 校验不变量（容差 `0..1`、覆盖下限
-//! `0..=100`、轮次 ≥ 1）。配置装载一次后只读并缓存；基准轮次仍允许环境变量临时覆写，
-//! env 优先于清单段（轮次覆写原语见 [`crate::measure`]）。
+//! - **门禁口径**：`.cargo/testkit/gate.toml` → [`GateConfig`]（轮次、归档目录、回归容差、
+//!   覆盖下限）。缺失字段回退内置默认，装载即校验不变量；经 [`OnceLock`] 只读缓存。
+//! - **用例编排**：`.cargo/testkit/test.toml` → [`CaseArchive`]（`[[cases]]` 声明 bench / iai /
+//!   prop / fuzz 四层用例；形状、格式、算子名、轮次、暖身、种子与工作量口径全部配置化）。
+//!   运行期读档，改配置下一次运行即生效；`LLM2_TEST_ARCHIVE` 可指向外部档案。
 //!
+//! 两份档案共用同一套解析纪律：键白名单（未知键报错）、缺省回退、启动期不变量校验。
 //! 职责边界：本层只承载配置口径，不 spawn 工具、不读覆盖率产物；命令骨架归 xtask 阶段表，
 //! 基线裁决归 [`crate::baseline`]，采样与统计原语归 [`crate::measure`]。
 
 use std::path::Path;
 use std::sync::OnceLock;
 
-use toml::Table;
+use llm2::format::FormatKind;
+use toml::{Table, Value};
 
 /// 仓根目录：testkit 清单目录的上一级。
 fn workspace_root() -> &'static Path {
@@ -20,17 +23,78 @@ fn workspace_root() -> &'static Path {
         .expect("workspace root")
 }
 
-/// 根清单路径；门禁口径登记在其 `package.metadata.gate` 段。
+/// 根清单路径；档案锚点登记在其 `package.metadata.paths` 段。
 fn manifest_path() -> std::path::PathBuf {
     workspace_root().join("Cargo.toml")
 }
 
-/// 从根清单抽取 `package.metadata.gate` 表；缺段返回 `None`（按空表全默认装配）。
-fn gate_table(root: &Table) -> Option<&Table> {
-    root.get("package")
-        .and_then(|v| v.as_table())
-        .and_then(|pkg| pkg.get("metadata").and_then(|v| v.as_table()))
-        .and_then(|meta| meta.get("gate").and_then(|v| v.as_table()))
+/// 门禁口径档案缺省路径（相对工作区根）；清单锚点 `gate_archive` 可覆盖。
+pub const GATE_PATH: &str = ".cargo/testkit/gate.toml";
+
+/// 用例编排档案缺省路径（相对工作区根）；清单锚点 `test_archive` 可覆盖，
+/// `LLM2_TEST_ARCHIVE` 环境变量优先于两者。
+pub const ARCHIVE_PATH: &str = ".cargo/testkit/test.toml";
+
+/// 用例层：决定由哪个 harness 入口消费。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// wall-clock 基准（`crate::bench`）。
+    Bench,
+    /// 确定性基准（`crate::iai`）。
+    Iai,
+    /// 属性抽查（`crate::prop`）。
+    Prop,
+    /// 脏字节靶（`crate::fuzz`）。
+    Fuzz,
+}
+
+impl Layer {
+    /// 档案层名解析；闭集外报错。
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "bench" => Ok(Self::Bench),
+            "iai" => Ok(Self::Iai),
+            "prop" => Ok(Self::Prop),
+            "fuzz" => Ok(Self::Fuzz),
+            _ => Err(format!("unknown case layer {name:?}")),
+        }
+    }
+
+    /// 本层可消费的执行体闭集；档案 `executor` 落在外面即解析期报错，
+    /// 杜绝「层 ↔ 执行体错配 → 运行期找不到 → 空跑假绿」。
+    ///
+    /// 与各 harness 的注册表一一对应：bench / iai → `cases::boundary`，
+    /// prop → `prop::tests::property`，fuzz → `fuzz::tests::target`。
+    pub fn executors(self) -> &'static [&'static str] {
+        match self {
+            Self::Bench | Self::Iai => &[
+                "shape_arithmetic",
+                "archive_parse",
+                "dispatch_select",
+                "weight_shard",
+                "paged_kv_cycle",
+                "format_detect",
+                "sampler_sample",
+                "format_roundtrip",
+                "optimizer_step",
+            ],
+            Self::Prop => &[
+                "shape_numel_product",
+                "row_major_contiguous",
+                "col_major_contiguous",
+                "dtype_name_roundtrip",
+                "host_dtype_byte_len",
+                "view_reshape_numel",
+                "shard_partition",
+            ],
+            Self::Fuzz => &[
+                "detect_format",
+                "operator_loader",
+                "enum_names",
+                "le_reader",
+            ],
+        }
+    }
 }
 
 /// wall-clock 基准（`bench` 阶段）口径。
@@ -94,13 +158,16 @@ impl Default for CovGate {
 }
 
 impl GateConfig {
-    /// 从根清单 `package.metadata.gate` 段装载并校验；段缺失回退空表（即全默认），
-    /// 非法 TOML / 非法值报错。
+    /// 从门禁档案装载并校验：路径经清单锚点 `gate_archive` 解析，缺段 / 缺键回退内置默认，
+    /// 非法 TOML / 非法值报错；`LLM2_GATE_ARCHIVE` 可指向外部档案（优先于随仓）。
     pub fn load() -> Result<Self, String> {
-        let text = std::fs::read_to_string(manifest_path())
-            .map_err(|cause| format!("Cargo.toml: {cause}"))?;
-        let root: Table = toml::from_str(&text).map_err(|cause| format!("Cargo.toml: {cause}"))?;
-        let table = gate_table(&root).cloned().unwrap_or_default();
+        let path = std::env::var("LLM2_GATE_ARCHIVE")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| archive_anchor("gate_archive", GATE_PATH));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|cause| format!("{}: {cause}", path.display()))?;
+        let table: Table = toml::from_str(&text).map_err(|cause| format!("toml: {cause}"))?;
         let config = Self::from_table(&table)?;
         config.validate()?;
         Ok(config)
@@ -175,6 +242,155 @@ impl GateConfig {
     }
 }
 
+/// 一条用例声明：执行体名 + 参数化口径。
+#[derive(Clone, Debug)]
+pub struct CaseSpec {
+    /// 用例名（报告行 / 基线记录定位用，须唯一）。
+    pub name: String,
+    /// 归属子系统区域（覆盖率场景与归档分组用）。
+    pub area: String,
+    /// 消费层。
+    pub layer: Layer,
+    /// 执行体登记名（`cases::boundary` / `prop::property` / `fuzz::target`）。
+    pub executor: String,
+    /// 权重格式（`format_roundtrip` 等格式相关执行体消费）。
+    pub format: Option<FormatKind>,
+    /// 形状覆盖（`weight_shard` 等形状相关执行体消费）。
+    pub shape: Option<Vec<usize>>,
+    /// 算子名覆盖（`dispatch_select` 消费）。
+    pub op: Option<String>,
+    /// 采样轮次；`None` 回退缺省。
+    pub rounds: Option<u64>,
+    /// 暖身轮次；`None` 回退缺省。
+    pub warmup: Option<u64>,
+    /// 确定性种子；`None` 回退缺省。
+    pub seed: Option<u64>,
+    /// 属性抽样数；`None` 回退缺省。
+    pub samples: Option<u64>,
+    /// 模糊变异轮数；`None` 回退缺省。
+    pub mutations: Option<u64>,
+    /// 每轮操作数口径覆盖；`None` 用执行体自报。
+    pub ops: Option<u64>,
+    /// 每轮搬运字节口径覆盖；`None` 用执行体自报。
+    pub bytes: Option<u64>,
+}
+
+impl CaseSpec {
+    /// 采样轮次：用例 > 档案缺省 > 门禁 `bench.iterations`；至少 1。
+    pub fn rounds(&self, defaults: &Defaults) -> u64 {
+        self.rounds
+            .or(defaults.rounds)
+            .unwrap_or_else(|| GateConfig::resolved().bench.iterations)
+            .max(1)
+    }
+
+    /// 暖身轮次：用例 > 档案缺省 > 门禁 `bench.warmup`。
+    pub fn warmup(&self, defaults: &Defaults) -> u64 {
+        self.warmup
+            .or(defaults.warmup)
+            .unwrap_or_else(|| GateConfig::resolved().bench.warmup)
+    }
+
+    /// 确定性种子：用例 > 档案缺省 > 内置 0x5EED。
+    pub fn seed(&self, defaults: &Defaults) -> u64 {
+        self.seed.or(defaults.seed).unwrap_or(DEFAULT_SEED)
+    }
+
+    /// 属性抽样数：用例 > 档案缺省 > 内置 24；至少 1。
+    pub fn samples(&self, defaults: &Defaults) -> u64 {
+        self.samples
+            .or(defaults.samples)
+            .unwrap_or(DEFAULT_SAMPLES)
+            .max(1)
+    }
+
+    /// 模糊变异轮数：用例 > 档案缺省 > 内置 8；至少 1。
+    pub fn mutations(&self, defaults: &Defaults) -> u64 {
+        self.mutations
+            .or(defaults.mutations)
+            .unwrap_or(DEFAULT_MUTATIONS)
+            .max(1)
+    }
+}
+
+/// 档案级缺省口径：用例未显式声明时先回退到这里，再回退门禁 / 内置缺省。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Defaults {
+    /// 基准暖身轮次；`None` 回退门禁 `bench.warmup`。
+    pub warmup: Option<u64>,
+    /// 基准采样轮次；`None` 回退门禁 `bench.iterations`。
+    pub rounds: Option<u64>,
+    /// 属性 / 模糊确定性种子；`None` 回退内置 0x5EED。
+    pub seed: Option<u64>,
+    /// 属性抽查抽样数；`None` 回退内置 24。
+    pub samples: Option<u64>,
+    /// 模糊每种子变异轮数；`None` 回退内置 8。
+    pub mutations: Option<u64>,
+}
+
+pub const DEFAULT_SEED: u64 = 0x5EED;
+pub const DEFAULT_SAMPLES: u64 = 24;
+pub const DEFAULT_MUTATIONS: u64 = 8;
+
+/// 装配完成的用例档案。
+#[derive(Clone, Debug, Default)]
+pub struct CaseArchive {
+    /// 档案级缺省口径。
+    pub defaults: Defaults,
+    /// 用例声明（档案顺序即报告顺序）。
+    pub cases: Vec<CaseSpec>,
+}
+
+impl CaseArchive {
+    /// 从随仓档案装载；`LLM2_TEST_ARCHIVE` 可指向外部档案（优先于随仓）。
+    pub fn load() -> Result<Self, String> {
+        let path = archive_path();
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    /// 解析并校验档案文本：键白名单 + 必填字段 + 层名闭集 + 用例名唯一。
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let table: Table = toml::from_str(text).map_err(|e| format!("toml: {e}"))?;
+        reject_unknown(&table, &["meta", "defaults", "cases"], "archive")?;
+        let defaults = defaults_of(table.get("defaults"))?;
+        let mut names = Vec::new();
+        let cases = match table.get("cases") {
+            None => Vec::new(),
+            Some(Value::Array(list)) => list
+                .iter()
+                .map(|item| {
+                    let spec = case_of(item.as_table().ok_or("case must be a table")?)?;
+                    if !spec.layer.executors().contains(&spec.executor.as_str()) {
+                        return Err(format!(
+                            "case {:?}: executor {:?} is not registered for layer {:?}",
+                            spec.name, spec.executor, spec.layer
+                        ));
+                    }
+                    if names.contains(&spec.name) {
+                        return Err(format!("duplicate case name {:?}", spec.name));
+                    }
+                    names.push(spec.name.clone());
+                    Ok(spec)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err("cases must be an array".to_owned()),
+        };
+        Ok(Self { defaults, cases })
+    }
+
+    /// 取某层的全部用例（档案顺序）。
+    pub fn layer(&self, layer: Layer) -> Vec<&CaseSpec> {
+        self.cases.iter().filter(|c| c.layer == layer).collect()
+    }
+
+    /// 按用例名定位（报告行归档回查用）。
+    pub fn named(&self, name: &str) -> Option<&CaseSpec> {
+        self.cases.iter().find(|c| c.name == name)
+    }
+}
+
 /// 段内键白名单校验；未知键按段名报错。
 fn reject_unknown(table: &Table, known: &[&str], label: &str) -> Result<(), String> {
     for key in table.keys() {
@@ -203,6 +419,136 @@ fn u64_at(table: &Table, key: &str) -> Option<u64> {
         .get(key)
         .and_then(|v| v.as_integer())
         .and_then(|i| i.try_into().ok())
+}
+
+/// 从根清单 `package.metadata.paths` 段取档案锚点；缺段 / 缺键 / 非字符串回退约定路径。
+///
+/// 与主 crate `meta::ArchivePaths` 同一约定：清单只登记相对路径，档案本体落 `.cargo/`。
+fn archive_anchor(key: &str, fallback: &str) -> std::path::PathBuf {
+    let path = std::fs::read_to_string(manifest_path())
+        .ok()
+        .and_then(|text| toml::from_str::<Table>(&text).ok())
+        .and_then(|root| {
+            root.get("package")
+                .and_then(|v| v.as_table())
+                .and_then(|pkg| pkg.get("metadata"))
+                .and_then(|v| v.as_table())
+                .and_then(|meta| meta.get("paths"))
+                .and_then(|v| v.as_table())
+                .and_then(|paths| paths.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| fallback.to_owned());
+    workspace_root().join(path)
+}
+
+/// 用例档案定位：`LLM2_TEST_ARCHIVE` 优先，否则经清单锚点 `test_archive` 取随仓档案。
+fn archive_path() -> std::path::PathBuf {
+    std::env::var("LLM2_TEST_ARCHIVE")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| archive_anchor("test_archive", ARCHIVE_PATH))
+}
+
+const CASE_KEYS: &[&str] = &[
+    "name",
+    "area",
+    "layer",
+    "executor",
+    "format",
+    "shape",
+    "op",
+    "rounds",
+    "warmup",
+    "seed",
+    "samples",
+    "mutations",
+    "ops",
+    "bytes",
+];
+const DEFAULT_KEYS: &[&str] = &["warmup", "rounds", "seed", "samples", "mutations"];
+
+fn defaults_of(value: Option<&Value>) -> Result<Defaults, String> {
+    let Some(section) = value else {
+        return Ok(Defaults::default());
+    };
+    let section = section.as_table().ok_or("defaults must be a table")?;
+    reject_unknown(section, DEFAULT_KEYS, "defaults")?;
+    Ok(Defaults {
+        warmup: u64_at(section, "warmup"),
+        rounds: u64_at(section, "rounds"),
+        seed: u64_at(section, "seed"),
+        samples: u64_at(section, "samples"),
+        mutations: u64_at(section, "mutations"),
+    })
+}
+
+fn case_of(table: &Table) -> Result<CaseSpec, String> {
+    reject_unknown(table, CASE_KEYS, "case")?;
+    let name = required_text(table, "name")?;
+    let layer = Layer::parse(&required_text(table, "layer")?)?;
+    let format = match text_at(table, "format")? {
+        None => None,
+        Some(s) => Some(kind_of(&s).ok_or_else(|| format!("case {name:?}: unknown format {s:?}"))?),
+    };
+    let shape = match table.get("shape") {
+        None => None,
+        Some(v) => {
+            let dims = v.as_array().ok_or("shape must be an array")?;
+            let mut out = Vec::with_capacity(dims.len());
+            for d in dims {
+                let n = d
+                    .as_integer()
+                    .filter(|n| *n > 0)
+                    .ok_or("shape entries must be positive integers")?;
+                out.push(n as usize);
+            }
+            Some(out)
+        }
+    };
+    Ok(CaseSpec {
+        area: required_text(table, "area")?,
+        executor: required_text(table, "executor")?,
+        op: text_at(table, "op")?,
+        rounds: u64_at(table, "rounds"),
+        warmup: u64_at(table, "warmup"),
+        seed: u64_at(table, "seed"),
+        samples: u64_at(table, "samples"),
+        mutations: u64_at(table, "mutations"),
+        ops: u64_at(table, "ops"),
+        bytes: u64_at(table, "bytes"),
+        name,
+        layer,
+        format,
+        shape,
+    })
+}
+
+fn text_at(table: &Table, key: &str) -> Result<Option<String>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| format!("{key} must be a string")),
+    }
+}
+
+fn required_text(table: &Table, key: &str) -> Result<String, String> {
+    text_at(table, key)?.ok_or_else(|| format!("case missing required key {key:?}"))
+}
+
+/// 档案格式短名 → 格式族；短名口径以 [`FormatKind::short_name`] 为单一事实源。
+fn kind_of(name: &str) -> Option<FormatKind> {
+    const KINDS: [FormatKind; 5] = [
+        FormatKind::L2m,
+        FormatKind::SafeTensors,
+        FormatKind::Gguf,
+        FormatKind::Torch,
+        FormatKind::Numpy,
+    ];
+    KINDS.into_iter().find(|k| k.short_name() == name)
 }
 
 #[cfg(test)]
@@ -282,7 +628,47 @@ mod tests {
     });
 
     rstest!(shipped_config_loads_and_validates, [] {
-        let config = GateConfig::load().expect("manifest package.metadata.gate loads");
+        let config = GateConfig::load().expect("shipped gate archive loads");
         config.validate().expect("shipped config valid");
+    });
+
+    // ── 用例编排档案 ──
+
+    rstest!(shipped_case_archive_loads, [] {
+        let archive = CaseArchive::load().expect("shipped case archive");
+        assert!(!archive.cases.is_empty());
+        for layer in [Layer::Bench, Layer::Iai, Layer::Prop, Layer::Fuzz] {
+            assert!(!archive.layer(layer).is_empty(), "layer {layer:?} has cases");
+        }
+    });
+
+    rstest!(case_archive_unknown_key_rejected, [] {
+        assert!(CaseArchive::parse("[[cases]]\nname=\"x\"\narea=\"a\"\nlayer=\"bench\"\nexecutor=\"shape_arithmetic\"\nbogus=1\n").is_err());
+        assert!(CaseArchive::parse("[bogus]\nx=1\n").is_err());
+    });
+
+    rstest!(case_archive_duplicate_name_rejected, [] {
+        let text = "[[cases]]\nname=\"x\"\narea=\"a\"\nlayer=\"bench\"\nexecutor=\"shape_arithmetic\"\n[[cases]]\nname=\"x\"\narea=\"a\"\nlayer=\"iai\"\nexecutor=\"shape_arithmetic\"\n";
+        assert!(CaseArchive::parse(text).is_err());
+    });
+
+    rstest!(case_archive_layer_executor_mismatch_rejected, [] {
+        let text = "[[cases]]\nname=\"x\"\narea=\"a\"\nlayer=\"prop\"\nexecutor=\"format_roundtrip\"\n";
+        assert!(CaseArchive::parse(text).is_err());
+        let text = "[[cases]]\nname=\"x\"\narea=\"a\"\nlayer=\"bench\"\nexecutor=\"no_such\"\n";
+        assert!(CaseArchive::parse(text).is_err());
+    });
+
+    rstest!(case_archive_defaults_gate_fallback, [] {
+        let archive = CaseArchive::parse(
+            "[[cases]]\nname=\"x\"\narea=\"a\"\nlayer=\"bench\"\nexecutor=\"shape_arithmetic\"\nrounds=7\n",
+        )
+        .expect("parse");
+        let case = &archive.cases[0];
+        assert_eq!(case.rounds(&archive.defaults), 7);
+        assert_eq!(
+            case.warmup(&archive.defaults),
+            GateConfig::resolved().bench.warmup
+        );
     });
 }

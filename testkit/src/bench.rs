@@ -11,10 +11,10 @@
 
 use std::time::Duration;
 
-use crate::archive::{CaseSpec, Defaults};
 use crate::cases as fixtures;
 use crate::cases::{Boundary, BoundaryOp};
 use crate::gate::GateConfig;
+use crate::gate::{CaseSpec, Defaults};
 use crate::measure::{self, fmt_duration, Summary, ThrReport, Workload};
 
 /// 计时报告：分布汇总、吞吐速率与工作量口径。
@@ -113,14 +113,14 @@ fn emit(report: &BenchReport) {
 
 #[cfg(test)]
 mod cases {
-    use crate::archive::{Layer, TestArchive};
+    use crate::gate::{CaseArchive, Layer};
 
     /// 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "bench"` 的每条 `[[cases]]` 各计一次时，
     /// 逐条透出标准报告行供基线建档。**加一条配置即加一个基准**，无需改本文件。
     #[test]
     #[ignore = "release benchmark: cargo test --release -- --ignored --nocapture bench"]
     fn bench_archive() {
-        let archive = TestArchive::load().expect("test archive loads");
+        let archive = CaseArchive::load().expect("test archive loads");
         let specs = archive.layer(Layer::Bench);
         assert!(!specs.is_empty(), "bench layer declares cases");
         for spec in specs {

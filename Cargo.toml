@@ -77,17 +77,9 @@ format_archive = ".cargo/format.toml"
 profile_archive = ".cargo/profile.toml"
 llm_archive = ".cargo/llm.toml"
 
-# 门禁 / 基准口径：bench/iai 轮次、归档目录、回归容差、覆盖下限；testkit `gate` 从本清单
-# `[package.metadata.gate]` 段装配，缺段回退内置默认并在启动期校验不变量。基准轮次仍允许
-# 环境变量临时覆写（`LLM2_BENCH_WARMUP` / `LLM2_BENCH_ITERS` / `LLM2_IAI_ITERS`），env 优先。
-[package.metadata.gate.bench]
-archive_dir = "target/bench"
-regression_limit = 0.20
-warmup = 100
-iterations = 1000
-
-[package.metadata.gate.iai]
-iterations = 100
-
-[package.metadata.gate.cov]
-line_floor_pct = 55.0
+# 门禁 / 基准口径：bench/iai 轮次、归档目录、回归容差、覆盖下限。testkit `gate` 经本锚点
+# 装配 `.cargo/testkit/gate.toml`（缺段回退内置默认并校验不变量）；基准轮次仍允许环境变量
+# 临时覆写（`LLM2_BENCH_WARMUP` / `LLM2_BENCH_ITERS` / `LLM2_IAI_ITERS`），env 优先。
+gate_archive = ".cargo/testkit/gate.toml"
+# 用例编排档案：`[[cases]]` 声明 bench / iai / prop / fuzz 四层用例，加一条配置即加一个测试。
+test_archive = ".cargo/testkit/test.toml"

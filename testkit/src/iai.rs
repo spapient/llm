@@ -10,10 +10,10 @@
 //! `cargo test --release -- --ignored --nocapture iai` 只跑本层用例，对齐 xtask `iai` 阶段。
 //! 用例只覆盖纯逻辑边界；设备侧内核时延依赖真实后端。
 
-use crate::archive::{CaseSpec, Defaults};
 use crate::cases as fixtures;
 use crate::cases::{Boundary, BoundaryOp};
 use crate::gate::GateConfig;
+use crate::gate::{CaseSpec, Defaults};
 use crate::measure::{self, fmt_duration, Summary};
 
 /// 确定性报告：固定样本量的分布档位，统一纳秒口径。
@@ -86,14 +86,14 @@ fn emit(report: &IaiReport) {
 
 #[cfg(test)]
 mod cases {
-    use crate::archive::{Layer, TestArchive};
+    use crate::gate::{CaseArchive, Layer};
 
     /// 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "iai"` 的每条 `[[cases]]` 各跑一次
     /// 固定轮次确定性计时。**加一条配置即加一个用例**，无需改本文件。
     #[test]
     #[ignore = "release deterministic benchmark: cargo test --release -- --ignored --nocapture iai"]
     fn iai_archive() {
-        let archive = TestArchive::load().expect("test archive loads");
+        let archive = CaseArchive::load().expect("test archive loads");
         let specs = archive.layer(Layer::Iai);
         assert!(!specs.is_empty(), "iai layer declares cases");
         for spec in specs {
