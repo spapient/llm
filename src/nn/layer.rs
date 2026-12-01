@@ -59,7 +59,10 @@ pub trait Layer: Module + Send + Sync + 'static {
 ///
 /// 泛型核心不进 `dyn Layer` vtable；注册到擦除契约前由装配桥把 `B::Tensor<E>` 转成
 /// [`TensorView`]（沿用 [`KernelOp`](crate::prof::operator::KernelOp) ↔
-/// [`crate::contract::Operator`] 分工）。当前后端内核未落地，本 trait 为预留轨，无内置实现。
+/// [`crate::contract::Operator`] 分工）。
+///
+/// **P2 预留轨**：当前后端内核未落地，本 trait 无内置实现、无生产调用方；v1 生产代码
+/// 不得引用 `LayerCore`，待后端单态计算轨落地后再由装配桥对接。保留本定义作为契约锚点。
 pub trait LayerCore<B: Backend, E: Scalar>: Send + Sync + 'static {
     /// 单态前向：输入输出都是后端关联张量。
     fn forward_core(&self, backend: &B, inputs: &[B::Tensor<E>]) -> Result<Vec<B::Tensor<E>>>;

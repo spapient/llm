@@ -5,8 +5,8 @@
 //! 核心契约与注册表不写按层分支。
 
 use crate::contract::{ExecutionContext, KernelRunner};
-use crate::nn::contract::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::kind::LayerKind;
+use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::spec::LayerSpec;
 use crate::pipeline::run_one;
 use crate::prof::module::Module;

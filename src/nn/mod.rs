@@ -3,18 +3,18 @@
 //! 分层：
 //! - [`kind`]：层族标识（封闭族 + 开放自定义名）；
 //! - [`spec`]：蓝图条目纯事实结构 + 装配期不变量校验；
-//! - [`contract`]：擦除 [`Layer`] 契约、泛型 [`LayerCore`] 预留轨、工厂与注册表；
+//! - [`layer`]：擦除 [`Layer`] 契约、泛型 [`LayerCore`] 预留轨、工厂与注册表；
 //! - [`layers`]：九族内置层实现与内置工厂。
 //!
 //! 参数存储复用 `prof::ParamStore`，nn 不自造参数容器。
 
-pub mod contract;
 pub mod kind;
+pub mod layer;
 pub mod layers;
 pub mod spec;
 
-pub use contract::{Layer, LayerCore, LayerFactory, LayerRegistry};
 pub use kind::LayerKind;
+pub use layer::{Layer, LayerCore, LayerFactory, LayerRegistry};
 pub use layers::{
     builtin_registry, subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual,
     RmsNorm, Sequential, Softmax,
