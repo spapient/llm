@@ -4,7 +4,8 @@
 #   1) 按目标平台取 [build.<platform>]；
 #   2) 把 source 写为临时 .cpp，按 source 哈希做磁盘缓存；
 #   3) 用该平台 compiler + env + flags + libs 编译出 output；
-#   4) 运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_cap_flags / llm_sgemm …）。
+#   4) 运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_dev_handle /
+#      llm_cap_flags / llm_sgemm …）。
 #
 # 内核本体是 Intel oneMKL 二进制，本文件只做 C++ 模板 → 统一 C ABI 的薄翻译。
 
@@ -40,6 +41,16 @@ LLM_EXPORT int llm_dev_name(int idx, char *out, int cap) {
         return 0;
     } catch (...) {
         return -1;
+    }
+}
+
+LLM_EXPORT unsigned long long llm_dev_handle(int idx) {
+    try {
+        auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+        if (idx < 0 || idx >= (int)devs.size()) return 0;
+        return (unsigned long long)(idx + 1);
+    } catch (...) {
+        return 0;
     }
 }
 
