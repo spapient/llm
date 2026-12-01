@@ -40,6 +40,12 @@ pub enum FrameError {
 
 pub type Result<T> = std::result::Result<T, FrameError>;
 
+/// 格式错误统一构造入口：全仓只经它产生 [`FrameError::Format`]，文案语法收敛到一处。
+macro_rules! bad {
+    ($($arg:tt)*) => { $crate::std::error::FrameError::Format(format!($($arg)*)) };
+}
+pub(crate) use bad;
+
 impl FrameError {
     /// 形状不匹配构造入口：维度切片归一为自有向量；变体字段不对外开放。
     pub fn shape_mismatch(expected: &[usize], actual: &[usize]) -> Self {

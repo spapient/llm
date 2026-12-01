@@ -14,7 +14,7 @@
 use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
-    align_up, check_ranges, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
+    align_up, check_ranges, dims, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
     prefixed_text, quant_or_zero, str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout,
     Planned, Record, Writer,
 };
@@ -338,7 +338,7 @@ mod kv {
     fn read_tensor(cur: &mut Cursor<'_>) -> Result<Record> {
         let name = cur.text_len_u64()?;
         let rank = cur.u32()?;
-        let shape = cur.dims(rank as usize)?;
+        let shape = dims(cur, rank as usize)?;
         let code = cur.u32()?;
         let dtype = spec()
             .dtypes
@@ -610,7 +610,7 @@ mod manifest {
                 let dtype =
                     DType::from_repr(cur.u8()?).ok_or_else(|| bad!("l2mf: unknown dtype tag"))?;
                 let rank = cur.u8()? as usize;
-                let shape = cur.dims(rank)?;
+                let shape = dims(&mut cur, rank)?;
                 let mut block = [0usize; 3];
                 for slot in &mut block {
                     *slot = cur.usize32()?;
