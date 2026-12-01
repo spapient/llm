@@ -255,11 +255,24 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **数据**：`toml.rs` 9 增 15 删、`parallel.rs` 1 增 7 删；本机 lib 406 / bin 12 / testkit 93 / xtask 19 全绿，clippy 0 warning、fmt 干净；整数越界/缺失判定、并行边界校验口径不变。
 - **搁置**：`f32/f64` 经 `as` 收窄且无统一 `From` 边界，不泛型合并；`shape` 行/列主序步长循环方向相反，抽方向参数会引入分支选择，两实现各 4 行可读，保留；ZIP 局部头/中央目录定长字段偏移属格式固有双份，不抽偏移 helper；`rans` 频率表位图读写为编解码对偶，不跨向合并。
 
+#### F31 nn 同构层族宏化：无参数激活与归一化双族收敛
+
+- **现象**：`Softmax`/`Gelu` 两个无参数激活层结构体、`new`、`Layer::kind/forward_one`、`leaf_bag!` 完全同构，仅族标识 / 算子 / 标签不同；`RmsNorm`/`LayerNorm` 四字段（袋 / 权重索引 / eps / 属性表）、构造、权重取出器、`eps` 访问器、`attrs`、前向 `(x, weight)` 同构，仅族 / 算子 / 标签不同。
+- **处置**：抽 `stateless_layer!`（激活族）与 `norm_layer!`（归一化族）两个宏，族 / 算子 / 标签 / 文档串作参数；宏内生成结构体、`new`、`Layer` impl 与 `leaf_bag!`，doc 经 `#[doc = $doc]` 入展开不丢 rustdoc。`Linear`/`Embedding`/容器族前向或参数结构各异，保留手写。
+- **数据**：`layers.rs` 128 增 180 删，净减 52 行；本机 lib 406 / bin 12 / testkit 93 / xtask 19 全绿，clippy 0 warning、fmt 干净；各层 `new`/`eps`/`attrs`/`kind` 公开面与前向算子路由不变。
+- **搁置**：engine 调度策略 / 块池分配 / 采样内核本体各异，`read_logits` 的 F32/F64 解码宽度与 cast 类型不同，不泛型合并；容器层 `children` 遍历形态（固定三子层 / 迭代 / 单层）各异，未抽容器轨。
+
 #### F30 adjoint 前置解包样板收敛：上游梯度 / saved 输入助手去重复
 
 - **现象**：`reference.rs` 9 个 `Adjoint` 实现（Matmul/Add/Mul/Silu/RmsNorm/Embedding/LayerNorm/Softmax/Gelu）各重复一份「取上游梯度首元素 + arity 报错」与「解包 saved（1 或 2 个）+ arity 报错」前置样板，算子名文案在取数与解包两处各写一遍。
 - **处置**：`kernels` 内抽 `first_grad` / `saved_one` / `saved_two` 三个带生命周期助手（返回引用借用输入切片）；各 adjoint 只传族名文案，解包与 arity 报错口径单一入口；变量绑定顺序与反传内部使用保持不变。
 - **数据**：`reference.rs` 42 增 50 删、净减 8 行；本机 530 passed / 8 skipped / 0 failed，clippy 0 warning、fmt 干净；远端 musa lib 409 passed / 6 ignored、bin 12 passed / 0 failed，`musa_matmul_matches_reference` 真机对拍 ok；arity 报错文案、反传数值与遍历行为不变。
+
+#### F31 nn 层宏化：无参数激活族与归一化族样板收敛到 `stateless_layer!` / `norm_layer!`
+
+- **现象**：`nn/layers.rs` 内 Softmax/Gelu（无参数单输入激活）与 RmsNorm/LayerNorm（持权重 + `eps` 归一化）四组手写 `Layer` 实现重复袋装配、`kind`、`forward_one` 与 `LeafBag` 取出器样板；归一化族另重复 `eps` 属性表装配与权重参数索引。
+- **处置**：沿用 `leaf_bag!` 宏驱动传统，抽 `stateless_layer!`（族 / 算子 / 标签作参，单入前向）与 `norm_layer!`（袋持单权重、`eps` 进属性表、前向 `(x, weight)`）；四层迁入宏，公开 `new` / `eps` / `attrs` 签名与档案装配调用保持不变。
+- **数据**：`layers.rs` 128 增 180 删、净减 52 行；exact 重复 115 → 110 groups；本机 530 passed / 8 skipped / 0 failed，clippy 0 warning、fmt 干净；远端 musa lib 409 passed / 6 ignored、bin 12 passed / 0 failed，真机对拍 ok；层前向数值、参数收集与 `eps` 属性对账不变。
 
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
