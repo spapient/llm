@@ -653,7 +653,7 @@ mod manifest {
                 .zip(ranges)
                 .map(|(item, range)| {
                     Record::new(item.name, item.dtype, item.shape.clone(), *range)
-                        .with_checksum(fnv1a32(&item.bytes))
+                        .with_checksum(fnv1a32(item.bytes))
                         .with_quant(item.quant_meta())
                 })
                 .collect()
