@@ -17,7 +17,7 @@ use llm2::format::FormatKind;
 use toml::{Table, Value};
 
 /// 仓根目录：testkit 清单目录的上一级。
-fn workspace_root() -> &'static Path {
+pub(crate) fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
@@ -79,6 +79,7 @@ impl Layer {
                 "optimizer_step",
             ],
             Self::Prop => &[
+                "numel_shrinks",
                 "shape_numel_product",
                 "row_major_contiguous",
                 "col_major_contiguous",

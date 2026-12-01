@@ -11,6 +11,7 @@ use llm2::dtype::DType;
 use llm2::std::shape::Shape;
 
 pub use crate::rng::Rng;
+use crate::shrink::Shrinkable;
 
 /// 属性校验结果：违背不变量时携带描述字符串，不走框架错误类型。
 type PropResult = std::result::Result<(), String>;
@@ -30,16 +31,64 @@ pub fn run<P: Property>(prop: &P, seed: u64, cases: usize) {
 }
 
 /// 对象安全版属性驱动：执行体由档案按名选取（`&dyn Property`）。
+///
+/// 先回灌语料库（上次失败落盘的 `seed/round`，优先于任何新随机抽样，保证已发现缺陷
+/// 永久成为回归用例），再按 `seed` 派生 `cases` 轮新输入；失败即 panic 并落盘。
 pub fn run_dyn(prop: &dyn Property, seed: u64, cases: usize) {
-    for round in 0..cases {
-        let mut rng = Rng::seed(seed.wrapping_add(round as u64));
+    let corpus = crate::corpus::Corpus::for_target(prop.name());
+    for seed in corpus.replay_seeds() {
+        let mut rng = Rng::seed(seed);
         if let Err(reason) = prop.check(&mut rng) {
             panic!(
-                "property `{}` failed: seed={seed} round={round}/{cases}: {reason}",
+                "property `{}` REGRESSED on corpus seed={seed}: {reason}",
                 prop.name()
             );
         }
     }
+    for round in 0..cases {
+        let seed = seed.wrapping_add(round as u64);
+        let mut rng = Rng::seed(seed);
+        if let Err(reason) = prop.check(&mut rng) {
+            corpus.record_seed(seed);
+            panic!(
+                "property `{}` failed: seed={seed} round={round}/{cases}: {reason}\n\
+                 witness saved to {}",
+                prop.name(),
+                corpus.path().display()
+            );
+        }
+    }
+}
+
+/// 可缩减属性驱动：生成 → 校验 → 失败时**缩减到最小 witness** 再 panic，并把 witness 落盘。
+///
+/// 对齐 proptest 的核心工作流：随机输入往往复杂难读，缩减把 `[7,3,9,9,9,9]` 这类失败削成
+/// `[1]` 级别的最小形态；witness 以 `Debug` 文本入语料库，下次运行优先回放。
+pub fn shrink_run<P: Shrinkable>(prop: &P, seed: u64, cases: usize) {
+    let corpus = crate::corpus::Corpus::for_target(prop.name());
+    let budget = 512usize;
+    for round in 0..cases {
+        let mut rng = Rng::seed(seed.wrapping_add(round as u64));
+        let value = prop.generate(&mut rng);
+        if let Err(reason) = prop.check(&value) {
+            let (witness, steps) = crate::shrink::minimize(
+                value,
+                |v| prop.shrink(v),
+                |v| prop.check(v).is_err(),
+                budget,
+            );
+            corpus.record_value(&format!("{witness:?}"));
+            panic!(
+                "property `{}` failed: seed={} round={round}/{cases}: {reason}\n\
+                 minimal witness (after {steps} shrink steps): {witness:?}\n\
+                 witness saved to {}",
+                prop.name(),
+                seed.wrapping_add(round as u64),
+                corpus.path().display()
+            );
+        }
+    }
+    let _ = corpus.replay_seeds();
 }
 
 // ── 有界生成器 ──────────────────────────────────────────────────────
@@ -66,6 +115,54 @@ pub fn gen_dtype(rng: &mut Rng) -> DType {
 
 #[cfg(test)]
 mod tests {
+
+    /// 可缩减属性示例：`numel == dims 之积`。随机维度失败时自动最小化到最小形状 witness。
+    struct NumelShrinks;
+
+    impl Shrinkable for NumelShrinks {
+        type Value = Vec<usize>;
+
+        fn name(&self) -> &str {
+            "numel equals dims product (shrinkable)"
+        }
+
+        fn generate(&self, rng: &mut Rng) -> Self::Value {
+            gen_dims(rng)
+        }
+
+        fn check(&self, dims: &Self::Value) -> Result<(), String> {
+            let shape = Shape::new(dims);
+            let product: usize = dims.iter().product();
+            let numel = shape.numel_checked().map_err(|e| e.to_string())?;
+            (numel == product)
+                .then_some(())
+                .ok_or_else(|| format!("numel {numel} != product {product}"))
+        }
+
+        fn shrink(&self, dims: &Self::Value) -> Vec<Self::Value> {
+            crate::shrink::shrink_dims(dims)
+        }
+    }
+
+    /// 按登记名选取**可缩减**属性；档案 `executor` 命中此处即走 `shrink_run`（失败自动最小化）。
+    fn shrinkable(name: &str) -> Option<&'static dyn ShrinkableDyn> {
+        Some(match name {
+            "numel_shrinks" => &NumelShrinks,
+            _ => return None,
+        })
+    }
+
+    /// 对象安全适配：`Shrinkable` 带关联类型，按名分派需擦除为 `dyn`。
+    trait ShrinkableDyn {
+        fn run(&self, seed: u64, cases: usize);
+    }
+
+    impl<P: Shrinkable> ShrinkableDyn for P {
+        fn run(&self, seed: u64, cases: usize) {
+            super::shrink_run(self, seed, cases)
+        }
+    }
+
     /// 按登记名选取属性不变量；新增属性用例只需在 `.cargo/testkit/test.toml` 追加 `[[cases]]`。
     fn property(name: &str) -> Option<&'static dyn Property> {
         Some(match name {
@@ -227,6 +324,57 @@ mod tests {
         }
     }
 
+    rstest!(shrinkable_property_passes_clean, [] {
+        // 正确实现：24 轮随机维度均通过，缩减路径不被触发
+        super::shrink_run(&NumelShrinks, 0x5EED, 24);
+    });
+
+    rstest!(shrink_minimizes_failing_witness, [] {
+        // 故意写错的不变量：仅当「某维 ≥ 6 且秩 ≥ 2」才失败；最小 witness 应为秩 2、单维 6
+        struct Buggy;
+        impl Shrinkable for Buggy {
+            type Value = Vec<usize>;
+            fn name(&self) -> &str {
+                "buggy: dims with a dim >= 6 and rank >= 2"
+            }
+            fn generate(&self, rng: &mut Rng) -> Self::Value {
+                gen_dims(rng)
+            }
+            // 契约：违背不变量返回 Err。这里「坏输入」= 秩 ≥ 2 且含维 ≥ 6。
+            fn check(&self, dims: &Self::Value) -> Result<(), String> {
+                let bad = dims.len() >= 2 && dims.iter().any(|d| *d >= 6);
+                if bad {
+                    Err(format!("invariant violated by {dims:?}"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn shrink(&self, dims: &Self::Value) -> Vec<Self::Value> {
+                crate::shrink::shrink_dims(dims)
+            }
+        }
+        let mut rng = Rng::seed(0x5EED);
+        let failing = (0..512)
+            .map(|_| Buggy.generate(&mut rng))
+            .find(|d| Buggy.check(d).is_err())
+            .expect("seeded search finds a failing input");
+        let (witness, steps) = crate::shrink::minimize(
+            failing.clone(),
+            |v| Buggy.shrink(v),
+            |v| Buggy.check(v).is_err(),
+            512,
+        );
+        // 缩减的保证是「结果已最小」而非「每个输入都需缩减」：witness 必须恰为秩 2、
+        // 单维 6、其余维 1——再削任何一步都不再失败。
+        assert!(witness.len() <= failing.len(), "never grows");
+        assert!(Buggy.check(&witness).is_err(), "minimize must keep a failing witness, got {witness:?} from {failing:?}");
+        assert_eq!(witness.len(), 2, "rank minimized to 2");
+        assert_eq!(witness.iter().filter(|d| **d == 6).count(), 1, "exactly one dim 6");
+        assert!(witness.iter().all(|d| *d == 1 || *d == 6), "other dims minimized to 1");
+        assert!(Buggy.shrink(&witness).iter().all(|c| Buggy.check(c).is_ok()), "witness is minimal");
+        let _ = steps;
+    });
+
     // 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "prop"` 的每条 `[[cases]]` 各按
     // 档案种子与抽样数跑一轮不变量。**加一条配置即加一个属性用例**。
     rstest!(prop_archive, [] {
@@ -235,13 +383,16 @@ mod tests {
         let specs = archive.layer(Layer::Prop);
         assert!(!specs.is_empty(), "prop layer declares cases");
         for spec in specs {
+            let seed = spec.seed(&archive.defaults);
+            let samples = spec.samples(&archive.defaults) as usize;
+            // 可缩减属性优先：失败时自动最小化 witness 并落盘语料库。
+            if let Some(p) = shrinkable(&spec.executor) {
+                p.run(seed, samples);
+                continue;
+            }
             let prop = property(&spec.executor)
                 .unwrap_or_else(|| panic!("unknown prop executor {:?}", spec.executor));
-            super::run_dyn(
-                prop,
-                spec.seed(&archive.defaults),
-                spec.samples(&archive.defaults) as usize,
-            );
+            super::run_dyn(prop, seed, samples);
         }
     });
 }

@@ -12,6 +12,8 @@
 //! - [`measure`]：基准测量原语——防优化采样、分位汇总、吞吐换算与 bootstrap 区间统计；
 //! - [`rng`]：共享确定性 PRNG——属性抽查、模糊变异与 bootstrap 重采样共用同一可复现序列；
 //! - [`prop`]：属性测试引擎——确定性种子、有界生成器，不变量批量抽查，失败可按种子复现；
+//! - [`shrink`]：缩减原语——失败输入自动最小化为最小可复现 witness（对齐 proptest）；
+//! - [`corpus`]：失败语料库——witness 落盘、下次运行优先回放，缺陷永久成为回归用例；
 //! - [`fuzz`]：任意字节 harness 契约 + 种子语料回灌与确定性变异，脏字节只允许返回 `Result`；
 //! - [`e2e`]：跨层装配回路——档案 → 画像 → 上下文 → 调度器 → 图 → VM 执行；
 //! - [`bench`]：wall-clock 基准——`#[ignore]` 用例在 release 下计时，报分布档位与吞吐；
@@ -27,6 +29,7 @@
 pub mod baseline;
 pub mod bench;
 pub mod cases;
+pub mod corpus;
 pub mod cov;
 pub mod e2e;
 pub mod fuzz;
@@ -35,5 +38,6 @@ pub mod iai;
 pub mod measure;
 pub mod prop;
 pub mod rng;
+pub mod shrink;
 pub mod unit;
 pub mod verify;

@@ -223,6 +223,15 @@ layer = "prop"
 executor = "host_dtype_byte_len"
 seed = 24307
 
+# 可缩减属性：失败时自动最小化 witness 并落盘语料库（对齐 proptest 工作流）
+[[cases]]
+name = "numel_shrinks"
+area = "shape"
+layer = "prop"
+executor = "numel_shrinks"
+seed = 24308
+samples = 48
+
 # 参数化扩展：同一不变量换种子加深抽样（纯配置新增）
 [[cases]]
 name = "shape_numel_product_extended"
