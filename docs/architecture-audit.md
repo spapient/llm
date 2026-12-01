@@ -217,6 +217,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：沿用仓内既有宏驱动传统（`ref_kernel_factory!`/`name_enum!`/`open_label!`），新增 `ref_binary!`/`ref_unary!`（算子只给族名/策略闭包/可选 adjoint）与 `leaf_bag!`（字段名固定 `bag`）。**保留 `Ref*` 类型名**，工厂宏、测试 use 清单与直接构造内核的引用全部零改动；Add/Mul 的 `AddAdjoint`/`MulAdjoint` 独立保留不进前向骨架。
 - **数据**：`reference.rs` 83 增 159 删、净减 76 行；`layers.rs` 21 增 54 删、净减 33 行；Rust 总 LOC 35259 → 35158。本机默认 529 passed / 0 failed、clippy 0 warning、fmt 干净；远端默认 529 全绿、`--features cuda` 411 全绿（V100 sgemm 对拍 MATCH），数值与遍历行为不变。
 
+#### F24 配置 overlay 合并轨泛化：映射类字段并入 `OverlayMerge`，消除特例空表分支
+
+- **现象**：`OperatorSetConfig::merge` 的字段叠加已走 `OverlayMerge` 泛型轨（`Option<T>` 覆写层 `Some` 才覆盖、`Vec<T>` 非空才覆盖），但 `attrs: AttrMap` 与 `tolerances: HashMap` 两处仍在 `merge_operator` 内联 `if !is_empty()` 判断，是同轨特例分支。
+- **处置**：补 `HashMap<K: Eq+Hash+Clone, V: Clone>` 与 `AttrMap` 两个 `OverlayMerge` 实现（空表保留基线），两处内联判断替换为 `overlay()` 调用；新增映射字段默认进泛型轨，不再写按类型条件。
+- **数据**：`profile.rs` 19 增 6 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529、`--features cuda` 411 全绿，合并语义（空表保留基线）不变。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
