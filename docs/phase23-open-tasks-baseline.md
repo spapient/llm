@@ -106,6 +106,14 @@
 
 **验收口径**：单态轨经桥适配成擦除 Operator / Layer 入注册表；`Backend::Tensor<E>` 经 `BackendTensorLike` 转 TensorView 成套且带形状 / 精度断言；调用方不再手写视图转换。
 
+**动工终审（本轮逐条款裁决）**
+
+- **生产面核查**：`impl Backend` 全仓仅测试桩 `CpuBackend`（`tensor.rs:291`，`#[cfg(test)]`）；`KernelOp` / `Forward` 实现仅 `StubOp` / `StubModule` 桩，**`LayerCore` 无任何实现（生产与测试皆无）**；无 `KernelOp→Operator` / `LayerCore→Layer` 桥适配器；`into_view` / `B::Tensor<E>` / `BackendTensor` / `TypedTensor` 在生产代码均无消费方（仅 trait 签名、包装定义与 lib.rs re-export）。
+- **accept#1（单态轨经桥入注册表）——阻塞 P2**：桥包裹的对象不存在；`layer.rs:64-65` 明令 `LayerCore` 为 P2 预留轨、v1 生产代码不得引用。先写桥等于为无实现的预留轨预埋适配层，与该注释及 A1 同源约束冲突，不在骨架期落地。
+- **accept#2（下沉成套 + 断言）——阻塞 P2**：上抬 `into_view` 通道在位；下沉 `TensorView → B::Tensor<E>` 成套构造缺。形状 / dtype 断言仅 `TypedTensor::new` 挂了秩 + dtype（`tensor.rs:213-219`），`BackendTensor::new` 按分层设计不在此层断言（注释 `:240-241`，断言归单态边界 `TypedTensor`）。生产无具体 Backend，无对象可成套装配。
+- **accept#3（消除手写视图转换）——暂不适用**：生产调用面（reference 内核 / registry / engine）全走 `TensorView` 擦除轨，不存在手写单态 ↔ 视图转换；该条待单态内核落地后才谈得上收敛。
+- **本轮可独立 ship 的生产改动：0**。测试树 `generic_stub`（`tensor.rs:272-348`）已立 trait 编译期边界断言；不再提前补桥脚手架（YAGNI）。解锁仍依赖 A1 给出真实 Context / 句柄 / 后端张量，届时先定义桥适配器、再补下沉成套与断言、最后在 Composition Root 登记。
+
 **风险（risk4）**：dyn 不能直接吃泛型（对象安全）；擦除后精度回退；断言漏检会让形状 / dtype 错配溜进执行。
 
 ### 3.3 E1 归一化 eps 下沉去硬编码
