@@ -15,7 +15,16 @@ source = '''
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <cstring>
 #include <mutex>
+#include <vector>
 #include <dispatch/dispatch.h>
+
+// 设备缓冲登记表：Rust 侧只存索引（i64），不解引用裸 ObjC 引用；索引复用空槽。
+struct LlmEntry {
+    id<MTLBuffer> buf;
+    NSUInteger len;
+};
+static std::mutex reg_mtx;
+static std::vector<LlmEntry> registry;
 
 // 多核并行 memcpy：大块单线程拷贝 ~76GB/s，分块并行贴近统一内存带宽（307GB/s）。
 static void pmemcpy(void *dst, const void *src, size_t n) {
@@ -41,6 +50,65 @@ static id<MTLDevice> shared_device() {
 static id<MTLCommandQueue> shared_queue() {
     static id<MTLCommandQueue> q = [shared_device() newCommandQueue];
     return q;
+}
+
+// 按字节数分配 Shared 设备缓冲，登记到表并返回索引；失败 / 无设备返 -1。dtype 标签首版保留。
+extern "C" long long llm_alloc(size_t bytes, int dtype) {
+    @autoreleasepool {
+        id<MTLDevice> dev = shared_device();
+        if (!dev || bytes == 0) return -1;
+        std::lock_guard<std::mutex> lock(reg_mtx);
+        for (size_t i = 0; i < registry.size(); ++i) {
+            if (registry[i].buf == nil) {
+                id<MTLBuffer> buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                if (!buf) return -1;
+                registry[i] = LlmEntry{buf, bytes};
+                return (long long)i;
+            }
+        }
+        id<MTLBuffer> buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!buf) return -1;
+        registry.push_back(LlmEntry{buf, bytes});
+        return (long long)(registry.size() - 1);
+    }
+}
+
+// 释放登记表索引；未知 / 已释放项幂等返 -1，成功返 0。
+extern "C" int llm_free(long long index) {
+    std::lock_guard<std::mutex> lock(reg_mtx);
+    if (index < 0 || (size_t)index >= registry.size()) return -1;
+    LlmEntry &e = registry[(size_t)index];
+    if (e.buf == nil) return -1;
+    e.buf = nil;
+    e.len = 0;
+    return 0;
+}
+
+// host → device：dst 索引、host 指针、字节数；越界 / 长度不足返 -1。
+extern "C" int llm_upload(long long dst, const void *host, size_t bytes) {
+    if (dst < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(reg_mtx);
+    if ((size_t)dst >= registry.size() || registry[(size_t)dst].buf == nil) return -1;
+    if (registry[(size_t)dst].len < bytes) return -1;
+    pmemcpy(registry[(size_t)dst].buf.contents, host, bytes);
+    return 0;
+}
+
+// device → host：src 索引、host 输出指针、字节数；越界 / 长度不足返 -1。
+extern "C" int llm_download(long long src, void *host, size_t bytes) {
+    if (src < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(reg_mtx);
+    if ((size_t)src >= registry.size() || registry[(size_t)src].buf == nil) return -1;
+    if (registry[(size_t)src].len < bytes) return -1;
+    pmemcpy(host, registry[(size_t)src].buf.contents, bytes);
+    return 0;
+}
+
+// 复位登记表；device / queue 保留至进程退出析构（契约 6.2）；幂等返 0。
+extern "C" int llm_destroy() {
+    std::lock_guard<std::mutex> lock(reg_mtx);
+    registry.clear();
+    return 0;
 }
 
 extern "C" int llm_dev_count() {
