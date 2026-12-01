@@ -223,6 +223,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：补 `HashMap<K: Eq+Hash+Clone, V: Clone>` 与 `AttrMap` 两个 `OverlayMerge` 实现（空表保留基线），两处内联判断替换为 `overlay()` 调用；新增映射字段默认进泛型轨，不再写按类型条件。
 - **数据**：`profile.rs` 19 增 6 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529、`--features cuda` 411 全绿，合并语义（空表保留基线）不变。
 
+#### F25 测试夹具复用：CPU 上下文与优化器步入口去重复样板
+
+- **现象**：各 `#[cfg(test)] mod tests` 重复 `Context::new(DeviceId::cpu(), Framework::native())` 构造（reference 13、registry 3、layers 5、graph 1、optimizer 1）；optimizer 三个 SGD 用例与一个 AdamW 用例重复两参数 + 梯度 + 注册表 + 上下文的整段 setup。
+- **处置**：`test.rs` 补 `fixture_cpu_ctx()` 主机 CPU 原生上下文夹具；optimizer 抽 `two_param_case()` 共用夹具（权重 `[1.0,2.0]`、梯度 `[0.5,1.0]` + 注册表 + 上下文），用例只声明配置与期望步长；替换后清理各模块失效的 `Context`/`Framework`/`DeviceId` use。
+- **数据**：六文件 36 增 40 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529、`--features cuda` 411 全绿，步长断言与对拍行为不变。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
