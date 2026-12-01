@@ -613,7 +613,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 | 端 | 命令 | 实测 |
 | --- | --- | --- |
 | 本机 | `cargo run -p xtask`（十阶段） | 562 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 解析为 `llm`，machete 无未用依赖 |
-| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 409 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
+| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 441 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
 | 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
 
 ### 9.3 性能 / 架构扫描结论（本轮不新增预埋）
