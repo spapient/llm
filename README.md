@@ -134,6 +134,8 @@ archive   算子档案 TOML 表装配
 | `config` | `src/config/` | 子模块：`operator`（算子画像 / 策略 / 资格谓词）、`profile`（引擎预算 / 精度 / 并行 / 量化运行子配置）、`loader`（算子档案装载）、`meta`（schema 校验）；`Config` 校验契约与 `ProfileConfig` 三层合并；`KernelPolicy`/`KernelEligibility`/`TensorSpec`/`ToleranceSpec`/`BenchSpec`/`OperatorConfig` |
 | `std::convert` | `src/std/convert.rs` | 中性转换契约：`FromSource<'a, S>` trait + 通用入口 `from_source` / `from_many`，不认识具体值模型；具体 `toml::Value → T` 适配由 `std::toml` 实现，单态化静态分派 |
 | `std::toml` | `src/std/toml.rs` | TOML 取值一类职责：文件 / 文本解析（边界 `Table` 再导出，外部 `toml` crate 引用仅收敛在本模块）；组合入口 `extract::<T>` / `extract_array::<T>` / `table_array`；`lang(locale, key)` 取国际化文案、缺键回退 `en`，`render(locale, key, args)` 替换占位符 |
+| `std::wire` | `src/std/wire.rs` | 字节线原语（纯叶子）：小端定位读 `le_u16/le_u32/le_u64`、LE/BE 顺序游标 `Cursor`（任意宽度整数 / 长度前缀文本 / 维度）、链式小端写出器 `Writer`、对齐取整、FNV-1a32 校验和、长度前缀文本段判据；越界一律归 `FrameError::Format` |
+| `std::zip` | `src/std/zip.rs` | ZIP STORED 容器几何（纯叶子）：EOCD / ZIP64 目录定位、宽字段哨兵回退、成员定位与越界校验、多盘 / 压缩条目显式拒绝；分段落盘（头 + 载荷免拼接）+ 流式 CRC-32，预分配上限由调用方注入 |
 | `std::json` | `src/std/json.rs` | 无依赖最小 JSON 子集：对象 / 数组 / 字符串 / 数值 / 布尔 / null；序列化键排序保确定性；重复键解析拒绝、字符串转义闭合、未转义控制字符报错；供权重 Manifest 编解码使用，不引入 serde_json |
 | `std::compress` | `src/std/compress.rs` | 无损字节基座（单文件收口）：定宽位打包、rANS 8-lane 熵帧、块级独立流并行聚合（`thread::scope` 并发块编解码、按索引有序回填）、小端游标线序、外层容器帧魔数 / 版本 / 标记 / 可选 CRC 尾；CRC-32 IEEE 802.3 反射多项式 `0xEDB8_8320` 八路查表，一次性 `crc32` 与流式 `Crc32`，表在编译期 const fn 自展开，冻结向量空串 `0`、`"123456789"` = `0xCBF43926`；择优闸门回退原样存储保证压缩不放大；tANS 码位 3 保留、后端未编译，解码显式拒绝；`[compress]`/`[compress.parallel]` 档案段由 config 层装配 |
 | `std::weight` | `src/std/weight.rs` | 权重无损压缩容器 `.u`：记录名 / dtype / 形状 / 原始字节，按标量宽可逆字节分段，每流复用 rANS 帧，记录头 + 帧体 + CRC-32 封装；`compr`/`decompr` 入口逐字节往返，真实权重基准经 `LLM2_WEIGHT_FILE` 注入 `.safetensors` |
@@ -153,9 +155,9 @@ archive   算子档案 TOML 表装配
 | `tile::dsl` | `src/tile/dsl.rs` | `TileStmt` 数据流 IR、`TileKernel`、`TileLowering`/`CompiledKernel` |
 | `tile::primitives` | `src/tile/primitives.rs` | 路由/分组量化/门控混合原语与配置 |
 | `format` | `src/format/mod.rs` | 门面：`FormatKind`/`WeightCodec`/`detect`/`read`/`read_as`/`write`，格式族注册表分派 |
-| `format::wire` | `src/format/wire.rs` | 线原语：字节游标 / 写出器 / 定界小端读取 / 对齐 / 校验和；精度 ↔ 线码位单源表；条目 ↔ 记录规划 / 物化；数据段布局与区间校验 |
+| `format::wire` | `src/format/wire.rs` | 权重侧线原语：精度 ↔ 线码位单源表（档案装配）；条目 ↔ 记录规划 / 物化；数据段布局与区间校验；读入载体 `Body`（mmap 块零拷贝切片 / 内存拷贝装配）。字节游标 / 写出器 / 小端定位读 / 对齐 / FNV-1a32 归 `std::wire` |
 | `format::stream` | `src/format/stream.rs` | 单流直编族（`StreamIndex` 模板：解析索引 → 区间校验 → 切片物化；规划 → 布局 → 索引 → 载荷）+ 三个索引适配器 `JsonIndex`（safetensors）/ `KvIndex`（gguf）/ `ManifestIndex`（L2MF：JSON 清单、FNV-1a32 条目校验和、量化块字段、逐条对齐） |
-| `format::container` | `src/format/container.rs` | 多成员容器族：ZIP STORED 核心 + `PickleContainer`（torch 检查点：索引成员引用存储成员）/ `ArrayContainer`（NumPy：`.npy` 头字典编解码，单成员 / `.npz`） |
+| `format::container` | `src/format/container.rs` | 多成员容器族：`PickleContainer`（torch 检查点：索引成员引用存储成员，内联受限 pickle 栈机）/ `ArrayContainer`（NumPy：`.npy` 头字典编解码，单成员 / `.npz`）。ZIP STORED 容器几何归 `std::zip` |
 | `format::format` | `src/format/format.rs` | 线格式规格档案：装载 `.cargo/format.toml`，线参数单源 |
 | `weight` | `src/weight.rs` | `WeightBag`/`WeightEntry`/`QuantMeta`/`ShardMeta`、分片切片 |
 | `pipeline` | `src/pipeline/pipeline.rs` | `PipelineStage`/`DevicePipeline` 阶段编排；`run_one` 单输出执行助手（nn / 优化器共用选核 → 前向 → 取首视图） |

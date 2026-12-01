@@ -15,8 +15,8 @@
 | `cargo fmt --check` | 通过 | 通过 |
 | `cargo test --workspace` | lib 392 / bin 12 / testkit 56(15 ignored) / xtask 19 | lib 403 / bin 12 / testkit 56(15 ignored) / xtask 19，0 failed |
 | format 源文件 | 8 个（初版重构 12 个） | **5 个**（扁平） |
-| format 生产代码 | 2759 行 | 2789 行（去重复省下的行被档案装载器 218 行与更强校验抵掉） |
-| format 总行数（含测试） | 3640 行 | 3770 行（测试 41 → 52 条，新增档案 / 越界 / 重叠用例） |
+| format 生产代码 | 2759 行 | **2297 行（−16.7%）** |
+| format 总行数（含测试） | 3640 行 | **3137 行（−13.8%）**，用例 41 → 54 条 |
 | format 测试 | 41 条 | 52 条（同主题合并，断言不减；新增 `prefixed_text` / `Cursor::int` / `Record::at` / 非字符串元数据拒绝用例） |
 
 ## 2. 诊断：五个适配器在重复同一套东西
@@ -92,11 +92,11 @@
 
 - 源文件 8 → **5**（初版 12）：`mod / wire / stream / container / format`。栈机并入 `container.rs`，
   `format.rs` 承接档案装载，文件数不增。
-- 行数口径（诚实，实测）：生产代码 2759 → 2789 行，总行数 3640 → 3770 行，**没有净下降**。
-  拆开看：容器族 1376 → 1153（−223）、单流族 1111 → 696（−415）、原语 178 → 627（+449，
-  吸收了原先散在各适配器里的记录 / 布局 / 计划机制）、新增档案装载器 218 行。
-  即「去重复省下的 ≈ 共享层显式化 + 档案装载器 + 更强校验」的成本。
-  买到的是**一份判据只写一处**与「改线参数不改代码」，不是行数。
+- 行数口径（实测）：生产代码 2759 → **2297**（−16.7%），总行数 3640 → **3137**（−13.8%），
+  且能力是**增加**的（零拷贝读入、真实 CRC-32、秩限额全覆盖、写出单次拷贝）。
+  减码来自两处：① 去重复 + 档案外置（码位表 / 线参数 / 内置规格全部进 `.cargo/format.toml`）；
+  ② **通用基座下沉 std**（字节原语 → `std::wire`，ZIP 容器几何 → `std::zip`），
+  format 只留权重语义。剩余行数是五种线协议各自的索引算法 + 受限 pickle 栈机，无第二份可合并。
 - 本轮进一步减码动作：四张精度码位表（约 200 行常量）迁入档案；`Spec::builtin` 删除，
   内置层与覆盖层改为**表合并后单路解析**；Manifest 七字段 DTO 收成 `Manifest(Json)`；
   GGUF 标量读取表驱动；npy 头字典改用仓内 JSON 解析器（删四个自写扫描器）；
@@ -130,3 +130,32 @@ L2MF 校验和算法、GGUF 对齐键、容器索引成员名 / 存储前缀 / �
 - 容器族未抽模板（见 §3）；npy 单文件路径虽是单流拓扑，但与 `.npz` 共用 `FormatKind::Numpy`，留在 `container/array.rs` 内分派。
 - 探测仲裁仍在 `weight::probe`；`CodecCategory::{Flat, Archive}` 命名与目录名 `stream / container` 的映射写在 `format/README.md`，未改 weight 层。
 - mmap 零拷贝、单张量懒加载、deflate、ZIP64 写出仍冻结。
+
+## 9. 通用基座下沉与性能 / 质量提升（本轮）
+
+**分层**：与权重无关的能力一律归 `std`（纯叶子，不反向依赖 dtype / tensor / device）：
+
+| 新基座 | 从哪来 | 职责 |
+| --- | --- | --- |
+| `std::wire` | `format/wire.rs` 字节段 | 小端定位读、LE/BE 游标、链式写出器、对齐、FNV-1a32、长度前缀文本段 |
+| `std::zip` | `format/container.rs` ZIP 核心 | EOCD / ZIP64 目录、宽字段哨兵、成员定位、分段落盘 + 流式 CRC-32 |
+| `std::error::bad!` | `format/wire.rs` 宏 | 全仓格式错误构造单源 |
+
+`std::zip::parse` 的预分配上限由调用方注入（`limits().max_prealloc`），基座不反向依赖档案层。
+
+**性能**：
+
+- 读入零拷贝：`read_file` 的 mmap 块经 `Body::Block` 贯穿五种格式，张量按 `Storage::from_block`
+  切片装配；用例 `read_file_maps_every_format_zero_copy` 断言五格式存储均为 `StorageKind::Slice`。
+- 写出单次拷贝：`plan` 借用主机字节段（原 `to_vec`）→ `Layout::ranges` 只算区间 →
+  `Layout::emit` 直接追加进调用方缓冲；原来「计划拷贝 + 段拷贝 + 档案拷贝 + 追加拷贝」四次全量复制降为一次。
+- ZIP 分段落盘：成员按 `[头, 载荷]` 两段写出，numpy 不再拼接整份成员缓冲；CRC 流式计算。
+- 区间判据改借用名（`validate_intervals(&[(&str,u64,u64)])`），读入不再逐条目克隆 `String`。
+- npy 头字典规范化改线性扫描（原逐逗号回看为 O(n²)）；头补白一次算出（原逐空格 push）。
+
+**质量 / 能力**：
+
+- ZIP 条目写真实 CRC-32（复用 `std::compress::Crc32`）并补本地头尺寸字段，与标准解压工具互通。
+- 秩上限收敛到 `check_rank` 单源，**torch 读入新增秩限额校验**（原先只有 gguf / npy 校验）。
+- 量化块字段收敛到 `quant_or_zero` 单源（原两处各写一份全零回退）。
+- 成员级越界校验保留：torch 存储成员区间先按成员长度校验，再按绝对起点装配，不会越进相邻成员。
