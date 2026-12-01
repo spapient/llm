@@ -133,10 +133,7 @@ impl NamingConfig {
     /// # Errors
     /// 两条记录改名后落到同一目标路径，或拼接路径击穿段校验时返回错误。
     pub fn apply(&self, bag: &WeightBag) -> Result<WeightBag> {
-        let mut out = WeightBag::new(bag.format());
-        for (key, value) in bag.metadata_map() {
-            out.set_metadata(key, value);
-        }
+        let mut out = WeightBag::empty_like(bag);
 
         let mut seen: HashSet<String> = HashSet::new();
         for (source, entry) in bag.entries() {

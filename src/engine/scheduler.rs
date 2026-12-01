@@ -42,7 +42,6 @@ impl Default for SchedulerConfig {
 pub struct Batch {
     pub prefill: Vec<u64>,
     pub decode: Vec<u64>,
-    pub all: Vec<u64>,
 }
 
 pub struct Scheduler {
@@ -139,13 +138,7 @@ impl Scheduler {
         self.waiting = remaining_waiting;
         self.running.extend(admitted);
 
-        let mut all = decode.clone();
-        all.extend(prefill.iter().copied());
-        Batch {
-            prefill,
-            decode,
-            all,
-        }
+        Batch { prefill, decode }
     }
 
     /// 状态快照（调试 / 监控用）。
@@ -247,6 +240,23 @@ mod tests {
         long.prefix_match_len = 7;
         scheduler.submit(short);
         scheduler.submit(long);
+
+        let batch = scheduler.schedule(&kv_pool(8));
+        assert_eq!(batch.prefill, vec![2, 1]);
+    });
+
+    crate::rstest!(priority_policy_orders_by_priority_desc, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig {
+            max_batch: 32,
+            token_budget: 8192,
+            policy: SchedulePolicy::Priority,
+        });
+        let mut low = request(1, vec![1], 4);
+        low.priority = 0.2;
+        let mut high = request(2, vec![2], 4);
+        high.priority = 0.9;
+        scheduler.submit(low);
+        scheduler.submit(high);
 
         let batch = scheduler.schedule(&kv_pool(8));
         assert_eq!(batch.prefill, vec![2, 1]);

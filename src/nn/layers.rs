@@ -1,6 +1,6 @@
 //! 内置层实现：线性、嵌入、归一化、激活、门控 MLP 与组合容器。
 //!
-//! 叶子层参数登记进 [`ParamBag`]，遍历 / state dict 递归复用 [`Module`] 默认实现；
+//! 叶子层参数登记进 [`ParamStore`]，遍历 / state dict 递归复用 [`Module`] 默认实现；
 //! 每层只声明族标识、属性表与前向本体。新增层族 = 层结构体 + 前向 + 工厂登记，
 //! 核心契约与注册表不写按层分支。
 
@@ -11,47 +11,47 @@ use crate::nn::spec::LayerSpec;
 use crate::pipeline::run_one;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
-use crate::prof::param_bag::ParamBag;
+use crate::prof::param_store::ParamStore;
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 袋持叶子层：模块名与参数遍历统一委托 [`ParamBag`]，各叶子层只实现本取出袋的视图，
+/// 存储持叶子层：模块名与参数遍历统一委托 [`ParamStore`]，各叶子层只实现本取出存储的视图，
 /// 不再重复四行 [`Module`] 委托样板；组合容器（带子层）不实现本轨，走显式 `children` 遍历。
-trait LeafBag {
-    fn bag(&self) -> &ParamBag;
-    fn bag_mut(&mut self) -> &mut ParamBag;
+trait LeafStore {
+    fn store(&self) -> &ParamStore;
+    fn store_mut(&mut self) -> &mut ParamStore;
 }
 
-/// 为持 `bag: ParamBag` 字段的叶子层生成 [`LeafBag`] 取出器实现；字段名固定 `bag`。
-macro_rules! leaf_bag {
+/// 为持 `store: ParamStore` 字段的叶子层生成 [`LeafStore`] 取出器实现；字段名固定 `store`。
+macro_rules! leaf_store {
     ($struct:ident) => {
-        impl LeafBag for $struct {
-            fn bag(&self) -> &ParamBag {
-                &self.bag
+        impl LeafStore for $struct {
+            fn store(&self) -> &ParamStore {
+                &self.store
             }
 
-            fn bag_mut(&mut self) -> &mut ParamBag {
-                &mut self.bag
+            fn store_mut(&mut self) -> &mut ParamStore {
+                &mut self.store
             }
         }
     };
 }
 
-/// 无参数单输入激活族：仅持袋、前向把单输入喂给同一算子；族 / 算子 / 标签作参数。
+/// 无参数单输入激活族：仅持存储、前向把单输入喂给同一算子；族 / 算子 / 标签作参数。
 macro_rules! stateless_layer {
     ($struct:ident, $doc:expr, $kind:expr, $op:expr, $label:expr) => {
         #[doc = $doc]
         pub struct $struct {
-            bag: ParamBag,
+            store: ParamStore,
         }
 
         impl $struct {
             pub fn new(name: impl Into<String>) -> Self {
                 Self {
-                    bag: ParamBag::new(name),
+                    store: ParamStore::new(name),
                 }
             }
         }
@@ -71,16 +71,16 @@ macro_rules! stateless_layer {
             }
         }
 
-        leaf_bag!($struct);
+        leaf_store!($struct);
     };
 }
 
-/// 权重 + `eps` 归一化族：袋持单权重，`eps` 进属性表；前向 `(x, weight)` 喂对应归一化算子。
+/// 权重 + `eps` 归一化族：存储持单权重，`eps` 进属性表；前向 `(x, weight)` 喂对应归一化算子。
 macro_rules! norm_layer {
     ($struct:ident, $doc:expr, $kind:expr, $op:expr, $label:expr) => {
         #[doc = $doc]
         pub struct $struct {
-            bag: ParamBag,
+            store: ParamStore,
             weight: usize,
             eps: f32,
             attrs: AttrMap,
@@ -88,12 +88,12 @@ macro_rules! norm_layer {
 
         impl $struct {
             pub fn new(name: impl Into<String>, weight: Parameter, eps: f32) -> Self {
-                let mut bag = ParamBag::new(name);
-                let weight = bag.add_param(weight);
+                let mut store = ParamStore::new(name);
+                let weight = store.add_param(weight);
                 let mut attrs = AttrMap::default();
                 attrs.set("eps", AttrValue::F32(eps));
                 Self {
-                    bag,
+                    store,
                     weight,
                     eps,
                     attrs,
@@ -101,7 +101,7 @@ macro_rules! norm_layer {
             }
 
             fn weight(&self) -> &Parameter {
-                self.bag.param(self.weight)
+                self.store.param(self.weight)
             }
 
             pub fn eps(&self) -> f32 {
@@ -134,21 +134,21 @@ macro_rules! norm_layer {
             }
         }
 
-        leaf_bag!($struct);
+        leaf_store!($struct);
     };
 }
 
-impl<T: LeafBag + Send + Sync> Module for T {
+impl<T: LeafStore + Send + Sync> Module for T {
     fn name(&self) -> &str {
-        self.bag().name()
+        self.store().name()
     }
 
     fn parameters(&self) -> Vec<&Parameter> {
-        self.bag().parameters()
+        self.store().parameters()
     }
 
     fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.bag_mut().parameters_mut()
+        self.store_mut().parameters_mut()
     }
 }
 
@@ -156,7 +156,7 @@ impl<T: LeafBag + Send + Sync> Module for T {
 
 /// 线性层：`y = xW + b`。权重形状 `[in, out]`（行主序），偏置可选。
 pub struct Linear {
-    bag: ParamBag,
+    store: ParamStore,
     weight: usize,
     bias: Option<usize>,
     attrs: AttrMap,
@@ -169,13 +169,13 @@ impl Linear {
         bias: Option<Parameter>,
     ) -> Result<Self> {
         ensure_rank2(&weight)?;
-        let mut bag = ParamBag::new(name);
-        let weight = bag.add_param(weight);
-        let bias = bias.map(|b| bag.add_param(b));
+        let mut store = ParamStore::new(name);
+        let weight = store.add_param(weight);
+        let bias = bias.map(|b| store.add_param(b));
         let mut attrs = AttrMap::default();
         attrs.set("bias", AttrValue::Bool(bias.is_some()));
         Ok(Self {
-            bag,
+            store,
             weight,
             bias,
             attrs,
@@ -183,11 +183,11 @@ impl Linear {
     }
 
     fn weight(&self) -> &Parameter {
-        self.bag.param(self.weight)
+        self.store.param(self.weight)
     }
 
     fn bias(&self) -> Option<&Parameter> {
-        self.bias.map(|i| self.bag.param(i))
+        self.bias.map(|i| self.store.param(i))
     }
 
     pub fn in_dim(&self) -> usize {
@@ -234,26 +234,26 @@ impl Layer for Linear {
     }
 }
 
-leaf_bag!(Linear);
+leaf_store!(Linear);
 
 // ── 嵌入层 ──────────────────────────────────────────────────────────────
 
 /// 词表嵌入：查表 `weight[ids]`。
 pub struct Embedding {
-    bag: ParamBag,
+    store: ParamStore,
     weight: usize,
 }
 
 impl Embedding {
     pub fn new(name: impl Into<String>, weight: Parameter) -> Result<Self> {
         ensure_rank2(&weight)?;
-        let mut bag = ParamBag::new(name);
-        let weight = bag.add_param(weight);
-        Ok(Self { bag, weight })
+        let mut store = ParamStore::new(name);
+        let weight = store.add_param(weight);
+        Ok(Self { store, weight })
     }
 
     fn weight(&self) -> &Parameter {
-        self.bag.param(self.weight)
+        self.store.param(self.weight)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -286,7 +286,7 @@ impl Layer for Embedding {
     }
 }
 
-leaf_bag!(Embedding);
+leaf_store!(Embedding);
 
 // ── 归一化族 ────────────────────────────────────────────────────────────
 
@@ -328,7 +328,7 @@ stateless_layer!(
 
 /// 门控 MLP：`down(silu(gate(x)) ⊙ up(x))`。
 pub struct GatedMlp {
-    bag: ParamBag,
+    store: ParamStore,
     gate: Box<dyn Layer>,
     up: Box<dyn Layer>,
     down: Box<dyn Layer>,
@@ -342,7 +342,7 @@ impl GatedMlp {
         down: Box<dyn Layer>,
     ) -> Self {
         Self {
-            bag: ParamBag::new(name),
+            store: ParamStore::new(name),
             gate,
             up,
             down,
@@ -371,7 +371,7 @@ impl Layer for GatedMlp {
 
 impl Module for GatedMlp {
     fn name(&self) -> &str {
-        self.bag.name()
+        self.store.name()
     }
 
     /// 组合层无直接参数；子线性层参数经 [`children`](Self::children) 递归收集。
@@ -390,14 +390,14 @@ impl Module for GatedMlp {
 /// 参数与子模块经 [`Module`] 递归收集。新增块只需实现 [`Layer`] 后 [`push`](Self::push)
 /// 进来，容器内不写按具体类型的分支。
 pub struct Sequential {
-    bag: ParamBag,
+    store: ParamStore,
     layers: Vec<Box<dyn Layer>>,
 }
 
 impl Sequential {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            bag: ParamBag::new(name),
+            store: ParamStore::new(name),
             layers: Vec::new(),
         }
     }
@@ -437,7 +437,7 @@ impl Layer for Sequential {
 
 impl Module for Sequential {
     fn name(&self) -> &str {
-        self.bag.name()
+        self.store.name()
     }
 
     /// 纯容器无直接参数；子层参数经 [`children`](Self::children) 递归收集。
@@ -461,14 +461,14 @@ impl Module for Sequential {
 /// 对应 Transformer / Mamba 块的 skip connection；被包装的子层可替换为注意力、
 /// SSM 或 MLP，残差相加经注册表选核，包装器内不写算法分支。
 pub struct Residual {
-    bag: ParamBag,
+    store: ParamStore,
     inner: Box<dyn Layer>,
 }
 
 impl Residual {
     pub fn new(name: impl Into<String>, inner: Box<dyn Layer>) -> Self {
         Self {
-            bag: ParamBag::new(name),
+            store: ParamStore::new(name),
             inner,
         }
     }
@@ -498,7 +498,7 @@ impl Layer for Residual {
 
 impl Module for Residual {
     fn name(&self) -> &str {
-        self.bag.name()
+        self.store.name()
     }
 
     /// 包装器无直接参数；内层参数经 [`children`](Self::children) 递归收集。
@@ -670,15 +670,15 @@ mod tests {
 
     /// 恒等桩层：回传输入视图，持有一个可被递归收集的参数。
     struct StubLayer {
-        bag: ParamBag,
+        store: ParamStore,
     }
 
     impl StubLayer {
         fn new(name: &str) -> Self {
-            let mut bag = ParamBag::new(name);
+            let mut store = ParamStore::new(name);
             let weight = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
-            bag.add_param(weight);
-            Self { bag }
+            store.add_param(weight);
+            Self { store }
         }
     }
 
@@ -697,19 +697,7 @@ mod tests {
         }
     }
 
-    impl Module for StubLayer {
-        fn name(&self) -> &str {
-            self.bag.name()
-        }
-
-        fn parameters(&self) -> Vec<&Parameter> {
-            self.bag.parameters()
-        }
-
-        fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-            self.bag.parameters_mut()
-        }
-    }
+    leaf_store!(StubLayer);
 
     crate::rstest!(layer_object_safe, [] {
         assert_layer_object_safe::<Linear>();

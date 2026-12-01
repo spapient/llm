@@ -58,8 +58,8 @@ pub trait Layer: Module + Send + Sync + 'static {
 /// 编译期单态层：绑定后端 `B` 与元素精度 `E`。
 ///
 /// 泛型核心不进 `dyn Layer` vtable；注册到擦除契约前由装配桥把 `B::Tensor<E>` 转成
-/// [`TensorView`]（沿用 [`KernelOp`](crate::prof::operator::KernelOp) ↔ [`Operator`]
-/// 分工）。当前后端内核未落地，本 trait 为预留轨，无内置实现。
+/// [`TensorView`]（沿用 [`KernelOp`](crate::prof::operator::KernelOp) ↔
+/// [`crate::contract::Operator`] 分工）。当前后端内核未落地，本 trait 为预留轨，无内置实现。
 pub trait LayerCore<B: Backend, E: Scalar>: Send + Sync + 'static {
     /// 单态前向：输入输出都是后端关联张量。
     fn forward_core(&self, backend: &B, inputs: &[B::Tensor<E>]) -> Result<Vec<B::Tensor<E>>>;

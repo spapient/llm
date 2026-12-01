@@ -403,6 +403,15 @@ impl WeightBag {
         }
     }
 
+    /// 同格式、同元数据的空袋；分片 / 改名 / 归并重建集合时复用，不复制条目视图。
+    fn empty_like(source: &WeightBag) -> Self {
+        Self {
+            tensors: HashMap::new(),
+            metadata: source.metadata.clone(),
+            format: source.format,
+        }
+    }
+
     pub fn format(&self) -> FormatKind {
         self.format
     }
@@ -490,7 +499,7 @@ impl WeightBag {
         }
         let world_n = world as usize;
         let rank_n = rank as usize;
-        let mut out = WeightBag::new(self.format);
+        let mut out = WeightBag::empty_like(self);
         for (name, entry) in &self.tensors {
             let size = entry.tensor.shape().dim_checked(dim)?;
             let chunk = size.div_ceil(world_n);
@@ -502,12 +511,11 @@ impl WeightBag {
                 .ok_or_else(|| FrameError::InvalidState("shard end overflow".into()))?;
             let end = end.min(size);
             let tensor = entry.tensor.slice(dim, start, end)?;
-            let mut shard_entry = WeightEntry::new(tensor);
-            shard_entry.quant = entry.quant.clone();
+            let mut shard_entry = entry.clone();
+            shard_entry.tensor = tensor;
             shard_entry.shard = Some(ShardMeta { dim, rank, world });
             out.insert(name.clone(), shard_entry)?;
         }
-        out.metadata = self.metadata.clone();
         Ok(out)
     }
 }

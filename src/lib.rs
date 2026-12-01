@@ -87,7 +87,7 @@ pub mod prelude {
     };
     pub use crate::prof::module::{Forward, Module};
     pub use crate::prof::operator::{KernelOp, OpKind};
-    pub use crate::prof::param_bag::ParamBag;
+    pub use crate::prof::param_store::ParamStore;
     pub use crate::prof::parameter::Parameter;
     pub use crate::profile::parse_operators;
     pub use crate::profile::*;

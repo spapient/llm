@@ -2,13 +2,16 @@
 
 use crate::engine::sampler::SamplingConfig;
 
-/// 请求状态机：等待 → 运行 / 等待显存 → 完成 / 中止。
+/// 请求状态机：等待 → 运行 → 完成；`WaitingForMem` / `Aborted` 为显存压力与取消路径预留，
+/// 当前骨架尚未写入迁移逻辑（P2）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestState {
     Waiting,
     Running,
+    /// 预留：批次因 KV 显存不足暂留等待（P2 写入调度器迁移）。
     WaitingForMem,
     Finished,
+    /// 预留：外部取消或抢占（P2 接入）。
     Aborted,
 }
 
@@ -56,4 +59,27 @@ impl Request {
     pub fn append_token(&mut self, token: u32) {
         self.output.push(token);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(request_total_tokens_and_finish_by_output_len, [] {
+        let mut req = Request::new(1, vec![1, 2], 3, SamplingConfig::default());
+        assert_eq!(req.total_tokens(), 2);
+        assert!(!req.is_finished());
+
+        req.append_token(3);
+        assert_eq!(req.total_tokens(), 3);
+        assert!(!req.is_finished());
+
+        req.append_token(4);
+        assert_eq!(req.total_tokens(), 4);
+        assert!(!req.is_finished());
+
+        req.append_token(5);
+        assert_eq!(req.total_tokens(), 5);
+        assert!(req.is_finished());
+    });
 }

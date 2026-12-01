@@ -15,7 +15,7 @@
 
 `src/nn` 是经典神经网络层集合：线性、嵌入、归一化、激活、组合容器。每层只声明参数与
 前向契约，具体计算经 `KernelRegistry` 选核下发，层定义不绑定注册表结构、设备内核或厂商后端
-【`src/nn/contract.rs:25`】。层参数树复用 `prof::Module`（参数唯一所有者 `ParamBag`），
+【`src/nn/contract.rs:25`】。层参数树复用 `prof::Module`（参数唯一所有者 `ParamStore`），
 前向计算走 `pipeline::run_one`【`src/nn/layers.rs:79`】。
 
 ### 0.2 设计立场
@@ -148,7 +148,7 @@
 
 | 维度 | 业界做法 | 本仓取舍 |
 | --- | --- | --- |
-| 参数登记 | PyTorch 属性探测 / candle 容器传入 | Rust 无反射：P0 用 `ParamBag` 容器显式登记；P1 上 `nn_module!` 宏；P2 再评估 derive 过程宏 |
+| 参数登记 | PyTorch 属性探测 / candle 容器传入 | Rust 无反射：P0 用 `ParamStore` 容器显式登记；P1 上 `nn_module!` 宏；P2 再评估 derive 过程宏 |
 | 超参结构 | candle 每层 `*Config`；Burn 式 `Config` 派生 | 每层一个 `LayerConfig` 结构，实现 `config::Config::validate`；缺省值兜底 |
 | 权重装配 | candle `VarBuilder` 按名取前缀权重 | 引入蓝图 + 工厂；按名解析对接既有 `WeightBag` / `ParameterSet` |
 | 架构注册 | HF 架构字符串 → (Config, Model) | `LayerKind` + `LayerFactory` 注册表；档案声明层名，工厂按名解析 |
@@ -241,7 +241,7 @@ LayerSpecArchive (TOML)
 LayerRegistry::from_archive（内置工厂常驻 + 档案条目对账）
    │  assemble(spec, weight_bag) 递归：解析子层 → 工厂 build → 参数按名挂载
    ▼
-Box<dyn Layer>（参数树经 ParamBag 登记；attrs 填入层实例）
+Box<dyn Layer>（参数树经 ParamStore 登记；attrs 填入层实例）
    │  forward(ctx, registry, inputs)
    ▼
 OpDef { kind, attrs: 层属性下沉 } → KernelRegistry.run → 内核
@@ -357,33 +357,33 @@ pub trait Layer: Module + Send + Sync + 'static {
 把单元素输入 / 首元素输出在数组间转换；现有 9 层的 `forward` 改写为 `forward_one` 本体，
 `trait` 默认方法承接多 IO 数组签名。容器层（Sequential / Residual / GatedMlp）直接实现数组签名。
 
-### 6.5 `ParamBag`：参数归属袋（样板消除主路径）
+### 6.5 `ParamStore`：模块参数存储（样板消除主路径）
 
-参数侧归属抽到 prof 通用件 [`ParamBag`]，`ModuleTree` 与 nn 叶子层复用同一实现，
-nn 不自造第二个参数容器【`src/prof/param_bag.rs:14-71`】：
+参数侧归属抽到 prof 通用件 [`ParamStore`]，`ModuleTree` 与 nn 叶子层复用同一实现，
+nn 不自造第二个参数容器【`src/prof/param_store.rs`】：
 
 ```rust
-// prof/param_bag.rs
-pub struct ParamBag {
+// prof/param_store.rs
+pub struct ParamStore {
     name: String,
     params: Vec<Parameter>,
 }
 
-impl ParamBag {
+impl ParamStore {
     pub fn new(name: impl Into<String>) -> Self;
-    /// 登记参数，返回下标；嵌入方据此取只读 / 可变引用。
+    /// 登记参数，返回下标；嵌入方据此取只读引用。
     pub fn add_param(&mut self, param: Parameter) -> usize;
-    // name / params / param(i) / param_mut(i) / parameters / parameters_mut
+    // name / param(i) / parameters / parameters_mut
 }
 
-impl Module for ParamBag {
+impl Module for ParamStore {
     // 参数侧；children 默认空
 }
 ```
 
-- `ModuleTree { bag: ParamBag, children }`：参数侧委托袋子，children 覆写
-  【`src/prof/module.rs:88-133`】。
-- 叶子层持有一个 `bag: ParamBag` 字段，`Module` 实现委托到 `bag`；不再手写四份遍历
+- `ModuleTree { store: ParamStore, children }`：参数侧委托存储，children 覆写
+  【`src/prof/module.rs`】。
+- 叶子层持有一个 `store: ParamStore` 字段，`Module` 实现委托到 `store`；不再手写四份遍历
   （消除 D1 / D5）。
 - 子层由容器字段持有，参数经 `children` 递归派生，叶子不重复登记下游参数（对标 device
   反向关系派生【`src/device/registry.rs:136-165`】）。
@@ -394,7 +394,7 @@ impl Module for ParamBag {
 
 | 阶段 | 手段 | 代价 / 收益 |
 | --- | --- | --- |
-| P0 | `ParamBag` 显式 `add_param`；组合节点再挂 `children` | 无宏依赖；遍历逻辑单点；叶子胶水从四份遍历缩到字段登记 |
+| P0 | `ParamStore` 显式 `add_param`；组合节点再挂 `children` | 无宏依赖；遍历逻辑单点；叶子胶水从四份遍历缩到字段登记 |
 | P1 | `nn_module!` 声明宏（对标既有 `name_enum!` / `scalar_impl!` 宏文化 `src/std/name.rs:17`、`src/std/scalar.rs:127`）：展开 name / params / children 委托 | 编译期展开，无 proc-macro 依赖；新增层只列字段表 |
 | P2 | `derive(Module)` 过程宏（Burn 式字段自动收集，参照 §3.4） | 仅在 P1 宏暴露不足时引入；字段可见性 / 条件收集需单独论证 |
 
@@ -649,7 +649,7 @@ eps = 1e-5
 | 反模式 | 禁止理由 | 正确做法 |
 | --- | --- | --- |
 | 在层注册表 / 契约里写具体层 `match` | 每加一层改核心，违反 OCP | 族→工厂 `HashMap` 派发；新层经 `register` 进入 |
-| 叶子层手写参数 / 子模块遍历 | 遍历逻辑分散，可变侧易漏 | `ParamBag` 登记单一注册源（P0）→ 宏委托（P1） |
+| 叶子层手写参数 / 子模块遍历 | 遍历逻辑分散，可变侧易漏 | `ParamStore` 登记单一注册源（P0）→ 宏委托（P1） |
 | 层内重复存下游参数 / 重复画像 | 双写漂移 | 子层参数经 `children` 递归派生 |
 | 把层名加进封闭枚举承载实验层 | 开放事实轴封闭化，扩展必改代码 | 实验层走 `Custom(String)`；稳定后再收编 |
 | 层持有设备句柄 / 自建内存分配 | 层级越界 | 设备 / 能力经 `Context` 读取；缓冲归后端 / 池 |
@@ -685,7 +685,7 @@ eps = 1e-5
 | # | 代码面 | 落点 | 说明 |
 | --- | --- | --- | --- |
 | 1 | `LayerConfig` 超参结构 | `nn/layers/<kind>.rs` | 实现 `config::Config::validate`；缺省兜底 |
-| 2 | 层结构体 + `LayerCore`/`Layer` 实现 | 同上 | 字段登记进 `ParamBag`；前向走 `KernelRegistry` |
+| 2 | 层结构体 + `LayerCore`/`Layer` 实现 | 同上 | 字段登记进 `ParamStore`；前向走 `KernelRegistry` |
 | 3 | `LayerFactory` 实现 | 同上 | `kind()` + `build()` 对账规格 / 挂载参数与子层 |
 | 4 | 工厂注册 | 装配入口 | `registry.register(Arc::new(<Kind>Factory))` |
 | 5 | 层档案条目 | 层蓝图 TOML | 族名 / 超参 / 参数规格 / 子层引用 / 算子链 |
@@ -696,7 +696,7 @@ eps = 1e-5
 
 - **现状**：单个叶子层 ≈ 结构体字段 + 构造 + `Layer::forward` + 手写 `Module` 四份遍历
   （以 `Linear` 计：结构体 / 构造 / 访问器 `:31-57`，`Layer` `:60-85`，`Module` `:87-107`）。
-- **目标态**：叶子层 = 超参字段 + 前向本体 + 工厂 `build`；遍历委托 `ParamBag` / 宏展开；
+- **目标态**：叶子层 = 超参字段 + 前向本体 + 工厂 `build`；遍历委托 `ParamStore` / 宏展开；
   单份注册源同时服务 state dict、前向访问与装配校验。
 - **通用机制只写一次**：档案解析、校验、注册表、装配桥、参数树递归、属性下沉、对拍 oracle；
   单层差异 = 该层配置 + 工厂 + 前向本体 + 对应内核。
@@ -709,7 +709,7 @@ eps = 1e-5
 
 **P0（改动小、收益大，契约对齐，不动档案）**
 
-- P0-1 ✅ 已落地：`ParamBag` 作为参数唯一所有者（`add_param` 返回下标，层内只存下标）；
+- P0-1 ✅ 已落地：`ParamStore` 作为参数唯一所有者（`add_param` 返回下标，层内只存下标）；
   叶子遍历委托 core；容器子层仍由字段持有（D1、D5）。
 - P0-2 🟡 部分落地：`Layer` 增加 `kind()` / `attrs()`，归一化 `eps` 等超参已进 `AttrMap`；
   但层 `attrs` 回填到 `OpDef.attrs` / 内核的链路未通（`run` 签名不带 attrs，属 dispatch 层改动，D2、D10 残余）。
@@ -760,8 +760,8 @@ eps = 1e-5
 | 九族内置层 + 单元工厂 + `builtin_registry` | `src/nn/layers.rs:26-1053` |
 | 层前向便捷路径 | `src/pipeline/pipeline.rs:52-61` |
 | 参数树基类 / 递归收集 / 泛型前向 | `src/prof/module.rs:13-86` |
-| 参数归属袋 `ParamBag`（参数唯一所有者，下标式存取） | `src/prof/param_bag.rs:14-71` |
-| 容器化登记范式 `ModuleTree`（组合 `ParamBag` + 子模块） | `src/prof/module.rs:88-133` |
+| 参数存储 `ParamStore`（参数唯一所有者，下标式存取） | `src/prof/param_store.rs:14-71` |
+| 容器化登记范式 `ModuleTree`（组合 `ParamStore` + 子模块） | `src/prof/module.rs:88-133` |
 | 参数 / 参数集合 | `src/prof/parameter.rs:10-120` |
 | 算子族 / 属性表 / 算子签名 / 泛型内核 | `src/prof/operator.rs:15-233` |
 | 擦除算子 / 内核 / 注册表契约 | `src/pipeline/dispatch/contract.rs:22-129` |
@@ -780,8 +780,8 @@ eps = 1e-5
 
 | 模块 | 端口 / 类型 | 状态 |
 | --- | --- | --- |
-| `nn` | `Layer` 契约（`kind/attrs`、多 IO 数组签名 + `forward_one` 包装）、9 层、`Sequential/Residual` 容器 | 已落地（本轮）；参数经 `ParamBag` 单点登记、下标式存取；容器子层仍由字段拥有 |
-| `prof` | `Module`、`ParamBag`、`ModuleTree`、`Parameter`、`ParameterSet`、`Forward<B,E>` | 已落地；参数侧由 `ParamBag` 单点实现，`ModuleTree` 与 nn 叶子复用；nn 尚未对接泛型前向 |
+| `nn` | `Layer` 契约（`kind/attrs`、多 IO 数组签名 + `forward_one` 包装）、9 层、`Sequential/Residual` 容器 | 已落地（本轮）；参数经 `ParamStore` 单点登记、下标式存取；容器子层仍由字段拥有 |
+| `prof` | `Module`、`ParamStore`、`ModuleTree`、`Parameter`、`ParameterSet`、`Forward<B,E>` | 已落地；参数侧由 `ParamStore` 单点实现，`ModuleTree` 与 nn 叶子复用；nn 尚未对接泛型前向 |
 | `prof` | `OpKind`、`AttrMap`、`OpDef`、`KernelOp<B,E>` | 已落地；层 `attrs` 尚未回填到 `OpDef.attrs`/内核（`run` 路径未穿 attrs，属 dispatch 层后续） |
 | `device` | 档案 / 适配注册表 / 能力画像 | 已落地端口 + CPU 参考；真实 FFI 句柄属 P2 |
 | `nn` | `LayerKind`、`ParamSpec`、`LayerSpec`、`OpStep` + `validate` 不变量 | 已落地（本轮）；TOML 档案解析、键白名单、overlay 合并未实现 |

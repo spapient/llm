@@ -35,13 +35,6 @@ impl PagedKvConfig {
     }
 }
 
-/// 物理块池：空闲块链表 + 引用计数。
-#[derive(Clone, Debug, Default)]
-pub struct BlockPool {
-    free: VecDeque<usize>,
-    refcount: HashMap<usize, usize>,
-}
-
 /// 单请求的块表与已填充 token 数（同键状态内聚，避免双表同步漂移）。
 #[derive(Clone, Debug, Default)]
 struct ReqEntry {
@@ -52,26 +45,26 @@ struct ReqEntry {
 #[derive(Clone, Debug)]
 pub struct PagedKvManager {
     config: PagedKvConfig,
-    pool: BlockPool,
+    /// 空闲物理块队列。
+    free: VecDeque<usize>,
+    /// 物理块引用计数；归零归还空闲池。
+    refcount: HashMap<usize, usize>,
     /// 请求 id → 块表与填充进度。
     entries: HashMap<u64, ReqEntry>,
 }
 
 impl PagedKvManager {
     pub fn new(config: PagedKvConfig) -> Self {
-        let pool = BlockPool {
-            free: (0..config.num_blocks).collect(),
-            ..Default::default()
-        };
         Self {
-            config,
-            pool,
+            free: (0..config.num_blocks).collect(),
+            refcount: HashMap::new(),
             entries: HashMap::new(),
+            config,
         }
     }
 
     pub fn available(&self) -> usize {
-        self.pool.free.len()
+        self.free.len()
     }
 
     /// 为请求追加 `tokens` 个 token 的块；不足返回 OOM。
@@ -86,11 +79,11 @@ impl PagedKvManager {
         let mut allocated = Vec::new();
 
         while entry.table.len() < needed_blocks {
-            let block = self.pool.free.pop_front().ok_or(FrameError::OutOfMemory {
+            let block = self.free.pop_front().ok_or(FrameError::OutOfMemory {
                 requested: block_bytes,
                 available: 0,
             })?;
-            self.pool.refcount.insert(block, 1);
+            self.refcount.insert(block, 1);
             entry.table.push(block);
             allocated.push(block);
         }
@@ -106,7 +99,7 @@ impl PagedKvManager {
             .cloned()
             .ok_or_else(|| FrameError::NotFound(format!("request {src}")))?;
         for &block in &source.table {
-            *self.pool.refcount.entry(block).or_insert(0) += 1;
+            *self.refcount.entry(block).or_insert(0) += 1;
         }
         self.entries.insert(dst, source);
         Ok(())
@@ -116,11 +109,11 @@ impl PagedKvManager {
     pub fn free(&mut self, req: u64) {
         if let Some(entry) = self.entries.remove(&req) {
             for block in entry.table {
-                let rc = self.pool.refcount.entry(block).or_insert(0);
+                let rc = self.refcount.entry(block).or_insert(0);
                 *rc -= 1;
                 if *rc == 0 {
-                    self.pool.refcount.remove(&block);
-                    self.pool.free.push_back(block);
+                    self.refcount.remove(&block);
+                    self.free.push_back(block);
                 }
             }
         }

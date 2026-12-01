@@ -26,14 +26,13 @@ pub struct GradEdge {
     pub slot: usize,
 }
 
-/// 反向图节点。
+/// 反向图节点；节点下标即图身份（见 [`GradEdge::node`]）。
 pub struct GradNode {
-    pub id: usize,
-    pub func: Box<dyn GradFn>,
-    pub inputs: Vec<GradEdge>,
-    pub saved: Vec<TensorView>,
+    func: Box<dyn GradFn>,
+    inputs: Vec<GradEdge>,
+    saved: Vec<TensorView>,
     /// 叶子参数名：非空时本节点为 `AccumulateGrad`，梯度累积进该参数。
-    pub leaf_param: Option<String>,
+    leaf_param: Option<String>,
 }
 
 /// 反向图：节点按前向记录顺序排列，逆序即反向拓扑序。
@@ -44,7 +43,7 @@ pub struct GradGraph {
 }
 
 impl GradGraph {
-    /// 记录一个普通算子反向节点，返回节点 id。
+    /// 记录一个普通算子反向节点，返回节点 id（节点下标）。
     pub fn record(
         &mut self,
         func: Box<dyn GradFn>,
@@ -53,7 +52,6 @@ impl GradGraph {
     ) -> usize {
         let id = self.nodes.len();
         self.nodes.push(GradNode {
-            id,
             func,
             inputs,
             saved,
@@ -66,7 +64,6 @@ impl GradGraph {
     pub fn record_leaf(&mut self, param_name: String) -> usize {
         let id = self.nodes.len();
         self.nodes.push(GradNode {
-            id,
             func: Box::new(AccumulateGrad),
             inputs: Vec::new(),
             saved: Vec::new(),
@@ -91,14 +88,24 @@ impl GradGraph {
         registry: &dyn KernelRegistry,
     ) -> Result<()> {
         // node_id -> 各输出槽位已收到的上游梯度列表（多路径汇聚时按分量累加）。
+        if root_grad.len() != self.roots.len() {
+            return Err(FrameError::InvalidState(format!(
+                "backward root grad count {} != graph roots {}",
+                root_grad.len(),
+                self.roots.len()
+            )));
+        }
         let mut grads: HashMap<usize, Vec<Vec<TensorView>>> = HashMap::new();
         for (edge, g) in self.roots.iter().zip(root_grad.iter()) {
-            grads.entry(edge.node).or_default().resize_with(1, Vec::new);
-            grads.entry(edge.node).or_default()[edge.slot].push(g.clone());
+            let slots = grads.entry(edge.node).or_default();
+            if slots.len() <= edge.slot {
+                slots.resize_with(edge.slot + 1, Vec::new);
+            }
+            slots[edge.slot].push(g.clone());
         }
 
-        for node in self.nodes.iter().rev() {
-            let incoming = grads.remove(&node.id).unwrap_or_default();
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            let incoming = grads.remove(&index).unwrap_or_default();
             let grad_out: Vec<TensorView> = incoming
                 .into_iter()
                 .map(|list| accumulate(list, ctx, registry))
@@ -185,4 +192,59 @@ fn accumulate(
         acc = add_views(ctx, registry, acc, g)?;
     }
     Ok(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prof::parameter::ParameterSet;
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry};
+
+    struct NoopAdjoint;
+
+    impl GradFn for NoopAdjoint {
+        fn name(&self) -> &str {
+            "noop"
+        }
+
+        fn apply(
+            &self,
+            _grad_out: &[TensorView],
+            _saved: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
+            Ok(Vec::new())
+        }
+    }
+
+    crate::rstest!(graph_record_counts_leaf_and_op_nodes, [] {
+        let mut graph = GradGraph::default();
+        let leaf = graph.record_leaf("x".into());
+        let node = graph.record(
+            Box::new(NoopAdjoint),
+            vec![GradEdge { node: leaf, slot: 0 }],
+            vec![],
+        );
+        assert_eq!(graph.node_count(), 2);
+        let _ = node;
+    });
+
+    crate::rstest!(backward_rejects_root_grad_count_mismatch, [] {
+        let mut graph = GradGraph::default();
+        let nx = graph.record_leaf("x".into());
+        let node = graph.record(
+            Box::new(NoopAdjoint),
+            vec![GradEdge { node: nx, slot: 0 }],
+            vec![],
+        );
+        graph.set_root(GradEdge { node, slot: 0 });
+
+        let mut params = ParameterSet::new(Vec::new());
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let two = [
+            fixture_f32(&[1], &[1.0]),
+            fixture_f32(&[1], &[2.0]),
+        ];
+        assert!(graph.backward(&two, &mut params, &ctx, &registry).is_err());
+    });
 }

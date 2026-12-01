@@ -6,7 +6,7 @@
 //! - [`contract`]：擦除 [`Layer`] 契约、泛型 [`LayerCore`] 预留轨、工厂与注册表；
 //! - [`layers`]：九族内置层实现与内置工厂。
 //!
-//! 参数归属袋复用 `prof::ParamBag`，nn 不自造参数容器。
+//! 参数存储复用 `prof::ParamStore`，nn 不自造参数容器。
 
 pub mod contract;
 pub mod kind;

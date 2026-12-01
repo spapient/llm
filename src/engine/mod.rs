@@ -13,7 +13,7 @@ pub mod tokenizer;
 use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use crate::engine::request::Request;
 use crate::engine::sampler::{sampler_for, Sampler, SamplingConfig};
-use crate::engine::scheduler::{Batch, Scheduler, SchedulerConfig};
+use crate::engine::scheduler::{Scheduler, SchedulerConfig};
 use crate::engine::tokenizer::Tokenizer;
 use crate::pipeline::DevicePipeline;
 use crate::profile::EngineConfig;
@@ -80,14 +80,14 @@ impl Engine {
         num_layers: usize,
     ) -> Result<Self> {
         let blocks = Self::estimate_blocks(&config, num_kv_heads, head_dim, num_layers, kv_dtype)?;
-        let kv_config = PagedKvConfig {
-            block_size: config.block_size,
-            num_blocks: blocks,
-            num_layers,
+        let kv_config = Self::kv_config(
+            &config,
             num_kv_heads,
             head_dim,
-            dtype: kv_dtype,
-        };
+            num_layers,
+            kv_dtype,
+            blocks,
+        );
         Ok(Self::new(
             config,
             PagedKvManager::new(kv_config),
@@ -100,6 +100,24 @@ impl Engine {
     /// 主机占位总显存：档案未回填 `memory_bytes` 探测值时使用；实测探测留 P2。
     const HOST_PLACEHOLDER_BYTES: u64 = 1024 * 1024 * 1024;
 
+    fn kv_config(
+        config: &EngineConfig,
+        heads: usize,
+        head_dim: usize,
+        layers: usize,
+        dtype: crate::dtype::DType,
+        num_blocks: usize,
+    ) -> PagedKvConfig {
+        PagedKvConfig {
+            block_size: config.block_size,
+            num_blocks,
+            num_layers: layers,
+            num_kv_heads: heads,
+            head_dim,
+            dtype,
+        }
+    }
+
     fn estimate_blocks(
         config: &EngineConfig,
         heads: usize,
@@ -107,15 +125,8 @@ impl Engine {
         layers: usize,
         dtype: crate::dtype::DType,
     ) -> Result<usize> {
-        let kv_config = PagedKvConfig {
-            block_size: config.block_size,
-            num_blocks: 0,
-            num_layers: layers,
-            num_kv_heads: heads,
-            head_dim,
-            dtype,
-        };
-        let block_bytes = kv_config.block_bytes()?;
+        let block_bytes =
+            Self::kv_config(config, heads, head_dim, layers, dtype, 0).block_bytes()?;
         if block_bytes == 0 {
             return Err(FrameError::InvalidState(
                 "paged kv block_bytes must be > 0".into(),
@@ -144,7 +155,7 @@ impl Engine {
 
     /// 执行一步：调度 → 分配 KV → 前向 → 采样 → 回收结束请求。
     pub fn step(&mut self) -> Result<Vec<EngineOutput>> {
-        let batch: Batch = self.scheduler.schedule(&self.kv);
+        let batch = self.scheduler.schedule(&self.kv);
 
         // prefill 阶段按 prompt 长度分配 KV 块。
         for &id in &batch.prefill {
@@ -153,28 +164,9 @@ impl Engine {
             }
         }
 
-        // 前向执行：真实 logits 由 pipeline 产出；此处为执行边界。
-        let _ = &batch;
-
-        let mut outputs = Vec::new();
-        // 采样与输出回填（逐请求）。
-        for &id in batch.all.iter() {
-            let Some(req) = self.scheduler.get_mut(id) else {
-                continue;
-            };
-            // 内核边界：logits = pipeline.forward(...)；token = sampler.sample(logits)。
-            let _ = req.sampling.clone();
-            // 占位输出：真实 token 来自采样器。
-            if req.is_finished() {
-                self.kv.free(id);
-                outputs.push(EngineOutput {
-                    request_id: id,
-                    token: 0,
-                    text: String::new(),
-                    finished: true,
-                });
-            }
-        }
+        // 执行边界（P2）：logits = pipeline.forward(batch)；token = sampler.sample(logits)，
+        // 解码文本经 tokenizer.decode 回填。骨架期不产真实 token，输出为空。
+        let outputs = Vec::new();
 
         // 回收调度器判定结束的请求块。
         for finished in self.scheduler.take_finished() {

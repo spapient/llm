@@ -1,22 +1,24 @@
 //! 单流直编格式族：Template Method 骨架 + 三个索引适配器。
 //!
-//! 一条自描述字节流的拓扑固定为 `[头][索引][对齐][数据段]`，本文件顶部固定两条主干—— - 读入：`decode_index` → [`check_ranges`] 一次性校验 →
-//! 校验和 → [`payload`] 切片 → [`materialize`]； - 写出：[`plan`] 规划 → [`Layout::ranges`] / [`Layout::emit`] 布局 → 组记录 →
-//! `encode_index` → [`Layout::pad`] → 载荷。
+//! 一条自描述字节流的拓扑固定为 `[头][索引][对齐][数据段]`，本文件顶部固定两条主干：
+//! - 读入：`decode_index` → [`check_ranges`] 一次性校验 → 校验和 → [`payload`] 切片 → [`materialize`]；
+//! - 写出：[`plan`] 规划 → [`Layout::ranges`] / [`Layout::emit`] 布局 → 组记录 → `encode_index` → [`Layout::pad`] → 载荷。
 //!
 //! 适配器只实现 [`StreamIndex`]（头与索引怎么编解码），任何 `StreamIndex` 经 blanket `impl` 自动成为
 //! [`WeightCodec`]，不能再绕开主干自写一遍读 / 写流程。三种线格式的差异全部落在索引：
 //!
-//! | 适配器 | 索引编码 | 线格式 | 额外钩子 | |---|---|---|---| | [`JsonIndex`] | JSON 头表：`name → {dtype, shape,
-//! data_offsets}` | safetensors | — | | [`KvIndex`] | 类型化 KV 自描述 + 张量表（只登记偏移，长度由精度 / 形状推出） | GGUF
-//! v3 | 段起点对齐 | | [`ManifestIndex`] | 文件级 Manifest JSON + 条目表（校验和、量化块字段） | L2MF（自有） | 按清单对齐、校验和 |
+//! | 适配器 | 索引编码 | 线格式 | 额外钩子 |
+//! |---|---|---|---|
+//! | [`JsonIndex`] | JSON 头表：`name → {dtype, shape, data_offsets}` | safetensors | — |
+//! | [`KvIndex`] | 类型化 KV 自描述 + 张量表（只登记偏移，长度由精度 / 形状推出） | GGUF v3 | 段起点对齐 |
+//! | [`ManifestIndex`] | 文件级 Manifest JSON + 条目表（校验和、量化块字段） | L2MF（自有） | 按清单对齐、校验和 |
 
 use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
-    align_up, check_ranges, dims, fnv1a32, json_str_map, json_usizes, materialize, payload, plan,
-    prefixed_text, quant_or_zero, str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout,
-    Planned, Record, Writer,
+    align_up, bounded_count, check_ranges, check_rank, dims, fnv1a32, json_str_map, json_usizes,
+    materialize, payload, plan, prefixed_text, quant_or_zero, str_map_from_json, Body, Cursor,
+    DTypeTable, Endian, Layout, Planned, Record, Writer,
 };
 use crate::format::WeightCodec;
 use crate::format::{limits, spec};
@@ -169,6 +171,7 @@ mod json {
             .map(Json::as_usize)
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| bad("bad shape"))?;
+        check_rank(shape.len())?;
         let range = match field(name, value, "data_offsets")?.as_arr() {
             Some([begin, end]) => [
                 begin.as_usize().ok_or_else(|| bad("bad offset"))?,
@@ -318,6 +321,8 @@ mod kv {
         }
         let element_kind = cur.u32()?;
         let count = cur.usize()?;
+        // 数组元素属载荷轴（词表字符串数组可达数万），不套用条目数上限；
+        // 元素个数由游标耗尽与嵌套深度兜底，容量按上限封顶避免一次性巨量分配。
         let mut items = Vec::with_capacity(count.min(limits().max_prealloc));
         for _ in 0..count {
             items.push(read_value(cur, element_kind, depth + 1)?);
@@ -397,16 +402,16 @@ mod kv {
             cur.set_endian(sniff_endian(bytes)?);
             cur.seek(8)?;
 
-            let tensor_count = cur.usize()?;
-            let kv_count = cur.usize()?;
-            let mut meta = Vec::with_capacity(kv_count.min(limits().max_prealloc));
+            let tensor_count = bounded_count(cur.usize()?, "gguf tensor")?;
+            let kv_count = bounded_count(cur.usize()?, "gguf metadata")?;
+            let mut meta = Vec::with_capacity(kv_count);
             for _ in 0..kv_count {
                 let key = cur.text_len_u64()?;
                 let kind = cur.u32()?;
                 meta.push((key, read_value(&mut cur, kind, 0)?));
             }
 
-            let mut records = Vec::with_capacity(tensor_count.min(limits().max_prealloc));
+            let mut records = Vec::with_capacity(tensor_count);
             for _ in 0..tensor_count {
                 let record = read_tensor(&mut cur)?;
                 records.push(match QuantMeta::for_dtype(record.dtype, 0) {
@@ -603,8 +608,8 @@ mod manifest {
             let (manifest, after_manifest, version) = header(bytes)?;
             let mut cur = Cursor::le(bytes, "l2mf");
             cur.seek(after_manifest)?;
-            let tensor_count = cur.usize()?;
-            let mut records = Vec::with_capacity(tensor_count.min(limits().max_prealloc));
+            let tensor_count = bounded_count(cur.usize()?, "l2mf tensor")?;
+            let mut records = Vec::with_capacity(tensor_count);
             for _ in 0..tensor_count {
                 let name = cur.text_len_u64()?;
                 let dtype =
@@ -794,6 +799,12 @@ mod tests {
         }
     });
 
+    crate::rstest!(safetensors_rejects_rank_over_archive_limit, [] {
+        let rank = crate::format::limits().max_rank + 1;
+        let out = header_only(vec![("w".into(), entry("F32", vec![0usize; rank], [0, 4]))]);
+        assert!(read_bytes::<JsonIndex>(&out).is_err(), "秩越限应拒绝");
+    });
+
     // ── 类型化 KV 索引 ──
 
     /// 档案声明的 GGUF 线规格（测试手构档案与生产写出共用同一来源）。
@@ -868,6 +879,28 @@ mod tests {
         out.resize(align_up(out.len(), 32), 0);
         out.extend_from_slice(&[0u8; 4]);
         assert!(read_bytes::<KvIndex>(&out).is_err());
+    });
+
+    crate::rstest!(gguf_rejects_tensor_count_over_prealloc, [] {
+        let over = crate::format::limits().max_prealloc as u64 + 1;
+        let mut out = Vec::new();
+        Writer::new(&mut out)
+            .bytes(&gguf_spec().magic)
+            .u32(gguf_spec().version)
+            .u64(over)
+            .u64(0);
+        assert!(read_bytes::<KvIndex>(&out).is_err(), "张量数越限应拒绝");
+    });
+
+    crate::rstest!(gguf_rejects_kv_count_over_prealloc, [] {
+        let over = crate::format::limits().max_prealloc as u64 + 1;
+        let mut out = Vec::new();
+        Writer::new(&mut out)
+            .bytes(&gguf_spec().magic)
+            .u32(gguf_spec().version)
+            .u64(0)
+            .u64(over);
+        assert!(read_bytes::<KvIndex>(&out).is_err(), "元数据数越限应拒绝");
     });
 
     crate::rstest!(gguf_code_mapping_roundtrip, [] {
@@ -975,5 +1008,15 @@ mod tests {
         assert_ne!(swapped, text, "清单含校验和算法字段");
         bytes[start..start + len].copy_from_slice(swapped.as_bytes());
         assert!(ManifestIndex::decode_index(&bytes).is_err());
+    });
+
+    crate::rstest!(l2mf_rejects_tensor_count_over_prealloc, [] {
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
+        let len = crate::format::le_u64(&bytes, manifest::MANIFEST_LEN_AT, "len").expect("len") as usize;
+        let count_at = manifest::MANIFEST_LEN_AT + 8 + len;
+        let over = crate::format::limits().max_prealloc as u64 + 1;
+        bytes[count_at..count_at + 8].copy_from_slice(&over.to_le_bytes());
+        assert!(ManifestIndex::decode_index(&bytes).is_err(), "张量数越限应拒绝");
     });
 }

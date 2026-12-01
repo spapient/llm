@@ -1,9 +1,10 @@
 //! 多成员容器格式族：ZIP STORED 核心 + 两个成员适配器。
 //!
-//! | 段落 | 职责 | 线格式 | |---|---|---| | ZIP 核心 | [`Archive`]（中央目录 / ZIP64 / STORED
-//! 校验、成员定位）、[`build_stored`]（装配） | zip | | [`PickleContainer`] | 索引成员（经内联栈机重建张量描述）引用存储成员：每个张量独占一个
-//! `data/<key>` | torch 检查点 | | [`ArrayContainer`] | 自描述数组成员：每个 `.npy` 成员即一条权重；单条目退化为裸 `.npy`，多条目落
-//! `.npz` | numpy |
+//! | 段落 | 职责 | 线格式 |
+//! |---|---|---|
+//! | ZIP 核心 | [`Archive`]（中央目录 / ZIP64 / STORED 校验、成员定位）、[`store_members`]（成员表分段落盘） | zip |
+//! | [`PickleContainer`] | 索引成员（经内联栈机重建张量描述）引用存储成员：每个张量独占一个 `data/<key>` | torch 检查点 |
+//! | [`ArrayContainer`] | 自描述数组成员：每个 `.npy` 成员即一条权重；单条目退化为裸 `.npy`，多条目落 `.npz` | numpy |
 //!
 //! 核心只懂容器几何（条目名 / 区间 / 装配），成员如何描述张量由两个适配器各自承担。
 
@@ -17,6 +18,15 @@ use crate::std::error::Result;
 use crate::std::json::{parse, Json};
 use crate::std::zip::{build_stored, Archive};
 use crate::weight::{FormatKind, WeightBag};
+
+/// 按成员表装配 ZIP STORED 归档：名字与多段有序字节一一对应，分段落盘直接追加进 `out`。
+fn store_members(out: &mut Vec<u8>, members: Vec<(String, Vec<&[u8]>)>) {
+    let entries: Vec<(&str, &[&[u8]])> = members
+        .iter()
+        .map(|(name, parts)| (name.as_str(), parts.as_slice()))
+        .collect();
+    build_stored(out, &entries);
+}
 
 // ── 索引成员 + 存储成员（torch 检查点）────────────────────────────────────────
 
@@ -71,18 +81,12 @@ impl WeightCodec for PickleContainer {
         let index = stackvm::write(&entries)?;
         let declared = spec(FormatKind::Torch);
         let prefix = &declared.member_prefix;
-        let names: Vec<String> = keys.iter().map(|key| format!("{prefix}{key}")).collect();
-        let index_parts: [&[u8]; 1] = [&index];
-        let bodies: Vec<[&[u8]; 1]> = planned.iter().map(|item| [item.bytes]).collect();
-        let mut members: Vec<(&str, &[&[u8]])> = Vec::with_capacity(planned.len() + 1);
-        members.push((declared.index_member.as_str(), &index_parts));
-        members.extend(
-            names
-                .iter()
-                .map(String::as_str)
-                .zip(bodies.iter().map(|body| body.as_slice())),
-        );
-        build_stored(out, &members);
+        let mut members: Vec<(String, Vec<&[u8]>)> = Vec::with_capacity(planned.len() + 1);
+        members.push((declared.index_member.clone(), vec![index.as_slice()]));
+        for (item, key) in planned.iter().zip(&keys) {
+            members.push((format!("{prefix}{key}"), vec![item.bytes]));
+        }
+        store_members(out, members);
         Ok(())
     }
 }
@@ -156,21 +160,17 @@ impl WeightCodec for ArrayContainer {
             return Ok(());
         }
         let suffix = &spec(FormatKind::Numpy).member_suffix;
-        let names: Vec<String> = planned
+        let members: Vec<(String, Vec<&[u8]>)> = planned
             .iter()
-            .map(|item| format!("{}{suffix}", item.name))
+            .zip(&headers)
+            .map(|(item, header)| {
+                (
+                    format!("{}{suffix}", item.name),
+                    vec![header.as_slice(), item.bytes],
+                )
+            })
             .collect();
-        let bodies: Vec<[&[u8]; 2]> = headers
-            .iter()
-            .zip(&planned)
-            .map(|(header, item)| [header.as_slice(), item.bytes])
-            .collect();
-        let entries: Vec<(&str, &[&[u8]])> = names
-            .iter()
-            .map(String::as_str)
-            .zip(bodies.iter().map(|body| body.as_slice()))
-            .collect();
-        build_stored(out, &entries);
+        store_members(out, members);
         Ok(())
     }
 }
@@ -865,16 +865,14 @@ mod stackvm {
 mod tests {
     use super::*;
 
-    /// 独立档案构造（用例夹具）：生产写出直接追加进调用方缓冲。
+    /// 独立档案构造（用例夹具）：复用生产侧 [`store_members`] 装配路径。
     fn stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let bodies: Vec<[&[u8]; 1]> = entries.iter().map(|(_, data)| [*data]).collect();
-        let parts: Vec<(&str, &[&[u8]])> = entries
+        let members: Vec<(String, Vec<&[u8]>)> = entries
             .iter()
-            .map(|(name, _)| *name)
-            .zip(bodies.iter().map(|body| body.as_slice()))
+            .map(|(name, data)| (name.to_string(), vec![*data]))
             .collect();
         let mut out = Vec::new();
-        build_stored(&mut out, &parts);
+        store_members(&mut out, members);
         out
     }
     use crate::test::{fixture_f32, read_f32};

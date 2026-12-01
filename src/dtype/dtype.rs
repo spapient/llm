@@ -73,20 +73,15 @@ impl DType {
         DType::Q8_K,
     ];
 
-    /// 单元素（或量化块内单权重）位宽；量化位宽由注册 codec 提供，原生精度走本表。
+    /// 单元素（或量化块内单权重）位宽；量化位宽由注册 codec 提供，原生精度由字节宽派生。
     pub fn bits(&self) -> usize {
         if let Some(codec) = crate::dtype::codec::codec(*self) {
             return codec.weight_bits();
         }
-        match self {
-            DType::F64 | DType::I64 | DType::U64 => 64,
-            DType::F32 | DType::I32 | DType::U32 => 32,
-            DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 16,
-            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 => 8,
-            DType::Bool => 1,
-            // 量化精度已由上面的 codec 分支返回；此处兜底不可达。
-            _ => 0,
+        if matches!(self, DType::Bool) {
+            return 1;
         }
+        self.scalar_bytes() * 8
     }
 
     /// 非量化类型的单元素字节数；量化类型由注册 codec 给出，子字节打包尺寸只由块布局推算。
@@ -101,73 +96,6 @@ impl DType {
             DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::Bool => 1,
             _ => 0,
         }
-    }
-
-    /// 规范名（档案 / 配置 / 日志统一锚点）。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DType::F32 => "f32",
-            DType::F64 => "f64",
-            DType::F16 => "f16",
-            DType::BF16 => "bf16",
-            DType::F8E4M3 => "fp8_e4m3",
-            DType::F8E5M2 => "fp8_e5m2",
-            DType::I8 => "i8",
-            DType::I16 => "i16",
-            DType::I32 => "i32",
-            DType::I64 => "i64",
-            DType::U8 => "u8",
-            DType::U16 => "u16",
-            DType::U32 => "u32",
-            DType::U64 => "u64",
-            DType::Bool => "bool",
-            DType::Q8_0 => "q8_0",
-            DType::Q4_0 => "q4_0",
-            DType::Q4_K => "q4_k",
-            DType::Q6_K => "q6_k",
-            DType::Q4_1 => "q4_1",
-            DType::Q5_0 => "q5_0",
-            DType::Q5_1 => "q5_1",
-            DType::Q8_1 => "q8_1",
-            DType::Q2_K => "q2_k",
-            DType::Q3_K => "q3_k",
-            DType::Q5_K => "q5_k",
-            DType::Q8_K => "q8_k",
-        }
-    }
-
-    /// 从规范名解析；未命中返回 `None`（配置档案校验在此处拦截拼写漂移）。
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.trim() {
-            "f32" => DType::F32,
-            "f64" => DType::F64,
-            "f16" => DType::F16,
-            "bf16" => DType::BF16,
-            "fp8_e4m3" => DType::F8E4M3,
-            "fp8_e5m2" => DType::F8E5M2,
-            "i8" => DType::I8,
-            "i16" => DType::I16,
-            "i32" => DType::I32,
-            "i64" => DType::I64,
-            "u8" => DType::U8,
-            "u16" => DType::U16,
-            "u32" => DType::U32,
-            "u64" => DType::U64,
-            "bool" => DType::Bool,
-            "q8_0" => DType::Q8_0,
-            "q4_0" => DType::Q4_0,
-            "q4_k" => DType::Q4_K,
-            "q6_k" => DType::Q6_K,
-            "q4_1" => DType::Q4_1,
-            "q5_0" => DType::Q5_0,
-            "q5_1" => DType::Q5_1,
-            "q8_1" => DType::Q8_1,
-            "q2_k" => DType::Q2_K,
-            "q3_k" => DType::Q3_K,
-            "q5_k" => DType::Q5_K,
-            "q8_k" => DType::Q8_K,
-            _ => return None,
-        })
     }
 
     /// 枚举序号往返（磁盘格式紧凑编码用）；序号即 [`DType::ALL`] 下标。
@@ -244,11 +172,35 @@ fn le<const N: usize>(chunk: &[u8]) -> [u8; N] {
     chunk.try_into().unwrap_or([0u8; N])
 }
 
-impl std::fmt::Display for DType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+crate::name_enum!(DType {
+    F32 => "f32",
+    F64 => "f64",
+    F16 => "f16",
+    BF16 => "bf16",
+    F8E4M3 => "fp8_e4m3",
+    F8E5M2 => "fp8_e5m2",
+    I8 => "i8",
+    I16 => "i16",
+    I32 => "i32",
+    I64 => "i64",
+    U8 => "u8",
+    U16 => "u16",
+    U32 => "u32",
+    U64 => "u64",
+    Bool => "bool",
+    Q8_0 => "q8_0",
+    Q4_0 => "q4_0",
+    Q4_K => "q4_k",
+    Q6_K => "q6_k",
+    Q4_1 => "q4_1",
+    Q5_0 => "q5_0",
+    Q5_1 => "q5_1",
+    Q8_1 => "q8_1",
+    Q2_K => "q2_k",
+    Q3_K => "q3_k",
+    Q5_K => "q5_k",
+    Q8_K => "q8_k",
+});
 
 #[cfg(test)]
 mod tests {

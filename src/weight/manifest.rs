@@ -113,14 +113,7 @@ pub fn merge_shards(manifest: &ShardManifest, shards: &[(&str, &WeightBag)]) -> 
             .map(|(_, bag)| *bag)
             .ok_or_else(|| FrameError::NotFound(shard.file().to_string()))?;
 
-        if out.is_none() {
-            let mut seed = WeightBag::new(bag.format());
-            for (key, value) in bag.metadata_map() {
-                seed.set_metadata(key, value);
-            }
-            out = Some(seed);
-        }
-        let out = out.as_mut().expect("seeded above");
+        let out = out.get_or_insert_with(|| WeightBag::empty_like(bag));
 
         for (name, entry) in bag.entries() {
             if !seen.insert(name.clone()) {
@@ -128,14 +121,7 @@ pub fn merge_shards(manifest: &ShardManifest, shards: &[(&str, &WeightBag)]) -> 
                     "shard: duplicate entry '{name}' across shards"
                 )));
             }
-            out.insert(
-                name.clone(),
-                crate::weight::WeightEntry {
-                    tensor: entry.tensor.clone(),
-                    quant: entry.quant.clone(),
-                    shard: entry.shard,
-                },
-            )?;
+            out.insert(name.clone(), entry.clone())?;
         }
     }
 

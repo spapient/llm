@@ -3,7 +3,7 @@
 //! 对应 Burn `Module` / PyTorch `nn.Module`：参数与子模块统一注册，
 //! 序列化按 `parent.child.param` 点分路径存取，加载时按名匹配。
 
-use crate::prof::param_bag::ParamBag;
+use crate::prof::param_store::ParamStore;
 use crate::prof::parameter::Parameter;
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
@@ -90,22 +90,22 @@ pub trait Forward<B: Backend, E: Scalar>: Send + Sync {
     fn forward(&self, backend: &B, x: &B::Tensor<E>) -> Result<B::Tensor<E>>;
 }
 
-/// 通用组合节点：参数袋 + 子模块树，便于搭任意模型拓扑。参数侧委托 [`ParamBag`]。
+/// 通用组合节点：参数存储 + 子模块树，便于搭任意模型拓扑。参数侧委托 [`ParamStore`]。
 pub struct ModuleTree {
-    bag: ParamBag,
+    store: ParamStore,
     children: Vec<Box<dyn Module>>,
 }
 
 impl ModuleTree {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            bag: ParamBag::new(name),
+            store: ParamStore::new(name),
             children: Vec::new(),
         }
     }
 
     pub fn add_param(&mut self, param: Parameter) {
-        self.bag.add_param(param);
+        self.store.add_param(param);
     }
 
     pub fn add_child(&mut self, child: Box<dyn Module>) {
@@ -115,15 +115,15 @@ impl ModuleTree {
 
 impl Module for ModuleTree {
     fn name(&self) -> &str {
-        self.bag.name()
+        self.store.name()
     }
 
     fn parameters(&self) -> Vec<&Parameter> {
-        self.bag.parameters()
+        self.store.parameters()
     }
 
     fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.bag.parameters_mut()
+        self.store.parameters_mut()
     }
 
     fn children(&self) -> Vec<&dyn Module> {
@@ -166,5 +166,27 @@ mod tests {
             fixture_f32(&[3], &[1.0, 2.0, 3.0]),
         )]);
         assert!(tree.load_state_dict(&state).is_err());
+    });
+
+    crate::rstest!(module_tree_child_state_dict_paths, [] {
+        let mut root = ModuleTree::new("net");
+        let mut blk = ModuleTree::new("blk");
+        blk.add_param(Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0])));
+        root.add_child(Box::new(blk));
+
+        let state = root.state_dict();
+        assert!(state.contains_key("net.blk.w"));
+    });
+
+    crate::rstest!(module_load_missing_key_skips, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[2], &[0.0, 0.0])));
+
+        tree.load_state_dict(&HashMap::new())
+            .expect("missing keys skip without error");
+        assert_eq!(
+            read_f32(tree.parameters().first().expect("param").tensor()),
+            &[0.0, 0.0]
+        );
     });
 }

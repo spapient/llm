@@ -1,7 +1,8 @@
 //! 算子定义与内核原语。
 //!
-//! `OpKind` 是算子族枚举；`Operator` 是可执行契约（forward）；
-//! 属性以 `AttrMap` 保存，形状约束写在 `OpDef` 里供 dispatch / 图校验使用。
+//! [`OpKind`] 是算子族枚举；[`AttrMap`] 保存标量 / 结构属性；[`OpDef`] 写输入输出
+//! 形状约束与属性，供 dispatch / 图校验使用。单态编译期核心是 [`KernelOp`]，局部
+//! 反向规则是 [`Adjoint`]；擦除态 dyn vtable 契约见 [`crate::contract::Operator`]。
 
 use crate::std::error::Result;
 use crate::std::scalar::Scalar;
@@ -144,7 +145,7 @@ impl AttrMap {
         self.inner.insert(key.into(), value);
     }
 
-    pub fn get(&self, key: &str) -> Option<&AttrValue> {
+    fn get(&self, key: &str) -> Option<&AttrValue> {
         self.inner.get(key)
     }
 
@@ -213,9 +214,9 @@ impl OpDef {
 
 /// 局部反向函数契约：与前向算子同族。
 ///
-/// 前向内核可经 `Operator::adjoint` 挂出自身的 adjoint；反向图按拓扑逆序调用
-/// [`apply`](Self::apply)。前向 / 反向共用同一份算子族标识与精度上下文，避免两套
-/// 互不关联的算子抽象。
+/// 前向内核可经 [`crate::contract::Operator::adjoint`] 挂出自身的 adjoint；反向图按
+/// 拓扑逆序调用 [`apply`](Self::apply)。前向 / 反向共用同一份算子族标识与精度上下文，
+/// 避免两套互不关联的算子抽象。
 pub trait Adjoint: Send + Sync {
     /// adjoint 名（日志 / 图对账锚点）。
     fn name(&self) -> &str;
@@ -227,9 +228,9 @@ pub trait Adjoint: Send + Sync {
 
 /// 编译期单态算子：绑定后端 `B` 与元素精度 `E`。
 ///
-/// 泛型核心不进 vtable；注册到 dyn [`Operator`] 注册表前，由擦除适配器把
-/// `B::Tensor<E>` 转成 [`TensorView`]，在装配单态边界恢复类型。这样既保住编译期
-/// 后端 / 精度检查，又不破坏注册表的对象安全。
+/// 泛型核心不进 vtable；注册到擦除态 [`crate::contract::Operator`] 注册表前，由擦除
+/// 适配器把 `B::Tensor<E>` 转成 [`TensorView`]，在装配单态边界恢复类型。这样既保住
+/// 编译期后端 / 精度检查，又不破坏注册表的对象安全。
 pub trait KernelOp<B: Backend, E: Scalar>: Send + Sync {
     /// 算子定义（族、名、形状约束、属性）。
     fn def(&self) -> &OpDef;
@@ -260,5 +261,41 @@ mod tests {
         assert!(attrs.bool("heads").is_none());
         assert!(attrs.str("missing").is_none());
         assert!(attrs.shape("activation").is_none());
+    });
+
+    crate::rstest!(op_kind_name_roundtrip, [] {
+        for kind in [
+            OpKind::Matmul,
+            OpKind::Add,
+            OpKind::Silu,
+            OpKind::RouteTopK,
+            OpKind::AllReduce,
+            OpKind::Broadcast,
+        ] {
+            assert_eq!(OpKind::from_name(&kind.as_str()), kind);
+        }
+        // 未命中内置族回退 Custom，不拒绝拼写漂移。
+        assert_eq!(
+            OpKind::from_name("my_custom"),
+            OpKind::Custom("my_custom".into())
+        );
+    });
+
+    crate::rstest!(op_label_display_variants, [] {
+        assert_eq!(OpLabel::kind_only(OpKind::Matmul).to_string(), "matmul");
+        assert_eq!(
+            OpLabel::named(OpKind::Add, "bias").to_string(),
+            "add:bias"
+        );
+        assert_eq!(OpLabel::name_only("custom").to_string(), "custom");
+    });
+
+    crate::rstest!(attr_map_overwrite_and_empty, [] {
+        let mut attrs = AttrMap::default();
+        assert!(attrs.is_empty());
+        attrs.set("heads", AttrValue::I64(8));
+        attrs.set("heads", AttrValue::I64(16));
+        assert_eq!(attrs.i64("heads"), Some(16));
+        assert!(!attrs.is_empty());
     });
 }

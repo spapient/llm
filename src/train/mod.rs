@@ -9,4 +9,7 @@ pub mod optimizer;
 
 pub use autodiff::{GradEdge, GradFn, GradGraph};
 pub use checkpoint::{Checkpoint, CheckpointIo};
-pub use optimizer::{AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerSnapshot, Sgd, SgdConfig};
+pub use optimizer::{
+    AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerParamState, OptimizerSnapshot, Sgd,
+    SgdConfig,
+};

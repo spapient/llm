@@ -18,13 +18,6 @@ use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
-/// 清空参数集梯度槽（擦除态 / 单态 trait 共用，避免默认实现重复）。
-fn zero_grad_all(params: &mut ParameterSet) {
-    for p in params.iter_mut() {
-        p.zero_grad();
-    }
-}
-
 /// 优化器契约：每个 step 经注册表派发逐元素更新；zero_grad 清空梯度槽。
 ///
 /// 注册表抽象让更新内核可按设备 / 精度替换：优化器只面向 [`KernelRegistry`]，
@@ -38,7 +31,9 @@ pub trait Optimizer: Send + Sync {
     ) -> Result<()>;
 
     fn zero_grad(&mut self, params: &mut ParameterSet) {
-        zero_grad_all(params);
+        for p in params.iter_mut() {
+            p.zero_grad();
+        }
     }
 
     fn name(&self) -> &str;
@@ -69,6 +64,27 @@ fn scale_view(
 ) -> Result<TensorView> {
     let factor = scalar_view(value, ctx.device())?;
     crate::pipeline::run_one(ctx, registry, OpKind::Scale, &[x.clone(), factor], label)
+}
+
+/// 指数滑动平均：`new = coeff_old·old + coeff_grad·grad`（动量缓冲 / 一阶矩 / 二阶矩共用）。
+fn ema_update(
+    ctx: &dyn ExecutionContext,
+    registry: &dyn KernelRegistry,
+    old: &TensorView,
+    coeff_old: f32,
+    grad: &TensorView,
+    coeff_grad: f32,
+    label: &str,
+) -> Result<TensorView> {
+    let old_scaled = scale_view(ctx, registry, old, coeff_old, label)?;
+    let grad_scaled = scale_view(ctx, registry, grad, coeff_grad, label)?;
+    crate::pipeline::run_one(
+        ctx,
+        registry,
+        OpKind::Add,
+        &[old_scaled, grad_scaled],
+        label,
+    )
 }
 
 // ── SGD ──────────────────────────────────────────────────────────────
@@ -112,10 +128,6 @@ impl Sgd {
             state: HashMap::new(),
         }
     }
-
-    pub fn config(&self) -> &SgdConfig {
-        &self.config
-    }
 }
 
 impl Optimizer for Sgd {
@@ -150,13 +162,13 @@ impl Optimizer for Sgd {
             let slot = self.state.entry(p.name().to_string()).or_default();
             let buf = if cfg.momentum != 0.0 {
                 let vel = slot.velocity.get_or_insert(zero_like(&param)?).clone();
-                let vel_scaled = scale_view(ctx, registry, &vel, cfg.momentum, "momentum vel")?;
-                let g_scaled = scale_view(ctx, registry, &g, 1.0 - cfg.dampening, "momentum grad")?;
-                let next = crate::pipeline::run_one(
+                let next = ema_update(
                     ctx,
                     registry,
-                    OpKind::Add,
-                    &[vel_scaled, g_scaled],
+                    &vel,
+                    cfg.momentum,
+                    &g,
+                    1.0 - cfg.dampening,
                     "momentum buf",
                 )?;
                 slot.velocity = Some(next.clone());
@@ -226,6 +238,15 @@ pub struct AdamWState {
     pub step: u64,
 }
 
+/// 快照口径的单参数状态；按优化器 kind 分派，SGD 与 AdamW 状态同表承载。
+#[derive(Clone, Debug)]
+pub enum OptimizerParamState {
+    /// SGD 动量速度项。
+    Sgd { velocity: Option<TensorView> },
+    /// AdamW 一阶 / 二阶矩、vmax 与步数（装箱以收敛枚举体积）。
+    AdamW(Box<AdamWState>),
+}
+
 pub struct AdamW {
     config: AdamWConfig,
     state: HashMap<String, AdamWState>,
@@ -237,10 +258,6 @@ impl AdamW {
             config,
             state: HashMap::new(),
         }
-    }
-
-    pub fn state(&self, param_name: &str) -> Option<&AdamWState> {
-        self.state.get(param_name)
     }
 }
 
@@ -286,28 +303,24 @@ impl Optimizer for AdamW {
                 &[grad.clone(), grad.clone()],
                 "adamw g²",
             )?;
-            let new_m = {
-                let m_scaled = scale_view(ctx, registry, &m, cfg.beta1, "adamw m β")?;
-                let g_scaled = scale_view(ctx, registry, &grad, 1.0 - cfg.beta1, "adamw m (1−β)")?;
-                crate::pipeline::run_one(
-                    ctx,
-                    registry,
-                    OpKind::Add,
-                    &[m_scaled, g_scaled],
-                    "adamw m",
-                )?
-            };
-            let new_v = {
-                let v_scaled = scale_view(ctx, registry, &v, cfg.beta2, "adamw v β")?;
-                let g2_scaled = scale_view(ctx, registry, &g2, 1.0 - cfg.beta2, "adamw v (1−β)")?;
-                crate::pipeline::run_one(
-                    ctx,
-                    registry,
-                    OpKind::Add,
-                    &[v_scaled, g2_scaled],
-                    "adamw v",
-                )?
-            };
+            let new_m = ema_update(
+                ctx,
+                registry,
+                &m,
+                cfg.beta1,
+                &grad,
+                1.0 - cfg.beta1,
+                "adamw m",
+            )?;
+            let new_v = ema_update(
+                ctx,
+                registry,
+                &v,
+                cfg.beta2,
+                &g2,
+                1.0 - cfg.beta2,
+                "adamw v",
+            )?;
             state.m = Some(new_m.clone());
             state.v = Some(new_v.clone());
 
@@ -388,18 +401,47 @@ impl Optimizer for AdamW {
     }
 }
 
-/// 优化器状态快照（检查点保存/恢复用）。
+/// 优化器状态快照（检查点保存/恢复用）；`params` 按参数名承载各 kind 的状态。
 #[derive(Clone, Debug, Default)]
 pub struct OptimizerSnapshot {
     pub kind: String,
-    pub params: HashMap<String, AdamWState>,
+    pub params: HashMap<String, OptimizerParamState>,
 }
 
 impl OptimizerSnapshot {
-    pub fn capture(opt: &AdamW) -> Self {
+    /// 捕获 AdamW 全量矩状态。
+    pub fn capture_adamw(opt: &AdamW) -> Self {
         Self {
             kind: "AdamW".into(),
-            params: opt.state.clone(),
+            params: opt
+                .state
+                .iter()
+                .map(|(name, state)| {
+                    (
+                        name.clone(),
+                        OptimizerParamState::AdamW(Box::new(state.clone())),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// 捕获 SGD 动量速度项。
+    pub fn capture_sgd(opt: &Sgd) -> Self {
+        Self {
+            kind: "SGD".into(),
+            params: opt
+                .state
+                .iter()
+                .map(|(name, state)| {
+                    (
+                        name.clone(),
+                        OptimizerParamState::Sgd {
+                            velocity: state.velocity.clone(),
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -474,6 +516,32 @@ mod tests {
         assert!((next[1] - 1.9).abs() < 1e-6);
     });
 
+    crate::rstest!(sgd_nesterov_augments_direction_with_momentum, [] {
+        let (mut params, ctx, registry) = two_param_case();
+        let mut sgd = Sgd::new(SgdConfig {
+            lr: 0.1,
+            momentum: 0.9,
+            nesterov: true,
+            ..Default::default()
+        });
+        sgd.step(&mut params, &ctx, &registry)
+            .expect("nesterov steps");
+
+        let next = read_f32(params.get("w").expect("param").tensor());
+        // 首步 v = g；Nesterov 方向 = g + μ·v = (1+μ)·g；p ← p − η·dir。
+        // dir = [0.95, 1.9]；p = [0.905, 1.81]。
+        assert!((next[0] - 0.905).abs() < 1e-6);
+        assert!((next[1] - 1.81).abs() < 1e-6);
+    });
+
+    crate::rstest!(optimizer_zero_grad_clears_gradient_slot, [] {
+        let (mut params, _ctx, _registry) = two_param_case();
+        let mut sgd = Sgd::new(SgdConfig::default());
+        assert!(params.get("w").expect("param").grad().is_some());
+        sgd.zero_grad(&mut params);
+        assert!(params.get("w").expect("param").grad().is_none());
+    });
+
     crate::rstest!(adamw_first_step_matches_preconditioned_update, [] {
         let (mut params, ctx, registry) = two_param_case();
         let mut adamw = AdamW::new(AdamWConfig::default());
@@ -486,6 +554,46 @@ mod tests {
         // 解耦衰减后 p ← p·(1−ηλ) − η·step ≈ [0.99899, 1.99898]。
         assert!((next[0] - 0.99899).abs() < 1e-5);
         assert!((next[1] - 1.99898).abs() < 1e-5);
+    });
+
+    crate::rstest!(adamw_amsgrad_runs_two_steps_and_snapshots_state, [] {
+        let (mut params, ctx, registry) = two_param_case();
+        let mut adamw = AdamW::new(AdamWConfig {
+            amsgrad: true,
+            ..Default::default()
+        });
+        adamw
+            .step(&mut params, &ctx, &registry)
+            .expect("amsgrad step 1");
+        adamw
+            .step(&mut params, &ctx, &registry)
+            .expect("amsgrad step 2");
+
+        let snap = OptimizerSnapshot::capture_adamw(&adamw);
+        assert_eq!(snap.kind, "AdamW");
+        let OptimizerParamState::AdamW(state) = &snap.params["w"] else {
+            panic!("expected AdamW state")
+        };
+        assert_eq!(state.step, 2);
+        assert!(state.vmax.is_some());
+    });
+
+    crate::rstest!(sgd_snapshot_captures_momentum_velocity, [] {
+        let (mut params, ctx, registry) = two_param_case();
+        let mut sgd = Sgd::new(SgdConfig {
+            lr: 0.1,
+            momentum: 0.9,
+            ..Default::default()
+        });
+        sgd.step(&mut params, &ctx, &registry)
+            .expect("momentum step");
+
+        let snap = OptimizerSnapshot::capture_sgd(&sgd);
+        assert_eq!(snap.kind, "SGD");
+        let OptimizerParamState::Sgd { velocity } = &snap.params["w"] else {
+            panic!("expected SGD state")
+        };
+        assert!(velocity.is_some());
     });
 
     struct DummyAdjoint;

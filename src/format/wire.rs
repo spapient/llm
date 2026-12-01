@@ -1,12 +1,13 @@
 //! 线原语：介于「字节」与 [`WeightBag`] 之间、所有线格式共用的东西。
 //!
-//! | 段落 | 职责 | 模式 | |---|---|---| | 字节 | [`Cursor`]（LE / BE 顺序游标）、[`Writer`]（小端链式写出）、定位读
-//! `le_*`、对齐、校验和 | Serializer primitives | | 码位 | [`DTypeTable`]：精度 ↔ 线码位一张表两方向 | Table-Driven | |
-//! 记录 | [`Planned`] / [`Record`]：权重条目 ↔ 线记录，[`plan`] / [`materialize`] 两个方向 | DTO | | 布局 |
-//! [`Layout`]（数据段 / 条目对齐）、[`check_ranges`]（切片前校验）、[`payload`] | Strategy |
+//! | 段落 | 职责 | 模式 |
+//! |---|---|---|
+//! | 字节 | [`Cursor`]（LE / BE 顺序游标）、[`Writer`]（小端链式写出）、定位读 `le_*`、对齐、校验和 | Serializer primitives |
+//! | 码位 | [`DTypeTable`]：精度 ↔ 线码位一张表两方向 | Table-Driven |
+//! | 记录 | [`Planned`] / [`Record`]：权重条目 ↔ 线记录，[`plan`] / [`materialize`] 两个方向 | DTO |
+//! | 布局 | [`Layout`]（数据段 / 条目对齐）、[`check_ranges`]（切片前校验）、[`payload`] | Strategy |
 //!
-//! 所有适配器经本模块读写字节，不在各自文件内手写偏移算术与 `to_le_bytes` 拼装； 读取一律带越界判据，归 [`FrameError::Format`]，不在切片上
-//! `unwrap`。
+//! 所有适配器经本模块读写字节，不在各自文件内手写偏移算术与 `to_le_bytes` 拼装；读取一律带越界判据，归 [`FrameError::Format`]，不在切片上 `unwrap`。
 
 use crate::dtype::DType;
 pub(crate) use crate::std::error::bad;
@@ -291,6 +292,15 @@ pub(crate) fn check_rank(rank: usize) -> Result<()> {
     Ok(())
 }
 
+/// 声明的条目 / 元素数量越过预分配上限先拒绝：防谎报计数换巨额分配或空转 DoS。
+pub(crate) fn bounded_count(count: usize, what: &str) -> Result<usize> {
+    let max = limits().max_prealloc;
+    if count > max {
+        return Err(bad!("{what} count {count} exceeds {max}"));
+    }
+    Ok(count)
+}
+
 /// 量化块字段单源：条目自带优先，否则按精度派生，非量化精度归全零块字段。
 pub(crate) fn quant_or_zero(dtype: DType, quant: Option<QuantMeta>) -> QuantMeta {
     quant
@@ -362,19 +372,21 @@ impl Layout {
     /// 按条目间对齐算出每条载荷在数据段内的 `[begin, end)`；只算区间，不搬字节。
     pub(crate) fn ranges(&self, planned: &[Planned<'_>]) -> Vec<[usize; 2]> {
         let mut at = 0usize;
-        planned
-            .iter()
-            .map(|item| {
-                let begin = align_up(at, self.entries);
-                at = begin + item.bytes.len();
-                [begin, at]
-            })
-            .collect()
+        let mut ranges = Vec::with_capacity(planned.len());
+        for item in planned {
+            let begin = align_up(at, self.entries);
+            at = begin + item.bytes.len();
+            ranges.push([begin, at]);
+        }
+        ranges
     }
 
     /// 按已算出的区间把载荷直接追加进 `out`（段起点已由调用方对齐）：全程唯一一次载荷拷贝。
     pub(crate) fn emit(&self, out: &mut Vec<u8>, planned: &[Planned<'_>], ranges: &[[usize; 2]]) {
         let base = out.len();
+        if let Some([_, end]) = ranges.last() {
+            out.reserve(base + end);
+        }
         for (item, [begin, _]) in planned.iter().zip(ranges) {
             out.resize(base + begin, 0);
             out.extend_from_slice(item.bytes);

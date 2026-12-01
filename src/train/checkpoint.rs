@@ -41,3 +41,20 @@ pub trait CheckpointIo: Send + Sync {
 
     fn load(&self, path: &str) -> Result<Checkpoint>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::fixture_f32;
+
+    crate::rstest!(checkpoint_fields_roundtrip_in_memory, [] {
+        let mut ckpt = Checkpoint::new(7);
+        ckpt.insert_param("w", fixture_f32(&[2], &[1.0, 2.0]));
+        ckpt.set_metadata("arch", "llm2");
+
+        assert_eq!(ckpt.step, 7);
+        assert!(ckpt.params.contains_key("w"));
+        assert_eq!(ckpt.metadata.get("arch"), Some(&"llm2".to_string()));
+        assert!(ckpt.optimizer.is_none());
+    });
+}

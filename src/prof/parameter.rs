@@ -3,7 +3,6 @@
 //! 对应 PyTorch leaf tensor 的 `requires_grad` 与 `.grad`；反向图把叶子接到
 //! `AccumulateGrad` 节点，梯度累积进这里的 `grad` 槽。
 
-use crate::std::error::Result;
 use crate::tensor::TensorView;
 
 #[derive(Debug, Clone)]
@@ -17,20 +16,19 @@ pub struct Parameter {
 impl Parameter {
     /// 可训练参数（进入反向图）。
     pub fn trainable(name: impl Into<String>, tensor: TensorView) -> Self {
-        Self {
-            name: name.into(),
-            tensor,
-            requires_grad: true,
-            grad: None,
-        }
+        Self::new(name, tensor, true)
     }
 
     /// 冻结参数（推理权重 / 不参与反传）。
     pub fn frozen(name: impl Into<String>, tensor: TensorView) -> Self {
+        Self::new(name, tensor, false)
+    }
+
+    fn new(name: impl Into<String>, tensor: TensorView, requires_grad: bool) -> Self {
         Self {
             name: name.into(),
             tensor,
-            requires_grad: false,
+            requires_grad,
             grad: None,
         }
     }
@@ -43,20 +41,12 @@ impl Parameter {
         &self.tensor
     }
 
-    pub fn into_tensor(self) -> TensorView {
-        self.tensor
-    }
-
     pub fn requires_grad(&self) -> bool {
         self.requires_grad
     }
 
     pub fn grad(&self) -> Option<&TensorView> {
         self.grad.as_ref()
-    }
-
-    pub fn grad_mut(&mut self) -> &mut Option<TensorView> {
-        &mut self.grad
     }
 
     /// 覆盖写入梯度（梯度累积由 autodiff 的 AccumulateGrad 完成，不在此相加）。
@@ -71,12 +61,6 @@ impl Parameter {
 
     pub fn zero_grad(&mut self) {
         self.grad = None;
-    }
-
-    /// 名称带前缀重组（模块树扁平化时使用）。
-    pub fn with_prefix(mut self, prefix: &str) -> Self {
-        self.name = crate::prof::join_path(prefix, &self.name);
-        self
     }
 }
 
@@ -98,16 +82,14 @@ impl ParameterSet {
         Self { params }
     }
 
+    /// 只读遍历全部参数。
     pub fn iter(&self) -> impl Iterator<Item = &Parameter> {
         self.params.iter()
     }
 
+    /// 可变遍历全部参数。
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
         self.params.iter_mut()
-    }
-
-    pub fn trainable(&self) -> impl Iterator<Item = &Parameter> {
-        self.params.iter().filter(|p| p.requires_grad)
     }
 
     /// 遍历「可训练且已挂梯度」的参数；冻结参数与无梯度参数在此统一跳过，
@@ -127,18 +109,56 @@ impl ParameterSet {
         })
     }
 
+    /// 按名只读查找（线性扫描；参数表规模小，哈希索引留 P2）。
     pub fn get(&self, name: &str) -> Option<&Parameter> {
         self.params.iter().find(|p| p.name() == name)
     }
 
+    /// 按名可变查找（线性扫描；哈希索引留 P2）。
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Parameter> {
         self.params.iter_mut().find(|p| p.name() == name)
     }
+}
 
-    /// 校验参数形状与待加载权重一致。骨架期为占位钩子：实质形状比对在模块树
-    /// [`Module::load`](crate::prof::module::Module::load) 回填时按名匹配完成；
-    /// 逐参数一致性断言留待后端 Kernel 写入前补齐。
-    pub fn validate_shapes(&self) -> Result<()> {
-        Ok(())
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test::{fixture_f32, read_f32};
+
+    crate::rstest!(parameter_trainable_flag_and_grad_slot, [] {
+        let train = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
+        let frozen = Parameter::frozen("b", fixture_f32(&[2], &[0.0, 0.0]));
+        assert!(train.requires_grad());
+        assert!(!frozen.requires_grad());
+        assert!(train.grad().is_none());
+
+        let mut train = train;
+        train.set_grad(Some(fixture_f32(&[2], &[0.1, 0.2])));
+        assert!(train.grad().is_some());
+        train.zero_grad();
+        assert!(train.grad().is_none());
+    });
+
+    crate::rstest!(parameter_set_lookup_and_mutate, [] {
+        let mut set = ParameterSet::new(vec![
+            Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0])),
+            Parameter::frozen("b", fixture_f32(&[2], &[0.0, 0.0])),
+        ]);
+        assert!(set.get("w").is_some());
+        assert!(set.get("missing").is_none());
+
+        set.get_mut("w")
+            .expect("w")
+            .set_tensor(fixture_f32(&[2], &[5.0, 6.0]));
+        assert_eq!(read_f32(set.get("w").expect("w").tensor()), &[5.0, 6.0]);
+    });
+
+    crate::rstest!(grad_entries_skips_frozen_and_missing_grad, [] {
+        let mut w = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
+        w.set_grad(Some(fixture_f32(&[2], &[0.1, 0.2])));
+        let no_grad = Parameter::trainable("v", fixture_f32(&[2], &[3.0, 4.0]));
+        let frozen = Parameter::frozen("b", fixture_f32(&[2], &[0.0, 0.0]));
+        let mut set = ParameterSet::new(vec![w, no_grad, frozen]);
+        assert_eq!(set.grad_entries().count(), 1);
+    });
 }
