@@ -27,3 +27,5 @@ A2	1796157861	e2e run_reference_fallback 改确定性 f32 输入（from_host_f32
 A4	1796158129	BundlePlatform/ReferencePlatform native_handle 优先委托 ports.driver().handle，端口缺失回退原 placeholder 口径；骨架 ConfigDriver 与 CpuDriver 路径等价，:794 归属外 is_err、:796 骨架归属内 NULL 断言不破；本批未补 close/Foreign/Context 句柄；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24982→24988（match 转发分支 +6，wire 不查净减） · b237b41
 #measure	1796158517	ncloc=24993 files=82
 A5	1796158517	NativeDriver trait 补 close(device) 默认幂等 Ok(())；CpuDriver/ConfigDriver/VendorDriver 继承默认，本批不接桥 destroy；close 重复调用不报错，既有 open/handle 归属语义不变；未扩 Bridge 无消费方字段（留 S2 同批避 dead_code）；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24988→24993（close 端口 + 幂等测试 +5，wire 不查净减） · 692d422
+#measure	1796159419	ncloc=25074 files=82
+A6	1796159458	destroy 注入链：Bridge.destroy 可选槽+load 解析 llm_destroy（缺符号 None 降级），native::destroy 经 Ctx.bridge 回调；VendorDriver 补 destroy: Option<fn(&C)->i32> 注入字段，经 vendor_ports/native_l3! 宏/各栈 ports 贯通，close 覆写调 destroy，rc!=0 回 InvalidState，缺槽或缺 ctx 降级；补 close 降级/成功/错误码/缺 ctx 四分支测试；七栈 check 与 clippy 干净，default 633 passed/8 skipped/0 failed，metal-mps 11 passed · c442668
