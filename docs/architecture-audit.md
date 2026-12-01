@@ -211,6 +211,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：① 远端默认 CUDA alternatives 切到 `/usr/local/cuda-12.6`（manual mode，13.0 保留未删）。② `cuda.toml` 桥句柄改为模块级静态：首次 `cublasCreate` 保留原始 `cublasStatus_t`，句柄为空时回传 `-(3000+status)`，替代原先抹平一切的 `-1`，失败可直接反推 cuBLAS 错误码。
 - **验证**：远端 cuda 配置 411 passed / 0 failed（含 `cuda_matmul_matches_reference` 真机 MATCH）；默认配置 529 passed / 8 ignored / 0 failed；本机 check / clippy / fmt 干净。多 CUDA 版本选库路径（lib dir / rpath）属 P2 真机后端配置扩展，骨架期不预埋。
 
+#### F23 样板宏收敛：逐元素算子与叶子层取出器去重复，LOC 净降
+
+- **现象**：`reference.rs` 7 个简单逐元素算子（Add/Mul/Sub/Scale/Maximum/Sqrt/Recip）各重复一份「解包输入 → read_view → binary/unary helper → write_view → kind」样板；`nn/layers.rs` 6 个叶子层（Linear/Embedding/RmsNorm/LayerNorm/Softmax/Gelu）各写一份同构 `LeafBag` 取出器（`&self.bag` / `&mut self.bag`，字段名统一 `bag: ParamBag`）。
+- **处置**：沿用仓内既有宏驱动传统（`ref_kernel_factory!`/`name_enum!`/`open_label!`），新增 `ref_binary!`/`ref_unary!`（算子只给族名/策略闭包/可选 adjoint）与 `leaf_bag!`（字段名固定 `bag`）。**保留 `Ref*` 类型名**，工厂宏、测试 use 清单与直接构造内核的引用全部零改动；Add/Mul 的 `AddAdjoint`/`MulAdjoint` 独立保留不进前向骨架。
+- **数据**：`reference.rs` 83 增 159 删、净减 76 行；`layers.rs` 21 增 54 删、净减 33 行；Rust 总 LOC 35259 → 35158。本机默认 529 passed / 0 failed、clippy 0 warning、fmt 干净；远端默认 529 全绿、`--features cuda` 411 全绿（V100 sgemm 对拍 MATCH），数值与遍历行为不变。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
