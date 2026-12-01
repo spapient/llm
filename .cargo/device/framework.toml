@@ -74,8 +74,8 @@ version = "0.19.10"
 features = ["nccl"]
 
 # ── MUSA：摩尔线程原生计算栈，native 桥（mcc + MUSA Runtime + muBLAS）──
-# 与 CUDA 同族（cudarc 绑定族 / native 配置桥），但只需 libloading dlopen 运行期编译的桥库，
-# 不依赖 cudarc；MUSA Runtime + muBLAS 调用由 musa.toml 内嵌源码承载（配置驱动，零手写 MUSA C++）。
+# 绑定族 libloading：运行期 dlopen 运行期编译的桥库，不依赖 cudarc；MUSA Runtime + muBLAS
+# 调用由 musa.toml 内嵌源码承载（配置驱动，零手写 MUSA C++）。
 [[frameworks]]
 name = "musa"
 feature = "musa"

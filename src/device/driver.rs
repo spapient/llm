@@ -2828,7 +2828,7 @@ pub(crate) fn ports(
         return cuda::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "musa")]
-    if driver.binding == DriverBinding::Cudarc && driver.name == "musa" {
+    if driver.binding == DriverBinding::Libloading && driver.name == "musa" {
         return musa::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "opencl")]

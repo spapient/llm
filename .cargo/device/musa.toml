@@ -48,8 +48,10 @@ LLM_EXPORT unsigned long long llm_dev_handle(int idx) {
     return (unsigned long long)(idx + 1);
 }
 
-// 能力位报硬件支持（bit0=fp16、bit1=bf16；S4000 官方规格 FP16/BF16 张量在位）。桥内当前仅接
-// fp16 GEMM，bf16 算子走 mublasGemmEx 备选路径，属 P2；能力位与桥算子实现分层，不随后者回退。
+// 能力位报硬件支持（bit0=fp16、bit1=bf16；S4000 官方规格 FP16/BF16 张量 100T 锁频峰值）。
+// 桥内当前仅接 fp16 GEMM；bf16 经 mublasGemmEx 泛型入口，真机小矩阵对拍 MATCH、4096³ 74.24T
+// （与 fp16 同档、落官方博客容器实测 72–78.5T 区间），桥内 bgemm 入口属接线层 P2。能力位与桥
+// 算子实现分层，不随后者回退。
 LLM_EXPORT int llm_cap_flags(int idx) {
     if (idx < 0 || idx >= dev_count()) return 0;
     return 3;
@@ -183,9 +185,12 @@ output = "libmusa_bridge.so"
 
 # ── 驱动 / 探测端口档案（本端 owns，DriverArchive::load 自动聚合）──────────
 
+# 绑定族 libloading：与 opencl/sycl/vulkan/rocm 同构，运行期装载。系统运行库 libmusart.so.5
+# 由自编译桥 .so 链接期挂接；此处 library 仅作档案声明与平台分表，native 桥产物另走 [build]。
 [driver]
 name = "musa"
-binding = "cudarc"
+binding = "libloading"
+library = { linux = "libmusart.so.5" }
 probe = "musa-enum"
 driver = "musa-context"
 handle = "opaque"

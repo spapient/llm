@@ -273,7 +273,7 @@ fn ports_for(
         return crate::device::driver::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "cuda")]
-    if driver.binding == crate::device::registry::DriverBinding::Cudarc {
+    if driver.binding == crate::device::registry::DriverBinding::Cudarc && driver.name == "cuda" {
         return crate::device::driver::ports(driver, firmware, ownership);
     }
     #[cfg(feature = "opencl")]
@@ -295,6 +295,11 @@ fn ports_for(
     }
     #[cfg(feature = "sycl")]
     if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "sycl"
+    {
+        return crate::device::driver::ports(driver, firmware, ownership);
+    }
+    #[cfg(feature = "musa")]
+    if driver.binding == crate::device::registry::DriverBinding::Libloading && driver.name == "musa"
     {
         return crate::device::driver::ports(driver, firmware, ownership);
     }

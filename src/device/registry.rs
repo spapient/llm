@@ -1575,6 +1575,9 @@ mod tests {
         assert_eq!(rocm.library.len(), 2);
         assert!(rocm.library.iter().any(|l| l.vendor.as_deref() == Some("hygon")));
         assert_eq!(rocm.probe_symbols.get("count").map(String::as_str), Some("hipGetDeviceCount"));
+        // musa 运行期装载自编译桥，归 libloading 族（非高层 cudarc 绑定）。
+        let musa = drivers.get("musa").expect("musa driver");
+        assert_eq!(musa.binding, DriverBinding::Libloading);
         // opencl 平台分表库名 + 队列句柄。
         let opencl = drivers.get("opencl").expect("opencl driver");
         assert!(opencl.library.iter().any(|l| l.platform.as_deref() == Some("linux")));
