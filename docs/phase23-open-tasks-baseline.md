@@ -9,11 +9,11 @@
 
 | 项 | 实测 | 取证命令 |
 | --- | --- | --- |
-| NCLOC / 文件数 | 24970 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
+| NCLOC / 文件数 | 24980 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
 | 测试 | 633 passed / 8 skipped / 0 failed | `cargo nextest run --workspace` |
 | `cargo fmt --all --check` | 通过（无差异输出） | — |
 | `cargo clippy --workspace --all-targets` | 0 warning / 0 error | — |
-| 台账已记账批次 | B1 B2 C1 C2 C3 C4 C5 M1 M3 M4 | `ledger.tsv` 完成行 |
+| 台账已记账批次 | B1 B2 B3 C1 C2 C3 C4 C5 M1 M3 M4 | `ledger.tsv` 完成行 |
 | 开放待办 | A1 A3 E1 D1 D4（无完成行） | `ledger.tsv` grep 命中为空 |
 
 > 注：覆盖率 74.99% 行 / 74.75% 指令 / 77.88% 分支、audit 53 crate 无漏洞、machete 无未用依赖、orphans 无孤儿模块，为上一轮四轮审计口径，本轮未重跑。
@@ -50,6 +50,8 @@
 - **休眠件结论**：未再发现 `diagnostic` 式零调用孤立方法；clippy 0 dead_code 告警，pub 候选前轮已逐一定性（见 §2.1）。
 - **抽象泛型减量评估**：多态已用 trait 对象注册表收敛——`QuantCodec`（`dtype/codec.rs:119`）、`FormatCodec`（`format/container.rs`）、`LayerFactory`、`FrameworkAdapter`、`Kernel`；B1 已把栈分支收为查表。剩余大文件为不可压缩面：`reference.rs` 数值内核（冻结）、`profile.rs` 档案文本、`codec/container` 格式协议语义分支、`driver.rs` FFI 桩。nn 工厂闭包各层参数提取不同（weight/bias/eps/children 数），强抽表驱动会引入反射式匹配样板，Net 不减反增；当前闭包式工厂即策略模式落点。**骨架期无可净减的纯结构重复样板。**
 - **计数基线 schema 裁决（维持 YAGNI）**：`testkit/baseline.rs` 仅 lat/thr 两类归档 + 容差回归裁决，纯函数测试锁定；计数 bin 输出 `[id] rounds=.. allocs=.. frees=.. bytes=..`，xtask 门禁（`.cargo/testkit/gate.toml` `[bench]`）无计数档位，D1/D4 阻塞 P2 无消费方，本轮不建对称计数归档模块。未来 D1 动工改造点留档：`BenchKind` 增 Allocs/Bytes、`parse_line` 认 `allocs=`/`bytes=`、gate 加 count 段、归档列扩展。
+- **B3 门控断裂修复（已 ship `87f50e8`）**：feature 矩阵逐个 `cargo check` 暴露 `vulkan`/`rocm` 下单 feature 编译 E0425——`Storage::Drop`（`storage.rs:134-142`）门控覆盖七栈，而顶层 `driver::host_unregister`（`device/driver.rs:399`）门控仅五栈，Drop 在这两栈找不到符号。修法：顶层门控对齐 Drop 七栈；`native::host_unregister` 转发门控保留六栈（metal/sycl/cuda/musa/opencl/vulkan），`rocm` 未接 native 桥注册表，体内为空操作。修复后 12 条 feature（7 主栈 + 4 子能力 + backends-all）check 全 0 error，default 门禁 fmt/clippy/test 绿，参考数值与测试断言未动。
+- **既有 lint 观察项（非本轮引入，不阻断门禁）**：`device/framework.rs:546` `feature_enabled` 的 match 在手动 `--all-features` clippy 下触发 `match_like_matches_macro`；stash 复现确认先于本批存在。该 match 每臂是 `"<name>" => cfg!(feature = "<name>")`，`matches!` 宏无法表达动态 `cfg!` 字面量，机械替换会丢语义；阻塞门禁 `clippy --workspace --all-targets` 跑 default feature 不触发，`check-all` 仅非阻塞编译。维持现状，待 all-features clippy 纳入阻塞门禁时再议局部豁免或重构。
 
 
 ## 3. 五条开放待办逐条拆解
