@@ -1,6 +1,6 @@
 # 整体架构审计：分层 · 耦合 · 职责 · 命名 · 泛型/配置
 
-> 范围：工作区三成员 `llm2`（生产 lib，`src/`）、`testkit`（测试/门禁工具 lib，单向路径依赖 `llm2`）、`xtask`（门禁编排 bin，依赖 `llm2` + `testkit`）。
+> 范围：工作区三成员 `llm`（生产 lib，`src/`）、`testkit`（测试/门禁工具 lib，单向路径依赖 `llm`）、`xtask`（门禁编排 bin，依赖 `llm` + `testkit`）。
 > 方法：剥离 `#[cfg(test)]` 块后抽取生产 `use crate::…` 依赖边；扫描生产路径 `unwrap/expect/panic/unreachable`；按 README §1 分层表核对方向；大文件按类型/trait/函数清单判断职责聚合。所有结论可回链到具体文件行。
 > 立场：骨架期不引新依赖；P0 为已落地修复，P1 为边界清晰、可纯搬迁不改行为的候选，P2 为既有文档已登记的真实实现占位。
 
@@ -11,7 +11,7 @@
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 529 passed（llm2 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored（llm2 6 + testkit 2）/ 0 failed |
+| `cargo test --workspace --all-targets` | 529 passed（llm 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored（llm 6 + testkit 2）/ 0 failed |
 | deny / audit / machete / orphans / dupes / typos | 默认 10 阶段全过 |
 | 生产路径裸 `unwrap/expect/panic/unreachable` | 扫描为 0（仅 `cfg(test)` 夹具内允许） |
 
@@ -35,7 +35,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - `device::framework` 生产依赖仅 `device::registry/device/dtype/std`；`config` 引用在测试块内。
 - `train → pipeline::context`、`train → pipeline::dispatch::KernelRegistry`：train 位于 pipeline 上层，向下依赖允许。
 - `graph → exec`：图编译产物与 VM 只持中立执行句柄，不反向引用 pipeline 上下文 / 注册表；pipeline 具体 `Context` 装配实现 `ExecutionContext`。
-- `testkit → llm2`、`xtask → llm2 + testkit`：单向，主 crate 不反向依赖工具层。
+- `testkit → llm`、`xtask → llm + testkit`：单向，主 crate 不反向依赖工具层。
 
 ## 3.  Findings 与处置
 
@@ -46,7 +46,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **现象**：`Communicator` / `CommunicatorOf` / `ReduceOp` 原定义在 `src/train/comm.rs`；`pipeline::pipeline::DevicePipeline::forward` 为流水并行传入 `Option<&dyn Communicator>`，使 pipeline（下层）反向依赖 train（上层），形成 sibling 模块环。
 - **判定**：集合通信是并行基础设施契约，服务数据 / 张量 / 流水三种并行，不专属训练；与 `autodiff / optimizer / checkpoint` 不是同一变化轴。
 - **处置**：契约下沉为中立模块 `src/comm.rs`；`lib.rs` 声明并在 prelude 导出 `Communicator / CommunicatorOf / ReduceOp`；`train/mod.rs` 移除 comm 模块与再导出；`pipeline.rs`、`tensor.rs` 测试桩改指 `crate::comm`。README §1 分层表与 §5 模块清单同步。
-- **验证**：pipeline 生产路径不再 `use crate::train`；门禁全绿；孤儿扫描 llm2 / testkit 均 No orphans。
+- **验证**：pipeline 生产路径不再 `use crate::train`；门禁全绿；孤儿扫描 llm / testkit 均 No orphans。
 
 #### F2 图 IR 向上引用 pipeline 上下文与内核句柄，反向依赖上层装配
 
@@ -102,7 +102,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **现象**：`PagedKvManager` 以 `tables: HashMap<u64, Vec<usize>>` 与 `filled: HashMap<u64, usize>` 两份同键表承载块表与填充进度，`alloc` / `fork` / `free` / `slot_map` 四处需同步维护；同键双份状态有漂移风险，与 `request.rs` “块表不在请求上重复保存”的口径相悖。
 - **判定**：块表与填充进度是同一请求块状态的两个字段，应内聚进单一条目；属职责收口，不新增抽象层或假想变化轴。
 - **处置**：新增内部 `ReqEntry { table, filled }`，`entries: HashMap<u64, ReqEntry>` 取代双表；公开口 `alloc / fork / free / slot_map / table / available` 保持不变，既有测试桩与断言无需改。
-- **验证**：门禁全绿，222 passed / 0 failed；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+- **验证**：门禁全绿，222 passed / 0 failed；`cargo clean -p llm` 后 check / clippy / fmt 干净。
 
 #### F10 单输出执行助手跨层收口到 pipeline 中立面
 
@@ -116,42 +116,42 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **现象**：四层 `forward` 靠约定保持签名一致（`ctx / registry / x → 视图`），无 trait 约束；`Linear` / `Embedding` 把权重形状派生的 `in_dim / out_dim / vocab / dim` 缓存进结构体，与视图形状存在漂移可能。
 - **判定**：前向是与参数树 [`Module`] 正交的独立职责轴，应显式契约化；注册表形参擦除为 `&dyn KernelRegistry`，trait 方法不带泛型形参，对象可分派。维度是权重形状的纯派生量，访问器现取即可，无需缓存。
 - **处置**：新增 `pub trait Layer: Module + Send + Sync`，`forward(&self, ctx, &dyn KernelRegistry, x) -> Result<TensorView>`；四层 impl `Layer`，原泛型 `<R: KernelRegistry>` 前向改擦除 dyn；删四个派生维度字段，访问器改读 `weight.tensor().shape().dim(..)`；`weight_dims2` 收敛为 `ensure_rank2` 秩校验，期望形状对齐仓内 `[R]` 秩占位惯例。
-- **验证**：门禁全绿，223 passed / 0 failed（新增 `layer_object_safe` 对象安全断言）；`cargo clean -p llm2` 后 check / clippy / fmt 干净；`Box<dyn Layer>` 类型级装箱编译通过。
+- **验证**：门禁全绿，223 passed / 0 failed（新增 `layer_object_safe` 对象安全断言）；`cargo clean -p llm` 后 check / clippy / fmt 干净；`Box<dyn Layer>` 类型级装箱编译通过。
 
 #### F12 组合容器落地：顺序级联 + 残差包装，参数收集口径收敛到 children 递归
 
 - **现象**：`Layer` 已可 dyn 装箱，但缺少可混搭的组合构件；`GatedMlp` 同时在 `parameters()` 平铺孙参数与 `children()` 递归，`collect` 双重遍历同一批参数引用。
 - **判定**：组合职责轴独立于叶子层——`Sequential` 对应 PyTorch `Sequential`（级联单入单出），`Residual` 封装 skip connection；二者只持有 `Box<dyn Layer>`，前向经注册表选核，容器内不写具体类型分支。参数树口径应统一为：叶子层返回直接参数，组合层 `parameters()` 留空、子件参数走 `children()` 递归，避免双份遍历。内核策略插拔复用既有 `KernelRegistry` + 资格谓词 + 候选顺延，nn 层不重造第二套注册表。
 - **处置**：新增 `Sequential{name, layers: Vec<Box<dyn Layer>>}`（`new` / `push<L: Layer + 'static>` / `len` / `is_empty`，前向把上一输出喂下一输入，空链原样返回）；`Residual{name, inner: Box<dyn Layer>}`（前向 `y = x + f(x)`，残差相加走 `run_one(OpKind::Add, ...)`）；两容器 `Module` 实现子件经 trait upcast 为 `&dyn Module`，参数留空走 children。`GatedMlp` 收敛到同口径：`parameters` / `parameters_mut` 置空，保留三子件 children。容器入 prelude。
-- **验证**：门禁十阶段全绿，226 passed / 0 failed；新增 3 个 rstest 用例——顺序链参数递归收集（`seq.a.w` / `seq.b.w` 扁平路径）、双恒等层级联前向、残差包装经参考 `Add` 内核得 `x+x`；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+- **验证**：门禁十阶段全绿，226 passed / 0 failed；新增 3 个 rstest 用例——顺序链参数递归收集（`seq.a.w` / `seq.b.w` 扁平路径）、双恒等层级联前向、残差包装经参考 `Add` 内核得 `x+x`；`cargo clean -p llm` 后 check / clippy / fmt 干净。
 
 #### F13 测试夹具收口：f32 视图 / 参考注册表 / f32 读取上收 test.rs 共享位
 
 - **现象**：按元素列表构造连续 F32 视图、读回 F32 列表、装配 CPU 参考注册表三个 `#[cfg(test)]` 夹具在 `nn` / `train::optimizer` / `pipeline::reference` 三处同构重复；字节编码、LE 解码、注册表登记样板各写一遍。
-- **判定**：lib 测试树自包含夹具归属 `src/test.rs` 共享位（与既有 `fixture_view` / `assert_dims` 同位）；单向依赖约束下测试夹具不上收 `testkit`（否则 llm2 → testkit 反向依赖）。reference 侧读取走 `host::read_view` 类型化路径（尊重步长 / 元素偏移），与连续视图手解口径不同，保留本地不并轨。
+- **判定**：lib 测试树自包含夹具归属 `src/test.rs` 共享位（与既有 `fixture_view` / `assert_dims` 同位）；单向依赖约束下测试夹具不上收 `testkit`（否则 llm → testkit 反向依赖）。reference 侧读取走 `host::read_view` 类型化路径（尊重步长 / 元素偏移），与连续视图手解口径不同，保留本地不并轨。
 - **处置**：`test.rs` 新增 `pub(crate) fn fixture_f32(dims, elems)`、`read_f32(view)`、`fixture_reference_registry()` 三个 `#[cfg(test)]` 夹具；nn / optimizer 删本地副本改委托，清理随之失效的 `Dispatcher` / `Storage` / `Shape` / `register_reference` 导入（`Operator` trait 因 `adjoint()` 调用需在作用域，保留导入）；reference `view_f32` 改一行委托，`view_i32` 与 `read_f32`（read_view 路径）保留。
-- **验证**：门禁十阶段全绿，226 passed / 0 failed（纯收口无新增用例）；exact 重复单元 201 → 194、exact 重复行 724 → 689；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+- **验证**：门禁十阶段全绿，226 passed / 0 failed（纯收口无新增用例）；exact 重复单元 201 → 194、exact 重复行 724 → 689；`cargo clean -p llm` 后 check / clippy / fmt 干净。
 
 #### F14 补齐 LayerNorm / Softmax / Gelu 主机参考内核并落地对应 nn 层
 
 - **现象**：三族 `OpKind` 枚举与档案条目（`layer_norm` eps、`softmax` axis=-1、`gelu` approx=erf）在位，但参考内核未实现，nn 层无对应封装；前向只能经其他族间接拼装。
 - **判定**：归一化 / 激活是主机 CPU 参考路径可独立起步的算子族，不依赖设备后端句柄；沿用既有 `HostScalar` 单态 helper → `ReferenceKernel` → `HostKernel` 装配桥 → 注册表回退的既有链路，不另造选核机制。GELU 复用 `Float::erf` 精确口径（档案 `approx=erf`），不引 tanh 近似；LayerNorm 先落 weight-only，bias 留 P2（与 RmsNorm eps 属性下沉同一档）。
 - **处置**：`host.rs` 新增 `layer_norm`（均值中心化 + 方差归一 + 权重缩放，按最后一维）、`softmax`（减行内最大值的数值稳定归约）、`gelu`（`0.5·x·(1+erf(x/√2))`）纯数学 helper；`kernels.rs` 补 `RefLayerNorm` / `RefSoftmax` / `RefGelu`，`bridge.rs` 登记回退；`nn.rs` 补 `LayerNorm`（weight + eps）/ `Softmax` / `Gelu` 擦除 `Layer` 封装，无参数层 `parameters` 留空；三族入 prelude。单输入切片按既有惯例用 `std::slice::from_ref` 零拷贝，不克隆视图。
-- **验证**：门禁十阶段全绿，232 passed / 0 failed；新增 6 个 rstest——reference 三族数值对拍（LayerNorm 标准化分量、Softmax 概率和为 1 且单调、Gelu erf 口径 0/1/−1 三点）+ nn 三层经参考注册表前向；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+- **验证**：门禁十阶段全绿，232 passed / 0 failed；新增 6 个 rstest——reference 三族数值对拍（LayerNorm 标准化分量、Softmax 概率和为 1 且单调、Gelu erf 口径 0/1/−1 三点）+ nn 三层经参考注册表前向；`cargo clean -p llm` 后 check / clippy / fmt 干净。
 
 #### F15 补 Silu 激活 adjoint 反传链路
 
 - **现象**：autodiff 反传链路（`GradGraph`/`record`/`backward`/`AccumulateGrad`）已就绪，既有 adjoint 仅 Add（梯度直通）与 Mul（chain rule）两个样本；已落地的激活 / 归一化族均未挂反向，训练闭环在逐元素激活处断链。
 - **判定**：Silu 是公式最独立的逐元素激活，反传不含行内归约或复合嵌套，适合作为第一个激活 adjoint 样本，沿用 `MulAdjoint` 的精度下钻模板；LayerNorm / Softmax / Gelu 的归约 / 复合反传留后续。骨架阶段 saved 由测试直接构造传入，前向自动保存链路属 P2 装配。
 - **处置**：`host.rs` 新增 `silu_grad`（`grad_x = grad_out · σ(x)·(1 + x·(1 − σ(x)))`）；`kernels.rs` 补 `SiluAdjoint: Adjoint`（`apply` 取 `grad_out` 首元素与 saved `[x]`，F32/F64 下钻 `silu_backward_grad_typed`，其余精度 `UnsupportedDtype`），`RefSilu::adjoint()` 返回 `Some(Box::new(SiluAdjoint))`；adjoint 经 `HostKernel::adjoint()` 自动透出，bridge 无需改。
-- **验证**：门禁十阶段全绿，233 passed / 0 failed；新增 1 个 rstest——Silu adjoint 链式梯度对拍（x=[0,1]、grad_out=[1,1]，grad_x≈[0.5, 0.9276707]）并断言 `RefSilu` 暴露 name=`silu` 的 adjoint；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+- **验证**：门禁十阶段全绿，233 passed / 0 failed；新增 1 个 rstest——Silu adjoint 链式梯度对拍（x=[0,1]、grad_out=[1,1]，grad_x≈[0.5, 0.9276707]）并断言 `RefSilu` 暴露 name=`silu` 的 adjoint；`cargo clean -p llm` 后 check / clippy / fmt 干净。
 
 #### F16 补 Gelu 激活 adjoint 反传链路
 
 - **现象**：F15 闭合 Silu 反传后，Gelu 前向已落地但仍无 adjoint；其导数由 erf CDF 项与高斯 PDF 项复合，是逐元素激活族里最后一个可独立起步的样本。
 - **判定**：Gelu 反传仍属纯逐元素（无行内归约、无跨元素依赖），可沿用 F15 的 `Adjoint` 结构与 F32/F64 精度下钻模板；CDF/PDF 所需 `erf`/`exp`/`sqrt`/`from_f64` 均在既有 `Float` 能力栈内，不新增标量原语。LayerNorm / Softmax 含行内归约与梯度广播，反传留后续。
 - **处置**：`host.rs` 新增 `gelu_grad`（`grad_x = grad_out · [0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π)]`）；`kernels.rs` 补 `GeluAdjoint: Adjoint`（同 `SiluAdjoint` 取首 `grad_out` 与 saved `[x]`，下钻 `gelu_backward_grad_typed`，其余精度 `UnsupportedDtype`），`RefGelu::adjoint()` 返回 `Some(Box::new(GeluAdjoint))`；bridge 无需改。
-- **验证**：门禁十阶段全绿，234 passed / 0 failed；新增 1 个 rstest——Gelu adjoint 链式梯度对拍（x=[0,1,−1]、grad_out=[1,1,1]，grad_x≈[0.5, 1.0833155, −0.0833155]，erf 近似下容差 1e-4）并断言 `RefGelu` 暴露 name=`gelu` 的 adjoint；`cargo clean -p llm2` 后 check / clippy / fmt 干净。
+- **验证**：门禁十阶段全绿，234 passed / 0 failed；新增 1 个 rstest——Gelu adjoint 链式梯度对拍（x=[0,1,−1]、grad_out=[1,1,1]，grad_x≈[0.5, 1.0833155, −0.0833155]，erf 近似下容差 1e-4）并断言 `RefGelu` 暴露 name=`gelu` 的 adjoint；`cargo clean -p llm` 后 check / clippy / fmt 干净。
 
 #### F17 MUSA 栈调研核对与骨架层质量降噪
 
@@ -163,9 +163,9 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 #### F18 设备手动基准下沉 test.rs 测试基座，消除裸 `#[test]`
 
 - **现象**：`src/device/bench.rs` 是全 lib 唯一的独立 test-only 基准文件，内聚 6 个裸 `#[test] #[ignore]` 手动真机基准（metal / cuda / musa / sycl / opencl / cpu）与 `GpuCtx`、`bench_matmul`、`run` 跨后端夹具；既违反「测试只经登记宏生成」纪律，又把跨层基准 harness 错放在设备生产模块目录。
-- **判定**：设备真机基准必须挂后端 feature 才能编译设备桥，而 `testkit` 依赖 `llm2` 不挂任何 feature，故不能外置 testkit；按既定 lib 测试基座边界，夹具与入口就近下沉 `src/test.rs`，与主机 CPU 夹具同属 lib 测试树。
+- **判定**：设备真机基准必须挂后端 feature 才能编译设备桥，而 `testkit` 依赖 `llm` 不挂任何 feature，故不能外置 testkit；按既定 lib 测试基座边界，夹具与入口就近下沉 `src/test.rs`，与主机 CPU 夹具同属 lib 测试树。
 - **处置**：删除 `src/device/bench.rs` 与 `device/mod.rs` 的 `mod bench;` 声明；夹具迁入 `test.rs`（`cfg(test)`），设备夹具与 CPU 参考夹具分段注释；新增 `bench_case!` 登记宏（生成 `#[test] #[ignore]`），6 个入口一律经宏登记，消除裸 `#[test]`；CPU 基线夹具更名 `cpu_baseline` 避免与入口 `bench_cpu` 同名重定义；零后端未引用的 `bench_matmul` / `run` 补 `#[allow(dead_code)]`；补 `cfg(test)` 导入；README / audit 测试纪律口径补 `bench_case!`，顺带修正 `src/test.rs` 路径笔误。
-- **验证**：门禁十阶段全绿；529 passed（llm2 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored / 0 failed；default 与 `backends-all` `--all-targets` check 干净（仅已知 `cudarc` / `objc2-metal` 预留依赖 manifest 警告）。
+- **验证**：门禁十阶段全绿；529 passed（llm 405 + bin 12 + testkit 93 + xtask 19）+ 8 ignored / 0 failed；default 与 `backends-all` `--all-targets` check 干净（仅已知 `cudarc` / `objc2-metal` 预留依赖 manifest 警告）。
 
 #### F19 MUSA 真机闭环：SDK 符号核对 + 桥编译 + sgemm/hgemm 对拍基准
 
@@ -241,6 +241,13 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：描述符补 `magic` 字段，五方法改查表委托 `descriptor()`；删 `FORMAT_KINDS`，`kind_of` 与 format 测试遍历统一走 `REGISTRY`。`naming.rs` 顺带把 `WeightEntry` 逐字段恢复改为 derive `clone()`，`RemapRule` 双侧路径校验抽 `validated` 构造器。
 - **数据**：`weight/mod.rs` 21 增 32 删、`naming.rs` 13 增 19 删、`format/mod.rs` 6 增 5 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529、`--features cuda` 411 全绿，探测/扩展名/档位/拓扑判定不变。
 
+#### F28 压缩择优口径归一：单块与块级聚合共用 `rans::pick_entropy`
+
+- **现象**：`frame.rs::compress_single` 与 `parallel.rs::encode_block` 各写一遍同口径择优——`encode_rans` 帧严格更短则走熵编码，否则原样存储；阈值（`<`）与「不放大输入」口径双份，未来调阈值需改两处。
+- **处置**：择优内核上提到 `rans::pick_entropy(block) -> (bool, Vec<u8>)`，返回 `(是否熵编码, 产出体)`；两处只做码位映射（RANS/STORE、KIND_RANS/KIND_STORE）。阈值与长度比较单一事实源留在 rANS 内核侧。
+- **数据**：`rans.rs` +11（helper）、`frame.rs` 2 增 5 删、`parallel.rs` 2 增 6 删；本机 lib 406 / bin 12 / testkit 93 / xtask 19 全绿，clippy 0 warning、fmt 干净；熵编码/原样存储判定与帧体字节不变。
+- **搁置**：`compress/wire.rs` 轻量切片游标与 `std/wire.rs` `Cursor` 有意分层（错误标签前缀、状态机能力不同），不强行合并；`crc`/`sha2` 一次性入口已委托增量结构体；`zip` 查找经 `entry_where → data` 单份委托；`rans` 频率表/重归一化/车道编码本体各异，无同构样板。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -298,7 +305,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored（9 bench + 6 iai）/ 0 failed |
+| `cargo test --workspace --all-targets` | 320 passed（llm 245 + testkit 56 + xtask 19）+ 15 ignored（9 bench + 6 iai）/ 0 failed |
 | 生产路径 `NotImplemented` 返回 / `todo!` / `unimplemented!` / `FIXME` | 扫描为 0（`FrameError::NotImplemented` 变体保留供后端边界） |
 
 ### 6.2 相对 §3 P2 清单的状态变迁
@@ -347,7 +354,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 | `cargo check --workspace --all-targets` | 0 error |
 | `cargo clippy --workspace --all-targets` | 0 warning |
 | `cargo fmt --check` | 通过 |
-| `cargo test --workspace --all-targets` | 320 passed（llm2 245 + testkit 56 + xtask 19）+ 15 ignored / 0 failed |
+| `cargo test --workspace --all-targets` | 320 passed（llm 245 + testkit 56 + xtask 19）+ 15 ignored / 0 failed |
 | xtask 十阶段 | 全部通过 |
 | `src/std` 行数 | 2963 → 2879（净 −84）；PRNG 夹具上移 `src/test.rs` +15 |
 
@@ -362,7 +369,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 
 - 新增 `src/std/weight.rs`（497 行）：`.u` 容器记录（名 / DTag / 形状 / 原始字节），按标量宽可逆字节分段，每流复用 `std::compress` rANS 帧，记录头 + 帧体 + CRC-32 封装；入口 `compr` / `decompr`，零新增第三方依赖。
 - 设计与论证见 `docs/weight-compress-design.md`：熵下界与互逆证明、四层正交拆解、帕累托权衡、验证体系、风险清单与交叉审计提示词。
-- 测试：10 条 rstest 往返 / 边界 / 损坏注入用例 + 2 条 `#[ignore]` 基准（合成重尾、真实 `.safetensors` 经 `LLM2_WEIGHT_FILE` 注入）。
+- 测试：10 条 rstest 往返 / 边界 / 损坏注入用例 + 2 条 `#[ignore]` 基准（合成重尾、真实 `.safetensors` 经 `LLM_WEIGHT_FILE` 注入）。
 - 落地后门禁：check 0 error、clippy 0 warning、fmt 干净、330 passed（255 + 56 + 19）+ 17 ignored / 0 failed、xtask 十阶段全过；`src/std` 合计 3339 行。
 
 ### 7.7 `std::compress` 加固与精简（零行为变更）
@@ -400,7 +407,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 | 新仓合计 | `src/weight.rs` + `src/format/{mod,own,safe_tensors,gguf}.rs` | 5 | 1753 | rstest 26 条（weight 9 + format 17） |
 
 - 行数：新仓为旧仓总量（9166）的 **19.1%**，净减 **80.9%**；分侧口径：weights 323 / 6125 ≈ **5.3%**，formats 1430 / 3041 ≈ **47.0%**。
-- 门禁（本轮 P0+P1 落地后复测）：`cargo check --workspace --all-targets` 0 error；`clippy` 0 warning；`fmt --check` 通过；`cargo test --workspace --all-targets` **331 passed**（llm2 255 + testkit 56 + xtask 19）+ 15 ignored / 0 failed；xtask 十阶段全部通过。
+- 门禁（本轮 P0+P1 落地后复测）：`cargo check --workspace --all-targets` 0 error；`clippy` 0 warning；`fmt --check` 通过；`cargo test --workspace --all-targets` **331 passed**（llm 255 + testkit 56 + xtask 19）+ 15 ignored / 0 failed；xtask 十阶段全部通过。
 
 ### 8.2 weights 能力矩阵
 
@@ -459,7 +466,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 | 11 | 命名过滤 / 改名规则 | `naming.rs` 305 | `weight/naming.rs`：白名单 OR + 黑名单优先、精确 / 前缀改名、碰撞拒绝、段级路径匹配 | **已落地** |
 | 12 | 静态格式注册表 / Tier 分级 | `format.rs` 312 | `weight/mod.rs`：闭集 `REGISTRY`、`Tier{Native, ImportReady, Reserved}`、`probe` 魔数优先 + 扩展名兜底 | **已落地** |
 
-**本轮门禁基线**：`cargo check` / `clippy` 0 告警、`fmt --check` 干净；`cargo test --workspace --all-targets` 334 passed（llm2）/ 56 passed（testkit，15 ignored）/ 19 passed（xtask），0 failed；`cargo run -p xtask` 十阶段全过。能力在新仓既有基座上收敛实现，未照搬旧仓文件结构。
+**本轮门禁基线**：`cargo check` / `clippy` 0 告警、`fmt --check` 干净；`cargo test --workspace --all-targets` 334 passed（llm）/ 56 passed（testkit，15 ignored）/ 19 passed（xtask），0 failed；`cargo run -p xtask` 十阶段全过。能力在新仓既有基座上收敛实现，未照搬旧仓文件结构。
 
 ### 8.6 本轮取舍（显式记录，非缺陷漏记）
 
