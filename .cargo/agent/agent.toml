@@ -329,6 +329,24 @@ touches = ["src/device/driver.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "G7"
+phase = 2
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 3
+risk = 2
+title = "生产链 gpu 设备张量对拍回路：后端清单抽取共享口，e2e 厂商精确键命中并与 oracle 容差对账"
+accept = [
+  "pipeline 局部 cfg 后端清单抽取为公开 backend_factories()，assemble_dispatcher 复用；testkit 同一清单遍历选核，消除装配侧与测试侧重复栈清单，不写按栈分支",
+  "run_gpu_matmul 遍历后端设备选核，仅选中键设备非 cpu（!is_cpu）认定厂商精确命中；族参考回退（cpu）不计 gpu 命中；无精确键返回 skip 原因且阶段 ok=true，不伪造命中",
+  "命中候选经 forward 产出，与 reference_dispatcher oracle 复用既有 compare_outputs/all_matched 容差对账；default 无 feature 记 skip，metal-mps 专项精确命中对拍一致；fmt/clippy/test 门禁绿，all-features 0 error",
+]
+touches = ["src/pipeline.rs", "testkit/src/e2e.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "A3"
 phase = 2
 kind = "wire"
