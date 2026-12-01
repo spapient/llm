@@ -221,6 +221,24 @@ touches = ["src/device/framework.rs", "src/storage.rs", "src/context.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "A2"
+phase = 2
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 1
+title = "e2e 回路参考档回退补数值 oracle 对拍：形状校验升级为容差对账"
+accept = [
+  "run_reference_fallback 构造确定性 f32 输入；装配链 dispatcher 输出与 reference_dispatcher oracle 经既有 compare_outputs/all_matched 容差对账，不匹配回带 Err",
+  "复用 verify 对账设施，不另造比对逻辑；参考内核数值语义与既有测试断言不变",
+  "fmt/clippy/test 门禁绿；e2e 回路报告全部阶段通过",
+]
+touches = ["testkit/src/e2e.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "A3"
 phase = 2
 kind = "wire"
