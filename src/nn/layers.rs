@@ -25,6 +25,21 @@ trait LeafBag {
     fn bag_mut(&mut self) -> &mut ParamBag;
 }
 
+/// 为持 `bag: ParamBag` 字段的叶子层生成 [`LeafBag`] 取出器实现；字段名固定 `bag`。
+macro_rules! leaf_bag {
+    ($struct:ident) => {
+        impl LeafBag for $struct {
+            fn bag(&self) -> &ParamBag {
+                &self.bag
+            }
+
+            fn bag_mut(&mut self) -> &mut ParamBag {
+                &mut self.bag
+            }
+        }
+    };
+}
+
 impl<T: LeafBag + Send + Sync> Module for T {
     fn name(&self) -> &str {
         self.bag().name()
@@ -121,15 +136,7 @@ impl Layer for Linear {
     }
 }
 
-impl LeafBag for Linear {
-    fn bag(&self) -> &ParamBag {
-        &self.bag
-    }
-
-    fn bag_mut(&mut self) -> &mut ParamBag {
-        &mut self.bag
-    }
-}
+leaf_bag!(Linear);
 
 // ── 嵌入层 ──────────────────────────────────────────────────────────────
 
@@ -181,15 +188,7 @@ impl Layer for Embedding {
     }
 }
 
-impl LeafBag for Embedding {
-    fn bag(&self) -> &ParamBag {
-        &self.bag
-    }
-
-    fn bag_mut(&mut self) -> &mut ParamBag {
-        &mut self.bag
-    }
-}
+leaf_bag!(Embedding);
 
 // ── 归一化族 ────────────────────────────────────────────────────────────
 
@@ -249,15 +248,7 @@ impl Layer for RmsNorm {
     }
 }
 
-impl LeafBag for RmsNorm {
-    fn bag(&self) -> &ParamBag {
-        &self.bag
-    }
-
-    fn bag_mut(&mut self) -> &mut ParamBag {
-        &mut self.bag
-    }
-}
+leaf_bag!(RmsNorm);
 
 /// 层归一化：均值中心化后按方差归一化，再乘可学习权重；无 bias（bias 留 P2）。
 pub struct LayerNorm {
@@ -315,15 +306,7 @@ impl Layer for LayerNorm {
     }
 }
 
-impl LeafBag for LayerNorm {
-    fn bag(&self) -> &ParamBag {
-        &self.bag
-    }
-
-    fn bag_mut(&mut self) -> &mut ParamBag {
-        &mut self.bag
-    }
-}
+leaf_bag!(LayerNorm);
 
 // ── 无参数激活族 ─────────────────────────────────────────────────────────
 
@@ -361,15 +344,7 @@ impl Layer for Softmax {
     }
 }
 
-impl LeafBag for Softmax {
-    fn bag(&self) -> &ParamBag {
-        &self.bag
-    }
-
-    fn bag_mut(&mut self) -> &mut ParamBag {
-        &mut self.bag
-    }
-}
+leaf_bag!(Softmax);
 
 /// GELU（erf 精确口径）激活；无参数。
 pub struct Gelu {
@@ -399,15 +374,7 @@ impl Layer for Gelu {
     }
 }
 
-impl LeafBag for Gelu {
-    fn bag(&self) -> &ParamBag {
-        &self.bag
-    }
-
-    fn bag_mut(&mut self) -> &mut ParamBag {
-        &mut self.bag
-    }
-}
+leaf_bag!(Gelu);
 
 // ── 组合容器 ────────────────────────────────────────────────────────────
 
