@@ -5,7 +5,7 @@
 #      系统 OpenCL ICD（无编译桥，全平台可用，含 macOS OpenCL 1.2）。
 #   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
 #      运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name /
-#      llm_dev_handle / llm_cap_flags / llm_sgemm）。桥内再动态解析 OpenCL 符号，
+#      llm_dev_handle / llm_cap_flags / llm_sgemm / llm_hgemm）。桥内再动态解析 OpenCL 符号，
 #      因此编译只需要 C++ 编译器，不需要 OpenCL SDK / 头文件 / OpenCL.lib。
 #
 # 内核选型与调优结论见 src/device/README.md 的 OpenCL 段：Intel 核显大矩阵
@@ -19,7 +19,8 @@ source = '''
 // 同口径），因此本桥只需一个 C++ 编译器，不需要 OpenCL 头文件 / OpenCL.lib。
 //
 // 性能口径（Intel 核显，进程级单例 + 互斥，与 sycl/metal 桥同策略）：
-//   - context / queue / program / 三个 kernel 只建一次；
+//   - context / queue / program / 内核句柄只建一次（xe/block/base 三个 f32 内核，
+//     外加可选 f16 内核 k16，设备无 cl_khr_fp16 时为 NULL）；
 //   - A/B/C 缓冲按需扩容复用，不随调用反复分配；
 //   - 驻留统一走设备缓冲 + 阻塞 DMA 拷贝：UHD750 实测与 USE_HOST_PTR / SVM
 //     零拷贝同档（核显共享内存，差异被时钟噪声淹没），且语义严格正确——
@@ -555,7 +556,7 @@ sgemm_xe_f16(const __global half *A, const __global half *B, __global half *C,
     const int lx = get_local_id(0);
     const int ly = get_local_id(1);
     const int gid = get_group_id(0);
-    const int nt = get_num_groups(1);
+    const int nt = (N + XE_BN - 1) / XE_BN; // 列块数按 tile 自算，不依赖工作组维度
     const int tn = gid % nt;
     const int tm = gid / nt;
     const int bm0 = tm * XE_BM;
@@ -641,12 +642,10 @@ struct Engine {
     cl_kernel xe;
     cl_kernel block;
     cl_kernel base;
-    cl_kernel k16; // sgemm_xe_f16（split-K 部分和），设备无 cl_khr_fp16 时为 NULL
-    cl_kernel kred; // f16_reduce
+    cl_kernel k16; // sgemm_xe_f16（half 内积 + fp32 累加），设备无 cl_khr_fp16 时为 NULL
     int intel;
     Buf a, b, c;
     Buf ha, hb, hc; // fp16 驻留（容量按字节计）
-    Buf hp;         // split-K fp32 部分和
 };
 
 // sgemm/hgemm 共用一个引擎与一把锁（进程级单例）。
@@ -694,9 +693,7 @@ static Engine *engine_create() {
     e->xe = clCreateKernel(e->prog, "sgemm_xe", &rc);
     e->block = clCreateKernel(e->prog, "sgemm_block", &rc);
     e->base = clCreateKernel(e->prog, "sgemm", &rc);
-    e->k16 = clCreateKernel(e->prog, "sgemm_xe_f16", &rc); // 无 fp16 时编译期已剔除
-    e->kred = clCreateKernel(e->prog, "f16_reduce", &rc);
-    if (!e->kred) e->k16 = NULL; // 归约内核不可用时整路回退
+    e->k16 = clCreateKernel(e->prog, "sgemm_xe_f16", &rc); // 无 fp16 扩展时句柄为 NULL，hgemm 回退 fp32
     if (!e->xe || !e->block || !e->base) {
         delete e;
         return NULL;
@@ -870,41 +867,30 @@ LLM_EXPORT int llm_hgemm(int m, int n, int k, const uint16_t *a, const uint16_t 
         std::lock_guard<std::mutex> lock(g_engine_mtx);
         static Engine *e = engine_create();
         if (!e) return -1;
-        // 与 fp32 xe 相同的整块对齐约束；不满足则走下方 fp32 回退。
-        if (e->k16 && e->intel && m % 128 == 0 && n % 64 == 0 && k % 16 == 0) {
+        // 与 f16 内核 tile 对齐：BM=128、BN=32、BK=16；不满足则走下方 fp32 回退。
+        if (e->k16 && e->intel && m % 128 == 0 && n % 32 == 0 && k % 16 == 0) {
             const size_t na = (size_t)m * (size_t)k * 2;
             const size_t nb = (size_t)k * (size_t)n * 2;
             const size_t nc = (size_t)m * (size_t)n * 2;
-            const int mn = m * n;
-            const int chunks = (k + 1023) / 1024; // 与内核 XE_CHUNK=1024 对应
-            const size_t np = (size_t)chunks * (size_t)mn * sizeof(float);
-            // 部分和分配失败（内存不足）时不报错，落回 fp32 路径。
+            // 缓冲分配失败（内存不足）时不报错，落回 fp32 路径。
             if (ensure_dev(e, &e->ha, na) == 0 && ensure_dev(e, &e->hb, nb) == 0 &&
-                ensure_dev(e, &e->hc, nc) == 0 && ensure_dev(e, &e->hp, np) == 0) {
+                ensure_dev(e, &e->hc, nc) == 0) {
                 if (clEnqueueWriteBuffer(e->queue, e->ha.dev, CL_TRUE, 0, na, a, 0, NULL, NULL) != 0 ||
                     clEnqueueWriteBuffer(e->queue, e->hb.dev, CL_TRUE, 0, nb, b, 0, NULL, NULL) != 0)
                     return -3;
                 const size_t mt = ((size_t)m + 127) / 128;
-                const size_t nt = ((size_t)n + 63) / 64;
-                size_t gws[3] = {mt * nt * 8, 16, (size_t)chunks};
-                size_t lws[3] = {8, 16, 1};
+                const size_t nt = ((size_t)n + 31) / 32;
+                // 1D gid 展开（N 最快），与 sgemm_xe 的网格约定一致；lws=(8,16)。
+                size_t gws[2] = {mt * nt * 8, 16};
+                size_t lws[2] = {8, 16};
                 if (clSetKernelArg(e->k16, 0, sizeof(cl_mem), &e->ha.dev) != 0 ||
                     clSetKernelArg(e->k16, 1, sizeof(cl_mem), &e->hb.dev) != 0 ||
-                    clSetKernelArg(e->k16, 2, sizeof(cl_mem), &e->hp.dev) != 0 ||
+                    clSetKernelArg(e->k16, 2, sizeof(cl_mem), &e->hc.dev) != 0 ||
                     clSetKernelArg(e->k16, 3, sizeof(int), &m) != 0 ||
                     clSetKernelArg(e->k16, 4, sizeof(int), &n) != 0 ||
                     clSetKernelArg(e->k16, 5, sizeof(int), &k) != 0)
                     return -3;
-                if (clEnqueueNDRangeKernel(e->queue, e->k16, 3, NULL, gws, lws, 0, NULL, NULL) != 0)
-                    return -4;
-                size_t rgws[1] = {(size_t)((mn + 255) / 256) * 256};
-                size_t rlws[1] = {256};
-                if (clSetKernelArg(e->kred, 0, sizeof(cl_mem), &e->hp.dev) != 0 ||
-                    clSetKernelArg(e->kred, 1, sizeof(cl_mem), &e->hc.dev) != 0 ||
-                    clSetKernelArg(e->kred, 2, sizeof(int), &mn) != 0 ||
-                    clSetKernelArg(e->kred, 3, sizeof(int), &chunks) != 0)
-                    return -3;
-                if (clEnqueueNDRangeKernel(e->queue, e->kred, 1, NULL, rgws, rlws, 0, NULL, NULL) != 0)
+                if (clEnqueueNDRangeKernel(e->queue, e->k16, 2, NULL, gws, lws, 0, NULL, NULL) != 0)
                     return -4;
                 if (clEnqueueReadBuffer(e->queue, e->hc.dev, CL_TRUE, 0, nc, c, 0, NULL, NULL) != 0)
                     return -6;

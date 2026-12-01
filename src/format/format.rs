@@ -6,7 +6,7 @@
 use super::wire::{bad, DTypeTable, Layout};
 use crate::std::error::Result;
 use crate::std::toml::{self, extract, table_array, Table, Value};
-use crate::weight::{CodecCategory, FormatKind};
+use crate::weight::{CodecCategory, FormatKind, REGISTRY};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -29,15 +29,6 @@ const SPEC_KEYS: &[&str] = &[
     "member_prefix",
     "member_suffix",
     "dtypes",
-];
-
-/// 本层登记的全部格式族。
-pub(super) const FORMAT_KINDS: &[FormatKind] = &[
-    FormatKind::L2m,
-    FormatKind::SafeTensors,
-    FormatKind::Gguf,
-    FormatKind::Torch,
-    FormatKind::Numpy,
 ];
 
 /// 跨格式共用限额。
@@ -109,9 +100,9 @@ fn magic_bytes(text: &str, label: &str) -> Result<Vec<u8>> {
 
 /// 格式名 → 族；未登记的名字在装载期拒绝。
 fn kind_of(name: &str) -> Result<FormatKind> {
-    FORMAT_KINDS
+    REGISTRY
         .iter()
-        .copied()
+        .map(|descriptor| descriptor.kind)
         .find(|kind| kind.short_name() == name)
         .ok_or_else(|| bad!("format archive: unknown format '{name}'"))
 }

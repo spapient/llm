@@ -103,10 +103,10 @@ pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::format::{assemble, FORMAT_KINDS};
+    use super::format::assemble;
     use super::*;
     use crate::dtype::DType;
-    use crate::weight::WeightEntry;
+    use crate::weight::{REGISTRY, WeightEntry};
 
     // ── 线格式档案 ──
 
@@ -114,8 +114,9 @@ mod tests {
         let loaded = assemble("").expect("随仓格式档案装配");
         assert_eq!(loaded.limits.max_prealloc, 4096);
         assert_eq!(loaded.limits.max_rank, 8);
-        for kind in FORMAT_KINDS {
-            let spec = loaded.specs.get(kind).expect("每种格式有规格");
+        for descriptor in REGISTRY {
+            let kind = descriptor.kind;
+            let spec = loaded.specs.get(&kind).expect("每种格式有规格");
             assert_eq!(spec.magic, kind.magic().unwrap_or_default().to_vec());
         }
         assert_eq!(spec(FormatKind::L2m).checksum.as_deref(), Some("fnv1a32"));
@@ -130,10 +131,11 @@ mod tests {
 
     crate::rstest!(format_archive_covers_every_format_with_dtype_table, [] {
         let loaded = assemble("").expect("内置层装配");
-        for kind in FORMAT_KINDS {
-            let spec = loaded.specs.get(kind).expect("每种格式有规格");
+        for descriptor in REGISTRY {
+            let kind = descriptor.kind;
+            let spec = loaded.specs.get(&kind).expect("每种格式有规格");
             // L2MF 用仓内精度 repr 字节，其余四种格式的码位表必须非空。
-            assert_eq!(spec.dtypes.iter().count() > 0, *kind != FormatKind::L2m);
+            assert_eq!(spec.dtypes.iter().count() > 0, kind != FormatKind::L2m);
         }
         assert_eq!(
             spec(FormatKind::SafeTensors).dtypes.decode("BOOL").expect("BOOL"),

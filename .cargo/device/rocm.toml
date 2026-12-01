@@ -10,7 +10,7 @@ library = [
     { vendor = "hygon", path = "libhygonhip64.so" },
 ]
 probe = "indexed"
-probe_symbols = { count = "hipGetDeviceCount", name = "hipGetDeviceName" }
+probe_symbols = { count = "hipGetDeviceCount", name = "hipDeviceGetName" }
 driver = "init-context"
 driver_symbols = { init = "hipInit", open = "hipCtxCreate" }
 handle = "opaque"

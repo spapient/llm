@@ -59,6 +59,8 @@ shared_mem = { fn = "clGetDeviceInfo", attr = "CL_DEVICE_LOCAL_MEM_SIZE" }
 max_threads = { fn = "clGetDeviceInfo", attr = "CL_DEVICE_MAX_WORK_GROUP_SIZE" }
 # OpenCL 半精度为可选能力（CL_DEVICE_HALF_FP_CONFIG），并非全设备支持；
 # 不做无条件 fp16 兜底，运行期按 clGetDeviceInfo 属性实测。
+# Xe-LP（UHD750 等 Gen12 核显）无 XMX/DPAS 张量核，int8 仅走普通向量 ALU，
+# 不映射 tensor_core；int8 量化 GEMM 收益须真机探针验证，不预设能力位。
 arch_flags = []
 
 # ── Metal：版本走系统，能力走设备属性（escape hatch，objc2 直写）───────────

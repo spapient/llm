@@ -1,6 +1,8 @@
 # Vulkan 后端驱动档案 —— libloading 直接 dlopen Vulkan loader（C ABI 枚举层）。
 # 多层对象链 instance→device→queue；macOS 实际走 MoltenVK ICD。
-# L4 不接：Vulkan 生态无 cuBLAS 式通用 BLAS C ABI，零着色器约束下不伪接通。
+# L4 不接：Vulkan 生态无 cuBLAS 式通用 BLAS C ABI，GEMM 须手写 GLSL/Slang→SPIR-V
+# compute shader；零着色器约束下不伪接通。真机（Win/Apexly）SDK 1.4.363.1 工具链齐全，
+# 枚举到 UHD750（Xe-LP，无 cooperative_matrix / 无 XMX）与 A3000（NV coopmat2）。
 # 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
 
 [driver]

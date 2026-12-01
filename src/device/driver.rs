@@ -2251,7 +2251,7 @@ mod opencl {
 
 // ── AMD ROCm 绑定族（HIP C ABI，libloading 共用装载器）──────────────────────────
 //
-// 与 CUDA 同构：hipGetDeviceCount → 逐 ordinal hipGetDeviceName。win 无 AMD 设备，
+// 与 CUDA 同构：hipGetDeviceCount → 逐 ordinal hipDeviceGetName。win 无 AMD 设备，
 // 本端「先配好、后验证」：枚举路径真实走 HIP C ABI，设备缺失时 context() 安全返回 None。
 // L4 说明：rocBLAS 为 C ABI 可再接，但当前机器无 ROCm，暂不接算子（不伪接通）。
 
