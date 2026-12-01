@@ -91,6 +91,17 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         &profile.frameworks,
         crate::device::driver::sycl_factory,
     );
+    // OpenCL GPU 精确键挂 gpu:intel:0：opencl_factory 只认 opencl-* 键，内核名由
+    // registry.toml 的 opencl 字段声明（opencl.toml 内嵌桥的 sgemm_xe，Intel 核显
+    // 实测最优形状）。与 sycl 同为 vendor 档，未命中时由 native 参考兜底。
+    #[cfg(feature = "opencl")]
+    register_kernels(
+        &mut dispatcher,
+        &profile.kernels,
+        crate::device::DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+        &profile.frameworks,
+        crate::device::driver::opencl_factory,
+    );
     dispatcher
 }
 

@@ -391,7 +391,8 @@ mod libload {
     feature = "metal",
     feature = "sycl",
     feature = "cuda",
-    feature = "musa"
+    feature = "musa",
+    feature = "opencl"
 ))]
 mod native {
     use super::*;
@@ -414,14 +415,20 @@ mod native {
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
 
     /// 能力位（与 `llm_cap_flags` 对应）。
+    /// opencl 仅用 L4 契约，L3 能力实测走 libloading 族，故这些项可能未引用。
+    #[allow(dead_code)]
     pub(crate) const CAP_FP16: i32 = 1;
+    #[allow(dead_code)]
     pub(crate) const CAP_BF16: i32 = 2;
 
     pub(crate) struct Bridge {
         _lib: libloading::Library,
         pub count: FnDevCount,
+        #[allow(dead_code)]
         pub name: FnDevName,
+        #[allow(dead_code)]
         pub handle: Option<FnDevHandle>,
+        #[allow(dead_code)]
         pub cap_flags: Option<FnCapFlags>,
         #[allow(dead_code)] // L4 契约入口：metal/cuda 等算子工厂使用，sycl 仅用 L3
         pub sgemm: Option<FnSgemm>,
@@ -434,6 +441,7 @@ mod native {
     unsafe impl Send for Bridge {}
     unsafe impl Sync for Bridge {}
 
+    #[allow(dead_code)] // L3 枚举/句柄/能力实测仅 metal/cuda/sycl 使用，opencl 只用 L4 契约
     impl Bridge {
         /// 设备名（两段式：固定缓冲，失败给空串）。
         pub fn device_name(&self, idx: i32) -> String {
@@ -612,6 +620,7 @@ mod native {
     }
 
     /// 通用设备枚举：`llm_dev_count` + `llm_dev_name`，vendor 由调用方给定。
+    #[allow(dead_code)] // opencl 仅 L4 使用桥；L3 枚举属 metal/cuda/sycl
     pub(crate) fn enumerate(b: &Bridge, vendor: fn(&str) -> &'static str) -> Vec<DetectedDevice> {
         // SAFETY: 桥符号为 C ABI。
         let n = unsafe { (b.count)() };
@@ -632,17 +641,41 @@ mod native {
     // ── 通用 L3 适配：metal / cuda 共享（上下文 + 句柄 + 能力实测）────────────────
 
     /// 通用 native 后端上下文：持桥句柄。metal / cuda 共用，替代各自的 XxxContext。
-    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa", feature = "sycl"))]
+    #[cfg(any(
+        feature = "metal",
+        feature = "cuda",
+        feature = "musa",
+        feature = "sycl",
+        feature = "opencl"
+    ))]
     pub(crate) struct Ctx {
         pub bridge: Arc<Bridge>,
     }
-    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa", feature = "sycl"))]
+    #[cfg(any(
+        feature = "metal",
+        feature = "cuda",
+        feature = "musa",
+        feature = "sycl",
+        feature = "opencl"
+    ))]
     unsafe impl Send for Ctx {}
-    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa", feature = "sycl"))]
+    #[cfg(any(
+        feature = "metal",
+        feature = "cuda",
+        feature = "musa",
+        feature = "sycl",
+        feature = "opencl"
+    ))]
     unsafe impl Sync for Ctx {}
 
     /// 进程级后端上下文（按名缓存）：桥装载成功且有设备才接通，否则 `None` 降级。
-    #[cfg(any(feature = "metal", feature = "cuda", feature = "musa", feature = "sycl"))]
+    #[cfg(any(
+        feature = "metal",
+        feature = "cuda",
+        feature = "musa",
+        feature = "sycl",
+        feature = "opencl"
+    ))]
     pub(crate) fn ctx(name: &'static str) -> Option<Arc<Ctx>> {
         type CtxCache = OnceLock<Mutex<HashMap<&'static str, Option<Arc<Ctx>>>>>;
         static CTXS: CtxCache = OnceLock::new();
@@ -687,7 +720,8 @@ mod native {
         feature = "metal-mps",
         feature = "cuda",
         feature = "musa",
-        feature = "sycl"
+        feature = "sycl",
+        feature = "opencl"
     ))]
     pub(crate) mod vendor {
         use super::{ctx, Ctx};
@@ -715,10 +749,14 @@ mod native {
             fn from_label(label: &str) -> Option<Self> {
                 match label {
                     // muBLAS 兼容 cuBLAS 命名（cublasSgemm），亦接受独立 mublasSgemm 别名；
-                    // mklSgemm 为 oneMKL SYCL GEMM 预置内核（Intel GPU）。
-                    "MPSMatrixMultiplication" | "cublasSgemm" | "mublasSgemm" | "mklSgemm" => {
-                        Some(Self::MatMul)
-                    }
+                    // mklSgemm 为 oneMKL SYCL GEMM 预置内核（Intel GPU）；
+                    // sgemmXe 为 opencl.toml 内嵌桥的 OpenCL C GEMM（Intel 核显走
+                    // sgemm_xe 实测最优形状，小矩阵 / 其他厂商由桥内降级）。
+                    "MPSMatrixMultiplication"
+                    | "cublasSgemm"
+                    | "mublasSgemm"
+                    | "mklSgemm"
+                    | "sgemmXe" => Some(Self::MatMul),
                     "MPSMatrixSoftMax" => Some(Self::SoftMax),
                     _ => None,
                 }
@@ -1044,6 +1082,7 @@ mod native {
 /// 见各端对 `native::vendor` 的一行委托。新增后端 = 调一次本宏 + 一行 L4 委托 + 一份
 /// `<name>.toml` 配置，无需再写 L3 适配代码。调用处需 `use super::native::{self, handle,
 /// measure, Ctx}` 与 `use super::*`（与原薄壳一致，故现有导入与测试不受影响）。
+#[allow(unused_macros)] // 仅 metal/cuda/musa 展开；sycl/opencl 单独构建时未引用
 macro_rules! native_l3 {
     (backend = $backend:literal, vendor = $vendor:literal, version = $version:literal) => {
         fn vendor_name(_name: &str) -> &'static str {
@@ -1195,6 +1234,7 @@ mod metal {
                             cublas: None,
                             musa: None,
                             sycl: None,
+                            opencl: None,
                         })
                         .collect(),
                 }
@@ -1466,6 +1506,7 @@ mod cuda {
                     cublas: Some("cublasSgemm".to_string()),
                     musa: None,
                     sycl: None,
+                    opencl: None,
                 }],
             }
         }
@@ -1653,6 +1694,7 @@ mod musa {
                     cublas: None,
                     musa: Some("mublasSgemm".to_string()),
                     sycl: None,
+                    opencl: None,
                 }],
             }
         }
@@ -1933,6 +1975,23 @@ mod opencl {
         )
     }
 
+    // ── L4 OpenCL C 内核：opencl.toml 内嵌桥 → native 通用工厂 ──────────────
+    //
+    // L3 仍走上方 libloading 直读系统 ICD（全平台可用）；L4 由 native 引擎编译并
+    // 装载 opencl.toml 内嵌桥。Intel 核显大矩阵命中 sgemm_xe（128×64 tile /
+    // 8×8 每线程 / BK=16 / SG8 / 1D N-fastest swizzle），小矩阵与其他厂商由桥内
+    // 降级到 baseline / sgemm_block；细粒度 SVM 设备上输入输出走 CPU memcpy 零拷贝。
+
+    use super::native;
+    use crate::contract::Kernel;
+    use crate::device::registry::KernelEntry;
+    use crate::dtype::DType;
+    use crate::std::shape::MemoryLayout;
+    use crate::strategy::KernelStrategy;
+    use std::collections::HashMap;
+
+    native_l4! { backend = "opencl", field = opencl, prefix = "opencl-", factory = opencl_factory, map = opencl_map, cache = OPENCL_MAP }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1999,6 +2058,174 @@ mod opencl {
             };
             assert_eq!(fw.info(&intel_gpu()).expect("info").driver_version.as_deref(), Some("OpenCL"));
             assert_eq!(fw.health(&intel_gpu()).expect("health"), Health::Healthy);
+        });
+
+        // ── L4：opencl.toml 内嵌桥真机对拍（无设备 / 无编译器时跳过）──────────
+
+        use crate::contract::ExecutionContext;
+        use crate::device::{FrameworkArchive, KernelArchive};
+        use crate::prof::operator::OpKind;
+        use crate::reference::host::{self, read_view, write_view};
+        use crate::registry::Dispatcher;
+        use crate::tensor::TensorView;
+
+        struct GpuCtx(DeviceId);
+        impl ExecutionContext for GpuCtx {
+            fn device(&self) -> DeviceId {
+                self.0.clone()
+            }
+        }
+
+        fn shipped_frameworks() -> FrameworkArchive {
+            let paths = crate::meta::archive_paths();
+            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
+                .expect("framework archive parses");
+            FrameworkArchive::from_table(&table).expect("framework archive valid")
+        }
+
+        /// 桥内首块 GPU；无 OpenCL 设备或本机无 C++ 编译器时为 None（测试跳过）。
+        fn bridge_gpu() -> Option<DeviceId> {
+            let ctx = native::ctx("opencl")?;
+            native::enumerate(&ctx.bridge, vendor_name)
+                .first()
+                .map(|d| d.id.clone())
+        }
+
+        fn opencl_archive() -> KernelArchive {
+            KernelArchive {
+                kernels: vec![KernelEntry {
+                    name: "opencl-matmul".to_string(),
+                    kind: OpKind::Matmul,
+                    strategy: KernelStrategy::Vendor,
+                    backend: "opencl".to_string(),
+                    fallback: false,
+                    dtypes: vec![DType::F32],
+                    mps: None,
+                    cublas: None,
+                    musa: None,
+                    sycl: None,
+                    opencl: Some("sgemmXe".to_string()),
+                }],
+            }
+        }
+
+        fn opencl_dispatcher(device: DeviceId) -> Dispatcher {
+            let mut dispatcher =
+                Dispatcher::from_profile(&crate::profile::ProfileConfig::default());
+            crate::reference::register_kernels(
+                &mut dispatcher,
+                &opencl_archive(),
+                device,
+                &shipped_frameworks(),
+                opencl_factory,
+            );
+            dispatcher
+        }
+
+        fn f32_view(dims: &[usize], elems: &[f32], device: DeviceId) -> TensorView {
+            write_view(dims, elems, device).expect("view")
+        }
+
+        fn run_opencl(
+            dispatcher: &Dispatcher,
+            device: DeviceId,
+            inputs: &[TensorView],
+        ) -> Vec<f32> {
+            let kernel = dispatcher
+                .select(
+                    OpKind::Matmul,
+                    device.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    inputs,
+                )
+                .expect("select opencl kernel");
+            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+            let outs = kernel.forward(&GpuCtx(device), inputs).expect("forward");
+            read_view::<f32>(&outs[0]).expect("read output").elems
+        }
+
+        fn assert_close(actual: &[f32], expected: &[f32]) {
+            assert_eq!(actual.len(), expected.len(), "length mismatch");
+            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-3 + 1e-3 * e.abs(),
+                    "index {i}: opencl {a} vs reference {e}"
+                );
+            }
+        }
+
+        // 配置事实源：opencl 标签取自 registry.toml（内嵌桥 sgemm_xe 内核族）。
+        crate::rstest!(opencl_map_is_config_driven, [] {
+            let map = opencl_map();
+            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("sgemmXe"));
+            assert!(!map.contains_key("softmax"));
+        });
+
+        // 矩阵乘：真机 OpenCL 内核 vs 主机 oracle。覆盖 baseline（小矩阵）、
+        // sgemm_xe fast 路径（128×64×64 整块 tile）与边界路径（127×129×33 非对齐）。
+        crate::rstest!(opencl_matmul_matches_reference, [] {
+            let Some(device) = bridge_gpu() else { return };
+            let d = opencl_dispatcher(device.clone());
+            for (m, n, k) in [(2usize, 2usize, 2usize), (3, 5, 7), (127, 129, 33), (128, 64, 64)]
+            {
+                let a_elems: Vec<f32> = (0..m * k)
+                    .map(|i| ((i * 7 % 13) as f32 - 6.0) / 8.0)
+                    .collect();
+                let b_elems: Vec<f32> = (0..k * n)
+                    .map(|i| ((i * 5 % 11) as f32 - 5.0) / 6.0)
+                    .collect();
+                let a = f32_view(&[m, k], &a_elems, device.clone());
+                let b = f32_view(&[k, n], &b_elems, device.clone());
+                let expected =
+                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                        .unwrap();
+                let actual = run_opencl(&d, device.clone(), &[a, b]);
+                assert_close(&actual, &expected);
+            }
+        });
+
+        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
+        crate::rstest!(opencl_production_assembly_wires_gpu_and_cpu, [] {
+            let Some(device) = bridge_gpu() else { return };
+            if device.vendor.as_str() != "intel" {
+                return; // 生产精确键挂 gpu:intel:0，仅 Intel 设备校验
+            }
+            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+            let d = crate::pipeline::assemble_dispatcher(&profile);
+            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0], device.clone());
+            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0], device.clone());
+            let gpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    device.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("gpu select");
+            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
+            let cpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    DeviceId::cpu(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("cpu select");
+            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
+            let expected =
+                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                    .unwrap();
+            let actual = read_view::<f32>(
+                &gpu_kernel
+                    .forward(&GpuCtx(device), &[a.clone(), b.clone()])
+                    .expect("gpu forward")[0],
+            )
+            .expect("read gpu out")
+            .elems;
+            assert_close(&actual, &expected);
         });
     }
 }
@@ -2445,6 +2672,7 @@ mod sycl {
                     cublas: None,
                     musa: None,
                     sycl: Some("mklSgemm".to_string()),
+                    opencl: None,
                 }],
             }
         }
@@ -2617,6 +2845,8 @@ pub use cuda::cuda_factory;
 pub use metal::metal_factory;
 #[cfg(feature = "musa")]
 pub use musa::musa_factory;
+#[cfg(feature = "opencl")]
+pub use opencl::opencl_factory;
 #[cfg(feature = "sycl")]
 pub use sycl::sycl_factory;
 

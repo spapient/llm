@@ -1130,6 +1130,9 @@ pub struct KernelEntry {
     /// 厂商预置内核函数名（oneMKL SYCL 接口，如 `mklSgemm`）：声明式指定 Intel 厂商库
     /// 内核（SYCL 后端，Intel 集显/独显），无需手写 kernel；仅 sycl 后端使用，缺省为 `None`。
     pub sycl: Option<String>,
+    /// OpenCL 内核名（如 `sgemmXe`）：声明式指定 opencl.toml 内嵌桥中的 OpenCL C
+    /// 内核（Intel 核显走 sgemm_xe 实测最优形状）；仅 opencl 后端使用，缺省为 `None`。
+    pub opencl: Option<String>,
 }
 
 /// 内核档案：一条内核一条登记条目。
@@ -1211,6 +1214,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     let cublas = extract::<String>(table, "cublas");
     let musa = extract::<String>(table, "musa");
     let sycl = extract::<String>(table, "sycl");
+    let opencl = extract::<String>(table, "opencl");
     Ok(KernelEntry {
         name,
         kind,
@@ -1222,6 +1226,7 @@ fn parse_kernel(table: &Table) -> Result<KernelEntry> {
         cublas,
         musa,
         sycl,
+        opencl,
     })
 }
 
@@ -1258,6 +1263,7 @@ const KERNEL_ARCHIVE_KEYS: &[&str] = &["meta", "kernels"];
 /// 内核条目允许的键。
 const KERNEL_ENTRY_KEYS: &[&str] = &[
     "name", "kind", "strategy", "backend", "fallback", "dtypes", "mps", "cublas", "musa", "sycl",
+    "opencl",
 ];
 
 #[cfg(test)]
@@ -1613,8 +1619,9 @@ mod tests {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
         // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
-        // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）。
-        assert_eq!(kernels.kernels.len(), 19);
+        // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）
+        // + 1 个 OpenCL sgemm_xe 精确键（opencl）。
+        assert_eq!(kernels.kernels.len(), 20);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
         assert_eq!(native.len(), 14);
         for entry in &native {
@@ -1650,7 +1657,7 @@ mod tests {
         assert_eq!(musa.len(), 1);
         for entry in &musa {
             assert!(!entry.fallback);
-            // matmul 登记 f32+f16（muBLAS fp16 张量核）。
+            // matmul 登记 f32+f16（muBLAS fp16 张量核），其余算子仅 f32。
             assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：musa 精确键必须指定 muBLAS 内核函数名（兼容 cuBLAS 命名）。
@@ -1664,6 +1671,15 @@ mod tests {
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：sycl 精确键必须指定 oneMKL SYCL GEMM 预置内核。
             assert!(entry.sycl.as_deref().is_some_and(|c| c.starts_with("mkl")));
+        }
+        let opencl: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "opencl").collect();
+        assert_eq!(opencl.len(), 1);
+        for entry in &opencl {
+            assert!(!entry.fallback);
+            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert!(frameworks.get(&entry.backend).is_some());
+            // 声明式内核：opencl 精确键必须指定内嵌桥的 sgemm_xe 内核族。
+            assert_eq!(entry.opencl.as_deref(), Some("sgemmXe"));
         }
         let matmul = kernels.get("ref-matmul").expect("ref-matmul");
         assert_eq!(matmul.kind, OpKind::Matmul);

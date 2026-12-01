@@ -2041,6 +2041,7 @@ mod tests {
             cublas: None,
             musa: None,
             sycl: None,
+            opencl: None,
         }
     }
 

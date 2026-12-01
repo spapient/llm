@@ -193,3 +193,17 @@ backend = "sycl"
 fallback = false
 dtypes = ["f32"]
 sycl = "mklSgemm"
+
+# ── OpenCL 精确键（libloading 绑定族，native 内嵌桥 OpenCL C 内核）──────────────
+# 仅 opencl feature 编译期登记。opencl 字段声明 .cargo/device/opencl.toml 内嵌桥的
+# GEMM 内核族：Intel 核显大矩阵命中 sgemm_xe（128×64 tile / 8×8 每线程 / BK=16 /
+# SG8 / 1D N-fastest swizzle，UHD750 实测纯 OpenCL 最优形状），小矩阵与其他厂商由
+# 桥内降级 baseline / sgemm_block；细粒度 SVM 设备输入输出走 CPU memcpy 零拷贝。
+[[kernels]]
+name = "opencl-matmul"
+kind = "matmul"
+strategy = "vendor"
+backend = "opencl"
+fallback = false
+dtypes = ["f32"]
+opencl = "sgemmXe"

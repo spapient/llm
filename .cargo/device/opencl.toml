@@ -1,4 +1,736 @@
-# OpenCL 后端驱动档案 —— libloading 直接 dlopen 系统 OpenCL ICD（C ABI，无需编译桥）。
+# OpenCL 后端桥 —— 原生 OpenCL C API → 统一 C ABI 契约，配置驱动、多平台复用。
+#
+# 两部分能力共用本文件：
+#   1) L3 探测 / 驱动 / 固件：Rust 侧 libloading 直接 dlopen [driver].library 声明的
+#      系统 OpenCL ICD（无编译桥，全平台可用，含 macOS OpenCL 1.2）。
+#   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
+#      运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name /
+#      llm_dev_handle / llm_cap_flags / llm_sgemm）。桥内再动态解析 OpenCL 符号，
+#      因此编译只需要 C++ 编译器，不需要 OpenCL SDK / 头文件 / OpenCL.lib。
+#
+# 内核选型与调优结论见 src/device/README.md 的 OpenCL 段：Intel 核显大矩阵
+# sgemm_xe（128×64 tile / 8×8 每线程 / BK=16 / SG8 / 1D N-fastest swizzle）是
+# 纯 OpenCL 的实测最优形状；细粒度 SVM 时输入输出走 CPU memcpy 零拷贝。
+
+source = '''
+// OpenCL 后端桥 —— 原生 OpenCL C API → 统一 C ABI 契约，配置驱动、多平台复用。
+//
+// 零编译期 ICD 依赖：OpenCL 符号在运行期 dlopen/LoadLibrary 解析（与 Rust 侧 libloading
+// 同口径），因此本桥只需一个 C++ 编译器，不需要 OpenCL 头文件 / OpenCL.lib。
+//
+// 性能口径（Intel 核显，进程级单例 + 互斥，与 sycl/metal 桥同策略）：
+//   - context / queue / program / 三个 kernel 只建一次；
+//   - A/B/C 缓冲按需扩容复用，不随调用反复分配；
+//   - 驻留统一走设备缓冲 + 阻塞 DMA 拷贝：UHD750 实测与 USE_HOST_PTR / SVM
+//     零拷贝同档（核显共享内存，差异被时钟噪声淹没），且语义严格正确——
+//     USE_HOST_PTR 不保证 kernel 写回对主机指针可见（须 map 才有一致性保证），
+//     该捷径在真机对拍中读出全零，已剔除，只保留一条正确路径。
+//   - Intel 大矩阵走 sgemm_xe（128x64 tile / 8x8 每线程 / BK=16 / SG8 / 1D
+//     N-fastest swizzle），小矩阵走 16x16 baseline，其他厂商走 sgemm_block。
+
+#ifdef _WIN32
+#define LLM_EXPORT extern "C" __declspec(dllexport)
+#else
+#define LLM_EXPORT extern "C"
+#endif
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <mutex>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+
+typedef int32_t cl_int;
+typedef uint32_t cl_uint;
+typedef uint64_t cl_bitfield;
+typedef void *cl_platform_id;
+typedef void *cl_device_id;
+typedef void *cl_context;
+typedef void *cl_command_queue;
+typedef void *cl_program;
+typedef void *cl_kernel;
+typedef void *cl_mem;
+
+#define CL_DEVICE_TYPE_GPU (1UL << 2)
+#define CL_DEVICE_MAX_COMPUTE_UNITS 0x1002
+#define CL_DEVICE_NAME 0x102B
+#define CL_DEVICE_VENDOR 0x102C
+#define CL_DEVICE_EXTENSIONS 0x1030
+#define CL_DEVICE_HALF_FP_CONFIG 0x1033
+#define CL_MEM_READ_WRITE (1UL << 0)
+#define CL_MEM_USE_HOST_PTR (1UL << 3)
+#define CL_PROGRAM_BUILD_LOG 0x1183
+#define CL_TRUE 1
+
+// 必需符号（任一缺失则本后端不接通，由 Rust 侧回退参考实现）。
+#define OCL_LIST(F)                                                                  \
+    F(clGetPlatformIDs, cl_int, (cl_uint, cl_platform_id *, cl_uint *))              \
+    F(clGetDeviceIDs, cl_int,                                                        \
+      (cl_platform_id, cl_bitfield, cl_uint, cl_device_id *, cl_uint *))             \
+    F(clGetDeviceInfo, cl_int, (cl_device_id, cl_uint, size_t, void *, size_t *))    \
+    F(clCreateContext, cl_context,                                                   \
+      (const void *, cl_uint, const cl_device_id *, void *, void *, cl_int *))       \
+    F(clCreateCommandQueue, cl_command_queue,                                        \
+      (cl_context, cl_device_id, cl_bitfield, cl_int *))                             \
+    F(clCreateProgramWithSource, cl_program,                                         \
+      (cl_context, cl_uint, const char **, const size_t *, cl_int *))                \
+    F(clBuildProgram, cl_int,                                                        \
+      (cl_program, cl_uint, const cl_device_id *, const char *, void *, void *))     \
+    F(clGetProgramBuildInfo, cl_int,                                                 \
+      (cl_program, cl_device_id, cl_uint, size_t, void *, size_t *))                 \
+    F(clCreateKernel, cl_kernel, (cl_program, const char *, cl_int *))               \
+    F(clSetKernelArg, cl_int, (cl_kernel, cl_uint, size_t, const void *))            \
+    F(clEnqueueNDRangeKernel, cl_int,                                                \
+      (cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *,         \
+       const size_t *, cl_uint, const void *, void *))                               \
+    F(clFinish, cl_int, (cl_command_queue))                                          \
+    F(clCreateBuffer, cl_mem, (cl_context, cl_bitfield, size_t, void *, cl_int *))   \
+    F(clEnqueueWriteBuffer, cl_int,                                                  \
+      (cl_command_queue, cl_mem, cl_uint, size_t, size_t, const void *, cl_uint,     \
+       const void *, void *))                                                        \
+    F(clEnqueueReadBuffer, cl_int,                                                   \
+      (cl_command_queue, cl_mem, cl_uint, size_t, size_t, void *, cl_uint,           \
+       const void *, void *))                                                        \
+    F(clReleaseMemObject, cl_int, (cl_mem))
+
+#define OCL_DECL(name, ret, args) static ret(*name) args;
+OCL_LIST(OCL_DECL)
+#undef OCL_DECL
+
+#ifdef _WIN32
+#include <windows.h>
+static void *ocl_sym(void *lib, const char *name) {
+    return (void *)GetProcAddress((HMODULE)lib, name);
+}
+static void *ocl_open() { return (void *)LoadLibraryA("OpenCL.dll"); }
+#else
+#include <dlfcn.h>
+static void *ocl_sym(void *lib, const char *name) { return dlsym(lib, name); }
+static void *ocl_open() {
+#ifdef __APPLE__
+    const char *names[] = {"/System/Library/Frameworks/OpenCL.framework/OpenCL"};
+#else
+    const char *names[] = {"libOpenCL.so.1", "libOpenCL.so"};
+#endif
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        void *h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    return NULL;
+}
+#endif
+
+static int ocl_bind() {
+    static int state = 0; // 0 未装载 / 1 就绪 / -1 不可用
+    if (state != 0) return state;
+    void *lib = ocl_open();
+    if (!lib) {
+        state = -1;
+        return state;
+    }
+#define OCL_BIND(name, ret, args)                                                    \
+    do {                                                                             \
+        *(void **)(&name) = ocl_sym(lib, #name);                                     \
+        if (!name) {                                                                 \
+            state = -1;                                                              \
+            return state;                                                            \
+        }                                                                            \
+    } while (0);
+    OCL_LIST(OCL_BIND)
+#undef OCL_BIND
+    state = 1;
+    return state;
+}
+
+static void device_info_str(cl_device_id dev, cl_uint key, char *out, size_t cap) {
+    out[0] = '\0';
+    if (cap == 0) return;
+    size_t n = 0;
+    if (clGetDeviceInfo(dev, key, 0, NULL, &n) != 0 || n == 0) return;
+    if (n > cap) n = cap;
+    clGetDeviceInfo(dev, key, n, out, &n);
+    out[cap - 1] = '\0';
+}
+
+struct DevInfo {
+    cl_platform_id platform;
+    cl_device_id id;
+    char name[160];
+    char vendor[96];
+    int intel;
+};
+
+static DevInfo g_devs[32];
+static int g_ndev = -1; // -1 未扫描；>=0 设备数（0 = 无 GPU）
+
+static int scan_devices() {
+    if (g_ndev >= 0) return g_ndev;
+    g_ndev = 0;
+    if (ocl_bind() != 1) return 0;
+    cl_uint np = 0;
+    if (clGetPlatformIDs(0, NULL, &np) != 0 || np == 0) return 0;
+    cl_platform_id platforms[16];
+    if (np > 16) np = 16;
+    if (clGetPlatformIDs(np, platforms, &np) != 0) return 0;
+    for (cl_uint p = 0; p < np; p++) {
+        cl_uint nd = 0;
+        if (clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, 0, NULL, &nd) != 0) continue;
+        cl_device_id devs[16];
+        if (nd > 16) nd = 16;
+        if (nd == 0 || clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, nd, devs, &nd) != 0)
+            continue;
+        for (cl_uint d = 0; d < nd && g_ndev < 32; d++) {
+            DevInfo *info = &g_devs[g_ndev];
+            info->platform = platforms[p];
+            info->id = devs[d];
+            device_info_str(devs[d], CL_DEVICE_NAME, info->name, sizeof(info->name));
+            device_info_str(devs[d], CL_DEVICE_VENDOR, info->vendor, sizeof(info->vendor));
+            info->intel = strstr(info->vendor, "Intel") != NULL;
+            g_ndev++;
+        }
+    }
+    return g_ndev;
+}
+
+// 计算设备：优先 Intel 核显（L4 精确键挂在 gpu:intel:0），否则首块 GPU。
+static int compute_index() {
+    int n = scan_devices();
+    for (int i = 0; i < n; i++)
+        if (g_devs[i].intel) return i;
+    return n > 0 ? 0 : -1;
+}
+
+static const char *OCL_SOURCE = R"LLM_OCL(
+// OpenCL GEMM：按设备能力选内核。
+//  - sgemm_xe：128×64 tile / 128 线程 / 每线程 8×8 / BK=16 / subgroup=8，UHD750 手写最优路径。
+//  - sgemm_block：64×64 寄存器分块，强设备（AMD/独立 GPU）更优。
+//  - sgemm：16×16 baseline，保留作正确性对照与小矩阵回退。
+//
+// sgemm_xe 固定用一维 N-fastest grid：group 数 = ceil(M/BM)×ceil(N/BN)，
+// 实测优于 M-fastest、2×2/4×4 与 Morton（见 README 的 swizzle 扫描）。
+
+// Intel 子组宽度提示只影响调度，不影响结果；其他平台编译时自动退化为标准路径。
+#if defined(cl_intel_subgroups)
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#define XE_SG_ATTR __attribute__((intel_reqd_sub_group_size(XE_SG)))
+#else
+#define XE_SG_ATTR
+#endif
+
+// ---------------------------------------------------------------- baseline
+#define TILE 16
+
+__kernel void sgemm(
+    __global const float *A, __global const float *B, __global float *C,
+    int M, int N, int K) {
+    __local float a_tile[TILE][TILE];
+    __local float b_tile[TILE][TILE];
+
+    int group_row = get_group_id(0);
+    int group_col = get_group_id(1);
+    int lx = get_local_id(0);
+    int ly = get_local_id(1);
+
+    int row = group_row * TILE + ly;
+    int col = group_col * TILE + lx;
+
+    float sum = 0.0f;
+    for (int t = 0; t < K; t += TILE) {
+        a_tile[ly][lx] = (row < M && t + lx < K) ? A[(size_t)row * (size_t)K + (size_t)(t + lx)] : 0.0f;
+        b_tile[ly][lx] = (t + ly < K && col < N) ? B[(size_t)(t + ly) * (size_t)N + (size_t)col] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (int p = 0; p < TILE; p++) {
+            sum += a_tile[ly][p] * b_tile[p][lx];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (row < M && col < N) {
+        C[(size_t)row * (size_t)N + (size_t)col] = sum;
+    }
+}
+
+// ---------------------------------------------------------------- 寄存器分块
+#define BM 64
+#define BN 64
+#define BK 16
+#define TM 4
+#define TN 4
+
+__kernel void sgemm_block(
+    __global const float *A, __global const float *B, __global float *C,
+    int M, int N, int K) {
+
+    // +1 padding：打散 As[lr*TM+i][p] 列向访问的 bank conflict（BK=16 是 32-bank 的一半，16-way→2-way）。
+    __local float As[BM][BK + 1];
+    __local float Bs[BK][BN];
+
+    float acc[TM][TN];
+    #pragma unroll
+    for (int i = 0; i < TM; i++)
+        #pragma unroll
+        for (int j = 0; j < TN; j++)
+            acc[i][j] = 0.0f;
+
+    const int lr = get_local_id(0);
+    const int lc = get_local_id(1);
+    const int ltid = lr * 16 + lc;
+
+    const int tgid0 = get_group_id(0);
+    const int tgid1 = get_group_id(1);
+
+    const int a_row = ltid / 4;
+    const int a_col = (ltid % 4) * 4;
+    const int b_row = ltid / 16;
+    const int b_col = (ltid % 16) * 4;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        {
+            const int g_row = tgid0 * BM + a_row;
+            const int g_col = k0 + a_col;
+            float4 v;
+            if (g_row < M && g_col + 3 < K) {
+                v = vload4(0, A + (size_t)g_row * (size_t)K + (size_t)g_col);
+            } else if (g_row < M) {
+                v = (float4)(
+                    (g_col + 0 < K) ? A[(size_t)g_row * (size_t)K + (size_t)g_col + 0] : 0.0f,
+                    (g_col + 1 < K) ? A[(size_t)g_row * (size_t)K + (size_t)g_col + 1] : 0.0f,
+                    (g_col + 2 < K) ? A[(size_t)g_row * (size_t)K + (size_t)g_col + 2] : 0.0f,
+                    (g_col + 3 < K) ? A[(size_t)g_row * (size_t)K + (size_t)g_col + 3] : 0.0f);
+            } else {
+                v = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            vstore4(v, 0, &As[a_row][a_col]);
+        }
+        {
+            const int g_row = k0 + b_row;
+            const int g_col = tgid1 * BN + b_col;
+            float4 v;
+            if (g_row < K && g_col + 3 < N) {
+                v = vload4(0, B + (size_t)g_row * (size_t)N + (size_t)g_col);
+            } else if (g_row < K) {
+                v = (float4)(
+                    (g_col + 0 < N) ? B[(size_t)g_row * (size_t)N + (size_t)g_col + 0] : 0.0f,
+                    (g_col + 1 < N) ? B[(size_t)g_row * (size_t)N + (size_t)g_col + 1] : 0.0f,
+                    (g_col + 2 < N) ? B[(size_t)g_row * (size_t)N + (size_t)g_col + 2] : 0.0f,
+                    (g_col + 3 < N) ? B[(size_t)g_row * (size_t)N + (size_t)g_col + 3] : 0.0f);
+            } else {
+                v = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            vstore4(v, 0, &Bs[b_row][b_col]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (int p = 0; p < BK; p++) {
+            float a[TM];
+            #pragma unroll
+            for (int i = 0; i < TM; i++)
+                a[i] = As[lr * TM + i][p];
+            #pragma unroll
+            for (int j = 0; j < TN; j++) {
+                const float b = Bs[p][lc * TN + j];
+                #pragma unroll
+                for (int i = 0; i < TM; i++)
+                    acc[i][j] += a[i] * b;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < TM; i++)
+        #pragma unroll
+        for (int j = 0; j < TN; j++) {
+            const int g_row = tgid0 * BM + lr * TM + i;
+            const int g_col = tgid1 * BN + lc * TN + j;
+            if (g_row < M && g_col < N)
+                C[(size_t)g_row * (size_t)N + (size_t)g_col] = acc[i][j];
+        }
+}
+
+// ---------------------------------------------------------------- Xe 8×8：每线程 64 累加器
+// 线程按 (LX,LY) 排布，每线程算 8 行×8 列；A 转置进 SLM 后每 k 只需 2 次 float4 广播读。
+#ifndef XE_LM
+#define XE_LM 16
+#endif
+#ifndef XE_LN
+#define XE_LN 8
+#endif
+#ifndef XE_TM
+#define XE_TM 8
+#endif
+#ifndef XE_TN
+#define XE_TN 8
+#endif
+#define XE_BM (XE_LM * XE_TM)
+#define XE_BN (XE_LN * XE_TN)
+#ifndef XE_BK
+#define XE_BK 16
+#endif
+#ifndef XE_SG
+#define XE_SG 8
+#endif
+#define XE_THREADS (XE_LM * XE_LN)
+#ifndef XE_PAD
+#define XE_PAD 4
+#endif
+#ifndef XE_APAD
+#define XE_APAD 8
+#endif
+#define XE_LDB (XE_BN + XE_PAD)
+#define XE_LDA (XE_BM + XE_APAD)
+#define XE_AK (XE_BK / 4)
+#define XE_BNV (XE_BN / 4)
+#define XE_A_VECS (XE_BM * XE_AK)
+#define XE_B_VECS (XE_BK * XE_BNV)
+#define XE_A_ITERS ((XE_A_VECS + XE_THREADS - 1) / XE_THREADS)
+#define XE_B_ITERS ((XE_B_VECS + XE_THREADS - 1) / XE_THREADS)
+
+static void xe_load_edge(__global const float *A, __global const float *B,
+                         __local float *As, __local float *Bs,
+                         int bm0, int bn0, int k0, int M, int N, int K, int tid) {
+    #pragma unroll
+    for (int i = 0; i < XE_A_ITERS; i++) {
+        const int idx = tid + i * XE_THREADS;
+        if (idx >= XE_A_VECS) break;
+        const int row = idx / XE_AK;
+        const int c = (idx % XE_AK) * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int g_row = bm0 + row;
+            const int g_col = k0 + c + j;
+            As[(c + j) * XE_LDA + row] =
+                (g_row < M && g_col < K) ? A[(size_t)g_row * (size_t)K + (size_t)g_col] : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < XE_B_ITERS; i++) {
+        const int idx = tid + i * XE_THREADS;
+        if (idx >= XE_B_VECS) break;
+        const int krow = idx / XE_BNV;
+        const int c = (idx % XE_BNV) * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int g_row = k0 + krow;
+            const int g_col = bn0 + c + j;
+            Bs[krow * XE_LDB + c + j] =
+                (g_row < K && g_col < N) ? B[(size_t)g_row * (size_t)N + (size_t)g_col] : 0.0f;
+        }
+    }
+}
+
+
+__kernel __attribute__((reqd_work_group_size(XE_LN, XE_LM, 1)))
+XE_SG_ATTR
+void sgemm_xe(
+    __global const float * restrict A, __global const float * restrict B,
+    __global float * restrict C,
+    int M, int N, int K) {
+
+    __local float As[XE_BK * XE_LDA] __attribute__((aligned(32)));
+    __local float Bs[XE_BK * XE_LDB] __attribute__((aligned(32)));
+
+    int tm, tn;
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int tid = ly * XE_LN + lx;
+    /* 一维 grid，N 最快：group 数恰好是 mt×nt，边界 tile 由 fast 分支与尾写处理。 */
+    const int nt = (N + XE_BN - 1) / XE_BN;
+    const int gid = get_group_id(0);
+    tn = gid % nt;
+    tm = gid / nt;
+    const int bm0 = tm * XE_BM;
+    const int bn0 = tn * XE_BN;
+    const int fast = (K % XE_BK == 0) && (bm0 + XE_BM <= M) && (bn0 + XE_BN <= N);
+
+    float4 acc[XE_TM][2];
+    #pragma unroll
+    for (int i = 0; i < XE_TM; i++) {
+        acc[i][0] = (float4)(0.0f);
+        acc[i][1] = (float4)(0.0f);
+    }
+
+    const int arow = ly * XE_TM;
+    const int bcol0 = lx * 4;
+    const int bcol1 = (lx + XE_LN) * 4;
+
+    for (int k0 = 0; k0 < K; k0 += XE_BK) {
+        if (fast) {
+            #pragma unroll
+            for (int i = 0; i < XE_A_ITERS; i++) {
+                const int idx = tid + i * XE_THREADS;
+                if (idx >= XE_A_VECS) break;
+                const int row = idx / XE_AK;
+                const int c = (idx % XE_AK) * 4;
+                const float4 v = vload4(0, A + (size_t)(bm0 + row) * K + (size_t)(k0 + c));
+                As[(c + 0) * XE_LDA + row] = v.x;
+                As[(c + 1) * XE_LDA + row] = v.y;
+                As[(c + 2) * XE_LDA + row] = v.z;
+                As[(c + 3) * XE_LDA + row] = v.w;
+            }
+            #pragma unroll
+            for (int i = 0; i < XE_B_ITERS; i++) {
+                const int idx = tid + i * XE_THREADS;
+                if (idx >= XE_B_VECS) break;
+                const int krow = idx / XE_BNV;
+                const int c = (idx % XE_BNV) * 4;
+                vstore4(vload4(0, B + (size_t)(k0 + krow) * N + (size_t)(bn0 + c)),
+                        0, &Bs[krow * XE_LDB + c]);
+            }
+        } else {
+            xe_load_edge(A, B, As, Bs, bm0, bn0, k0, M, N, K, tid);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int k = 0; k < XE_BK; k++) {
+            const float4 a0 = vload4(0, &As[k * XE_LDA + arow]);
+            const float4 a1 = vload4(0, &As[k * XE_LDA + arow + 4]);
+            const float4 b0 = vload4(0, &Bs[k * XE_LDB + bcol0]);
+            const float4 b1 = vload4(0, &Bs[k * XE_LDB + bcol1]);
+            acc[0][0] += a0.x * b0; acc[0][1] += a0.x * b1;
+            acc[1][0] += a0.y * b0; acc[1][1] += a0.y * b1;
+            acc[2][0] += a0.z * b0; acc[2][1] += a0.z * b1;
+            acc[3][0] += a0.w * b0; acc[3][1] += a0.w * b1;
+            acc[4][0] += a1.x * b0; acc[4][1] += a1.x * b1;
+            acc[5][0] += a1.y * b0; acc[5][1] += a1.y * b1;
+            acc[6][0] += a1.z * b0; acc[6][1] += a1.z * b1;
+            acc[7][0] += a1.w * b0; acc[7][1] += a1.w * b1;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const int row0 = bm0 + ly * XE_TM;
+    const int col0 = bn0 + lx * 4;
+    const int col1 = bn0 + (lx + XE_LN) * 4;
+    #pragma unroll
+    for (int i = 0; i < XE_TM; i++) {
+        const int r = row0 + i;
+        if (r < M) {
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int c = h ? col1 : col0;
+                const float4 v = acc[i][h];
+                if (c + 3 < N) vstore4(v, 0, C + (size_t)r * (size_t)N + (size_t)c);
+                else {
+                    float tmp[4];
+                    vstore4(v, 0, tmp);
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++)
+                        if (c + j < N) C[(size_t)r * (size_t)N + (size_t)c + (size_t)j] = tmp[j];
+                }
+            }
+        }
+    }
+}
+
+)LLM_OCL";
+
+// A/B/C 设备缓冲：按需扩容复用，不随调用反复分配。
+struct Buf {
+    cl_mem dev;
+    size_t cap;
+};
+
+struct Engine {
+    cl_device_id dev;
+    cl_context ctx;
+    cl_command_queue queue;
+    cl_program prog;
+    cl_kernel xe;
+    cl_kernel block;
+    cl_kernel base;
+    int intel;
+    Buf a, b, c;
+};
+
+static Engine *engine_create() {
+    int idx = compute_index();
+    if (idx < 0) return NULL;
+    cl_int rc = 0;
+    Engine *e = new Engine();
+    memset(e, 0, sizeof(*e));
+    e->dev = g_devs[idx].id;
+    e->intel = g_devs[idx].intel;
+    e->ctx = clCreateContext(NULL, 1, &e->dev, NULL, NULL, &rc);
+    if (rc != 0 || !e->ctx) {
+        delete e;
+        return NULL;
+    }
+    e->queue = clCreateCommandQueue(e->ctx, e->dev, 0, &rc);
+    if (rc != 0 || !e->queue) {
+        delete e;
+        return NULL;
+    }
+    const char *src = OCL_SOURCE;
+    size_t len = strlen(src);
+    e->prog = clCreateProgramWithSource(e->ctx, 1, &src, &len, &rc);
+    if (rc != 0 || !e->prog) {
+        delete e;
+        return NULL;
+    }
+    rc = clBuildProgram(e->prog, 1, &e->dev, "", NULL, NULL);
+    if (rc != 0) {
+        size_t n = 0;
+        clGetProgramBuildInfo(e->prog, e->dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &n);
+        if (n > 1) {
+            char *log = (char *)malloc(n + 1);
+            clGetProgramBuildInfo(e->prog, e->dev, CL_PROGRAM_BUILD_LOG, n, log, &n);
+            log[n] = '\0';
+            fprintf(stderr, "opencl bridge: kernel build failed (%d):\n%s\n", (int)rc, log);
+            free(log);
+        }
+        delete e;
+        return NULL;
+    }
+    e->xe = clCreateKernel(e->prog, "sgemm_xe", &rc);
+    e->block = clCreateKernel(e->prog, "sgemm_block", &rc);
+    e->base = clCreateKernel(e->prog, "sgemm", &rc);
+    if (!e->xe || !e->block || !e->base) {
+        delete e;
+        return NULL;
+    }
+    if (getenv("LLM_OCL_DEBUG")) {
+        fprintf(stderr, "opencl bridge: dev=%s intel=%d\n", g_devs[idx].name, e->intel);
+    }
+    return e;
+}
+
+static int ensure_dev(Engine *e, Buf *buf, size_t need) {
+    if (need <= buf->cap) return 0;
+    if (buf->dev) clReleaseMemObject(buf->dev);
+    cl_int rc = 0;
+    buf->dev = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, need * sizeof(float), NULL, &rc);
+    if (rc != 0 || !buf->dev) {
+        buf->cap = 0;
+        return -1;
+    }
+    buf->cap = need;
+    return 0;
+}
+
+LLM_EXPORT int llm_dev_count() {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    return scan_devices();
+}
+
+LLM_EXPORT int llm_dev_name(int idx, char *out, int cap) {
+    if (idx < 0 || idx >= llm_dev_count() || cap <= 0) return -1;
+    strncpy(out, g_devs[idx].name, (size_t)cap);
+    out[cap - 1] = '\0';
+    return 0;
+}
+
+LLM_EXPORT uint64_t llm_dev_handle(int idx) {
+    if (idx < 0 || idx >= llm_dev_count()) return 0;
+    return (uint64_t)(uintptr_t)g_devs[idx].id;
+}
+
+LLM_EXPORT int llm_cap_flags(int idx) {
+    if (idx < 0 || idx >= llm_dev_count()) return 0;
+    char ext[2048];
+    device_info_str(g_devs[idx].id, CL_DEVICE_EXTENSIONS, ext, sizeof(ext));
+    return strstr(ext, "cl_khr_fp16") != NULL ? 1 : 0; // CAP_FP16
+}
+
+LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, float *c) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    static Engine *e = engine_create();
+    if (!e) return -1;
+    const size_t na = (size_t)m * (size_t)k;
+    const size_t nb = (size_t)k * (size_t)n;
+    const size_t nc = (size_t)m * (size_t)n;
+
+    // 内核与 launch 形状：Intel 大矩阵走 sgemm_xe，其余大矩阵 sgemm_block，
+    // 小矩阵 16x16 baseline（避免整块 tile 的浪费）。
+    const int64_t tiles = (int64_t)m * (int64_t)n;
+    cl_kernel kern;
+    size_t gws[2], lws[2];
+    if (m >= 64 && n >= 64 && k >= 16 && tiles >= 8192) {
+        if (e->intel) {
+            kern = e->xe; // BM=128 BN=64，lws=(XE_LN=8, XE_LM=16)，1D N-fastest grid
+            const size_t mt = ((size_t)m + 127) / 128;
+            const size_t nt = ((size_t)n + 63) / 64;
+            gws[0] = mt * nt * 8;
+            gws[1] = 16;
+            lws[0] = 8;
+            lws[1] = 16;
+        } else {
+            kern = e->block; // BM=BN=64，lws=16x16
+            gws[0] = (((size_t)m + 63) / 64) * 16;
+            gws[1] = (((size_t)n + 63) / 64) * 16;
+            lws[0] = 16;
+            lws[1] = 16;
+        }
+    } else {
+        kern = e->base; // TILE=16
+        gws[0] = (((size_t)m + 15) / 16) * 16;
+        gws[1] = (((size_t)n + 15) / 16) * 16;
+        lws[0] = 16;
+        lws[1] = 16;
+    }
+
+    // 统一设备缓冲 + 阻塞 DMA 拷贝：UHD750 上实测与 USE_HOST_PTR / SVM 零拷贝
+    // 同档（核显共享内存，差异被时钟噪声淹没），且语义严格正确——USE_HOST_PTR
+    // 不保证 kernel 写回对主机指针可见（须 map 才有一致性保证），已剔除该路径。
+    if (ensure_dev(e, &e->a, na) != 0 || ensure_dev(e, &e->b, nb) != 0 ||
+        ensure_dev(e, &e->c, nc) != 0)
+        return -2;
+    if (clEnqueueWriteBuffer(e->queue, e->a.dev, CL_TRUE, 0, na * sizeof(float), a, 0, NULL,
+                             NULL) != 0 ||
+        clEnqueueWriteBuffer(e->queue, e->b.dev, CL_TRUE, 0, nb * sizeof(float), b, 0, NULL,
+                             NULL) != 0)
+        return -3;
+    if (clSetKernelArg(kern, 0, sizeof(cl_mem), &e->a.dev) != 0 ||
+        clSetKernelArg(kern, 1, sizeof(cl_mem), &e->b.dev) != 0 ||
+        clSetKernelArg(kern, 2, sizeof(cl_mem), &e->c.dev) != 0)
+        return -3;
+    cl_int rc = 0;
+    if (clSetKernelArg(kern, 3, sizeof(int), &m) != 0 ||
+        clSetKernelArg(kern, 4, sizeof(int), &n) != 0 ||
+        clSetKernelArg(kern, 5, sizeof(int), &k) != 0)
+        return -3;
+    rc = clEnqueueNDRangeKernel(e->queue, kern, 2, NULL, gws, lws, 0, NULL, NULL);
+    if (rc != 0) return -4;
+    if (clEnqueueReadBuffer(e->queue, e->c.dev, CL_TRUE, 0, nc * sizeof(float), c, 0, NULL,
+                            NULL) != 0)
+        return -6;
+    return clFinish(e->queue) == 0 ? 0 : -5;
+}
+'''
+
+[meta]
+name = "opencl"
+api = "OpenCL-C"             # 原生 OpenCL C API + 内嵌 OpenCL C 内核，非 ggml
+
+[build.windows]
+compiler = "cl"
+env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\""
+flags = ["/nologo", "/EHsc", "/LD", "/O2"]
+libs = []
+output = "opencl_bridge.dll"
+
+[build.linux]
+compiler = "g++"
+flags = ["-shared", "-fPIC", "-O2", "-std=c++11"]
+libs = ["dl"]
+output = "libopencl_bridge.so"
+
+[build.macos]
+compiler = "clang++"
+flags = ["-shared", "-fPIC", "-O2", "-std=c++11"]
+libs = []
+output = "libopencl_bridge.dylib"
+
+# ── 驱动 / 探测端口档案（L3，libloading 直读系统 ICD）─────────────────────
+
 # 库名按平台分表；探测一次枚举全设备（含 Intel 核显），句柄即命令队列。
 # 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
 
