@@ -648,7 +648,11 @@ mod native {
     /// 按后端名取桥。
     pub(crate) fn bridge(name: &str) -> Option<Arc<Bridge>> {
         let cache = BRIDGES.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut map = cache.lock().ok()?;
+        // 锁中毒仅在持锁线程 panic 后发生；当前单线程骨架不可达。共享线程模型落地时，
+        // 此口径应由 Option 改为上抛 InvalidState，不在此静默当“未装载”。
+        let Ok(mut map) = cache.lock() else {
+            return None;
+        };
         if let Some(b) = map.get(name) {
             return b.clone();
         }
@@ -707,7 +711,10 @@ mod native {
         type CtxCache = OnceLock<Mutex<HashMap<&'static str, Option<Arc<Ctx>>>>>;
         static CTXS: CtxCache = OnceLock::new();
         let cache = CTXS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut map = cache.lock().ok()?;
+        // 同 bridge：中毒在单线程骨架不可达；共享态落地后改上抛 InvalidState。
+        let Ok(mut map) = cache.lock() else {
+            return None;
+        };
         map.entry(name)
             .or_insert_with(|| {
                 let bridge = bridge(name)?;
@@ -3047,6 +3054,8 @@ pub(crate) fn ports(
     if driver.binding == DriverBinding::Libloading && driver.name == "opencl" {
         return opencl::ports(driver, firmware, ownership);
     }
+    // ROCm：仅有探测 / 驱动 / 上报三档骨架，L4 内核工厂未登记（见下方工厂导出清单），
+    // 属显式未就绪占位，不是可跑内核的后端；真实 hipBLAS / 句柄绑定留 P2 接线。
     #[cfg(feature = "rocm")]
     if driver.binding == DriverBinding::Libloading && driver.name == "rocm" {
         return rocm::ports(driver, firmware, ownership);
@@ -3075,6 +3084,7 @@ pub use opencl::opencl_factory;
 pub use sycl::sycl_factory;
 #[cfg(feature = "vulkan")]
 pub use vulkan::vulkan_factory;
+// ROCm 暂无 L4 内核工厂：骨架期不导出 `rocm_factory`，装配侧因此不为其登记参考以外的内核。
 
 #[cfg(test)]
 mod tests {

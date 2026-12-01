@@ -324,6 +324,28 @@ pub(crate) mod host {
         Ok(out)
     }
 
+    /// 矩阵向量乘 `[M, K] × [K] → [M]`（行主序）；向量按一维读取，不做二维 N=1 展开。
+    pub(crate) fn gemv<E: HostScalar>(a: &Slice<E>, x: &Slice<E>) -> Result<(Vec<usize>, Vec<E>)> {
+        if a.dims.len() != 2 || x.dims.len() != 1 {
+            return Err(mismatch(&[2, 1], &[a.dims.len(), x.dims.len()]));
+        }
+        let (m, k) = (a.dims[0], a.dims[1]);
+        if x.dims[0] != k {
+            return Err(mismatch(&[k], &[x.dims[0]]));
+        }
+        let zero = E::zero();
+        let mut out = vec![zero; m];
+        for i in 0..m {
+            let row = &a.elems[i * k..(i + 1) * k];
+            let mut sum = zero;
+            for p in 0..k {
+                sum = sum + row[p] * x.elems[p];
+            }
+            out[i] = sum;
+        }
+        Ok((vec![m], out))
+    }
+
     /// 广播二元逐元素：尾部维度对齐，维度为 1 的一侧广播到另一侧。
     pub(crate) fn binary<E: HostScalar>(
         a: &Slice<E>,
@@ -817,10 +839,10 @@ mod kernels {
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
-        arity, binary, embedding, embedding_grad, gelu, gelu_grad, layer_norm, layer_norm_grad,
-        matmul, matmul_grad_a, matmul_grad_b, read_ids, read_view, reduce_to, rms_norm,
-        rms_norm_grad, silu, silu_grad, softmax, softmax_grad, unary, write_view, HostScalar,
-        Slice, DEFAULT_NORM_EPS,
+        arity, binary, embedding, embedding_grad, gelu, gelu_grad, gemv, layer_norm,
+        layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, read_ids, read_view, reduce_to,
+        rms_norm, rms_norm_grad, silu, silu_grad, softmax, softmax_grad, unary, write_view,
+        HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::contract::ExecutionContext;
     use crate::dtype::DType;
@@ -960,6 +982,28 @@ mod kernels {
 
         fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
             Some(Box::new(MatmulAdjoint))
+        }
+    }
+
+    pub(crate) struct RefGemv;
+
+    impl ReferenceKernel for RefGemv {
+        fn kind(&self) -> OpKind {
+            OpKind::Gemv
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [a, x] = inputs else {
+                return Err(arity("gemv", 2, inputs.len()));
+            };
+            let a = read_view::<E>(a)?;
+            let x = read_view::<E>(x)?;
+            let (dims, out) = gemv(&a, &x)?;
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
         }
     }
 
@@ -1140,6 +1184,33 @@ mod kernels {
             let x = saved_one("silu adjoint saved", saved)?;
             let grad_x = silu_backward_grad(gout, x)?;
             Ok(vec![grad_x])
+        }
+    }
+
+    /// SwiGLU 门控：`out = silu(gate) · up`，两路按广播逐元素相乘；参考档固定 silu 门控。
+    pub(crate) struct RefGate;
+
+    impl ReferenceKernel for RefGate {
+        fn kind(&self) -> OpKind {
+            OpKind::Gate
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [gate, up] = inputs else {
+                return Err(arity("gate", 2, inputs.len()));
+            };
+            let gate = read_view::<E>(gate)?;
+            let up = read_view::<E>(up)?;
+            let gated = Slice {
+                dims: gate.dims.clone(),
+                elems: silu(&gate),
+            };
+            let out = binary(&gated, &up, |l, r| l * r)?;
+            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
         }
     }
 
@@ -1464,8 +1535,9 @@ mod bridge {
     //! 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表，并登记参考档回退实现。
 
     use super::kernels::{
-        RefAdd, RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMaximum, RefMul, RefRecip,
-        RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub, ReferenceKernel,
+        RefAdd, RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMaximum,
+        RefMul, RefRecip, RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub,
+        ReferenceKernel,
     };
     use crate::contract::ExecutionContext;
     use crate::contract::{Kernel, OpKey, Operator};
@@ -1563,6 +1635,8 @@ mod bridge {
             dtype,
             layout,
             ("ref-matmul", RefMatmul),
+            ("ref-gemv", RefGemv),
+            ("ref-gate", RefGate),
             ("ref-add", RefAdd),
             ("ref-sub", RefSub),
             ("ref-mul", RefMul),
@@ -1929,8 +2003,8 @@ mod tests {
     use super::kernels::ReferenceKernel;
     use super::kernels::{
         AddAdjoint, EmbeddingAdjoint, LayerNormAdjoint, MatmulAdjoint, MulAdjoint, RefAdd,
-        RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm, RefSilu, RefSoftmax,
-        RmsNormAdjoint, SoftmaxAdjoint,
+        RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm,
+        RefSilu, RefSoftmax, RmsNormAdjoint, SoftmaxAdjoint,
     };
     use crate::contract::Operator;
     use crate::device::DeviceId;
@@ -2066,6 +2140,41 @@ mod tests {
             .run_typed::<f32>(&[a, b], &ctx)
             .expect("matmul runs");
         assert_eq!(read_f32(&out[0]), &[58.0, 64.0, 139.0, 154.0]);
+    });
+
+    crate::rstest!(reference_gemv_numeric, [] {
+        let a = view_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let x = view_f32(&[3], &[7.0, 8.0, 9.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefGemv
+            .run_typed::<f32>(&[a, x], &ctx)
+            .expect("gemv runs");
+        assert_eq!(read_f32(&out[0]), &[50.0, 122.0]);
+    });
+
+    crate::rstest!(reference_gemv_shape_mismatch_rejected, [] {
+        let a = view_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let x = view_f32(&[4], &[7.0, 8.0, 9.0, 10.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        assert!(RefGemv.run_typed::<f32>(&[a, x], &ctx).is_err());
+    });
+
+    crate::rstest!(reference_gate_swiglu_matches_silu_times_up, [] {
+        let gate = view_f32(&[2], &[0.0, 1.0]);
+        let up = view_f32(&[2], &[2.0, 3.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefGate
+            .run_typed::<f32>(&[gate, up], &ctx)
+            .expect("gate runs");
+        let values = read_f32(&out[0]);
+        assert!(values[0].abs() < 1e-6);
+        assert!((values[1] - 2.193_175_8).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_gate_arity_rejected, [] {
+        let gate = view_f32(&[2], &[0.0, 1.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        assert!(RefGate.run_typed::<f32>(&[gate], &ctx).is_err());
     });
 
     crate::rstest!(reference_add_broadcasts_trailing_dim, [] {

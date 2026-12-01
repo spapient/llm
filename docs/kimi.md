@@ -69,7 +69,7 @@
 | 模块 trait | `Module` | `src/prof/module.rs:13` | 参数 / 子模块 / state_dict 树遍历 | 5 |
 | 前向 trait | `Forward<B, E>` | `src/prof/module.rs:88` | 后端 + 精度单态前向签名 | — |
 | 模块树 | `ModuleTree` | `src/prof/module.rs:94` | 模块组合节点 | — |
-| 参数仓库 | `ParamStore` | `src/prof/param_store.rs:14` | 参数登记与取值 | — |
+| 参数仓库 | `ParamStore` | `src/prof/store.rs:14` | 参数登记与取值 | — |
 | 配置基座 trait | `Config` | `src/profile.rs:40` | `validate()` 自校验 | — |
 | 引擎配置 | `EngineConfig` | `src/profile.rs:48` | 批大小 / token 预算 / 块大小 / 显存利用率 | — |
 | 精度配置 | `PrecisionConfig` | `src/profile.rs:110` | 计算 / 存储 / KV 精度 | — |
@@ -184,7 +184,7 @@
 | `src/profile.rs` | — | 各域配置结构、校验、分层合并、档案解析 |
 | `src/contract.rs` | — | 执行上下文、可执行内核、通信组、擦除算子/内核/注册表中立契约 |
 | `src/registry.rs` | — | `Dispatcher` 双轨登记与选核/执行 |
-| `src/prof/` | `operator.rs`、`parameter.rs`、`module.rs`、`param_store.rs` | 算子定义、参数、模块树、参数仓库 |
+| `src/prof/` | `operator.rs`、`parameter.rs`、`module.rs`、`store.rs` | 算子定义、参数、模块树、参数仓库 |
 | `src/graph.rs` | — | 图 IR、Pass、访问者、VM |
 | `src/tile/` | `dsl.rs`、`desc.rs`、`config.rs`、`primitives.rs` | 分块 DSL、描述、调度注解、原语 |
 | `src/nn/` | `contract.rs`、`kind.rs`、`spec.rs`、`layers.rs` | 层契约、层族、层规格、内置层与注册表 |
@@ -790,3 +790,5 @@ L0  tensor / storage / shape / dtype / std
 ---
 
 > 审计结论：本仓是一个分层清晰、端口抽象完备、配置驱动选核闭环已成型的推理/训练框架**骨架**；架构主干符合依赖倒置与开闭原则，主要缺口集中在真实设备执行闭环、装配桥按栈硬编码分支与超大文件内聚三个方向。所有未落地项均在源码注释中显式标注为 P2，未发现被伪称为已验证的实现路径。
+
+> 注（2026-12-02）：`src/prof/param_store.rs` 已更名为 `src/prof/store.rs`（类型 `ParamStore` 不变），上文路径已按新名对齐；其余结论与行号仍是审计时点证据，未改写。

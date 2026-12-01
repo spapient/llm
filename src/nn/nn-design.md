@@ -360,10 +360,10 @@ pub trait Layer: Module + Send + Sync + 'static {
 ### 6.5 `ParamStore`：模块参数存储（样板消除主路径）
 
 参数侧归属抽到 prof 通用件 [`ParamStore`]，`ModuleTree` 与 nn 叶子层复用同一实现，
-nn 不自造第二个参数容器【`src/prof/param_store.rs`】：
+nn 不自造第二个参数容器【`../prof/store.rs`】：
 
 ```rust
-// prof/param_store.rs
+// prof/store.rs
 pub struct ParamStore {
     name: String,
     params: Vec<Parameter>,
@@ -760,7 +760,7 @@ eps = 1e-5
 | 九族内置层 + 单元工厂 + `builtin_registry` | `src/nn/layers.rs:26-1053` |
 | 层前向便捷路径 | `src/pipeline/pipeline.rs:52-61` |
 | 参数树基类 / 递归收集 / 泛型前向 | `src/prof/module.rs:13-86` |
-| 参数存储 `ParamStore`（参数唯一所有者，下标式存取） | `src/prof/param_store.rs:14-71` |
+| 参数存储 `ParamStore`（参数唯一所有者，下标式存取） | `src/prof/store.rs:14-71` |
 | 容器化登记范式 `ModuleTree`（组合 `ParamStore` + 子模块） | `src/prof/module.rs:88-133` |
 | 参数 / 参数集合 | `src/prof/parameter.rs:10-120` |
 | 算子族 / 属性表 / 算子签名 / 泛型内核 | `src/prof/operator.rs:15-233` |

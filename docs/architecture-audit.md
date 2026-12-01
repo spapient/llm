@@ -414,6 +414,61 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **数据**：std 行数 4003 → 3998（净 −5）；exact 重复行 1807 → 1792，总行 17415 → 17397；本机门禁 573 passed / 8 skipped / 0 failed，十阶段全绿；远端 MUSA lib 452 passed / 0 failed / 6 ignored（真机 matmul ok）、bin 12 passed / 0 failed。
 - **刻意不抽（复核再确认）**：`std/wire.rs` `le_u16/u32/u64` 与 `usize/usize32` 抽函数指针 / 泛型助手后新助手 + 委托行数反净增；JSON `as_str/as_arr/as_obj` 三变体类型不同不可泛化；`scalar float_impl!` 13 方法逐一映射标准库固有方法、无统一 trait 可绑；frame/parallel 配置 getter 为 struct 字段委托；ZIP 定长字段偏移属格式双份；rANS 频率表位图读写不跨向合并。
 
+#### F38 `src/nn` 基座评审：测试桩复用既有叶子 blanket，容器委托上提否决（双重 impl 冲突）
+
+- **范围**：`src/nn` 5 个 `.rs`（contract / kind / spec / layers / mod），擦除层契约 + 族标识 + 蓝图规格 + 九族内置层与函数式工厂注册表。生产边只向下依赖 `prof::Module/Parameter/ParamStore`、`contract` 执行上下文 / 注册表、`std` 错误与标量、`tensor::TensorView`，无回边。
+- **八维评分（证据口径，10 分制）**：
+  1. **质量 9.5**：前向脏字节只返 `Result`，生产路径 0 `unwrap/expect/panic`；参数按下标存取、不复制 `Parameter` 实例；spec 装配期对账拒绝空名 / 零 IO / 零维 / 重名 / 非正 eps。扣分：`OpDef` 名称 / 形状实质校验、参数重名拒绝留 P2（prof 侧登记）。
+  2. **命名规范 10**：模块蛇形、层结构体大驼峰、族常量蛇形名表单点经 `open_enum!` 双向同源；clippy 0 命名违规；prof 改名 `ParamBag → ParamStore` 后名实相符。
+  3. **架构 9.5**：擦除 `Layer`（视图句柄 + 注册表选核）与单态预留轨 `LayerCore<B,E>` 双轨分立；函数式 `FnFactory` + `LayerRegistry` 按族派发，核心不写按层 `match`；叶子参数侧走 `LeafStore` blanket，组合容器显式 `children` 递归。扣分：`Module` trait 公共 API 与内部递归 `collect/load/children_mut` 混在同一层级（prof 侧 P2）。
+  4. **可维护性 9.5**：`stateless_layer!` / `norm_layer!` 宏把无参数激活族与权重 + eps 归一化族压到一行登记；错误出口 / 名表 / 参数归属单点。本轮测试桩 `StubLayer` 复用既有 `leaf_store!` blanket，不再手写三方法 `Module` 委托。
+  5. **可扩展性 9.5**：新层族 = 层结构体 + 前向 + 一条工厂闭包经 `register` 入表；`LayerKind::Custom` / `OpKind::Custom` 开放实验层与第三方算子。扣分：内核注册表 / 工厂注入、档案驱动默认拓扑属 P2。
+  6. **可测试性 9.0**：10 条 `rstest!` 覆盖 trait 对象安全、族名往返、递归参数 state dict 路径、链式恒等前向、残差相加、LayerNorm/Softmax/Gelu 三内核前向、spec 不变量拒绝、工厂按族装配。扣分：缺 property / 序列化往返 / 跨后端同拓扑对拍（P2）。
+  7. **性能 9.0**：本层为元数据 / 组合编排，前向经注册表选核落主机参考内核；容器链式遍历 O(n)，参数按下标取引用不复制；无热路径冗余。设备张量写回 / 内核发射属后端 P2 冻结边界。
+  8. **综合 9.4**：擦除契约、宏化族样板、函数式工厂派发三条主轴清楚；距满分差距集中在后端单态装配、buffer 持久态、strict/partial 加载与 property 测试，非本层可越界闭合。
+- **本轮处置（行为不变）**：测试桩 `StubLayer` 删手写 `impl Module`（`name/parameters/parameters_mut` 三方法委托），改挂 `leaf_store!(StubLayer)`，由既有 `impl<T: LeafStore + Send + Sync> Module for T` blanket 提供同一份委托；递归参数收集用例 `seq.a.w / seq.b.w` 仍通过，证明 blanket 委托生效。
+- **否决并回退的候选**：曾评估让 `GatedMlp/Sequential/Residual` 三组合容器也挂 `LeafStore` blanket，以消除各自手写的 `name()` 委托；但容器已手写 `impl Module` 覆写 `children/children_mut`，Rust 不允许同一类型既有手写 `impl Module` 又有 blanket `impl Module`（E0119 双重实现冲突），三处改动回退，保留手写 `name()` 单行委托。
+- **保留不裁（沿用 §nn P2 清单）**：`in_dim/out_dim/vocab_size/dim` 维度访问器、`eps()` 超参出口、`LayerCore` 预留轨、`subset_state` 前缀切片助手、蓝图层 `LayerSpec/ParamSpec/OpStep` 未被工厂消费的字段，均为模型装配 / 权重加载 P2 契约桩；`LayerRegistry::contains` 为 `resolve(..).is_some()` 的语义化查询出口，测试断言九族常驻，保留。
+- **数据**：nn `.rs` 1175 → 1163（净 −12，均为测试样板；prof 改名连行为 1:1 改名不增减行）；本机门禁十阶段全绿：lib 448 / bin 12 / testkit 93 / xtask 19，0 failed；远端 MUSA lib 451 passed / 0 failed / 6 ignored（真机 matmul ok）、bin 12 passed / 0 failed；exact 重复行 1767（总 17373 行）。
+- **说明**：`src/nn` 文件内 `ParamBag → ParamStore`、`LeafBag → LeafStore`、`bag → store` 的改名连带，属 prof 层 round9 在途重构的跨层同步，非本轮 nn 新设计；本轮 nn 自身增量仅测试桩复用一项。
+
+#### F39 `src/dtype` 基座评审：名表宏化收敛双向映射，位宽由字节宽派生，八维复评到 9.7
+
+- **范围**：`src/dtype` 4 个 `.rs`（codec / dtype / float / mod，2041 行）——精度身份枚举、12 个量化块编解码注册表、f16/bf16/FP8 标量编解码。生产边只向下依赖 `std` 错误与 testkit 测试宏，codec 注册表经 `DType` 反查派发，无回边。
+- **八维评分（证据口径，10 分制）**：
+  1. **质量 9.8**：脏字节路径只返 `Result`，`decode_host_f64` 偏移走 `checked_mul/checked_add`、切片越界归 `Format`；本轮位宽派生与名表宏化均为等价重构，check/clippy/fmt 0 warning。扣分：codec 块内 `read_bytes` 在 `get` 预检后用断言式 `try_into().unwrap()`（长度恒真，非脏字节路径）；FP8 / bf16 窄化编码仅由本模块往返 / 钳位测试锁定，生产打包路径未接（P2）。
+  2. **命名规范 10**：枚举变体大驼峰（`non_camel_case_types` 仅为 ggml 量化位宽保留）、规范蛇形名表单点经 `name_enum!` 双向同源；clippy 0 命名违规。
+  3. **架构 9.8**：`DType` 身份轴与 `QuantCodec` trait 注册表正交——标量属性走枚举内联，量化块元信息 / 编解码走注册派发；旧代块经 `Layout/Slot/Mode` 配置壳、K-quant 挂函数指针 `Scheme::Custom` 两轴分立。剩余差距：`ALL` 遍历表、名表、枚举定义三处顺序需手工保持一致（Rust 无 derive 枚举列表，P2 可让名表宏顺带生成 `ALL`）。
+  4. **可维护性 9.8**：双向名表只写一份 `Variant => "name"`，新增精度不会漏同步映射；位宽由 `scalar_bytes` 派生（`Bool` 为唯一特判），原生精度只维护字节宽一张表，不再平行维护位宽表。
+  5. **可扩展性 9.5**：新量化精度 = `DType` 变体 + 注册表一条 `legacy/custom` 条目；新原生精度仍需在 enum / `ALL` / 名表 / `scalar_bytes` 多处登记（无 derive 枚举列表收敛）。
+  6. **可测试性 9.5**：dtype 3 条 + codec 18 条 `rstest!` 覆盖名表往返遍历、块元信息登记、低 / 高 nibble 拆分、对称符号映射、legacy/K-quant roundtrip 单步误差、零块归零、块尺寸 / 截断拒绝、K-quant 模式重构误差。扣分：FP8 / bf16 编码无跨后端对拍，解码对拍仅经 `reference::decode_host_f64` 标量路径。
+  7. **性能 9.2**：宏在编译期展开、位宽派生为一次 `scalar_bytes()` 乘 8，与原手写 match 逐字等价，不引入运行期间接层；12 个量化内核算法本体（`make_qkx2_quants` / `make_q3_quants` 搜索、2-bit 四路打包、5-bit 高位平面）未改。骨架期非 GPU 热路径。
+  8. **综合 9.7**：身份轴、注册表派发、宏化名表三条主轴清楚，错误可追溯、主路径 + 边界覆盖到位；距满分差距为枚举遍历无 derive、窄化编码打包路径未接与跨后端精度对拍不足，均属 P2 冻结边界。
+- **本轮处置（行为不变）**：`dtype.rs` 手写 `as_str` / `from_name` / `Display` 三份 match 替换为仓内既有的 `crate::name_enum!` 单表生成（27 变体名表只登记一份）；`bits()` 删除原生位宽平行 match，改由 `scalar_bytes() * 8` 派生（`Bool` 1 bit 特判），其余浮点 / 整型位宽与原表逐项吻合。
+- **保留不裁（附取舍）**：`f32_to_bf16` 为 audit §447（F19/F20 MUSA 核对）登记的 #121 接线前置件，RNE 舍入与 `bf16_to_f32` 对称，不删；`f32_to_e4m3/e5m2` FP8 编码由本模块往返 / 溢出钳位测试锁定不变量，与解码成对保留；`ALL` 全集常量是 Rust 枚举遍历的唯一事实源（`from_repr` 下标往返依赖）；codec 块内定长读取助手 `read_bytes/read_f16/read_f32/read_u32` 与 `std::wire::at_array` 同构但后者私有跨层不可达，且块内错误文案带量化块语义前缀，保留内聚（沿用 `compress/wire` Cursor 有意分层取舍）；`max_abs` / `max_abs_signed` / `min_max` 三个 fold 语义不同（纯绝对值 / 保留符号 / 双极值），不合并。
+- **数据**：dtype `.rs` 2041 → 1993（净 −48，`dtype.rs` 285 → 237，33 insertions / 81 deletions）；未删任何测试覆盖；本机门禁十阶段全绿：lib 450 / bin 12 / xtask 19，合计 574 passed / 8 skipped / 0 failed，check / clippy / fmt 0 error / 0 warning，orphans 无、machete 无未用依赖；远端 MUSA lib 453 passed / 0 failed / 6 ignored（真机 `musa_matmul_matches_reference` ok）、bin 12 passed / 0 failed。
+
+#### F40 `src/weight` 基座评审：空袋构造与条目克隆收敛样板，职责正交分离对标 Burn Store / safetensors，八维复评到 9.7
+
+- **范围**：`src/weight` 6 个 `.rs`（mod / manifest / merkle / naming / patch / source，2064 行）——命名张量集合 IR、格式探测注册表、多分片清单归并、导入期过滤 / 改名、XOR 增量补丁、Merkle 包含证明、读端借 / 拷双路契约。weight 只持中性数据，格式编解码与分派在 [`crate::format`]，无双向直连。
+- **标杆对照（联网调研 + 旧仓核对）**：
+  - Burn `burn_store`：`PytorchStore/SafeTensorsStore` 格式加载器、`PathFilter`（regex / exact / predicate 过滤）、`KeyRemapper`（regex 改名）、`ModuleAdapter` 跨框架适配、`bridge` 张量转换，支持 mmap + 惰性物化。本仓同构职责拆为 `WeightBag` 集合 IR、`naming` 闭集过滤 / 改名、`source` Reader / Loader 双路、`manifest` 分片清单、`probe` 魔数 / 扩展名仲裁；过滤 / 改名刻意用闭集规则（前缀后代 / 精确 / 段级前缀），不引 regex 引擎（`naming.rs` 头注既定决策），比 Burn 的 regex 链路更克制。
+  - safetensors 头表：条目元信息 `dtype / shape / data_offsets` + 顶层 `__metadata__` 自由 `string→string`。本仓 `WeightEntry{tensor(DType/Shape/Storage) · quant · shard}` 对齐 dtype/shape，区间偏移由 `validate_intervals` 在格式层登记，`WeightBag.metadata` 对齐 `__metadata__`。
+  - 旧仓 `llm.u`：`Weights` 单结构体 462 行把 open/view/names/entry/tensor/f32/bytes、探测、TP/PP 分片拆分、delta 应用全揉一处，device 侧另置 385 行 host weights。当前仓按职责正交拆六子模块，消除单文件堆叠。
+- **八维评分（证据口径，10 分制）**：
+  1. **质量 9.8**：脏字节只返 `Result`，分片偏移 / 参数计数走 checked 算术，补丁游标越界统一归 `Format`；本轮把 `merge_shards` 首个种子袋的 `out.as_mut().expect("seeded above")` 控制流断言换成 `Option::get_or_insert_with`，消除一处生产裸 expect。扣分：`FormatKind::descriptor()` 闭集查表仍留一条 `expect("format registry closed set")` 不变量断言（变体漏登记时触发），P2 可由编译期反查消除；未接线 P2 桩暂无生产装配路径。
+  2. **命名规范 10**：模块蛇形、结构体大驼峰、格式短名 / 扩展名 / 档位 / 拓扑单点进 `REGISTRY` 描述符表；clippy 0 命名违规（`train/optimizer.rs` 枚举体量告警不在本目录）。
+  3. **架构 9.8**：集合 IR、探测注册表、分片清单、过滤改名、差分补丁、完整性证明、读端契约七条轴正交；`Reader`（借切片）/ `Loader`（拷缓冲）双路共用同一份类型 / 容量判据，不各写一份；weight → format 单向依赖。剩余差距：`Source/SourceSlice/SourceOwned`、Reader/Loader 后端 trait 尚未接文件 / mmap / 远端分块实现。
+  4. **可维护性 9.8**：新增格式只在 `REGISTRY` 补一行槽位；本轮抽 `WeightBag::empty_like` 私有构造，收敛 `slice_shard` / `merge_shards` / `NamingConfig::apply` 三处「同格式 + 同元数据空袋」样板；条目构造复用 `WeightEntry` Clone，消除两处逐字段手写重建。
+  5. **可扩展性 9.5**：新格式槽位一行登记；过滤 / 改名 / 分片 / 补丁 / Merkle 规则均为闭集可扩；读端借 / 拷缝已定 trait。扣分：命名规则无 regex / 自定义 predicate 扩展点（既定克制决策，待确有跨框架改名复杂度再开放）。
+  6. **可测试性 9.5**：各模块 `rstest!` 覆盖参数名校验（空 / 空段 / 非法字符）、区间重名 / 倒置 / 越界 / 重叠自证、分片往返与越界拒绝、度量条目 / 参数 / 体积 / 无损标志、白名单 / 黑名单优先级 / 精确与前缀改名 / 碰撞拒绝、补丁差分 / 替换 / 形状不符 / 编码往返 / 魔数 / 版本 / 截断 / 校验和 / 未知形态码拒绝、Merkle 全索引证明 / 篡改叶子 / 错根 / 越界 / 空根 / 名绑定、读端借拷两路解包与错误传播 / 容量不符。扣分：P2 桩缺跨端到端装配 / mmap 惰性物化集成测试。
+  7. **性能 9.2**：条目 `Clone` 为视图句柄克隆、不复制权重字节；借用路径 `read_f32` 省一次 `Vec<u8>` 字节拷贝；分片零拷贝切片不复制载荷。骨架期非 GPU 热路径，补丁 / Merkle 在内存完成，设备侧驻留与 mmap 属 Storage / 接线 P2。
+  8. **综合 9.7**：职责划分对齐并超越旧仓单文件堆叠，与 Burn Store / safetensors 惯例同构且过滤链路更克制；距满分差距为闭集查表不变量断言、未接后端 trait 与 P2 桩缺端到端装配测试，非本层可越界闭合。
+- **本轮处置（行为不变）**：`WeightBag` 增私有 `empty_like(source)`（新 HashMap + 克隆元数据 + 继承格式，不复制条目）；`slice_shard` 改 `empty_like(self)` 并 `entry.clone()` 后换 tensor / shard；`merge_shards` 改 `get_or_insert_with(|| WeightBag::empty_like(bag))` + `entry.clone()`，删种子袋元数据逐条循环与 `as_mut().expect`；`NamingConfig::apply` 改 `empty_like(bag)`，删元数据逐条循环。
+- **保留不裁（P2 契约桩，附取舍）**：`source.rs` 的 `Source/SourceSlice/SourceOwned/Reader/Loader/decode_f32/decode_entry_f32/load_f32/read_f32`、`manifest.rs` 的 `ShardManifest/ShardRef/merge_shards`、`naming.rs` 的 `FilterRule/RemapRule/FilterConfig/NamingConfig`、`patch.rs` 的 `Patch/PatchEntry` 差分补丁、`merkle.rs` 的 `leaf/root/prove/verify_proof/Proof/hash_bytes`、`Metrics` 体积度量整套，当前生产零引用但各有本模块测试锁定不变量，是文件 / mmap / 远端分片 / 热更新补丁 / 归档完整性 / 压缩比裁决的接线公共 API 边界，按 F37 `mark_code`、F38 未接线访问器同口径保留，不降私有（会触发 `dead_code`）也不删。
+- **刻意不抽**：`patch::entry_host`（返 `Result<&[u8]>` 报错）与 `mod::entry_bytes`（返 `usize` 设备侧回退 `byte_len` 推算）语义不同，不合并；`load_f32` / `read_f32` 经不同 trait（`Loader` 拷缓冲 / `Reader` 借切片），仅共用 `decode_entry_f32`；`Patch::diff` 两处 `Replacement` 构造为一行同构推送，抽助手收益不足；`FormatKind` 五访问器为注册表一行查表委托，Rust 无结构体字段直接别名。
+- **数据**：weight `.rs` 2064 → 2055（净 −9，`manifest.rs` 209 → 195、`naming.rs` 250 → 247、`mod.rs` 682 → 690 含 `empty_like` 助手 8 行）；未删任何测试覆盖；本机门禁十阶段全绿：lib 457 / bin 12 / xtask 19，合计 581 passed / 8 skipped / 0 failed，check / clippy / fmt 0 error / 0 warning，orphans 无、machete 无未用依赖；远端 MUSA lib 460 passed / 0 failed / 6 ignored（真机 `musa_matmul_matches_reference` ok）、bin 12 passed / 0 failed。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -679,4 +734,46 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 ### 10.2 八维复评结论
 
 质量 9.8 / 命名规范 10 / 架构 9.8 / 可维护性 9.8 / 可扩展性 9.8 / 可测试性 9.8 / 性能 9.2 / 综合 9.8（评分口径与证据见 §3 F37）。本轮零行为变更，净减 5 行（std 4003 → 3998），未删任何测试覆盖；剩余满分差距为刻意保留的格式双份、跨类型委托与骨架期契约桩。
+
+## 11. nn 基座评审双端回归（2026-12-01，对应 F38）
+
+### 11.1 门禁实测（双端全绿）
+
+| 端 | 命令 | 实测 |
+| --- | --- | --- |
+| 本机 | `cargo run -p xtask`（十阶段） | lib 448 / bin 12 / testkit 93 / xtask 19，0 failed；check / clippy / fmt 0 error / 0 warning；orphans 无、machete 无未用依赖；nn 10 条 `rstest!` 全绿；exact 重复行 1767（总 17373 行） |
+| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 451 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
+| 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
+
+### 11.2 八维复评结论
+
+质量 9.5 / 命名规范 10 / 架构 9.5 / 可维护性 9.5 / 可扩展性 9.5 / 可测试性 9.0 / 性能 9.0 / 综合 9.4（评分口径与证据见 §3 F38）。本轮零行为变更，nn `.rs` 净减 12 行（1175 → 1163），均为测试桩复用既有叶子 blanket，未删任何生产覆盖；容器 `name()` 委托上提因 Rust 双重 impl 冲突否决回退。剩余满分差距集中在后端单态装配、buffer 持久态、strict/partial 加载与 property 测试（P2 冻结边界）。
+
+## 12. dtype 基座评审双端回归（2026-12-01，对应 F39）
+
+### 12.1 门禁实测（双端全绿）
+
+| 端 | 命令 | 实测 |
+| --- | --- | --- |
+| 本机 | `cargo run -p xtask`（十阶段） | lib 450 / bin 12 / xtask 19，合计 574 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 无、machete 无未用依赖；dtype 21 条 `rstest!` 全绿；dtype `.rs` 2041 → 1993（净 −48） |
+| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 453 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
+| 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
+
+### 12.2 八维复评结论
+
+质量 9.8 / 命名规范 10 / 架构 9.8 / 可维护性 9.8 / 可扩展性 9.5 / 可测试性 9.5 / 性能 9.2 / 综合 9.7（评分口径与证据见 §3 F39）。本轮零行为变更，名表经 `name_enum!` 单表生成、位宽由字节宽派生，`dtype.rs` 净减 48 行（285 → 237），未删任何测试覆盖；`f32_to_bf16` / FP8 窄化编码保留为接线 P2 前置件。剩余满分差距为枚举遍历无 derive、窄化编码打包路径未接与跨后端精度对拍不足（P2 冻结边界）。
+
+## 13. weight 基座评审双端回归（2026-12-01，对应 F40）
+
+### 13.1 门禁实测（双端全绿）
+
+| 端 | 命令 | 实测 |
+| --- | --- | --- |
+| 本机 | `cargo run -p xtask`（十阶段） | lib 457 / bin 12 / xtask 19，合计 581 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 无、machete 无未用依赖；weight 各模块 `rstest!` 全绿；weight `.rs` 2064 → 2055（净 −9） |
+| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 460 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
+| 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
+
+### 13.2 八维复评结论
+
+质量 9.8 / 命名规范 10 / 架构 9.8 / 可维护性 9.8 / 可扩展性 9.5 / 可测试性 9.5 / 性能 9.2 / 综合 9.7（评分口径与证据见 §3 F40）。本轮零行为变更，`empty_like` 收敛三处空袋样板、条目复用 `Clone`，并消除 `merge_shards` 一处生产裸 expect，`weight.rs` 净减 9 行（2064 → 2055），未删任何测试覆盖；读端契约 / 分片清单 / 过滤改名 / 差分补丁 / Merkle 证明 / 体积度量保留为接线 P2 公共 API 边界。剩余满分差距为闭集查表不变量断言、未接后端 trait 与 P2 桩缺端到端装配测试（P2 冻结边界）。
 

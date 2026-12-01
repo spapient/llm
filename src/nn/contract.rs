@@ -5,7 +5,7 @@
 //! 对标 [`Operator`](crate::contract::Operator) 擦除契约与
 //! [`FrameworkAdapter`](crate::device::framework::FrameworkAdapter) 工厂注册表范式。
 
-use crate::contract::{ExecutionContext, KernelRegistry};
+use crate::contract::{ExecutionContext, KernelRunner};
 use crate::nn::kind::LayerKind;
 use crate::nn::spec::LayerSpec;
 use crate::prof::module::Module;
@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 /// 擦除态层契约：输入输出为视图句柄，经注册表选核；与 [`Module`] 参数树正交。
 ///
-/// 注册表形参擦除为 `&dyn KernelRegistry`，trait 对象可分派；装配边界不为每种后端 /
-/// 精度单态化。后端单态前向见 [`LayerCore`]，待设备侧落地后对接。
+/// 注册表形参擦除为 `&dyn KernelRunner`（仅执行面），trait 对象可分派；装配边界不为每种
+/// 后端 / 精度单态化。后端单态前向见 [`LayerCore`]，待设备侧落地后对接。
 pub trait Layer: Module + Send + Sync + 'static {
     /// 层族标识（注册表 / 档案对账锚点）。
     fn kind(&self) -> LayerKind;
@@ -34,7 +34,7 @@ pub trait Layer: Module + Send + Sync + 'static {
     fn forward(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         inputs: &[TensorView],
     ) -> Result<Vec<TensorView>> {
         let Some(x) = inputs.first() else {
@@ -50,7 +50,7 @@ pub trait Layer: Module + Send + Sync + 'static {
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView>;
 }

@@ -5,7 +5,7 @@
 //! 累加进参数 `.grad`；引擎按拓扑逆序从根（loss）向叶子传播链式法则。
 //! 图每次迭代重建，支持任意控制流（骨架阶段节点由 `record` 逐条登记）。
 
-use crate::contract::{ExecutionContext, KernelRegistry};
+use crate::contract::{ExecutionContext, KernelRunner};
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::ParameterSet;
 use crate::std::error::{FrameError, Result};
@@ -85,7 +85,7 @@ impl GradGraph {
         root_grad: &[TensorView],
         params: &mut ParameterSet,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
     ) -> Result<()> {
         // node_id -> 各输出槽位已收到的上游梯度列表（多路径汇聚时按分量累加）。
         if root_grad.len() != self.roots.len() {
@@ -161,7 +161,7 @@ impl GradFn for AccumulateGrad {
 /// 逐元素相加两个同形同精度视图；形状 / 精度不符提前报错，不静默广播或降级。
 fn add_views(
     ctx: &dyn ExecutionContext,
-    registry: &dyn KernelRegistry,
+    registry: &dyn KernelRunner,
     a: TensorView,
     b: TensorView,
 ) -> Result<TensorView> {
@@ -182,7 +182,7 @@ fn add_views(
 fn accumulate(
     list: Vec<TensorView>,
     ctx: &dyn ExecutionContext,
-    registry: &dyn KernelRegistry,
+    registry: &dyn KernelRunner,
 ) -> Result<TensorView> {
     let mut iter = list.into_iter();
     let mut acc = iter

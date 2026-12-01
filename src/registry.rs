@@ -1,7 +1,7 @@
 //! 注册表装配：`Dispatcher` 双轨登记（精确键 + 族回退 / 按名 + 按名回退），
 //! 候选资格过滤、策略链位次与 autotune 代价排序，执行路径失败依次顺延（redispatch）。
 
-use crate::contract::{ExecutionContext, Kernel, KernelRegistry, OpKey};
+use crate::contract::{ExecutionContext, Kernel, KernelRunner, KernelSelector, OpKey};
 use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
@@ -133,6 +133,10 @@ impl Dispatcher {
     }
 
     /// 按名登记回退内核。
+    ///
+    /// 当前档案装配只登记族回退（[`Self::register_fallback`]），未经本入口写入按名回退，
+    /// 故 `named.fallback` 暂为空；本入口为 P2 按名回退接线预留，当前无生产调用方，不作为
+    /// 已生效回退维度。
     pub fn bind_named_fallback(&mut self, name: String, kernel: Arc<dyn Kernel>) {
         self.named.insert_fallback(name, kernel);
     }
@@ -421,7 +425,7 @@ impl Dispatcher {
     }
 }
 
-impl KernelRegistry for Dispatcher {
+impl KernelSelector for Dispatcher {
     fn select(
         &self,
         kind: OpKind,
@@ -444,6 +448,12 @@ impl KernelRegistry for Dispatcher {
         Self::select_name(self, name, device, dtype, layout, inputs)
     }
 
+    fn config(&self, name: &str) -> Option<&OperatorConfig> {
+        Self::config(self, name)
+    }
+}
+
+impl KernelRunner for Dispatcher {
     fn run(
         &self,
         kind: OpKind,
@@ -462,10 +472,6 @@ impl KernelRegistry for Dispatcher {
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>> {
         Self::run_named(self, name, ctx, inputs, layout)
-    }
-
-    fn config(&self, name: &str) -> Option<&OperatorConfig> {
-        Self::config(self, name)
     }
 }
 
@@ -632,6 +638,18 @@ mod tests {
         dispatcher.register_configs(&set);
         assert!(dispatcher.config("moe_route_v2").unwrap().enabled);
         assert!(!dispatcher.config("ghost").unwrap().enabled);
+    });
+
+    // 角色隔离编译期约束：`Dispatcher` 同时满足选核 / 执行子 trait 与组合别名，
+    // 且三个角色 trait 对象均对象安全（可被上层按窄面持有）。
+    crate::rstest!(dispatcher_satisfies_role_traits, [] {
+        fn assert_role<T: KernelSelector + KernelRunner + crate::contract::KernelRegistry>() {}
+        assert_role::<Dispatcher>();
+
+        let dispatcher = Dispatcher::new();
+        let _selector: &dyn KernelSelector = &dispatcher;
+        let _runner: &dyn KernelRunner = &dispatcher;
+        let _registry: &dyn crate::contract::KernelRegistry = &dispatcher;
     });
 
     crate::rstest!(dispatcher_loaded_from_profile, [] {

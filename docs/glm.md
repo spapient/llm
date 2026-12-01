@@ -23,7 +23,7 @@
 
 | 能力域 | 落地形态（源码事实） | 占位 / 边界证据 |
 | --- | --- | --- |
-| 算子与模块契约 | 算子族 `OpKind`、算子定义 `OpDef`、擦除算子 `Operator`/内核 `Kernel`、单态内核 `KernelOp`、模块 `Module`/`Forward`、参数 `Parameter`/`ParameterSet`、参数袋 `ParamStore`【src/prof/operator.rs:16-227】【src/prof/module.rs:13-94】【src/prof/parameter.rs:9-118】【src/prof/param_store.rs:14-52】 | `KernelOp`/`Forward` 在仓内无内置后端实现；编译期边界仅由 `#[cfg(test)]` 桩后端断言 |
+| 算子与模块契约 | 算子族 `OpKind`、算子定义 `OpDef`、擦除算子 `Operator`/内核 `Kernel`、单态内核 `KernelOp`、模块 `Module`/`Forward`、参数 `Parameter`/`ParameterSet`、参数袋 `ParamStore`【src/prof/operator.rs:16-227】【src/prof/module.rs:13-94】【src/prof/parameter.rs:9-118】【src/prof/store.rs:14-52】 | `KernelOp`/`Forward` 在仓内无内置后端实现；编译期边界仅由 `#[cfg(test)]` 桩后端断言 |
 | 设备与框架适配 | 身份 `DeviceId`/`DeviceKind`/`IsaPreference`、开放栈标签 `Framework`、能力画像 `Capability`/`CapabilityFlag`、适配 `FrameworkAdapter`、平台捆绑 `Platform`、设备/栈/驱动/固件/内核五张档案【src/device/device.rs:11-146】【src/device/framework.rs:47-140】【src/device/registry.rs:27-1174】 | `NativeHandle` 以值类型占位；`ports_for` 未命中已登记绑定族时回退 `ConfigProbe/ConfigDriver/ConfigFirmware` 占位端口【src/device/framework.rs:306-315】 |
 | 算子分派 | 擦除契约 `Operator`/`Kernel`/`OpKey`/`KernelRegistry`，双轨注册表 `Dispatcher`，资格过滤、策略链位次、代价排序、失败顺延【src/contract.rs:88-195】【src/registry.rs:86-323】 | 候选内核当前主要为主机参考档；`register_reference` 经内核档案装配【src/reference.rs:1622-1644】 |
 | 张量与存储 | 擦除视图 `TensorView`、后端抽象 `Backend`、编译期秩/精度包装 `TypedTensor`、后端标记包装 `BackendTensor`、存储 `Storage`/`MemoryBlock`/`MmapBlock`【src/tensor.rs:17-260】【src/storage.rs:31-310】 | 设备侧不透明句柄 `Foreign { opaque: usize }` 占位，主机侧不解引用【src/storage.rs:129-130】 |
@@ -73,7 +73,7 @@
 | `meta` | 档案 schema 版本校验、档案路径锚点 | src/meta.rs |
 | `nn` | 层契约/工厂注册表、层族标识、层蓝图、内置层实现 | src/nn/{contract,kind,spec,layers,mod}.rs |
 | `pipeline` | 阶段编排、装配调度器、单算子便捷执行、设备流水 | src/pipeline.rs |
-| `prof` | 算子定义/属性/单态内核契约、模块树、参数与参数袋 | src/prof/{operator,module,parameter,param_store,mod}.rs |
+| `prof` | 算子定义/属性/单态内核契约、模块树、参数与参数袋 | src/prof/{operator,module,parameter,store,mod}.rs |
 | `profile` | 运行画像与算子档案：引擎/精度/并行/量化/签名/容差/基准档 | src/profile.rs |
 | `reference` | 主机 oracle 参考内核、装配桥、跨内核对拍（内联 host/kernels/bridge/compare 四块） | src/reference.rs |
 | `registry` | 双轨选核注册表与候选排序/顺延执行 | src/registry.rs |
@@ -117,7 +117,7 @@
 | 策略 | `KernelStrategy`、`KernelEligibility`、`KernelPolicy` | src/strategy.rs:15,38,95 |
 | 画像 | `Config`、`EngineConfig`、`PrecisionConfig`、`ParallelDim`、`ParallelConfig`、`QuantScheme`、`QuantConfig`、`OperatorConfig`、`OperatorSetConfig`、`ProfileConfig` | src/profile.rs:40,48,110,153,161,200,222,415,469,759 |
 | 算子 | `OpKind`、`AttrValue`、`AttrMap`、`OpDef`、`Adjoint`、`KernelOp` | src/prof/operator.rs:16,126,135,195,220,227 |
-| 模块/参数 | `Module`、`Forward`、`ModuleTree`、`Parameter`、`GradEntry`、`ParameterSet`、`ParamStore` | src/prof/module.rs:13,88,94；src/prof/parameter.rs:9,68,76；src/prof/param_store.rs:14 |
+| 模块/参数 | `Module`、`Forward`、`ModuleTree`、`Parameter`、`GradEntry`、`ParameterSet`、`ParamStore` | src/prof/module.rs:13,88,94；src/prof/parameter.rs:9,68,76；src/prof/store.rs:14 |
 | 层 | `LayerKind`、`Layer`、`LayerCore`、`LayerFactory`、`LayerRegistry`、`ParamSpec`、`OpStep`、`LayerSpec`、内置层 `Linear/Embedding/RmsNorm/LayerNorm/Softmax/Gelu/GatedMlp/Sequential/Residual`、`builtin_registry` | src/nn/kind.rs:8；src/nn/contract.rs:24,63,69,85；src/nn/spec.rs:12,45,53；src/nn/layers.rs:158,242,330,392,463,557 |
 | 图 | `NodeId`、`Edge`、`Node`、`Graph`、`Pass`、`PassPipeline`、`NodeVisitor`、`VisitorPass`、`KindCount`、`DeadBranchElimination`、`VMInstruction`、`Executable`、`VMExecutor` | src/graph.rs:18,22,29,39,112,118,154,175,197,237,269,286,313 |
 | 编排 | `PipelineStage`、`assemble_dispatcher`、`run_one`、`DevicePipeline` | src/pipeline.rs:19,43,124,139 |
@@ -752,3 +752,5 @@ KernelOp<B,E>      ──wrap──────▶ Arc<dyn Operator>
 - **性能**：零成本抽象与视图共享方向正确，性能数据须待真实后端接入后再评估；当前不应对参考 CPU 档做性能结论。
 
 > 审计结论：本仓是一份**契约先行、配置驱动、双轨类型设计克制得当**的推理/训练框架骨架。架构层面的端口划分、依赖方向、注册表与对拍闭环具备工业级雏形；主要差距不在设计选型，而在执行链路与真实后端尚未落地，以及随之而来的端口待检验与封闭枚举扩展边界问题。建议按 P0（占位常量/错误标签/VM 校验）→ P1（类型转换、lowering、单后端贯通）→ P2（feature 收口、异步通信、热更新）顺序闭环。
+
+> 注（2026-12-02）：`src/prof/param_store.rs` 已更名为 `src/prof/store.rs`（类型 `ParamStore` 不变），上文路径已按新名对齐；其余结论与行号仍是审计时点证据，未改写。

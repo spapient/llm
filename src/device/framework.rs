@@ -478,30 +478,57 @@ fn placeholder_handle(device: &DeviceId, owned: bool) -> Result<NativeHandle> {
 /// 门控关系以栈档案 [`FrameworkArchive`] 为唯一事实源：登记了 feature 名的栈判编译期
 /// feature 且当前 target 命中平台约束；参考路径常驻；未登记栈骨架期不编入占位适配。
 pub(crate) fn compiled(name: &str, frameworks: &FrameworkArchive) -> bool {
-    frameworks
-        .get(name)
-        .is_some_and(|entry| match entry.feature.as_deref() {
-            None => entry.status == FrameworkStatus::Reference,
-            Some(feature) => {
-                GATED_FEATURES
+    let Some(entry) = frameworks.get(name) else {
+        return false;
+    };
+    match entry.feature.as_deref() {
+        None => entry.status == FrameworkStatus::Reference,
+        Some(feature) => {
+            feature_enabled(feature)
+                && entry.platform_matches_current()
+                // 子能力位从属主栈：主栈未编入时子位不得单独命中。
+                && entry
+                    .requires
                     .iter()
-                    .any(|(gated, enabled)| *enabled && *gated == feature)
-                    && entry.platform_matches_current()
-            }
-        })
+                    .all(|parent| compiled(parent, frameworks))
+        }
+    }
 }
 
-/// 编译期 feature 门控表 `(feature 名, 是否启用)`：`cfg!` 只接受字面量，故启用判定收敛在此
-/// 一处（由 [`compiled`] 查表）；档案登记的 feature 名与本表的一致性由对账测试把关。
-const GATED_FEATURES: &[(&str, bool)] = &[
-    ("cuda", cfg!(feature = "cuda")),
-    ("metal", cfg!(feature = "metal")),
-    ("metal-mps", cfg!(feature = "metal-mps")),
-    ("opencl", cfg!(feature = "opencl")),
-    ("sycl", cfg!(feature = "sycl")),
-    ("vulkan", cfg!(feature = "vulkan")),
-    ("rocm", cfg!(feature = "rocm")),
-    ("musa", cfg!(feature = "musa")),
+/// 编译期 feature 是否启用：`cfg!` 只接受字面量，判定收敛在此一处；档案登记的每个
+/// feature 名与本匹配臂的一致性由对账测试把关，新增栈在此加一行臂。
+fn feature_enabled(feature: &str) -> bool {
+    match feature {
+        "cuda" => cfg!(feature = "cuda"),
+        "cuda-cudnn" => cfg!(feature = "cuda-cudnn"),
+        "cuda-nccl" => cfg!(feature = "cuda-nccl"),
+        "musa" => cfg!(feature = "musa"),
+        "metal" => cfg!(feature = "metal"),
+        "metal-mps" => cfg!(feature = "metal-mps"),
+        "metal-mpsgraph" => cfg!(feature = "metal-mpsgraph"),
+        "opencl" => cfg!(feature = "opencl"),
+        "sycl" => cfg!(feature = "sycl"),
+        "vulkan" => cfg!(feature = "vulkan"),
+        "rocm" => cfg!(feature = "rocm"),
+        _ => false,
+    }
+}
+
+/// 档案登记过的 feature 名全集（与 [`feature_enabled`] 臂同源，仅供对账测试枚举）；
+/// 聚合 feature `backends-all` 只组合主栈，不单独作平台门控，不进本表。
+#[cfg(test)]
+const KNOWN_GATED_FEATURES: &[&str] = &[
+    "cuda",
+    "cuda-cudnn",
+    "cuda-nccl",
+    "musa",
+    "metal",
+    "metal-mps",
+    "metal-mpsgraph",
+    "opencl",
+    "sycl",
+    "vulkan",
+    "rocm",
 ];
 
 /// 注册表：启动时把各平台装入，运行时按设备解析适配 / 端口。强引用持有全部平台，取用时克隆 `Arc`。
@@ -814,19 +841,24 @@ mod tests {
     crate::rstest!(archive_features_align_with_manifest_and_gate_table, [] {
         let (_, frameworks, _, _) = shipped();
         let manifest = manifest_features();
-        let gates: HashSet<&str> = GATED_FEATURES.iter().map(|(feature, _)| *feature).collect();
+        let gates: HashSet<&str> = KNOWN_GATED_FEATURES.iter().copied().collect();
         for entry in &frameworks.frameworks {
             let Some(feature) = entry.feature.as_deref() else { continue };
             // 档案登记的 feature 必须在清单声明，避免双份手写漂移。
             assert!(manifest.contains(feature), "archive feature `{feature}` missing from manifest [features]");
-            // 主栈 feature 必须落在门控表；子能力位从属主栈，不进后端注册门控。
-            if entry.requires.is_empty() {
-                assert!(gates.contains(feature), "main stack `{}` feature `{feature}` not in gate table", entry.name);
-            }
+            // 每个登记 feature 都必须落在门控表（含子能力位），否则 `feature_enabled` 静默回落未启用。
+            assert!(gates.contains(feature), "stack `{}` feature `{feature}` not in gate table", entry.name);
             for main in &entry.requires {
                 let gated = frameworks.get(main).and_then(|entry| entry.feature.as_deref()).expect("main stack gated");
                 assert!(gates.contains(gated), "main stack `{main}` feature `{gated}` not in gate table");
             }
+        }
+        // 门控表不得收录档案未登记的游离 feature（聚合 backends-all 除外）。
+        for &gated in &gates {
+            assert!(
+                frameworks.get(gated).is_some() || gated == "backends-all",
+                "gate table lists undeclared feature `{gated}`"
+            );
         }
     });
 

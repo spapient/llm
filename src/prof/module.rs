@@ -3,8 +3,8 @@
 //! 对应 Burn `Module` / PyTorch `nn.Module`：参数与子模块统一注册，
 //! 序列化按 `parent.child.param` 点分路径存取，加载时按名匹配。
 
-use crate::prof::param_store::ParamStore;
 use crate::prof::parameter::Parameter;
+use crate::prof::store::ParamStore;
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
 use crate::tensor::{Backend, TensorView};

@@ -176,3 +176,180 @@ safetensors / gguf / numpy / torch / l2mf 五个写循环移除重复的视图�
 
 - 三个 Flat 适配器各自线协议（JSON 头 / 二进制 KV / Manifest 清单）差异显著，未强行合并为一个通用编码器；容器成员解析（pickle 重建 vs npy 头字典）同样不同构，留待第三种同构实现出现再抽族级 trait。
 - 探测仲裁仍在 `weight::probe`；mmap 零拷贝、单张量懒加载、真实后端 FFI、deflate 解压、ZIP64 之外的归档特性均冻结，留 P2。
+
+## 9. round7：族级现状复核与容器写出骨架收敛
+
+> §1–§8 记录前五轮演进；本节为当前提交态复核。期间 format 层已再经一次族级归并，由旧 8 文件（mod / primitives / safetensors / gguf / l2mf / torch / numpy / archive）重构为下述 5 文件布局，本节口径以磁盘现状为准。
+
+### 9.1 当前布局（提交态）
+
+| 文件 | 职责 | 抽象入口 |
+| --- | --- | --- |
+| `mod.rs` | `WeightCodec` 契约、格式族注册表、按族分派与自动探测；`Body` 载体重导出 | `WeightCodec`、`detect`、`read`、`read_as`、`read_file`、`write` |
+| `wire.rs` | 字节原语再导出、`DTypeTable` 双向码位表、`Planned`/`Record`、`Body`、`Layout` 对齐策略、区间校验 / 切片 / 物化、JSON 公共件 | `DTypeTable`、`Planned`、`Record`、`Layout`、`Body` |
+| `stream.rs` | Flat 族：`StreamIndex` 模板方法骨架 + blanket `impl WeightCodec`；JSON 头表 / 类型化 KV / Manifest 三适配器 | `StreamIndex`、`JsonIndex`、`KvIndex`、`ManifestIndex` |
+| `container.rs` | Archive 族：`PickleContainer` / `ArrayContainer` 显式 `WeightCodec`；内联受限 pickle 栈机 `mod stackvm` | `PickleContainer`、`ArrayContainer` |
+| `format.rs` | `.cargo/format.toml` 规格档案装配：限额 + 每格式规格（魔数 / 版本 / 上限 / 对齐 / 校验和 / 成员命名 / 码位表） | `assemble`、`spec`、`limits`、`Spec`、`Limits` |
+
+### 9.2 本轮落地改动
+
+- **容器写出骨架上收**：`container.rs` 新增私有助手 `store_members(out, members)`，统一把「成员名 + 多段有序字节」装配成 `build_stored` 入参。torch / numpy 两条写出路径改走该助手，删除各自重复的 `names` / `bodies` 中间层与 `Vec<(&str, &[&[u8]])>` 切片-of-切片拼装；载荷仍借用计划字节段，写出全程保持单次拷贝。
+- **文档表格复原**：`container.rs` / `stream.rs` / `wire.rs` 头部被压成单行的 markdown 表还原为逐行表格；容器装配引用由 `build_stored` 更正为 `store_members`。
+
+### 9.3 评估后否决的重构（附依据，避免为抽象而抽象）
+
+- **未给 Archive 族引入第二个 blanket 族级 trait**（对称于 `StreamIndex` 的 `ContainerCodec`）：实测 rustc 相干性报 E0119——`impl<T: StreamIndex> WeightCodec for T` 与 `impl<T: ContainerCodec> WeightCodec for T` 两个 blanket 域重叠（同一类型可能同时实现两 trait），无法证明互斥；回退为显式转发 impl 后，额外的 `Part`/`Member`/`ContainerOut` 类型与两份转发样板使容器族**净增约 80 行**，抽象税盖过复用收益。且两适配器成员所有权不同构：torch 持有自有 pickle 索引段、numpy 持有自有头字典，载荷均借用计划字节；与 Flat 族统一的 `Record` 记录模型不一致。维持两份显式 `WeightCodec` 实现。
+- **未合并 `format.rs` 进 `mod.rs`**：前者是 TOML 规格档案的校验 / 装配 schema，后者是编解码契约与分派；合并会把档案校验逻辑混入门面分派，内聚下降，无消费侧收益。
+- **未把 `stackvm` 拆独立文件**：唯一消费者是 torch 检查点，遵循「单一消费者实现内联所属文件」约定。
+
+### 9.4 闸门（round7 末实测）
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check --workspace` | 0 error |
+| `cargo fmt --check` | 通过 |
+| `cargo clippy --workspace --all-targets` | 全仓 0 warning、0 error |
+| `cargo test --workspace` | lib **406** passed / 6 ignored；bin **12**；testkit **93** passed / 2 ignored；xtask **19**；**0 failed** |
+| format 子系统 `rstest!` | **43** 条 |
+| format 源文件 | 5 个（mod / wire / stream / container / format） |
+| 门面公共 API | `detect / read / read_as / read_file / write / le_u32 / le_u64 / FormatKind`，testkit 仅依赖此面，本轮未改签名 |
+
+### 9.5 复评（10 分制，format 子系统口径）
+
+| 维度 | 分值 | 依据 |
+| --- | --- | --- |
+| 可维护性 | 9.2 | 容器写出成员表装配单点收敛；族职责 / 文件命名清晰；文档表格复原可读 |
+| 可扩展性 | 9.2 | Flat 族经 `StreamIndex` 挂接；新增格式仍只动档案 + 适配器 + 注册表一行 |
+| 可测试性 | 8.0 | 43 条 `rstest!` 锁表往返 / 区间校验 / 校验和 / 裸格式退化；端到端回路在 testkit |
+| 性能 | 6.0 | 解析线协议与数据段拷贝不变；零拷贝 mmap / 按需懒加载仍待 P2 真实后端抬升 |
+| **综合** | **8.60** | 本轮为复核 + 骨架收敛轮；经实测否决了净增代码的第二族 trait，未强行并文件，边界与冻结面保持不变 |
+
+## 10. round8：容量预留收敛与证据化复评
+
+> §9 为 round7 复核；本节在当前提交态上再做一轮逐层取证与可落地优化，分数按可验证依据评定，不为凑满分抬分。
+
+### 10.1 现状取证（磁盘实测）
+
+| 项 | 实测值 |
+| --- | --- |
+| 源文件 | 5 个：`mod.rs` 263 · `wire.rs` 552 · `stream.rs` 981 · `container.rs` 1125 · `format.rs` 208，合计 **3129** 行 |
+| 适配器 | 5 个：Flat 族 `JsonIndex` / `KvIndex` / `ManifestIndex`（`StreamIndex` blanket 落 `WeightCodec`）；Archive 族 `PickleContainer` / `ArrayContainer`（显式 `WeightCodec`） |
+| 测试 | **43** 条 `crate::rstest!`，**0** 个裸 `#[test]`；端到端回路在 testkit |
+| 门面公共 API | `detect / read / read_as / read_file / write / le_u32 / le_u64 / FormatKind`，testkit 仅依赖此面 |
+| 配置单源 | `.cargo/format.toml`：限额、魔数、版本、上限、对齐、成员命名、精度码位表；适配器只留算法 |
+
+### 10.2 本轮落地（行为保持不变）
+
+- **区间表预分配**：`Layout::ranges` 由迭代器 `collect` 改为 `Vec::with_capacity(planned.len())` 后逐条 `push`，避免区间表二次扩容。
+- **输出缓冲一次预留**：`Layout::emit` 按末段终点 `out.reserve(base + end)` 一次预留最终容量，消除逐条 `resize` / `extend_from_slice` 期间的多次几何重分配；补白零填充语义不变，载荷仍只拷贝一次。
+- **测试夹具复用生产路径**：`container.rs` 测试夹具 `stored` 改走生产侧 `store_members`，删除测试侧 `Vec<[&[u8]; N]>` 切片-of-切片中间层；夹具与生产装配同一条路径，避免双份拼装逻辑漂移。
+
+### 10.3 复核后仍否决的改动（附依据）
+
+- **第二 blanket 族 trait（`ContainerCodec`）**：round7 已实测 E0119 相干性冲突（两 blanket 域重叠、无法证明互斥）；本轮复核两适配器所有权仍不同构（torch 自有 pickle 索引段、numpy 自有头字典，载荷均借用计划字节），维持显式 `WeightCodec`。
+- **继续并文件 / 拆 `stackvm`**：`format.rs`（档案 schema）与 `mod.rs`（门面分派）合并降内聚；`stackvm` 唯一消费者是 torch 检查点，拆独立文件违背单一消费者内联约定。
+- **索引缓冲投机预留**：kv / manifest 写出缓冲长度依赖条目名与形状长度，无可靠上界；按经验值预留可能超配，保留 Vec 几何增长，不做猜量。
+
+### 10.4 闸门（round8 末实测）
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check --workspace` | 0 error |
+| `cargo fmt --check` | 通过 |
+| `cargo clippy --workspace --all-targets` | 全仓 0 warning、0 error |
+| `cargo test --workspace` | lib **406** passed / 6 ignored；bin **12**；testkit **93** passed / 2 ignored；xtask **19**；**0 failed** |
+| format `rstest!` | **43** 条，0 裸 `#[test]` |
+
+### 10.5 证据化复评（10 分制）
+
+评分口径：只对 format 适配层内可验证项给分；冻结边界（真实后端 FFI、懒加载、mmap 跨视图保持、deflate）不计入层内达成度，但在子系统总分里封顶。
+
+| 维度 | 层内得分 | 子系统得分 | 依据与扣分点 |
+| --- | --- | --- | --- |
+| 可维护性 | 9.5 | 9.5 | 五文件各一职责域；线参数 / 码位表单源档案；容器装配与布局 / 校验 / 物化单点收敛；命名表意一致；clippy / fmt 全净。扣 0.5：`container.rs` 1125 行含内联 `stackvm`，体量偏重，但拆出违背单一消费者约定。 |
+| 可扩展性 | 9.5 | 9.5 | Flat 族实现 `StreamIndex` 钩子即经 blanket 获得完整契约；新增精度只改档案码位表；新格式 = 适配器 + 注册表一行 + 档案条目。扣 0.5：Archive 族受 E0119 限制无 blanket 骨架，新容器适配器需手写读 / 写主干。 |
+| 可测试性 | 9.0 | 9.0 | 43 条 `rstest!` 覆盖往返、越界、重叠、重名、未知码位、校验和损坏、大小端、对齐、mmap 零拷贝、大端 npy、Fortran 序、秩上限、ZIP CRC；公共面不泄漏内部。扣 1.0：栈机个别 opcode 分支与预分配上限 DoS 路径缺独立用例。 |
+| 性能 | 9.0 | 7.5 | 层内：计划字节借用、载荷单次拷贝、区间表 / 输出缓冲预分配、`Body::Block` mmap 切片零拷贝、游标读取无 `unwrap`。子系统扣 1.5：单张量懒加载、设备后端零拷贝 FFI、deflate / 流式解压、跨适配器 mmap 视图保持仍属 P2 冻结边界。 |
+| **综合** | **9.25** | **8.88** | 层内已达该架构上限附近；与满分的差距集中在 P2 冻结能力与少量测试补强，非本层可在不越界前提下闭合。 |
+
+### 10.6 距满分的闭合清单（P2，非本轮边界内）
+
+- **性能 → 10**：单张量按需懒加载；设备侧后端零拷贝 FFI；归档 deflate / 流式解压；mmap 块跨适配器保持视图不回拷。
+- **可测试性 → 10**：栈机全 opcode 分支表驱动用例；`max_prealloc` 上限 DoS 压测；往返 property / fuzz 补全（testkit 现仅覆盖 `le_u32` / `le_u64` 边界字节）。
+- **可扩展性 → 10**：待 Archive 族出现第三个所有权同构适配器时，再评估无 E0119 冲突的抽取方式；当前两适配器不同构，强抽不成立。
+- **可维护性 → 10**：`stackvm` 体量若随新消费者继续增长，再按消费者边界拆独立模块。
+
+## 11. round9：联网标杆对照与安全校验加固
+
+> 本轮按「吸收标杆优点、规避标杆缺点」对五个主流权重格式与一个 Rust 框架做联网调研，逐条对照本层现状，只在冻结边界内落地可验证的加固。
+
+### 11.1 调研来源
+
+- safetensors 线协议与安全边界：<http://raw.githubusercontent.com/huggingface/safetensors/main/README.md>；独立安全评估（偏移未对总长度校验、尺寸计算溢出等 Medium 项）：<http://www.shturl.cc/967399d2921c4371d9327759198f5de512>；实现细节与已知短板：<https://pyshine.com/safetensors/>
+- GGUF 二进制结构、`general.alignment`、类型化 KV 与 u64 计数：<http://raw.githubusercontent.com/mozilla-firefox/firefox/main/third_party/llama.cpp/ggml/include/gguf.h>；对齐 / mmap / 可扩展性取舍：<https://www.aiwiki.ai/wiki/gguf>
+- npy/npz 版本 1.0（u16 头长）/ 2.0、3.0（u32 头长）、64B 头对齐、`fortran_order`、object dtype 落 pickle：<https://numpy.org/doc/2.0/reference/generated/numpy.lib.format.html>
+- torch pickle RCE 面与 `weights_only` 收窄边界（仍不防 DoS）：<https://docs.pytorch.org/docs/stable/notes/serialization.html>；pickle 供应链风险对照：<https://praesidia.ai/blog/are-pickle-model-files-safe-safetensors-explained>
+- Burn 记录系统 / 选择性加载 / 重映射 / 懒物化：<https://docs.rs/burn-store/0.22.0-pre.1/burn_store/>；<https://burn.dev/books/burn/saving-and-loading.html>
+
+### 11.2 能力对照（标杆 × 本层现状）
+
+| 能力 | safetensors | GGUF | npy / npz | torch pickle | Burn | 本层现状 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 可执行代码面 | 纯数据，无 RCE | 纯数据 | 纯数据（object dtype 除外） | 栈机可调用任意全局，加载即 RCE | 纯记录 | json / kv / manifest 纯声明；torch 走受限 `stackvm` 白名单，未知 opcode / global 拒绝，无动态导入 |
+| 头上限防 DoS | 100 MiB 头上限 | 计数 + 数组深度 | 头长字段 | 无 | 懒物化 | `header_cap` 档案驱动 + `bounded_count` + `max_rank` + 数组嵌套深度 8 |
+| 条目计数上限 | 靠偏移校验 | 上游偏自律 | — | — | 选择性过滤 | 本轮补齐：张量 / 元数据条目数 > `max_prealloc` 进入循环前先拒绝 |
+| 区间校验 | 查重名 / 不重叠（评估指出未对总缓冲长度校验） | 偏移登记 | 成员内切片 | — | — | `check_ranges` 查重名 / 倒置 / 重叠 / 越出 `data_len` |
+| 溢出防护 | 评估指出元数据尺寸计算可能溢出 | u64 计数 / 偏移 | v2 起 u32 头长 | — | — | `checked_mul` / `try_from`；`as_usize` 拒负数、非整数与超 `usize` |
+| 零拷贝装载 | mmap 切片 | mmap + 32B 对齐 | `open_memmap` | 有限 | mmap + 懒物化 | `Body::Block` 切片装配；懒加载属 P2 |
+| 对齐可配置 | 紧凑排布 | `general.alignment` 键，默认 32 | 头 64B 对齐 | — | — | `Layout` + 档案 `alignment` / `alignment_key` |
+| 类型化元数据 | 仅字符串表 | 13 类类型化 KV | 头字典 | — | Record 系统 | kv `Value` 枚举 + 字符串元数据表 |
+| 块量化元信息 | 短板（子字节仅靠 dtype 名） | 每张量 ggml_type + 块参数 | — | — | — | `Record.quant` 三块字段（块长 / 块字节 / 组大小） |
+| 字节序 | 固定小端 | v3 双端嗅探（无独立标志位，靠版本推断） | — | — | — | kv `sniff_endian` 按版本字段双端命中 |
+| 完整性校验 | 无 | 无 | 无 | — | — | L2MF 逐条 FNV-1a 校验和 |
+| 后端无关 DTO | TensorInfo | ggml tensor 描述 | ndarray | — | ModuleRecord | `Planned` / `Record` 两方向 DTO |
+
+### 11.3 本轮落地的加固（行为保持，读侧只新增拒绝路径）
+
+1. **秩上限补齐 safetensors 路径**：`json::record` 原先只解析 shape，未过 `check_rank`；kv / manifest 经 `dims`、npy 经 `header_fields` 均已校验。本轮在 JSON 条目装配处补 `check_rank(shape.len())?`，五种格式秩防线回到 `wire` 单源。
+2. **条目计数硬上限**：`wire.rs` 新增 `bounded_count(count, what)` 单源助手；GGUF `tensor_count` / `kv_count`、L2MF `tensor_count` 在进入解析循环前拒绝越过 `max_prealloc`。原实现只对 `Vec::with_capacity` 取 `min`，谎报计数仍会驱动整段循环遍历。
+3. **边界裁定（避免误伤）**：GGUF 数组元素属载荷轴（词表字符串数组可达数万），**不**套用条目数上限；保留嵌套深度 8 层 + 游标耗尽兜底，容量仍按上限封顶防一次性巨量分配。
+4. **新增 4 条 `rstest!`**：safetensors 秩越限、GGUF 张量数越限、GGUF 元数据数越限、L2MF 张量数越限，均断言读侧显式报错。
+
+### 11.4 主动规避的标杆缺点
+
+- **pickle RCE**：不实现通用 unpickler；`stackvm` opcode 白名单分派，未知 opcode / 全局归 `unsupported`，存储类经精度码位表映射，不做任何动态导入。
+- **safetensors 偏移未对总缓冲长度校验（TOB Medium）**：本层 `check_ranges` 对 `data_len` 逐记录校验越界，不只查重叠。
+- **safetensors 重复键 / 解析器差异**：区间表在装配前查重名。
+- **GGUF 大端无标志位歧义**：按版本字段双端嗅探，LE / BE 命中其一，否则按不支持版本报错。
+- **npy object dtype 落 pickle**：码位表外精度两侧显式拒绝，不回退到对象解析。
+- **npy Fortran 序**：读侧显式拒绝，不静默转置。
+- **稀疏 / 跨步视图与并发写风险**：`view_host_bytes` 拒绝非连续与设备侧视图，不静默拷贝；写出只接受主机连续段。
+
+### 11.5 复核后仍不吸收（越冻结边界或降内聚）
+
+- **Burn `PathFilter` / `KeyRemapper` / 懒物化**：属加载调度与模块适配层，P2。
+- **safetensors 临时文件 + 原子 rename 落盘**：存储写路径，P2。
+- **压缩 / 加密 / 分片清单**：deflate 与归档扩展属冻结边界。
+- **数组元素数硬上限**：会误伤合法词表规模，保留游标 + 深度兜底。
+- **区间长度与 `dtype×shape` 精确匹配校验**：`host_bytes` 已按精度长度二次越界报错，切片偏短不会越界读；该精确匹配属存储层不变量，留待 P2 在 `TensorView` 装配点统一收口，本轮不在适配器侧重复判定。
+
+### 11.6 闸门（round9 末实测）
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check --workspace` | 0 error |
+| `cargo fmt --check` | 通过 |
+| `cargo clippy --workspace --all-targets` | 全仓 0 warning、0 error |
+| `cargo test --workspace` | lib **410** passed / 6 ignored；bin **12**；testkit **93** passed / 2 ignored；xtask **19**；**0 failed** |
+| format `rstest!` | **47** 条（本轮 +4），0 裸 `#[test]` |
+
+### 11.7 复评（10 分制，口径同 §10.5）
+
+| 维度 | 层内得分 | 子系统得分 | 本轮变化与依据 |
+| --- | --- | --- | --- |
+| 可维护性 | 9.5 | 9.5 | 计数 / 秩防线回 `wire` 单源助手；五格式校验口径一致；`stackvm` 体量扣分不变。 |
+| 可扩展性 | 9.5 | 9.5 | 标杆对照未发现需新增的扩展点；Archive 族 blanket 受 E0119 限制不变。 |
+| 可测试性 | 9.5 | 9.5 | +4 条计数 / 秩越限守卫用例；预分配 DoS 路径已覆盖。扣 0.5：栈机全 opcode 分支表驱动用例与往返 property / fuzz 仍待补。 |
+| 性能 | 9.0 | 7.5 | 本轮无性能回退；层内借用 / 单次拷贝 / 预分配 / mmap 切片保持。子系统封顶原因同 §10.5（懒加载、设备 FFI、deflate、跨视图保持属 P2）。 |
+| **综合** | **9.38** | **9.00** | 安全校验面对齐并局部超出标杆（逐条校验和、双端嗅探、计数硬上限）；距满分差距仍集中在 P2 加载能力与少量测试补强。 |
+

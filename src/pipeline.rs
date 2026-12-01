@@ -5,7 +5,7 @@
 //! - 张量 / 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
 use crate::context::Context;
-use crate::contract::{Communicator, ExecutionContext, KernelRegistry};
+use crate::contract::{ExecutionContext, KernelRegistry, KernelRunner, P2PCommunicator};
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
@@ -121,7 +121,7 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
 ///
 /// nn 层与优化器共用这一“选核 → 前向 → 取首视图”序列，避免两侧各写一遍
 /// `registry.run` + [`tensor::first_view`](crate::tensor::first_view)。
-pub fn run_one<R: KernelRegistry + ?Sized>(
+pub fn run_one<R: KernelRunner + ?Sized>(
     ctx: &dyn ExecutionContext,
     registry: &R,
     op: OpKind,
@@ -176,7 +176,7 @@ impl DevicePipeline {
     pub fn forward(
         &mut self,
         inputs: &[TensorView],
-        comm: Option<&dyn Communicator>,
+        comm: Option<&dyn P2PCommunicator>,
     ) -> Result<Vec<TensorView>> {
         let mut current = inputs.to_vec();
         let stage_count = self.stages.len();

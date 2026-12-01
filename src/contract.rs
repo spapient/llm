@@ -54,8 +54,8 @@ pub enum ReduceOp {
     Min,
 }
 
-/// 通信组契约。rank/world 标识进程在组内坐标；集合通信按并行维度分组建立。
-pub trait Communicator: Send + Sync {
+/// 集合通信族：组内坐标 + 全局聚合 / 分发动作，按并行维度分组建立。
+pub trait CollectiveCommunicator: Send + Sync {
     fn rank(&self) -> u32;
     fn world(&self) -> u32;
 
@@ -70,14 +70,23 @@ pub trait Communicator: Send + Sync {
 
     /// 从 root 广播到组内。
     fn broadcast(&self, x: &mut TensorView, root: u32) -> Result<()>;
+}
 
-    /// 点对点发送 / 接收（流水并行 stage 间激活传递）。
+/// 点对点族：stage 间激活收发与阻塞同步屏障。
+pub trait P2PCommunicator: Send + Sync {
+    /// 点对点发送。
     fn send(&self, x: &TensorView, to: u32) -> Result<()>;
+    /// 点对点接收。
     fn recv(&self, from: u32) -> Result<TensorView>;
 
     /// 阻塞同步屏障。
     fn barrier(&self) -> Result<()>;
 }
+
+/// 通信组组合契约：集合通信 + P2P 两族；新增后端按所实现族对齐，装配侧仍可只面向本别名。
+pub trait Communicator: CollectiveCommunicator + P2PCommunicator + Send + Sync {}
+
+impl<T: CollectiveCommunicator + P2PCommunicator + Send + Sync> Communicator for T {}
 
 // ── 擦除算子 / 内核 / 注册表端口（原 `dispatch/contract.rs`）────────────────
 
@@ -128,7 +137,8 @@ pub trait Kernel: Operator + Send + Sync {
         KernelStrategy::Reference
     }
 
-    /// 相对代价（越低越优）；默认返回 0，由注册顺序决定。
+    /// 相对代价（越低越优）。默认恒 0：当前无内核覆写，代价并列时退回注册顺序；
+    /// 真实测量 / 自动调优属 P2 接线，在此之前该维度为稳定的并列扩展点，不是已生效的调度信号。
     fn autotune_cost(&self, _inputs: &[TensorView]) -> f64 {
         0.0
     }
@@ -146,12 +156,11 @@ impl<K: Operator + ?Sized> ExecutableKernel for K {
     }
 }
 
-/// 选核 / 执行抽象契约：上层（`nn` / `pipeline` / `graph`）只面向本 trait，
-/// 不依赖具体注册表结构、设备内核或厂商框架。
+/// 选核 / 查询面：按算子族 / 名解析候选与配置，不触发 forward。
 ///
-/// 注册装配（`register` / `bind_named` / `register_config`）留在具体
-/// [`crate::registry::Dispatcher`]；本 trait 只下沉查询与执行面。
-pub trait KernelRegistry: Send + Sync {
+/// 上层只读查询只依赖本族；注册装配（`register` / `bind_named` /
+/// `register_config`）留在具体 [`crate::registry::Dispatcher`]。
+pub trait KernelSelector: Send + Sync {
     /// 按算子族选核：精确键候选按策略链 / 代价排序，未命中退回族回退实现。
     fn select(
         &self,
@@ -172,7 +181,13 @@ pub trait KernelRegistry: Send + Sync {
         inputs: &[TensorView],
     ) -> Result<Arc<dyn Kernel>>;
 
-    /// 便捷执行：按算子族选核后立即 forward，候选依次顺延，首个成功即返回。
+    /// 读取算子配置（签名 / 偏好 / 容差 / 回退链）；未登记返回 `None`。
+    fn config(&self, name: &str) -> Option<&OperatorConfig>;
+}
+
+/// 执行面：选核后立即 redispatch forward，候选依次顺延，首个成功即返回。
+pub trait KernelRunner: Send + Sync {
+    /// 便捷执行：按算子族选核后立即 forward。
     fn run(
         &self,
         kind: OpKind,
@@ -189,7 +204,10 @@ pub trait KernelRegistry: Send + Sync {
         inputs: &[TensorView],
         layout: MemoryLayout,
     ) -> Result<Vec<TensorView>>;
-
-    /// 读取算子配置（签名 / 偏好 / 容差 / 回退链）；未登记返回 `None`。
-    fn config(&self, name: &str) -> Option<&OperatorConfig>;
 }
+
+/// 注册表组合契约：选核 + 执行；上层（`nn` / `pipeline` / `graph`）面向本别名，
+/// 不依赖具体注册表结构、设备内核或厂商框架。
+pub trait KernelRegistry: KernelSelector + KernelRunner + Send + Sync {}
+
+impl<T: KernelSelector + KernelRunner + Send + Sync> KernelRegistry for T {}

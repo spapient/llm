@@ -7,7 +7,7 @@
 //! 状态生命周期、矩估计 / 衰减顺序与偏差校正系数由本层真实持有；逐元素张量
 //! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组与状态持久化留后续。
 
-use crate::contract::{ExecutionContext, KernelRegistry};
+use crate::contract::{ExecutionContext, KernelRunner};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::OpKind;
@@ -20,14 +20,14 @@ use std::collections::HashMap;
 
 /// 优化器契约：每个 step 经注册表派发逐元素更新；zero_grad 清空梯度槽。
 ///
-/// 注册表抽象让更新内核可按设备 / 精度替换：优化器只面向 [`KernelRegistry`]，
+/// 注册表抽象让更新内核可按设备 / 精度替换：优化器只面向 [`KernelRunner`] 执行面，
 /// 不绑定具体后端内核；状态生命周期与偏差校正由本层持有，张量运算下沉到内核。
 pub trait Optimizer: Send + Sync {
     fn step(
         &mut self,
         params: &mut ParameterSet,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
     ) -> Result<()>;
 
     fn zero_grad(&mut self, params: &mut ParameterSet) {
@@ -57,7 +57,7 @@ fn zero_like(view: &TensorView) -> Result<TensorView> {
 /// 经注册表按标量乘缩放张量；标签进错误定位。
 fn scale_view(
     ctx: &dyn ExecutionContext,
-    registry: &dyn KernelRegistry,
+    registry: &dyn KernelRunner,
     x: &TensorView,
     value: f32,
     label: &str,
@@ -69,7 +69,7 @@ fn scale_view(
 /// 指数滑动平均：`new = coeff_old·old + coeff_grad·grad`（动量缓冲 / 一阶矩 / 二阶矩共用）。
 fn ema_update(
     ctx: &dyn ExecutionContext,
-    registry: &dyn KernelRegistry,
+    registry: &dyn KernelRunner,
     old: &TensorView,
     coeff_old: f32,
     grad: &TensorView,
@@ -135,7 +135,7 @@ impl Optimizer for Sgd {
         &mut self,
         params: &mut ParameterSet,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
     ) -> Result<()> {
         let cfg = self.config;
         for entry in params.grad_entries() {
@@ -272,7 +272,7 @@ impl Optimizer for AdamW {
         &mut self,
         params: &mut ParameterSet,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
     ) -> Result<()> {
         let cfg = self.config;
         for entry in params.grad_entries() {

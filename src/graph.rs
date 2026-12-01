@@ -199,7 +199,8 @@ pub struct KindCount {
 }
 
 impl KindCount {
-    /// 某算子族的节点数；未出现返回 0。
+    /// 某算子族的节点数；未出现返回 0。读侧检查器：写侧 [`visit_node`](Self::visit_node)
+    /// 已对锁中毒上抛 `InvalidState`；此处中毒仅回退 0，不重复报错。
     pub fn count(&self, kind: &crate::prof::operator::OpKind) -> usize {
         self.counts
             .lock()
@@ -207,7 +208,7 @@ impl KindCount {
             .unwrap_or(0)
     }
 
-    /// 当前计数快照。
+    /// 当前计数快照。读侧快照；中毒回退空表，写路径的中毒错误见 [`visit_node`](Self::visit_node)。
     pub fn snapshot(&self) -> HashMap<crate::prof::operator::OpKind, usize> {
         self.counts
             .lock()

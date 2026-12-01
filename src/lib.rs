@@ -18,7 +18,7 @@
 //! ├──────────────────────────────────────────────────────────┤
 //! │ weight / format   权重包 · 主流格式适配 · 自有权重格式       │
 //! ├──────────────────────────────────────────────────────────┤
-//! │ context  执行上下文：设备/句柄/Stream 队列/显存缓存分配      │
+//! │ context  执行上下文：设备绑定 · 框架适配 · 能力画像透传        │
 //! │ meta     档案 schema 版本 · 档案路径锚点（不反向依赖上层）    │
 //! │ device / framework  设备标识 · 厂商框架适配与能力查询        │
 //! ├──────────────────────────────────────────────────────────┤
@@ -72,8 +72,8 @@ pub use std::error::{FrameError, Result};
 pub mod prelude {
     pub use crate::context::Context;
     pub use crate::contract::{
-        Communicator, ExecutableKernel, ExecutionContext, Kernel, KernelRegistry, OpKey, Operator,
-        ReduceOp,
+        CollectiveCommunicator, Communicator, ExecutableKernel, ExecutionContext, Kernel,
+        KernelRegistry, KernelRunner, KernelSelector, OpKey, Operator, P2PCommunicator, ReduceOp,
     };
     pub use crate::device::framework::{Framework, FrameworkRegistry};
     pub use crate::device::{
@@ -87,8 +87,8 @@ pub mod prelude {
     };
     pub use crate::prof::module::{Forward, Module};
     pub use crate::prof::operator::{KernelOp, OpKind};
-    pub use crate::prof::param_store::ParamStore;
     pub use crate::prof::parameter::Parameter;
+    pub use crate::prof::store::ParamStore;
     pub use crate::profile::parse_operators;
     pub use crate::profile::*;
     pub use crate::std::scalar::{Arithmetic, Comparable, Float, Numeric, One, Scalar, Zero};

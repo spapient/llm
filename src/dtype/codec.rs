@@ -1179,6 +1179,17 @@ mod tests {
         assert!(codec(DType::F32).is_none());
     });
 
+    crate::rstest!(quantize_rejects_non_finite, [] {
+        // NaN / Inf 不允许经饱和转换静默归 0：打包前有限性预检硬失败。
+        let codec = codec(DType::Q4_0).expect("codec");
+        let mut values = vec![0.5f32; 32];
+        values[3] = f32::NAN;
+        let mut block = [0u8; 18];
+        assert!(codec.quantize_block(&values, &mut block).is_err());
+        values[3] = f32::INFINITY;
+        assert!(codec.quantize_block(&values, &mut block).is_err());
+    });
+
     crate::rstest!(q4_0_dequant_low_high_halves, [] {
         // d = 1.0（f16 0x3C00）；低 nibble 落前半，高 nibble 落后半。
         let mut block = [0u8; 18];

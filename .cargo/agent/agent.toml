@@ -1,0 +1,204 @@
+# 重构任务档案：排序、验收与门禁的单一事实源。
+#
+# 加一条任务只改本文件，不改代码；门禁 id 对齐 `xtask` 阶段表（fmt / check / clippy / test /
+# bench / cov ...），合法性由 xtask 裁决，本档案不复制命令。
+#
+# 字段口径：
+#   phase      1 架构收敛与减量 / 2 闭环打通 / 3 性能兑现；阶段是硬序，不按分数跨阶段插队
+#   kind       sink 能力下沉 / clean 重复收敛 / wire 接线闭环 / perf 性能兑现
+#   net_lines  承诺净删行数：sink / clean 必须为负，wire / perf 为 0
+#   entries    新增配置条目数：能力下沉的代价侧，sink 必须 > 0
+#   blocking   阻断项：同阶段内先做
+#   impact     收益 1..=5；risk 风险 1..=5（改动面 x 回滚难度）
+#   accept     验收条件，缺一不可
+#   touches    允许触及的文件；越界即违约
+#   gate       门禁阶段 id 列表，全部通过才允许记账
+#
+# 减量口径：只有 sink / clean 承诺净删，且由 `agent measure` 实测对账；拆文件 NCLOC 不变，
+# 因此档案里没有「拆分」这种任务类型，拆了也不算减量。
+
+version = 1
+
+[budget]
+max_diff_lines = 300
+max_files = 3
+
+# ── 阶段一：架构收敛与减量（语义等价，公开 API 不变） ──────────────
+
+[[task]]
+id = "B1"
+phase = 1
+kind = "wire"
+net_lines = 0
+blocking = true
+impact = 5
+risk = 3
+title = "装配去硬编码：按栈分支改端口工厂查表"
+accept = [
+  "ports_for 内按栈 #[cfg] 分支清零，改为「档案 binding → 端口构造函数」查表",
+  "assemble_dispatcher 六段同构装配块收敛为一次遍历",
+  "新增一条栈的 diff ≤ 80 行（只加实现模块、档案条目、注册行）",
+]
+touches = ["src/device/framework.rs", "src/pipeline.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "C1"
+phase = 1
+kind = "sink"
+net_lines = -800
+entries = 12
+blocking = true
+impact = 5
+risk = 3
+title = "多栈桥接与内核装配下沉为档案 + 单一解释器"
+accept = [
+  "各栈桥接的构造 / 上传 / GEMM / 同步差异只以 12 条档案条目表达，不再是 N 份同构代码",
+  "解释器只有一份：读档案 → 解析符号 → 装配内核，栈间差异不进控制流",
+  "新增一条栈只加档案条目与实现模块，解释器零改动",
+  "src 实测 NCLOC 净减 ≥ 800 行（agent measure 对账）",
+]
+touches = ["src/device/registry.rs", "src/device/framework.rs", "src/pipeline.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "C2"
+phase = 1
+kind = "clean"
+net_lines = -350
+entries = 4
+blocking = false
+impact = 4
+risk = 3
+title = "Dispatcher 选核与回退链表驱动化，去掉三职责同体"
+accept = [
+  "登记、选核、执行顺延三职责分离，Dispatcher 只保留编排",
+  "选核资格与回退顺序由 4 条配置表达，不再散落 if-else",
+  "现有选核与回退用例零改动通过，src 实测 NCLOC 净减 ≥ 350 行",
+]
+touches = ["src/registry.rs", "src/pipeline.rs", "src/train/optimizer.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "C4"
+phase = 1
+kind = "sink"
+net_lines = -500
+entries = 5
+blocking = false
+impact = 4
+risk = 2
+title = "多份档案解析器收敛为一份 schema 驱动解析"
+accept = [
+  "profile / meta / 算子档案的解析共用一份字段 schema，字段名与类型只声明一次",
+  "各档案的差异以 5 条 schema 条目表达，不再各写一套 match 与缺省",
+  "解析错误消息带文件与字段路径，现有档案全部原样装载",
+  "src 实测 NCLOC 净减 ≥ 500 行",
+]
+touches = ["src/meta.rs", "src/profile.rs", "src/std/toml.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "D4"
+phase = 1
+kind = "clean"
+net_lines = -150
+blocking = false
+impact = 3
+risk = 2
+title = "热路径去重复：选核排序、top-p、调度器、形状拷贝"
+accept = [
+  "选核不再每次 run 重排候选（按 OpKey 复用有序候选）",
+  "top-p 复用 top-k 部分选择，不对幸存集全量排序",
+  "调度器每步不重建 waiting 列表；Shape/Strides 连续路径不逐视图 to_vec",
+  "重复分支合并后 src 实测 NCLOC 净减 ≥ 150 行",
+]
+touches = ["src/registry.rs", "src/engine/sampler.rs", "src/engine/scheduler.rs", "src/std/shape.rs"]
+gate = ["fmt", "clippy", "test", "bench"]
+
+[[task]]
+id = "C3"
+phase = 1
+kind = "wire"
+net_lines = 0
+blocking = false
+impact = 2
+risk = 1
+title = "统一算子错误标签与错误源链"
+accept = [
+  "算子错误标签由单一类型派生，入口不再手拼字符串",
+  "FrameError 保留底层错误源，Display 输出 cause 链",
+]
+touches = ["src/std/error.rs", "src/pipeline.rs", "src/train/optimizer.rs"]
+gate = ["fmt", "clippy", "test"]
+
+# ── 阶段二：闭环打通（允许语义变更，须附迁移说明与对拍） ──────────
+
+[[task]]
+id = "A1"
+phase = 2
+kind = "wire"
+net_lines = 0
+blocking = true
+impact = 5
+risk = 5
+title = "补齐执行链路占位：真实句柄与端到端对拍"
+accept = [
+  "native_handle 返回真实句柄，打开 / 关闭 / 析构路径完整",
+  "至少一条后端链路贯通 Context → Dispatcher → Kernel → TensorView 并跑通 e2e 对拍",
+  "占位命中清零（placeholder / NULL / Foreign 不透明存储）",
+]
+touches = ["src/device/framework.rs", "src/storage.rs", "src/context.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "A3"
+phase = 2
+kind = "wire"
+net_lines = 0
+blocking = false
+impact = 4
+risk = 4
+title = "贯通单态泛型轨与擦除视图的装配桥"
+accept = [
+  "KernelOp / Forward / LayerCore 可经装配桥包成 Operator 入注册表",
+  "TypedTensor / BackendTensor 与 TensorView 的转换成套且带形状 / 精度断言",
+  "调用方不再手写视图转换",
+]
+touches = ["src/tensor.rs", "src/contract.rs", "src/prof/operator.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "E1"
+phase = 2
+kind = "wire"
+net_lines = 0
+blocking = false
+impact = 2
+risk = 1
+title = "归一化 eps 从配置与层下沉，去掉硬编码"
+accept = [
+  "装配桥三处硬编码 1e-5 清除，eps 由 OpKey 或层字段传入",
+  "nn 层 eps 字段写进前向，配置改动可观测",
+]
+touches = ["src/reference.rs", "src/nn/layers.rs"]
+gate = ["fmt", "clippy", "test"]
+
+# ── 阶段三：性能兑现（每条必须有 bench 或分配计数取证） ──────────
+
+[[task]]
+id = "D1"
+phase = 3
+kind = "perf"
+net_lines = 0
+blocking = false
+impact = 5
+risk = 4
+title = "消除每跳双物化：原地写回与缓冲复用"
+accept = [
+  "同形状同 dtype 输出复用上游或池缓冲，不再每跳新建 Storage/Arc",
+  "单跳分配次数用 counting allocator 实测下降 ≥ 50%",
+  "算子支持 &mut [E] 写出，对拍结果与基线一致",
+]
+touches = ["src/reference.rs", "src/storage.rs", "src/context.rs"]
+gate = ["fmt", "clippy", "test", "bench"]

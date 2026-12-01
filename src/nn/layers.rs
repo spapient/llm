@@ -4,15 +4,15 @@
 //! 每层只声明族标识、属性表与前向本体。新增层族 = 层结构体 + 前向 + 工厂登记，
 //! 核心契约与注册表不写按层分支。
 
-use crate::contract::{ExecutionContext, KernelRegistry};
+use crate::contract::{ExecutionContext, KernelRunner};
 use crate::nn::contract::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::kind::LayerKind;
 use crate::nn::spec::LayerSpec;
 use crate::pipeline::run_one;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
-use crate::prof::param_store::ParamStore;
 use crate::prof::parameter::{Parameter, ParameterSet};
+use crate::prof::store::ParamStore;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::HashMap;
@@ -64,7 +64,7 @@ macro_rules! stateless_layer {
             fn forward_one(
                 &self,
                 ctx: &dyn ExecutionContext,
-                registry: &dyn KernelRegistry,
+                registry: &dyn KernelRunner,
                 x: &TensorView,
             ) -> Result<TensorView> {
                 run_one(ctx, registry, $op, std::slice::from_ref(x), $label)
@@ -121,7 +121,7 @@ macro_rules! norm_layer {
             fn forward_one(
                 &self,
                 ctx: &dyn ExecutionContext,
-                registry: &dyn KernelRegistry,
+                registry: &dyn KernelRunner,
                 x: &TensorView,
             ) -> Result<TensorView> {
                 run_one(
@@ -211,7 +211,7 @@ impl Layer for Linear {
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
         let y = run_one(
@@ -273,7 +273,7 @@ impl Layer for Embedding {
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         ids: &TensorView,
     ) -> Result<TensorView> {
         run_one(
@@ -358,7 +358,7 @@ impl Layer for GatedMlp {
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
         let g = self.gate.forward_one(ctx, registry, x)?;
@@ -424,7 +424,7 @@ impl Layer for Sequential {
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
         let mut x = x.clone();
@@ -482,7 +482,7 @@ impl Layer for Residual {
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
+        registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
         let hidden = self.inner.forward_one(ctx, registry, x)?;
@@ -690,7 +690,7 @@ mod tests {
         fn forward_one(
             &self,
             _ctx: &dyn ExecutionContext,
-            _registry: &dyn KernelRegistry,
+            _registry: &dyn KernelRunner,
             x: &TensorView,
         ) -> Result<TensorView> {
             Ok(x.clone())

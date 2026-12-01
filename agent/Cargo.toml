@@ -1,0 +1,14 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "重构任务台账：档案排序、任务书渲染、门禁记账（不调模型、不实现门禁）"
+license = "MIT"
+
+[[bin]]
+name = "agent"
+path = "src/main.rs"
+
+[dependencies]
+llm = { path = ".." }

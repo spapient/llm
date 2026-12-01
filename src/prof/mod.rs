@@ -2,8 +2,8 @@
 
 pub mod module;
 pub mod operator;
-pub mod param_store;
 pub mod parameter;
+pub mod store;
 
 /// 拼接点分路径前缀；空前缀不加点。state dict 递归路径拼接共用同一规则。
 pub(crate) fn join_path(prefix: &str, name: &str) -> String {

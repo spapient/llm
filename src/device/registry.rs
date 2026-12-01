@@ -1207,7 +1207,15 @@ impl KernelArchive {
 fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     toml::reject_unknown(table, KERNEL_ENTRY_KEYS, "kernel")?;
     let name = toml::required_str(table, "name", "kernel")?;
-    let kind = OpKind::from_name(&toml::required_str(table, "kind", "kernel")?);
+    let raw_kind = toml::required_str(table, "kind", "kernel")?;
+    let kind = OpKind::from_name(&raw_kind);
+    // 档案目录只登记内置算子族；未知族名在此硬失败，不静默回落 `Custom` 留到派发端才暴露。
+    // 配置层声明的扩展算子经运行时按名注册表登记，不进随仓档案目录。
+    if matches!(kind, OpKind::Custom(_)) {
+        return Err(FrameError::Format(format!(
+            "kernel {name}: unknown op kind `{raw_kind}`; built-in family expected"
+        )));
+    }
     let strategy = toml::enum_opt(table, "strategy", &name, KernelStrategy::from_name)?
         .ok_or_else(|| FrameError::Format(format!("kernel {name} missing 'strategy'")))?;
     let backend = toml::required_str(table, "backend", "kernel")?;
@@ -1626,12 +1634,12 @@ mod tests {
     crate::rstest!(kernel_archive_loads_reference_kernels, [] {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
-        // 14 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
+        // 16 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
         // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）
         // + 1 个 OpenCL sgemm_xe 精确键（opencl）+ 1 个 Vulkan compute shader 精确键（vulkan）。
-        assert_eq!(kernels.kernels.len(), 21);
+        assert_eq!(kernels.kernels.len(), 23);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
-        assert_eq!(native.len(), 14);
+        assert_eq!(native.len(), 16);
         for entry in &native {
             assert_eq!(entry.strategy, KernelStrategy::Reference);
             assert!(entry.fallback);
@@ -1744,6 +1752,20 @@ mod tests {
         [[kernels]]
         name = "b"
         kind = "matmul"
+        strategy = "reference"
+        backend = "native"
+        fallback = true
+        "#;
+        let table = parse(text).expect("toml");
+        assert!(KernelArchive::from_table(&table).is_err());
+    });
+
+    crate::rstest!(kernel_archive_unknown_kind_rejected, [] {
+        // 拼写漂移的族名不得静默成 Custom：装配期硬失败。
+        let text = r#"
+        [[kernels]]
+        name = "ref-quantum"
+        kind = "quantum_act"
         strategy = "reference"
         backend = "native"
         fallback = true

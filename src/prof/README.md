@@ -11,7 +11,7 @@ state dict。本层只定义「是谁、有什么、怎么遍历 / 回填」，�
 | --- | --- | --- |
 | `operator.rs` | 算子族、派发标签、属性表、算子签名；局部反向契约与编译期单态内核契约 | `OpKind`、`OpLabel`、`AttrValue`、`AttrMap`、`OpDef`、`Adjoint`、`KernelOp` |
 | `module.rs` | 模块树契约：参数 / 子模块注册、递归 state dict、按名回填；泛型前向契约 | `Module`、`Forward`、`ModuleTree` |
-| `param_store.rs` | 模块参数存储：模块身份 + 直接持有参数，`Module` 参数侧委托 | `ParamStore` |
+| `store.rs` | 模块参数存储：模块身份 + 直接持有参数，`Module` 参数侧委托 | `ParamStore` |
 | `parameter.rs` | 参数（张量 + 梯度标记 + 梯度槽）、优化步遍历条目、参数集合视图 | `Parameter`、`GradEntry`、`ParameterSet` |
 | `mod.rs` | 共享点分路径拼接 `join_path`（state dict 递归路径同一规则） | `join_path` |
 
@@ -19,7 +19,7 @@ state dict。本层只定义「是谁、有什么、怎么遍历 / 回填」，�
 
 - 路径拼接经 `join_path(prefix, name)`：空前缀不加点，非空前缀以 `.` 连接；
   state dict 递归路径统一走此规则。
-- [`ParamStore`](./param_store.rs) 是参数的唯一所有者；嵌入方其余字段只存
+- [`ParamStore`](store.rs) 是参数的唯一所有者；嵌入方其余字段只存
   `add_param` 返回的登记下标，不复制 [`Parameter`](./parameter.rs) 实例，
   保证梯度槽与张量写回落到同一份参数上。
 - `ParameterSet::grad_entries` 只放行「可训练且已挂梯度」的参数；冻结参数与
