@@ -14,7 +14,7 @@
 
 ### 0.2 设计立场（本提案遵循的不变量）
 
-1. **设备层只回答「在哪、能走哪条栈、具备什么画像」，不持有计算内核**；内核归属 `pipeline/dispatch` 注册表【`src/device/mod.rs:1`】。
+1. **设备层只回答「在哪、能走哪条栈、具备什么画像」，不持有计算内核**；内核归属 `registry` 注册表【`src/device/mod.rs`】。
 2. **行为轴封闭、事实轴开放**：参与 `match` 分支与资格判定的轴用枚举；厂商、型号、栈名等事实标签开放到档案。
 3. **扩展走「trait 实现 + 注册表登记」，不改既有核心**；装配边界做类型擦除，单态核心不进 vtable。
 4. **目录静态画像与运行时实测能力分层存储**，互不覆盖。
@@ -64,7 +64,7 @@
 - **三轴正交**：身份轴（`kind/vendor/model`）、软件轴（`frameworks/optimal_framework`）、画像轴（`arch/dtypes/isas/容量/算力/accelerator`）互不存冗余字段；反向关系全部派生【`src/device/registry.rs:1-12,154-182`】。
 - **闭开二分**：`DeviceKind/IsaPreference/CapabilityFlag` 封闭并由 `name_enum!` 同源生成 `as_str/from_name/Display`【`src/device/device.rs:25,47`】；`Vendor/Framework` 开放字符串，由 `open_label!` 同源生成 `as_str/Display`，解析归一复用 `parse_open_label`【`src/std/name.rs`】【`src/device/device.rs:56`】【`src/device/framework.rs:20`】。
 - **目录层 / 运行时层分离**：`DeviceEntry` 存静态目录画像；`Capability` 留给适配器运行时上报【`src/device/registry.rs:37-40`】【`src/device/framework.rs:171,207-220`】。
-- **依赖倒置**：上游 `Context` 只持 `Option<Arc<dyn FrameworkAdapter>>`，不依赖具体厂商【`src/pipeline/context.rs:102,149-150`】；中立接缝 `ExecutionContext` 只暴露 `device()`【`src/exec.rs:18-21`】。
+- **依赖倒置**：上游 `Context` 只持 `Option<Arc<dyn FrameworkAdapter>>`，不依赖具体厂商【`src/context.rs`】；中立接缝 `ExecutionContext` 只暴露 `device()`【`src/contract.rs`】。
 - **编译门控与档案归属正交**：`compiled()` 回查栈档案的 feature 名与平台约束，编译期 `cfg!` 判定收敛在 `feature_enabled()` 一处；档案列哪些栈是归属事实，是否随产物链接是构建事实【`src/device/framework.rs:226-248,272-307`】。
 - **最优栈闭环**：`optimal_framework` 不仅参与校验，还经 `framework_order()` 排到同设备栈清单最前（stable，其余保序）；注册表回退选择即按此优先级，无需为厂商写代码分支【`src/device/registry.rs:81-87`】【`src/device/framework.rs:254-290`】。
 - **装配期校验闭环**：键白名单、身份去重、最优值回表对账、未知精度/大类拒绝【`src/device/registry.rs:108,185-225,256-280`】。
@@ -251,7 +251,7 @@ pub trait NativeDriver: Send + Sync {
 ```
 
 衔接点：
-- 内存分配对接 `MemoryPool` 簿籍层；真实指针/VA 由驱动托管，池只记尺寸类与槽位【`src/pipeline/context.rs:43-79`】。
+- 内存分配对接 `MemoryPool` 簿籍层；真实指针/VA 由驱动托管，池只记尺寸类与槽位【`src/context.rs`】。
 - 句柄所有权与 `Send/Sync` 约定随驱动实现显式论证（见 6.4）。
 
 #### 4.4.3 `firmware.rs` —— 固件 / 实测层
@@ -344,13 +344,13 @@ optimal_isa = "vendor"
 - 白名单职责边界：只拒绝多余键；必填性与类型解析由 `parse_device` 的 typed 抽取承担（`required_str` / `enum_list` / `enum_opt`），不在白名单层重复表达；当前不上通用 schema 引擎或反射式字段派生——稳定 Rust 无字段反射，schema 驱动会把编译期类型锚定退化为运行时擦除，骨架阶段成本不抵收益。
 - `(kind, vendor, model)` 唯一【`registry.rs:193-198`】；
 - `optimal_framework / optimal_dtype / optimal_isa` 必须落在支持清单内【`registry.rs:208-223,326-340`】；
-- 档案 meta 段走 schema 版本核对【`src/config/meta.rs:10-33`】。
+- 档案 meta 段走 schema 版本核对【`src/meta.rs`】。
 
 【提案】每新增一类设备档案，配套一条负向用例（越界最优值、未知键、重复条目），沿用仓内 `rstest!` 登记方式【`src/device/registry.rs:354-512`】。
 
 ### 5.5 配置层级与不可变边界
 
-【提案】沿用现有合并方向：`Default → 档案 overlay → 探测 overlay`，装配期一次性 `resolve` 后进入上下文；运行期配置不可变，热更新不进入本层。现状 `ProfileConfig::merge` 与档案 `merge_by_key` 已提供按键整条覆盖的合并范式【`src/device/registry.rs:228-253`】【`src/config/mod.rs:148-159`】。
+【提案】沿用现有合并方向：`Default → 档案 overlay → 探测 overlay`，装配期一次性 `resolve` 后进入上下文；运行期配置不可变，热更新不进入本层。现状 `ProfileConfig::merge` 与档案 `merge_by_key` 已提供按键整条覆盖的合并范式【`src/device/registry.rs`】【`src/profile.rs`】。
 
 ### 5.6 跨档案引用完整性契约（已落地）
 
@@ -381,9 +381,9 @@ optimal_isa = "vendor"
 
 L4 内核装配（配置驱动，已落地）：`register_kernels(dispatcher, &KernelArchive, device, &FrameworkArchive, factory)` 按 `registry.toml` 逐条登记——`backend` 门控（native 常驻，其余经 `compiled()` 判本机 feature）、注入工厂按 `name` 实例化、`fallback` 决定族兜底 / 精确键双轨、`dtypes` 精确键逐档登记。工厂以函数契约 `KernelFactoryFn` 注入（参考档 `reference_factory` 由宏按 (键, 类型) 清单展开 match，是一次性代码原语），装配循环与具体后端解耦：新增后端只注入其工厂、新增内核只改档案 + 工厂键，遍历 / 门控 / 双轨逻辑不动。`register_reference` 读随仓档案配置驱动登记（不再硬编码 14 类型清单）；`assemble_dispatcher` 用 `profile.kernels` + `profile.frameworks` 装配。工厂未提供的内核名骨架期跳过，不伪接通。
 
-Metal 后端（P2 已落地，配置读 Lib 动态接通；无 metal 专属代码文件、无手写着色器）：通用厂商库执行器 `src/device/vendor.rs` 按 `Objc2Metal` 绑定族接通 Apple GPU，接通方式完全由配置声明——**配置读 Lib**：`driver.toml` metal 条目 `library` 字段声明 MPS 框架动态库路径（macOS 分支），执行器经 `libloading` 运行期 `dlopen` 装载（`metal-mps` feature 拉 `libloading`，非编译期链接）；**配置读类名**：`registry.toml` 的 `mps` 字段声明每算子调用的厂商预置内核类名（matmul→`MPSMatrixMultiplication`、softmax→`MPSMatrixSoftMax`），执行器经 Objective-C 运行期 `AnyClass::get` 按名查类 + `msg_send` 调用 Apple 已编译优化的内核。主机侧纯 Rust FFI 只做 Shared `MTLBuffer` 上下行 + 命令编码，内核本体是 Apple 二进制，数值与主机 oracle 在 f32 容差内一致。L3：`MetalProbe` 经 `MTLCopyAllDevices` 枚举真实 GPU、`MetalDriver` 句柄取 `registryID`（非零）、`MetalFirmware` 报 Metal / 健康 / 实测 fp16（Apple9 起 bf16）。`registry.toml` 登记 2 条 `backend="metal-mps"` 精确键（matmul=vendor、softmax=vectorized）；`assemble_dispatcher` 双趟——native 参考挂 active 设备、MPS 精确键挂 `gpu:apple:0`，cpu 走参考、gpu 命中厂商内核；未被 MPS 覆盖的算子回退 native 参考（同样零着色器）。`framework.toml` metal / metal-mps 状态均 `preview`，依赖 feature 与 `Cargo.toml` 对账。其余三栈（rocm/vulkan/sycl）真实 FFI 仍属 P2。
+Metal 后端（P2 已落地，配置读 Lib 动态接通；无 metal 专属代码文件、无手写着色器）：通用厂商库执行器 `src/device/driver.rs` 按 `Objc2Metal` 绑定族接通 Apple GPU，接通方式完全由配置声明——**配置读 Lib**：`driver.toml` metal 条目 `library` 字段声明 MPS 框架动态库路径（macOS 分支），执行器经 `libloading` 运行期 `dlopen` 装载（`metal-mps` feature 拉 `libloading`，非编译期链接）；**配置读类名**：`registry.toml` 的 `mps` 字段声明每算子调用的厂商预置内核类名（matmul→`MPSMatrixMultiplication`、softmax→`MPSMatrixSoftMax`），执行器经 Objective-C 运行期 `AnyClass::get` 按名查类 + `msg_send` 调用 Apple 已编译优化的内核。主机侧纯 Rust FFI 只做 Shared `MTLBuffer` 上下行 + 命令编码，内核本体是 Apple 二进制，数值与主机 oracle 在 f32 容差内一致。L3：`MetalProbe` 经 `MTLCopyAllDevices` 枚举真实 GPU、`MetalDriver` 句柄取 `registryID`（非零）、`MetalFirmware` 报 Metal / 健康 / 实测 fp16（Apple9 起 bf16）。`registry.toml` 登记 2 条 `backend="metal-mps"` 精确键（matmul=vendor、softmax=vectorized）；`assemble_dispatcher` 双趟——native 参考挂 active 设备、MPS 精确键挂 `gpu:apple:0`，cpu 走参考、gpu 命中厂商内核；未被 MPS 覆盖的算子回退 native 参考（同样零着色器）。`framework.toml` metal / metal-mps 状态均 `preview`，依赖 feature 与 `Cargo.toml` 对账。其余三栈（rocm/vulkan/sycl）真实 FFI 仍属 P2。
 
-CUDA 后端（P2 已落地，配置驱动厂商库内核；无 cuda 专属代码文件、无手写 CUDA C++/PTX）：`vendor.rs` 增 `cuda` 模块（与 metal 模块并列，按 `Cudarc` 绑定族分派，通用执行器多后端化而非新增后端文件）。L3 经 `cudarc` 真实 FFI——`CudaProbe` 调 `cuDeviceGetCount`/`cuDeviceGetName` 枚举 NVIDIA GPU、`CudaDriver` 句柄取设备序号（非零）、`CudaFirmware` 报 CUDA/健康/实测 fp16。L4 **配置读函数名**：`registry.toml` 的 `cublas` 字段声明 cuBLAS 预置内核函数名（matmul→`cublasSgemm`），执行器经 `cudarc::cublas` 调 NVIDIA 已编译优化的 GPU 内核，行主序 C=A·B 经列主序转置等价式（a=B、b=A、m/n 互换）落地，数值与主机 oracle 在 f32 容差内一致。`registry.toml` 登记 1 条 `backend="cuda"` 精确键（`KernelEntry` 增 `cublas` 字段）；`assemble_dispatcher` 增趟挂 `gpu:nvidia:0`，cpu 走参考。`cudarc` feature `cuda-13000` 适配 CUDA 13（运行库经 `fallback-dynamic-loading` 运行期 dlopen，构建机无需 CUDA SDK；win 须 CUDA `bin\x64` 在 PATH）。win RTX A3000 真机 6 测试全绿。
+CUDA 后端（P2 已落地，配置驱动厂商库内核；无 cuda 专属代码文件、无手写 CUDA C++/PTX）：`driver.rs` 增 `cuda` 模块（与 metal 模块并列，按 `Cudarc` 绑定族分派，通用执行器多后端化而非新增后端文件）。L3 经 `cudarc` 真实 FFI——`CudaProbe` 调 `cuDeviceGetCount`/`cuDeviceGetName` 枚举 NVIDIA GPU、`CudaDriver` 句柄取设备序号（非零）、`CudaFirmware` 报 CUDA/健康/实测 fp16。L4 **配置读函数名**：`registry.toml` 的 `cublas` 字段声明 cuBLAS 预置内核函数名（matmul→`cublasSgemm`），执行器经 `cudarc::cublas` 调 NVIDIA 已编译优化的 GPU 内核，行主序 C=A·B 经列主序转置等价式（a=B、b=A、m/n 互换）落地，数值与主机 oracle 在 f32 容差内一致。`registry.toml` 登记 1 条 `backend="cuda"` 精确键（`KernelEntry` 增 `cublas` 字段）；`assemble_dispatcher` 增趟挂 `gpu:nvidia:0`，cpu 走参考。`cudarc` feature `cuda-13000` 适配 CUDA 13（运行库经 `fallback-dynamic-loading` 运行期 dlopen，构建机无需 CUDA SDK；win 须 CUDA `bin\x64` 在 PATH）。win RTX A3000 真机 6 测试全绿。
 
 OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native 桥；无 opencl 专属 .rs 装载文件）：L3 沿用 libloading 直读 `opencl.toml` `[driver]` 声明的系统 ICD（windows `OpenCL.dll` / linux `libOpenCL.so.1` / macOS OpenCL.framework），按 `probe_symbols`/`driver_symbols` 声明的符号名完成 GPU 枚举、队列句柄、固件健康与 fp16 实测。L4 复用 metal/cuda/musa/sycl 同一 `native` 引擎：`opencl.toml` `source` 内嵌 OpenCL C API 桥 + OpenCL C 内核，`[build.windows/linux/macos]` 声明编译配方，运行期按 sha1 缓存编译为动态库再 dlsym 统一契约（`llm_dev_count`/`llm_dev_name`/`llm_dev_handle`/`llm_cap_flags`/`llm_sgemm`）；桥内再动态解析 OpenCL 符号，因此**编译只需 C++ 编译器，不需要 OpenCL SDK / 头文件 / OpenCL.lib**。`registry.toml` 登记 1 条 `backend="opencl"` 精确键（`KernelEntry` 增 `opencl` 字段 = `sgemmXe`），`native_l4!` 宏展开 `opencl_factory`，`assemble_dispatcher` 挂 `gpu:intel:0`（与 sycl 同为 vendor 档、注册序靠后，故 oneAPI 缺失导致 sycl 桥不可用时自动由 opencl 兜底）。内核选型沿用 llm.u 在 UHD750 上约 20 组形状的实测结论：Intel 大矩阵 `sgemm_xe`（BM=128/BN=64、每线程 8×8、BK=16、SG8、1D N-fastest swizzle），小矩阵 16×16 baseline，其他厂商 `sgemm_block`；context/queue/program/kernel 进程级单例，A/B/C 设备缓冲按容量复用。**win UHD750 实测**（release，`bench_opencl`，avg / min-of-N）：64³ 87.9µs/64.0µs（8.2 GF/s）、256³ 178.0/174.3µs（192.5 GF/s）、512³ 925.1/856.2µs（313.5 GF/s）、1024³ 5.4/5.32ms（403.4 GF/s）、2048³ 37.4/36.98ms（464.6 GF/s）、4096³ 276.9/272.2ms（504.8 GF/s）；同机 native CPU 参考仅约 20 GF/s（`bench_cpu`：256³ 1.7ms、1024³ 106.1ms），即 L4 接通带来 **20–25× 加速**，与 oneMKL SYCL 桥（4096³ 528 GF/s）同量级达 95%，256³/512³ 反超（192.5 vs 156、313.5 vs 230）。排除项（真机对拍 / 实测证据）：`CL_MEM_USE_HOST_PTR` 不保证 kernel 写回对主机指针可见（须 map 才有一致性保证），该零拷贝捷径在对拍中读出全零，且相对设备缓冲 + DMA 无可观收益，已剔除；非阻塞 H2D/D2H 提交在 Intel 驱动上引入额外调度开销，保留阻塞拷贝 + 单次 `clFinish`。Mac 侧 `opencl_matmul_matches_reference` 同时覆盖 Apple GPU 的 `sgemm_block` 与 baseline 路径。
 
@@ -396,14 +396,14 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 ### 6.1 静态 / 动态分派分工（现状依据）
 
 - **静态单态核心**：`KernelOp<B: Backend, E: Scalar>`、`Forward<B, E>` 在装配边界恢复后端/精度类型【`src/prof/operator.rs:227`】【`src/prof/module.rs:81`】。
-- **动态擦除边界**：`HostKernel<H>` 泛型构造期单态化，`dyn Kernel` vtable 只见擦除签名【`src/pipeline/reference/bridge.rs:18-26,41-61`】。
+- **动态擦除边界**：`HostKernel<H>` 泛型构造期单态化，`dyn Kernel` vtable 只见擦除签名【`src/reference.rs`】。
 - 【提案】设备层遵循同一分工：`DeviceBackend` 的关联类型在实现侧单态化；跨适配边界只传 `DeviceId` 与 `TensorView`，不传后端张量类型。
 
 ### 6.2 泛型约束粒度
 
 - 设备/适配端口上界：`'static + Send + Sync`（与 `Backend` 一致【`src/tensor.rs:175`】）。
 - 精度能力约束（fp16/bf16/int8/...）由 `CapabilityFlag` 资格谓词在选核侧施加，不进设备 trait 上界【`src/device/framework.rs:71-82`】。
-- 注册键要求 `Eq + Hash + Clone`（沿用 `CandidateTable` 键约束范式【`src/pipeline/dispatch/registry.rs:36`】）。
+- 注册键要求 `Eq + Hash + Clone`（沿用 `CandidateTable` 键约束范式【`src/registry.rs`】）。
 
 ### 6.3 类型安全保障
 
@@ -425,11 +425,11 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 机制 | 现状依据 | 后续要点 |
 | --- | --- | --- |
 | 视图零拷贝 | `TensorView` 共享 `Arc<Storage>`，视图不复制字节【`src/tensor.rs:17`】 | 设备缓冲跨边界也经视图出口，不做序列化拷贝 |
-| 资源池化 | `MemoryPool` 按尺寸类挂空闲槽位复用【`src/pipeline/context.rs:52-79`】 | 驱动分配对接同一簿籍；真实 VA 由驱动托管 |
-| 命令流轮转 | `StreamQueue` 多流轮转【`src/pipeline/context.rs:21-41`】 | 驱动 `make_stream` 产出的流接入该队列 |
+| 资源池化 | `MemoryPool` 按尺寸类挂空闲槽位复用【`src/context.rs`】 | 驱动分配对接同一簿籍；真实 VA 由驱动托管 |
+| 命令流轮转 | `StreamQueue` 多流轮转【`src/context.rs`】 | 驱动 `make_stream` 产出的流接入该队列 |
 | 适配解析缓存 | 归属快照按 `kind + vendor` 命中，查询不回扫设备档案【`src/device/framework.rs`】 | 活动设备适配在 `Context` 内缓存一次 |
-| 选核索引 | 现状 `config_by_kind` 为线性 `values().find`【`src/pipeline/dispatch/registry.rs:191-193`】 | 【提案】族→配置名、设备→条目建 `HashMap`，查询 O(1) |
-| 代价模型 | `autotune_cost` 默认 0，策略位次排序【`src/pipeline/dispatch/contract.rs:66-68`】 | 【提案】固件/基准实测代价回填，多栈并存时按代价选核 |
+| 选核索引 | 现状 `config_by_kind` 为线性 `values().find`【`src/registry.rs`】 | 【提案】族→配置名、设备→条目建 `HashMap`，查询 O(1) |
+| 代价模型 | `autotune_cost` 默认 0，策略位次排序【`src/contract.rs`】 | 【提案】固件/基准实测代价回填，多栈并存时按代价选核 |
 | 编译期优化 | release `opt-level=3` + thin LTO【`Cargo.toml:19-21`】 | 单态核心保持可内联；擦除边界不污染热点路径 |
 
 > 【事实】骨架期无真实设备内核，以上为预留机制；真实性能数字须待后端落地后以基准复核，当前不得据骨架路径下性能结论。
@@ -439,11 +439,11 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 ## 8. 质量设计
 
 1. **统一错误通道**：跨层返回 `Result<T, FrameError>`，禁止 `unwrap` 穿透边界【`src/std/error.rs:1-7`】；设备探测/装载失败回带原因，不静默降级到错误栈。
-2. **资格谓词**：候选内核按精度/能力标志/布局过滤，未命中可回带不命中原因【`src/config/operator.rs:333-340`】【`src/pipeline/dispatch/registry.rs:274-278`】。
-3. **oracle 对拍**：主机参考内核作为策略链末位回退，同输入可复算，后端落地后可逐族对拍定位数值偏差【`src/pipeline/reference/bridge.rs:73-99`】。
+2. **资格谓词**：候选内核按精度/能力标志/布局过滤，未命中可回带不命中原因【`src/strategy.rs`】【`src/registry.rs`】。
+3. **oracle 对拍**：主机参考内核作为策略链末位回退，同输入可复算，后端落地后可逐族对拍定位数值偏差【`src/reference.rs`】。
 4. **档案强校验**：装配期拒绝拼写漂移、重复身份、越界最优值（见 5.4）。
 5. **测试分层**：主仓 `rstest!` 登记单测；`testkit` 按 unit/prop/fuzz/e2e/bench/iai/cov 分层，单向依赖主仓公共 API【`testkit/src/lib.rs:1-37`】。设备新增栈应补：档案解析用例、归属判定用例、对拍 oracle 用例。
-6. **版本锚点**：档案 `schema_version` 核对，拒绝未来/过期档案【`src/config/meta.rs:10-33`】。
+6. **版本锚点**：档案 `schema_version` 核对，拒绝未来/过期档案【`src/meta.rs`】。
 
 ---
 
@@ -549,11 +549,11 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 档案键白名单（根段 / active / 条目三轴分组） | `src/device/registry.rs:256-280` |
 | 后端抽象（张量侧） | `src/tensor.rs:160-183,191-251` |
 | 单态内核 / 模块前向契约 | `src/prof/operator.rs:222-227`；`src/prof/module.rs:77-87` |
-| 装配桥范式（参考内核） | `src/pipeline/reference/bridge.rs:18-99` |
-| 上下文适配持有 | `src/pipeline/context.rs:99-157` |
-| 中立执行接缝 | `src/exec.rs:18-21` |
+| 装配桥范式（参考内核） | `src/reference.rs` |
+| 上下文适配持有 | `src/context.rs` |
+| 中立执行接缝 | `src/contract.rs` |
 | 编译门控 feature | `Cargo.toml:30-48`；`src/device/framework.rs:226-248` |
-| 档案 schema 校验 | `src/config/meta.rs:10-33` |
+| 档案 schema 校验 | `src/meta.rs` |
 
 ## 附录 B：接口落地状态
 
