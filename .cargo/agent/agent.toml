@@ -311,6 +311,24 @@ touches = ["src/device/driver.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "A8"
+phase = 2
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 3
+risk = 2
+title = "VendorKernel 设备索引进出：f32 MatMul 走 sgemm_idx 索引链路，主机指针 sgemm 保留缺符号回退"
+accept = [
+  "Bridge 补 sgemm_idx 可选槽并经 load 解析 llm_sgemm_idx（缺符号 None 降级）；VendorKernel::sgemm_idx 三索引 alloc→upload→索引 GEMM→download，alloc/上传/计算/下载各失败路径显式 free 三索引，缺任一缓冲或计算符号 Ok(None) 回退主机指针 sgemm 再过 buffer_roundtrip",
+  "Metal 桥 llm_sgemm_idx 按登记表索引包装 MPSMatrix，descriptor 按行列与行字节派生，MM 内核按 shape 静态复用，不 memcpy 输入，结果留 c 缓冲待 Rust download；补索引直测对拍 reference 与桥符号在位断言",
+  "fmt/clippy/test 门禁绿；all-features 0 error；default 骨架行为不变；hgemm/softmax 仍主机指针过渡，Storage::foreign 构造点与 llm_queue 槽留后续批",
+]
+touches = ["src/device/driver.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "A3"
 phase = 2
 kind = "wire"
