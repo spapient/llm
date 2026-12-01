@@ -363,12 +363,9 @@ fn entry_bytes(entry: &WeightEntry) -> usize {
 ///
 /// # Errors
 /// 重名、起点越界或区间重叠时返回 [`FrameError::Format`]。
-pub fn validate_intervals(items: &[(String, u64, u64)], data_start: u64) -> Result<()> {
+pub fn validate_intervals(items: &[(&str, u64, u64)], data_start: u64) -> Result<()> {
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut ordered: Vec<(&str, u64, u64)> = items
-        .iter()
-        .map(|(name, begin, end)| (name.as_str(), *begin, *end))
-        .collect();
+    let mut ordered = items.to_vec();
     ordered.sort_by_key(|&(_, begin, _)| begin);
 
     let mut previous: Option<(u64, u64)> = None;
@@ -648,23 +645,23 @@ mod tests {
 
     crate::rstest!(interval_valid_non_overlapping_ok, [] {
         let items = vec![
-            ("a".into(), 0u64, 8u64),
-            ("b".into(), 8u64, 16u64),
+            ("a", 0u64, 8u64),
+            ("b", 8u64, 16u64),
         ];
         assert!(validate_intervals(&items, 0).is_ok());
     });
 
     crate::rstest!(interval_rejects_duplicate_overlap_before_start_inverted, [] {
-        let duplicate = vec![("a".into(), 0u64, 8u64), ("a".into(), 8u64, 16u64)];
+        let duplicate = vec![("a", 0u64, 8u64), ("a", 8u64, 16u64)];
         assert!(validate_intervals(&duplicate, 0).is_err());
 
-        let overlap = vec![("a".into(), 0u64, 8u64), ("b".into(), 4u64, 12u64)];
+        let overlap = vec![("a", 0u64, 8u64), ("b", 4u64, 12u64)];
         assert!(validate_intervals(&overlap, 0).is_err());
 
-        let before_start = vec![("a".into(), 4u64, 8u64)];
+        let before_start = vec![("a", 4u64, 8u64)];
         assert!(validate_intervals(&before_start, 8).is_err());
 
-        let inverted = vec![("a".into(), 8u64, 4u64)];
+        let inverted = vec![("a", 8u64, 4u64)];
         assert!(validate_intervals(&inverted, 0).is_err());
     });
 

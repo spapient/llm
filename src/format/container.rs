@@ -587,13 +587,19 @@ fn parse_member(bytes: &[u8]) -> Result<Record> {
 /// npy 头字典 → JSON：Python 字面量（单引号 / 元组 / 尾逗号 / True / False）规范化后 复用仓内 JSON 解析器，不再自写字段扫描与引号配对。
 fn header_json(header: &str) -> Result<Json> {
     let mut text = String::with_capacity(header.len());
-    let mut chars = header.trim().chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut pending_comma = false;
+    for ch in header.trim().chars() {
+        if pending_comma && !ch.is_whitespace() {
+            if !matches!(ch, '}' | ']') {
+                text.push(',');
+            }
+            pending_comma = false;
+        }
         match ch {
             '\'' => text.push('"'),
             '(' => text.push('['),
             ')' => text.push(']'),
-            ',' if matches!(chars.clone().find(|c| !c.is_whitespace()), Some('}' | ']')) => {}
+            ',' => pending_comma = true,
             _ => text.push(ch),
         }
     }

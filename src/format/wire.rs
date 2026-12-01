@@ -636,11 +636,11 @@ impl Layout {
 
 /// 切片前一次性校验记录表：`what` 为错误标签；重名、倒置、重叠、越出数据段均归格式错误。
 pub(crate) fn check_ranges(what: &str, records: &[Record], data_len: usize) -> Result<()> {
-    let intervals: Vec<(String, u64, u64)> = records
+    let intervals: Vec<(&str, u64, u64)> = records
         .iter()
         .map(|record| {
             (
-                record.name.clone(),
+                record.name.as_str(),
                 record.range[0] as u64,
                 record.range[1] as u64,
             )
