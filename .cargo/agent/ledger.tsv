@@ -23,3 +23,5 @@ B3	1796157090	全 12 feature 矩阵 cargo check 0 error（vulkan/rocm 修复前 
 #measure	1796157494	ncloc=24982 files=82
 B4	1796157494	rocm 单 feature clippy unused variable ptr/len 经 cfg(feature=rocm) let _=(ptr,len) 显式占用消除；六栈仍走 native::host_unregister，签名与 no-op 语义不变；rocm/vulkan/default clippy 0 告警，all-features 仅余既有 matches! 观察项；fmt 干净；nextest 633 passed/8 skipped/0 failed · 074b7e3
 A2	1796157861	e2e run_reference_fallback 改确定性 f32 输入（from_host_f32 [2,3]）；装配链 dispatcher.run(Silu) 输出与独立 reference_dispatcher oracle 经 compare_outputs/all_matched 容差对账，不匹配回带 InvalidState；复用 verify 设施未造比对逻辑；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24982 持平（testkit 不计入 src 度量） · bcb02d0
+#measure	1796158129	ncloc=24988 files=82
+A4	1796158129	BundlePlatform/ReferencePlatform native_handle 优先委托 ports.driver().handle，端口缺失回退原 placeholder 口径；骨架 ConfigDriver 与 CpuDriver 路径等价，:794 归属外 is_err、:796 骨架归属内 NULL 断言不破；本批未补 close/Foreign/Context 句柄；fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；NCLOC 24982→24988（match 转发分支 +6，wire 不查净减） · b237b41
