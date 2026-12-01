@@ -432,7 +432,8 @@ pub(crate) struct Planned<'a> {
     pub(crate) name: &'a str,
     pub(crate) dtype: DType,
     pub(crate) shape: Vec<usize>,
-    pub(crate) bytes: Vec<u8>,
+    /// 主机连续字节段（借用，不复制）：写出全程只复制一次进输出缓冲。
+    pub(crate) bytes: &'a [u8],
     pub(crate) quant: Option<QuantMeta>,
 }
 
@@ -459,7 +460,7 @@ pub(crate) fn plan(bag: &WeightBag) -> Result<Vec<Planned<'_>>> {
                 name,
                 dtype: entry.tensor.dtype(),
                 shape: entry.tensor.shape().dims().to_vec(),
-                bytes: view_host_bytes(&entry.tensor)?.to_vec(),
+                bytes: view_host_bytes(&entry.tensor)?,
                 quant: entry.quant.clone(),
             })
         })
@@ -570,18 +571,26 @@ impl Layout {
         out.resize(align_up(out.len(), self.segment), 0);
     }
 
-    /// 按条目间对齐依次放置计划载荷，返回 `(数据段字节, 每条记录在段内的 [begin, end))`。
-    pub(crate) fn segment<'a>(&self, planned: &[Planned<'a>]) -> (Vec<u8>, Vec<[usize; 2]>) {
-        let mut data = Vec::new();
-        let mut ranges = Vec::with_capacity(planned.len());
-        for item in planned {
-            let begin = align_up(data.len(), self.entries);
-            data.resize(begin, 0);
-            let end = begin + item.bytes.len();
-            data.extend_from_slice(&item.bytes);
-            ranges.push([begin, end]);
+    /// 按条目间对齐算出每条载荷在数据段内的 `[begin, end)`；只算区间，不搬字节。
+    pub(crate) fn ranges(&self, planned: &[Planned<'_>]) -> Vec<[usize; 2]> {
+        let mut at = 0usize;
+        planned
+            .iter()
+            .map(|item| {
+                let begin = align_up(at, self.entries);
+                at = begin + item.bytes.len();
+                [begin, at]
+            })
+            .collect()
+    }
+
+    /// 按已算出的区间把载荷直接追加进 `out`（段起点已由调用方对齐）：全程唯一一次载荷拷贝。
+    pub(crate) fn emit(&self, out: &mut Vec<u8>, planned: &[Planned<'_>], ranges: &[[usize; 2]]) {
+        let base = out.len();
+        for (item, [begin, _]) in planned.iter().zip(ranges) {
+            out.resize(base + begin, 0);
+            out.extend_from_slice(item.bytes);
         }
-        (data, ranges)
     }
 }
 
@@ -743,12 +752,12 @@ mod tests {
 
     // ── 记录 / 布局 ──
 
-    fn planned<'a>(name: &'a str, len: usize) -> Planned<'a> {
+    fn planned<'a>(name: &'a str, bytes: &'a [u8]) -> Planned<'a> {
         Planned {
             name,
             dtype: DType::U8,
-            shape: vec![len],
-            bytes: vec![0xAB; len],
+            shape: vec![bytes.len()],
+            bytes,
             quant: None,
         }
     }
@@ -760,25 +769,26 @@ mod tests {
     });
 
     crate::rstest!(layout_packed_places_contiguously, [] {
-        let items = [planned("a", 3), planned("b", 5)];
-        let (data, ranges) = Layout::of(1, false).segment(&items);
+        let items = [planned("a", &[0xAB; 3]), planned("b", &[0xAB; 5])];
+        let layout = Layout::of(1, false);
+        let ranges = layout.ranges(&items);
         assert_eq!(ranges, vec![[0, 3], [3, 8]]);
-        assert_eq!(data.len(), 8);
         let mut out = vec![1u8, 2, 3];
-        Layout::of(1, false).pad(&mut out);
-        assert_eq!(out.len(), 3);
+        layout.pad(&mut out);
+        layout.emit(&mut out, &items, &ranges);
+        assert_eq!(&out[3..], &[0xAB; 8]);
     });
 
     crate::rstest!(layout_aligned_pads_each_entry_and_segment, [] {
         let layout = Layout::of(8, true);
-        let items = [planned("a", 3), planned("b", 5), planned("c", 0)];
-        let (data, ranges) = layout.segment(&items);
+        let items = [planned("a", &[0xAB; 3]), planned("b", &[0xAB; 5]), planned("c", &[])];
+        let ranges = layout.ranges(&items);
         assert_eq!(ranges, vec![[0, 3], [8, 13], [16, 16]]);
-        assert_eq!(data.len(), 16);
-        assert_eq!(&data[3..8], &[0; 5]);
         let mut out = vec![1u8; 9];
         layout.pad(&mut out);
-        assert_eq!(out.len(), 16);
+        layout.emit(&mut out, &items, &ranges);
+        assert_eq!(out.len(), 32);
+        assert_eq!(&out[19..24], &[0; 5]);
     });
 
     crate::rstest!(check_ranges_rejects_duplicate_overlap_and_overflow, [] {

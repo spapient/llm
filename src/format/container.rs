@@ -384,7 +384,7 @@ impl WeightCodec for PickleContainer {
             names
                 .iter()
                 .map(String::as_str)
-                .zip(planned.iter().map(|item| item.bytes.as_slice())),
+                .zip(planned.iter().map(|item| item.bytes)),
         );
         out.extend_from_slice(&build_stored(&members));
         Ok(())
@@ -446,7 +446,7 @@ impl WeightCodec for ArrayContainer {
         }
         let members: Vec<Vec<u8>> = planned
             .iter()
-            .map(|item| encode_member(item.dtype, &item.shape, &item.bytes))
+            .map(|item| encode_member(item.dtype, &item.shape, item.bytes))
             .collect::<Result<_>>()?;
         if let [single] = members.as_slice() {
             out.extend_from_slice(single);

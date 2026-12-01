@@ -1,7 +1,7 @@
 //! 单流直编格式族：Template Method 骨架 + 三个索引适配器。
 //!
 //! 一条自描述字节流的拓扑固定为 `[头][索引][对齐][数据段]`，本文件顶部固定两条主干—— - 读入：`decode_index` → [`check_ranges`] 一次性校验 →
-//! 校验和 → [`payload`] 切片 → [`materialize`]； - 写出：[`plan`] 规划 → [`Layout::segment`] 布局 → 组记录 →
+//! 校验和 → [`payload`] 切片 → [`materialize`]； - 写出：[`plan`] 规划 → [`Layout::ranges`] / [`Layout::emit`] 布局 → 组记录 →
 //! `encode_index` → [`Layout::pad`] → 载荷。
 //!
 //! 适配器只实现 [`StreamIndex`]（头与索引怎么编解码），任何 `StreamIndex` 经 blanket `impl` 自动成为
@@ -90,12 +90,12 @@ fn read<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
 fn write<I: StreamIndex>(bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
     let planned = plan(bag)?;
     let layout = I::layout(bag);
-    let (data, ranges) = layout.segment(&planned);
+    let ranges = layout.ranges(&planned);
     let records = I::records(&planned, &ranges);
-    let mut archive = I::encode_index(&records, bag)?;
-    layout.pad(&mut archive);
-    archive.extend_from_slice(&data);
-    out.extend_from_slice(&archive);
+    let mut index = I::encode_index(&records, bag)?;
+    layout.pad(&mut index);
+    out.extend_from_slice(&index);
+    layout.emit(out, &planned, &ranges);
     Ok(())
 }
 
