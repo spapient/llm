@@ -513,6 +513,23 @@ impl<T: Clone> OverlayMerge for Vec<T> {
     }
 }
 
+/// 映射字段：覆写层非空才覆盖，空表保留基线。
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> OverlayMerge for HashMap<K, V> {
+    fn overlay(&mut self, overlay: &Self) {
+        if !overlay.is_empty() {
+            *self = (*overlay).clone();
+        }
+    }
+}
+
+impl OverlayMerge for AttrMap {
+    fn overlay(&mut self, overlay: &Self) {
+        if !overlay.is_empty() {
+            *self = (*overlay).clone();
+        }
+    }
+}
+
 /// 登记精度是否落在算子精度集合内；集合为空（随输入精度）时不限。
 fn dtype_in_scope(op: &OperatorConfig, dtype: DType) -> bool {
     op.dtypes.is_empty() || op.dtypes.contains(&dtype)
@@ -524,18 +541,14 @@ fn merge_operator(base: &mut OperatorConfig, overlay: &OperatorConfig) {
     base.requires.overlay(&overlay.requires);
     base.inputs.overlay(&overlay.inputs);
     base.outputs.overlay(&overlay.outputs);
-    if !overlay.attrs.is_empty() {
-        base.attrs = overlay.attrs.clone();
-    }
+    base.attrs.overlay(&overlay.attrs);
     base.policy = overlay.policy.clone();
     base.device.overlay(&overlay.device);
     base.dtype.overlay(&overlay.dtype);
     base.layout.overlay(&overlay.layout);
     base.fallback.overlay(&overlay.fallback);
     base.enabled = overlay.enabled;
-    if !overlay.tolerances.is_empty() {
-        base.tolerances = overlay.tolerances.clone();
-    }
+    base.tolerances.overlay(&overlay.tolerances);
     base.bench.overlay(&overlay.bench);
 }
 
