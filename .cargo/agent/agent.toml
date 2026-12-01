@@ -134,18 +134,17 @@ gate = ["fmt", "clippy", "test"]
 
 [[task]]
 id = "D4"
-phase = 1
-kind = "clean"
-net_lines = -50
+phase = 3
+kind = "perf"
+net_lines = 0
 blocking = false
 impact = 3
 risk = 2
-title = "热路径去重复：选核排序、top-p、调度器、形状拷贝"
+title = "热路径去重与缓冲复用（待 M1 计数 + bench 基线取证）"
 accept = [
-  "选核不再每次 run 重排候选（按 OpKey 复用有序候选）",
-  "top-p 复用 top-k 部分选择，不对幸存集全量排序",
-  "调度器每步不重建 waiting 列表；Shape/Strides 连续路径不逐视图 to_vec",
-  "重复分支合并后 src 实测 NCLOC 净减 ≥ 50 行（须在 M1 计数 / bench 基线上取证）",
+  "选核有序候选按 OpKey 复用，不每次 run 重排；落地前须在 M1 计数 / bench 基线上取证",
+  "top-p 有序累计为语义必需，保留幸存集排序；waiting 原地分区替代 drain 重建，同样待基线",
+  "M1 CountingAlloc 接入 testkit/bench 二进制安装分配计数；基线接通前不改热路径、不报提速倍数",
 ]
 touches = ["src/registry.rs", "src/engine/sampler.rs", "src/engine/scheduler.rs", "src/std/shape.rs"]
 gate = ["fmt", "clippy", "test", "bench"]
