@@ -36,6 +36,27 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// 把 f32 编码为 bf16 位模式（RNE 舍入到最近偶数）；Inf / NaN 保留高位指示，
+/// 零保留符号，无法表示的次正规值钳到零。bf16 指数宽与 f32 相同，无需指数上下溢钳位。
+pub fn f32_to_bf16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    if exp == 0xff {
+        // Inf / NaN：高 16 位已含符号 + 全 1 指数 + 尾数高位指示，直接取高位。
+        return (bits >> 16) as u16;
+    }
+    // RNE：bf16 取高 16 位，丢弃低 16 位尾数位；舍入位为被丢弃段最高位，
+    // 其余低位构成 remainder；恰为半值（remainder 全零）时保留偶数位。
+    let frac = bits & 0x7fffff;
+    let remainder = frac & 0x7fff;
+    let round_bit = (frac >> 15) & 1;
+    let mut hi = (bits >> 16) as u16;
+    if round_bit == 1 && (remainder != 0 || hi & 1 == 1) {
+        hi += 1;
+    }
+    hi
+}
+
 /// 把 f32 编码为 f16 位模式；溢出钳到无穷，下溢到零，NaN/无穷保留高位指示。
 pub fn f32_to_f16(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -243,6 +264,28 @@ mod tests {
         assert_eq!(f32_to_f16(0.0), 0x0000);
         assert_eq!(bf16_to_f32(0x3F80), 1.0);
         assert_eq!(bf16_to_f32(0xBF80), -1.0);
+    });
+
+    crate::rstest!(bf16_encode_special_and_roundtrip, [] {
+        assert_eq!(f32_to_bf16(1.0), 0x3F80);
+        assert_eq!(f32_to_bf16(-1.0), 0xBF80);
+        assert_eq!(f32_to_bf16(0.0), 0x0000);
+        assert_eq!(f32_to_bf16(-0.0), 0x8000);
+        assert_eq!(f32_to_bf16(f32::INFINITY), 0x7F80);
+        assert_eq!(f32_to_bf16(f32::NEG_INFINITY), 0xFF80);
+        assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
+        // 极小次正规 f32 无法由 bf16 表示，下溢到零。
+        assert_eq!(f32_to_bf16(f32::from_bits(0x0000_0001)), 0x0000);
+        // 恰为半值且尾数为偶数：RNE 不进位；奇数尾数进位。
+        let even = f32::from_bits(0x3F80_8000); // 1.0 + 2^-16，hi=0x3F80 偶
+        assert_eq!(f32_to_bf16(even), 0x3F80);
+        let odd = f32::from_bits(0x3F80_8001); // 剩余非零，强制进位
+        assert_eq!(f32_to_bf16(odd), 0x3F81);
+        // 正规值往返：解码回的 f32 与编码前差值不超过一个 bf16 尾数步进。
+        for value in [1.0f32, 0.5, 2.0, -1.0, -0.25, 3.25, -7.5] {
+            let back = bf16_to_f32(f32_to_bf16(value));
+            assert!((back - value).abs() <= value.abs() * 2f32.powi(-7) + 1e-7);
+        }
     });
 
     crate::rstest!(e4m3_special_and_normal, [] {
