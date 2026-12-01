@@ -187,6 +187,13 @@
 
 **验收口径**：同形状同 dtype 输出复用上游 / 池缓冲，不再每跳新建 Storage / Arc；单跳分配实测降 ≥50%；算子 `&mut [E]` 写出对拍一致。
 
+**动工终审（本轮逐条款裁决）**
+
+- **冗余分配排查**：reference 内核输出全部 `Vec::with_capacity(numel)` 预分配，无 `Vec::new()` 后 push 的二次扩容；`storage.rs:190` `vec![0u8; byte_len]` 一次性定长分配；`context.rs` 无 pool / reuse / buffer 字段。未发现可独立消除的冗余分配点。
+- **accept#1（缓冲复用）——阻塞 P2**：复用池 / 跨块分配属 P2 接线边界（`storage.rs:3`、`context.rs:3-4` 明令骨架期不预埋池 / 休眠设施）；Context 当前无池槽可挂。
+- **accept#3（`&mut [E]` 写出）——无独立收益**：调用方（run_one / bridge）此刻也是新建 Vec，把内核签名改成写出缓冲只是把分配上移一层，分配总数不降，达不到 accept#2 的 ≥50%；且动参考内核签名会触及对拍夹具与数值语义面。
+- **本轮可独立 ship 的生产改动：0**。计数观测仅作归属域定性，非入库回归基线；待 Context 池设施 + 算子写出签名 + 入库 bench 基线三者齐备后，再按 D1 验收口径兑现。
+
 **风险（risk4）**：复用缓冲的别名 / 生命周期、跨跳形状失配、线程安全；复用实现一旦出错会直接污染对拍数值，必须基线锁死。
 
 ### 3.5 D4 热路径去重与缓冲复用
@@ -212,6 +219,12 @@
 
 **验收口径**：选核有序候选按 OpKey 复用、不每次 run 重排；waiting / running 原地分区替代 drain 重建；两条改动均附计数或 bench 取证。
 
+**动工终审（本轮逐条款裁决）**
+
+- **语义必需排序，不在去重范围**：`sampler.rs:220` top-p 幸存集降序是累计概率语义；`scheduler.rs:102` Priority、`:109` CacheAware waiting 策略排序是调度策略语义，均保留。top-k 已用 `select_nth_unstable_by`（`:207`），非全量排序，无冗余。
+- **可选优化点（待基线，本轮不动）**：`scheduler.rs:85-96` `kept_running` 经 `running.drain(..)` 重建，可改 `retain_mut` 原地分区省一个 Vec；`registry.rs:484` 策略位次与输入无关、理论上可按 OpKey 缓存，但 `autotune_cost` 依赖 inputs 每 run 变，不能整表缓存。两者都须先在计数 / bench 基线上取证收益。
+- **本轮可独立 ship 的生产改动：0**。计数观测 `dispatch_select` 10.0 allocs/轮 / 81 B、`sampler_sample` 4.0 allocs/轮 / 180 B，规模近零且逐轮线性、无累积；候选稀少阶段重排 / 复用无可测收益，按 accept 门槛不提前优化、不报提速倍数。
+
 **风险（risk2）**：缓存有序表在候选注册变更后失效；原地分区必须保持原顺序语义。
 
 ## 4. 依赖图谱与动工顺序
@@ -234,9 +247,9 @@ D4 热路径去重复用 ─────┘
 
 | 条目 | 骨架期可达生产改动 | 解锁外部条件 | 前置依赖 | gate |
 | --- | --- | --- | --- | --- |
-| A1 | 0（占位语义已测，非 e2e） | 真机 / 参考栈 FFI 句柄生命周期落地 | — | fmt/clippy/test |
-| A3 | 0（两端签名就位，桥未写） | 真实后端张量 + Context | A1 | fmt/clippy/test |
-| E1 | 0（f32/f64 收口被 lint + 冻结边界双堵） | 擦除态属性通道 | A3 | fmt/clippy/test |
+| A1 | 0（主机参考链路 e2e 已闭环；真机句柄 / 占位清零阻塞） | 真机 / 参考栈 FFI 句柄生命周期落地 | — | fmt/clippy/test |
+| A3 | 0（两端签名就位，桥未写；生产无 Backend 内核对象） | 真实后端张量 + Context | A1 | fmt/clippy/test |
+| E1 | 0（`from_f64` 可绕 precision cast，但反向依赖 / 净增行 / 归属未定，通道未通） | 擦除态属性通道 | A3 | fmt/clippy/test |
 | D1 | 0（无池接线、无原地写出签名） | 缓冲池 + `&mut [E]` + 计数基线 | A 链贯通 | fmt/clippy/test/bench |
 | D4 | 0（候选稀少，重排无可测收益） | 计数 / bench 基线取证收益 | A 链贯通 | fmt/clippy/test/bench |
 
