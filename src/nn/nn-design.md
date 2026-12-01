@@ -15,7 +15,7 @@
 
 `src/nn` 是经典神经网络层集合：线性、嵌入、归一化、激活、组合容器。每层只声明参数与
 前向契约，具体计算经 `KernelRegistry` 选核下发，层定义不绑定注册表结构、设备内核或厂商后端
-【`src/nn/contract.rs:25`】。层参数树复用 `prof::Module`（参数唯一所有者 `ParamStore`），
+【`src/nn/layer.rs:25`】。层参数树复用 `prof::Module`（参数唯一所有者 `ParamStore`），
 前向计算走 `pipeline::run_one`【`src/nn/layers.rs:79`】。
 
 ### 0.2 设计立场
@@ -24,7 +24,7 @@
    属性、签名沿用 `prof::operator`。nn 只做「层」这一层抽象。
 2. **配置与实现分离**：层蓝图（超参、参数规格、子层引用、算子链）进档案；内核仍按名登记进
    `Dispatcher`，档案不绑实现【对标算子层既有口径：配置只登记签名 / 偏好 / 回退，内核另行绑定
-   `src/pipeline/dispatch/registry.rs:120-125`】。
+   `src/registry.rs:120-125`】。
 3. **开闭原则落地**：新增一种网络层 = 新增一个工厂实现 + 一条档案条目；核心 trait、注册表、
    解析器不改。核心代码里不出现按具体层类型的 `match` 分支。
 4. **静态 / 动态分工**：装配边界用 `dyn Layer` 擦除；后端 / 精度单态计算留在泛型轨，不进 vtable。
@@ -59,7 +59,7 @@
 
 | 接缝 | 现状 | 锚点 |
 | --- | --- | --- |
-| 层 trait | `Layer: Module + Send + Sync + 'static`；`forward(ctx, registry, &[TensorView]) -> Result<Vec<TensorView>>` 数组签名，默认包装 `forward_one` | `src/nn/contract.rs:25-58` |
+| 层 trait | `Layer: Module + Send + Sync + 'static`；`forward(ctx, registry, &[TensorView]) -> Result<Vec<TensorView>>` 数组签名，默认包装 `forward_one` | `src/nn/layer.rs:25-58` |
 | 参数树基类 | `Module`：name / parameters / parameters_mut / children / children_mut，叶子默认空实现；`state_dict` / `load_state_dict` 递归 | `src/prof/module.rs:12-75` |
 | 递归收集 | `collect`（参数 + 子模块点分路径）/ `load`（按名回填） | `src/prof/module.rs:43-69` |
 | 参数 | `Parameter`：name / tensor / requires_grad / grad；`trainable` / `frozen` 两态 | `src/prof/parameter.rs:10-36` |
@@ -68,15 +68,15 @@
 | 属性表 | `AttrMap`：I64 / F32 / Bool / Str / Shape 五类值，类型化访问器 | `src/prof/operator.rs:119-183` |
 | 算子签名 | `OpDef { kind, name, inputs, outputs, attrs }` | `src/prof/operator.rs:187-206` |
 | 泛型单态算子 | `KernelOp<B: Backend, E: Scalar>`：关联定义 + 单态前向 | `src/prof/operator.rs:227-233` |
-| 擦除算子契约 | `Operator`（dyn vtable）；`Kernel` 扩选核键 / 策略 / 代价 | `src/pipeline/dispatch/contract.rs:22-69` |
+| 擦除算子契约 | `Operator`（dyn vtable）；`Kernel` 扩选核键 / 策略 / 代价 | `src/contract.rs:22-69` |
 | 模块泛型前向 | `Forward<B, E>`：后端关联张量单态前向 | `src/prof/module.rs:81-84` |
-| 选核执行 | `KernelRegistry`：select / select_name / run / run_named / config | `src/pipeline/dispatch/contract.rs:88-129` |
-| 单算子便捷路径 | `run_one(ctx, registry, OpKind, inputs, label)` → `registry.run` 后取首输出 | `src/pipeline/pipeline.rs:52-61` |
+| 选核执行 | `KernelRegistry`：select / select_name / run / run_named / config | `src/contract.rs:88-129` |
+| 单算子便捷路径 | `run_one(ctx, registry, OpKind, inputs, label)` → `registry.run` 后取首输出 | `src/pipeline.rs:52-61` |
 | 设备档案 | `DeviceEntry` 三轴（身份 / 软件 / 画像）+ `validate` 不变量 + overlay 合并 | `src/device/registry.rs:41-217` |
 | 适配注册表 | `FrameworkAdapter` dyn 契约 + `FrameworkRegistry::from_archive / register / select / resolve` | `src/device/framework.rs:112-362` |
 | 档案解析口径 | 未知键拒绝（`DEVICE_KEYS` 白名单）、`reject_unknown`、缺省兜底、最优值必须落在清单内 | `src/device/registry.rs:239-254,301-315` |
-| 配置 trait | `Config::validate(&self) -> Result<()>` | `src/config/mod.rs:41-43` |
-| 算子档案 | `OperatorConfig`：签名 / 精度集 / 能力要求 / attrs / 策略 / 回退链 / 容差 | `src/config/operator.rs:291-325` |
+| 配置 trait | `Config::validate(&self) -> Result<()>` | `src/profile.rs:41-43` |
+| 算子档案 | `OperatorConfig`：签名 / 精度集 / 能力要求 / attrs / 策略 / 回退链 / 容差 | `src/profile.rs:291-325` |
 
 ### 1.3 现状缺口（事实，非推断）
 
@@ -84,14 +84,14 @@
 | --- | --- | --- | --- |
 | D1 | **样板重复**：每个叶子层手写 `name()` + `parameters()` + `parameters_mut()`；容器手写 `children()` + `children_mut()` | `Linear :87-107`；`Embedding :150-162`；`RmsNorm :200-212`；`LayerNorm :250-262`；`Softmax :292-296`；`Gelu :320-324`；`GatedMlp :360-373`；`Sequential :422-441`；`Residual :479-492` | 新增一层约 15–25 行 trait 胶水；遍历逻辑分散，易漏写可变侧 |
 | D2 | **属性通道断裂**：`eps` 存进结构体但前向丢弃（`let _ = self.eps;`），未进 `OpDef.attrs` | `RmsNorm :168,189`；`LayerNorm :218,239`；`OpDef.attrs` 字段 `src/prof/operator.rs:193`，构造时恒为默认空表 `:203` | 归一化超参无法下沉内核；档案里的 `attrs`（如 `eps`、`heads`）到不了执行路径 |
-| D3 | **单 IO 契约**：`forward` 只收一个 `&TensorView`、返回一个 `TensorView`（基线）；本轮已改数组签名 `&[TensorView] -> Vec<TensorView>` | `src/nn/contract.rs:40-58` | 注意力（Q/K/V 多输入）、门控路由（gate + 专家列表）、RoPE、concat/gather 可在不破坏 trait 的前提下表达 |
+| D3 | **单 IO 契约**：`forward` 只收一个 `&TensorView`、返回一个 `TensorView`（基线）；本轮已改数组签名 `&[TensorView] -> Vec<TensorView>` | `src/nn/layer.rs:40-58` | 注意力（Q/K/V 多输入）、门控路由（gate + 专家列表）、RoPE、concat/gather 可在不破坏 trait 的前提下表达 |
 | D4 | **无声明式装配**：层构造直接收 `Parameter`；无超参配置结构、无按名权重解析器、无档案工厂；模型级装配入口不存在 | `Linear::new :37-49`；`Embedding::new :115-122`；全仓 `nn::` 消费仅 prelude 再导出 `src/lib.rs:73` | 加层必须手写构造与接线；无法从蓝图 / 权重包递归装配整模型 |
 | D5 | **参数 / 子模块双份登记口径**：容器子层清单手写一遍，参数清单手写一遍；与 `ModuleTree` 的容器化登记未统一 | `GatedMlp :366-372`；`Sequential :428-440`；`Residual :485-490`；对照 `ModuleTree` `src/prof/module.rs:88-133` | 子层增减要同步改两处遍历；state dict 路径依赖手写清单正确性 |
-| D6 | **泛型后端轨未对接**：`Forward<B,E>` 已定义但 nn 层未实现；层全擦除；`LayerCore<B,E>` 仅预留 trait | `src/prof/module.rs:81-84`；`src/nn/contract.rs:64` | 后端 / 精度标记在层边界丢掉；后续单态计算要再补一层适配 |
+| D6 | **泛型后端轨未对接**：`Forward<B,E>` 已定义但 nn 层未实现；层全擦除；`LayerCore<B,E>` 仅预留 trait | `src/prof/module.rs:81-84`；`src/nn/layer.rs:64` | 后端 / 精度标记在层边界丢掉；后续单态计算要再补一层适配 |
 | D7 | **导出漂移**：prelude 列 7 层，实际 9 层（基线）；本轮已对账补齐 9 层再导出 | `src/lib.rs:73` | 公共 API 与实现面已一致 |
 | D8 | **状态分类未声明**：无 buffer / 持久化状态概念；无无状态标记；`Parameter` 的 `trainable / frozen` 两态未在层蓝图层声明 | `src/prof/parameter.rs:19-36` | 归一化 running 统计、掩码等持久化张量无处挂载；蓝图无法区分可训练 / 冻结参数 |
 | D9 | **算子链隐式**：组合层前向手写调用序列（gate → silu → mul → down），无声明式步骤表 | `src/nn/layers.rs:438-442`；`op_chain` 字段见 `src/nn/spec.rs:45` | 图编译、形状校验、对拍基准无法从层蓝图静态推导 |
-| D10 | **属性档案未贯通**：算子档案已解析 `attrs` 进 `OperatorConfig`，但 `OpDef` 构造时未回填 | 解析 `src/config/loader.rs:144,198-208`；配置字段 `src/config/operator.rs:305`；`OpDef::new` 空 attrs `src/prof/operator.rs:197-205`；参考桥 `src/pipeline/reference/bridge.rs:36` | 配置—执行之间断了一截；层属性下沉后需一并接通这段 |
+| D10 | **属性档案未贯通**：算子档案已解析 `attrs` 进 `OperatorConfig`，但 `OpDef` 构造时未回填 | 解析 `src/profile.rs:1062`；配置字段 `src/profile.rs:305`；`OpDef::new` 空 attrs `src/prof/operator.rs:197-205`；参考桥 `src/reference.rs:36` | 配置—执行之间断了一截；层属性下沉后需一并接通这段 |
 
 > 【源码未明确体现】真实后端单态前向、权重按名自动匹配装配、模型级蓝图档案、层级 buffer
 > 注册、声明式算子链的图 lowering，当前仓均无实现。
@@ -106,7 +106,7 @@
 | G2 | **样板最小** | 叶子层不再手写 `parameters / parameters_mut / children` 遍历；参数 / 子模块由容器或宏派生；单份注册源同时服务 state dict、前向访问、装配校验 |
 | G3 | **配置驱动** | 层蓝图（kind、超参、参数规格、子层引用、算子链）进 TOML 档案；`LayerRegistry` 按蓝图递归装配；新增层不改核心 trait 与解析器 |
 | G4 | **泛型双轨** | 擦除 `dyn Layer` 承担装配 / 组合；`LayerCore<B, E>` 承担后端单态计算；两轨在装配桥转换，泛型约束不进 vtable |
-| G5 | **对象安全与零成本** | `dyn Layer` 上界为 `'static + Send + Sync`【`src/nn/contract.rs:25`】；擦除边界只传 `TensorView`；泛型核心可内联，无虚调用污染单态热点 |
+| G5 | **对象安全与零成本** | `dyn Layer` 上界为 `'static + Send + Sync`【`src/nn/layer.rs:25`】；擦除边界只传 `TensorView`；泛型核心可内联，无虚调用污染单态热点 |
 | G6 | **长期防腐** | 开放层名走 `Custom(String)` 兜底；核心无按层 `match`；档案未知键装配期拒绝；参数 / 子模块关系派生不双写；轴正交扩展互不牵动 |
 
 ---
@@ -173,7 +173,7 @@
 | `OpKind` 封闭族 + `Custom(String)` 开放兜底，名表双向同源 | `src/prof/operator.rs:15-114` | `LayerKind` 同构：稳定层进封闭枚举，实验层 / 第三方层走开放名 |
 | `AttrMap` 五类值 + 类型化访问器，类型不符返回 `None` | `src/prof/operator.rs:127-183` | 层持有 `AttrMap`；`eps / heads / bias / activation / top_k` 等超参全部经此通道 |
 | `OpDef` 承载签名与属性 | `src/prof/operator.rs:187-206` | 层前向把 `self.attrs()` 解包后填入 `OpDef.attrs`，闭合 D2 / D10 断裂 |
-| `KernelOp<B, E>` 泛型核心不进 vtable，擦除适配在装配边界转换 | `src/prof/operator.rs:227-233`；桥接范式 `src/pipeline/dispatch/contract.rs:73-81` | `LayerCore<B, E>` 同构：单态核心 + 擦除适配器 |
+| `KernelOp<B, E>` 泛型核心不进 vtable，擦除适配在装配边界转换 | `src/prof/operator.rs:227-233`；桥接范式 `src/contract.rs:73-81` | `LayerCore<B, E>` 同构：单态核心 + 擦除适配器 |
 | `Forward<B, E>` 模块单态前向契约 | `src/prof/module.rs:81-84` | 泛型轨前向签名对齐此契约；后续后端落地时直接对接 |
 
 ### 4.2 借鉴 `src/device`（档案登记 / 适配注册表 / 正交轴）
@@ -189,7 +189,7 @@
 | overlay 按键合并，同键整条覆盖、新条目并入 | `src/device/registry.rs:212-236` | 层蓝图档案 `merge(base, overlay)` 同构 |
 | 反向关系全部派生，不在条目重复存字段 | `src/device/registry.rs:136-165` | 子层参数经 `children` 递归派生；叶子不重复登记下游参数 |
 | 最优值必须落在支持清单内，缺省单项兜底 | `src/device/registry.rs:296-315` | 层超参枚举（激活类型等）必须落在该层支持集合内；省略时单项兜底 |
-| 配置 trait 统一 `validate` 入口 | `src/config/mod.rs:41-43` | 每层 `LayerConfig` 实现同一 `Config` trait |
+| 配置 trait 统一 `validate` 入口 | `src/profile.rs:41-43` | 每层 `LayerConfig` 实现同一 `Config` trait |
 
 ---
 
@@ -203,7 +203,7 @@
 │  LayerSpecArchive · LayerSpec · ParamSpec · OpStep · LayerConfig      │
 │  解析 → validate 不变量 → overlay 合并（档案只声明事实，不绑实现）        │
 ├─────────────────────────────────────────────────────────────────────┤
-│ nn 契约层  src/nn/contract.rs（提案）                                   │
+│ nn 契约层  src/nn/layer.rs（提案）                                   │
 │  LayerKind · Layer(trait) · LayerFactory(trait) · LayerRegistry       │
 │  LayerCore<B,E>（泛型单态轨）                                          │
 │  复用 prof: Module · Parameter · ParameterSet · AttrMap · OpKind        │
@@ -219,7 +219,7 @@
 
 依赖方向保持：`config → prof / dtype / std / tensor`；`nn` 依赖 `prof`、`pipeline` 契约接口；
 `pipeline` 不回引 `nn`；层实现不持有后端句柄，设备 / 能力经 `Context` 读取
-【现状口径 `src/pipeline/context.rs:140-158`】。
+【现状口径 `src/context.rs:140-158`】。
 
 ### 5.2 四轴正交（对标 device 三轴口径）
 
@@ -282,7 +282,7 @@ crate::name_enum!(LayerKind {
 
 ### 6.2 `ParamSpec`：参数规格
 
-对标 `TensorSpec` 【`src/config/operator.rs:13-35`】：
+对标 `TensorSpec` 【`src/profile.rs:13-35`】：
 
 ```rust
 pub struct ParamSpec {
@@ -299,7 +299,7 @@ pub struct ParamSpec {
 ### 6.3 `LayerSpec`：层蓝图档案条目
 
 对标 `DeviceEntry` 【`src/device/registry.rs:41-72`】与 `OperatorConfig`
-【`src/config/operator.rs:291-325`】：
+【`src/profile.rs:291-325`】：
 
 ```rust
 pub struct LayerSpec {
@@ -331,7 +331,7 @@ pub struct OpStep {
 
 ### 6.4 `Layer`：层契约（演进后的擦除轨）
 
-`Layer: Module + Send + Sync + 'static` 【`src/nn/contract.rs:25`】，在保持对象安全前提下扩展：
+`Layer: Module + Send + Sync + 'static` 【`src/nn/layer.rs:25`】，在保持对象安全前提下扩展：
 
 ```rust
 pub trait Layer: Module + Send + Sync + 'static {
@@ -339,7 +339,7 @@ pub trait Layer: Module + Send + Sync + 'static {
     fn kind(&self) -> LayerKind;
 
     /// 层属性表；无属性层返回 `None`，有属性层返回 `Some(&map)`（默认方法，对标
-    /// Operator::kind 默认实现【src/pipeline/dispatch/contract.rs:25-27】）。引用借用自
+    /// Operator::kind 默认实现【src/contract.rs:25-27】）。引用借用自
     /// 层实例自身字段，不返回临时表，避免悬空借用。
     fn attrs(&self) -> Option<&AttrMap> { None }
 
@@ -425,7 +425,7 @@ pub trait LayerFactory: Send + Sync + 'static {
 ### 6.7 `LayerRegistry`：蓝图装配注册表
 
 对标 `FrameworkRegistry` 【`src/device/framework.rs:268-362`】与 `Dispatcher`
-双轨登记口径【`src/pipeline/dispatch/registry.rs:86-109`】：
+双轨登记口径【`src/registry.rs:86-109`】：
 
 ```rust
 pub struct LayerRegistry {
@@ -444,9 +444,9 @@ impl LayerRegistry {
 ```
 
 - **解析兜底口径**：族未注册时回带明确错误（层名 / 蓝图路径），不静默构造空层；对标算子
-  选核「no kernel registered」错误归因【`src/pipeline/dispatch/registry.rs:155-159`】。
+  选核「no kernel registered」错误归因【`src/registry.rs:155-159`】。
 - **enabled 正交**：档案层 `enabled = false` 在装配期跳过并回带原因（对标算子禁用拒绝
-  【`src/pipeline/dispatch/registry.rs:238-244`】），与归属登记分两层。
+  【`src/registry.rs:238-244`】），与归属登记分两层。
 - **档案合并**：`LayerSpecArchive::merge(base, overlay)` 按层名键整条覆盖、新条目并入
   （对标 `DeviceArchive::merge` 【`src/device/registry.rs:212-217`】）。
 
@@ -455,7 +455,7 @@ impl LayerRegistry {
 - 纯函数层（Softmax / Gelu / 归一化）可由工厂按族固定编排，不必逐条写链；
 - 组合层（GatedMlp 等）把前向序列落成 `OpStep` 表：每步声明算子族、上游张量名、输出名；
   图编译 / 形状校验 / 基准画像从该表静态推导，不再从手写前向反推。
-- 算子链只描述层内数据流，不绑定内核策略；策略仍归 `KernelPolicy` 【`src/config/operator.rs:233-242`】。
+- 算子链只描述层内数据流，不绑定内核策略；策略仍归 `KernelPolicy` 【`src/strategy.rs:95`】。
 
 ### 6.9 泛型单态轨 `LayerCore<B, E>`
 
@@ -473,7 +473,7 @@ pub trait LayerCore<B: Backend, E: Scalar>: Send + Sync + 'static {
 ```
 
 - 泛型核心不进 `dyn Layer` vtable；装配桥在边界把 `B::Tensor<E>` ↔ `TensorView` 转换
-  （沿用 `KernelOp` ↔ `Operator` 既有桥接范式【`src/pipeline/dispatch/contract.rs:73-81`】）。
+  （沿用 `KernelOp` ↔ `Operator` 既有桥接范式【`src/contract.rs:73-81`】）。
 - 擦除轨与泛型轨的关系：`Layer` 是装配 / 组合 / 状态树视图；`LayerCore` 是后端单态计算视图；
   同一层可同时提供两者，经适配器互相包装。
 
@@ -484,7 +484,7 @@ pub trait LayerCore<B: Backend, E: Scalar>: Send + Sync + 'static {
 ### 7.1 设计原则（沿用算子 / 设备档案口径）
 
 - 新增字段全部缺省兜底；`schema_version = 1` 旧档案继续可解析；版本核对走既有
-  `validate_meta`【`src/config/meta.rs:16-33`】。
+  `validate_meta`【`src/meta.rs:16-33`】。
 - 未知键装配期拒绝；键白名单集中一处（对标 `DEVICE_KEYS` 【`src/device/registry.rs:239-254`】）。
 - 配置只声明「层是什么、有哪些参数 / 子层、超参取值」，不绑内核、不绑后端设备。
 - 档案与算子档案同名对账：层 `op_chain` 引用的算子族必须能在算子档案 / 注册表解析。
@@ -564,7 +564,7 @@ eps = 1e-5
 ### 8.1 静态 / 动态分派分工（现状依据）
 
 - **动态擦除边界**：`dyn Layer` / `dyn KernelRegistry` 只见 `TensorView` 擦除签名
-  【`src/nn/contract.rs:25-58`】【`src/pipeline/dispatch/contract.rs:88-129`】。
+  【`src/nn/layer.rs:25-58`】【`src/contract.rs:88-129`】。
 - **静态单态核心**：`KernelOp<B, E>`、`Forward<B, E>` 在装配边界恢复后端 / 精度类型
   【`src/prof/operator.rs:227-233`】【`src/prof/module.rs:81-84`】。
 - 【提案】`LayerCore<B, E>` 遵循同一分工：跨层组合边界只传 `TensorView`，不传后端张量类型；
@@ -578,7 +578,7 @@ eps = 1e-5
 - 精度 / 能力约束由蓝图规格与资格谓词施加，不进层 trait 上界（对标设备能力标志独立于适配
   trait【`src/device/framework.rs:64-102`】）。
 - 注册表键 `LayerKind` 要求 `Eq + Hash + Clone`（沿用 `CandidateTable` 键约束范式
-  【`src/pipeline/dispatch/registry.rs:36`】）。
+  【`src/registry.rs:36`】）。
 
 ### 8.3 对象安全保障
 
@@ -586,7 +586,7 @@ eps = 1e-5
   `Box<dyn Layer>`（已有编译期对象安全断言【`src/nn/layers.rs:871-876`】，并
   扩展到工厂）。
 - 泛型后端张量只出现在 `LayerCore` 单态轨；擦除适配器在边界做类型转换，类型不泄漏到 vtable
-  （对标 `Operator` ↔ `KernelOp` 分工【`src/pipeline/dispatch/contract.rs:18-21`】）。
+  （对标 `Operator` ↔ `KernelOp` 分工【`src/contract.rs:18-21`】）。
 
 ### 8.4 生命周期与所有权
 
@@ -605,8 +605,8 @@ eps = 1e-5
 | --- | --- | --- |
 | 视图零拷贝 | `TensorView` 共享 `Arc<Storage>`，视图不复制字节【`src/tensor.rs:18,93`】 | 层间传递视图句柄；装配 / 前向不序列化权重 |
 | 参数树遍历 | `state_dict` 一次递归收集【`src/prof/module.rs:31-52`】 | 容器登记单一注册源，避免双重遍历；遍历结果可缓存为扁平索引 |
-| 选核执行 | `run_one` 单算子路径复用【`src/pipeline/pipeline.rs:52-61`】 | 层前向仍逐算子走注册表，不在层内旁路自研内核 |
-| 资源池化 | `MemoryPool` 尺寸类空闲槽复用【`src/pipeline/context.rs:52-79`】 | 层不自行分配中间缓冲；中间量经 `Context` 结果表 / 池流转 |
+| 选核执行 | `run_one` 单算子路径复用【`src/pipeline.rs:52-61`】 | 层前向仍逐算子走注册表，不在层内旁路自研内核 |
+| 资源池化 | `MemoryPool` 尺寸类空闲槽复用【`src/context.rs:52-79`】 | 层不自行分配中间缓冲；中间量经 `Context` 结果表 / 池流转 |
 | 装配解析 | 注册表按设备选适配【`src/device/framework.rs:331`】 | 【提案】`LayerRegistry` 族→工厂用 `HashMap` 索引，装配查询 O(1) |
 | 单态内联 | release `opt-level=3` + thin LTO【`Cargo.toml:19-21`】 | 泛型核心保持单态可内联；擦除边界不污染热点 |
 | 权重查找 | `ParameterSet::get` 线性 `find`【`src/prof/parameter.rs:106-108`】 | 【提案】装配期按名建索引；前向热路径不重复按名扫描 |
@@ -623,14 +623,14 @@ eps = 1e-5
 2. **装配期强校验**：蓝图不变量、键白名单、版本核对、枚举集合对账全部在 `validate` 阶段拒绝
    （对标设备档案校验【`src/device/registry.rs:168-209`】）。
 3. **oracle 对拍**：主机参考内核作为策略链末位回退，同输入可复算；新层落地后补参考内核并纳入
-   对拍（对标算子对拍口径【`src/pipeline/reference/bridge.rs:73-99`】）。
+   对拍（对标算子对拍口径【`src/reference.rs:73-99`】）。
 4. **属性类型安全**：`AttrMap` 访问器类型不符返回 `None`【`src/prof/operator.rs:146-183`】；
    层属性下沉 `OpDef.attrs` 时按族约定取类型，取不到回带配置错误而非静默用默认值。
 5. **测试分层**：主仓 `rstest!` 登记单测（既有层用例【`src/nn/layers.rs:817-1053`】）；新层应补：
    档案解析用例、蓝图装配用例、参数树递归用例、前向对拍用例。测试框架只准用自研 `rstest!`，
    不引入裸 `#[test]`。
 6. **导出对账**：prelude 导出清单与实现层族一一对账，消除 D7 漂移；注册表族名作为唯一事实源。
-7. **版本锚点**：层档案 `schema_version` 核对，拒绝未来 / 过期档案【`src/config/meta.rs:16-33`】。
+7. **版本锚点**：层档案 `schema_version` 核对，拒绝未来 / 过期档案【`src/meta.rs:16-33`】。
 
 ---
 
@@ -754,23 +754,23 @@ eps = 1e-5
 
 | 主题 | 锚点 |
 | --- | --- |
-| 层契约 / 泛型轨预留 / 工厂 / 注册表 | `src/nn/contract.rs:25-108` |
+| 层契约 / 泛型轨预留 / 工厂 / 注册表 | `src/nn/layer.rs:25-108` |
 | 层族标识 `LayerKind`（内置九族 + `Custom`） | `src/nn/kind.rs:8-55` |
 | 蓝图规格 `ParamSpec / OpStep / LayerSpec` + `validate` | `src/nn/spec.rs:12-117` |
 | 九族内置层 + 单元工厂 + `builtin_registry` | `src/nn/layers.rs:26-1053` |
-| 层前向便捷路径 | `src/pipeline/pipeline.rs:52-61` |
+| 层前向便捷路径 | `src/pipeline.rs:52-61` |
 | 参数树基类 / 递归收集 / 泛型前向 | `src/prof/module.rs:13-86` |
 | 参数存储 `ParamStore`（参数唯一所有者，下标式存取） | `src/prof/store.rs:14-71` |
 | 容器化登记范式 `ModuleTree`（组合 `ParamStore` + 子模块） | `src/prof/module.rs:88-133` |
 | 参数 / 参数集合 | `src/prof/parameter.rs:10-120` |
 | 算子族 / 属性表 / 算子签名 / 泛型内核 | `src/prof/operator.rs:15-233` |
-| 擦除算子 / 内核 / 注册表契约 | `src/pipeline/dispatch/contract.rs:22-129` |
-| 注册表双轨 / 选核 / 错误归因 | `src/pipeline/dispatch/registry.rs:36-160,197-336` |
+| 擦除算子 / 内核 / 注册表契约 | `src/contract.rs:22-129` |
+| 注册表双轨 / 选核 / 错误归因 | `src/registry.rs:36-160,197-336` |
 | 设备档案条目 / 校验 / 合并 / 键白名单 | `src/device/registry.rs:41-254,296-315` |
 | 适配契约 / 注册表 / 编译门控 | `src/device/framework.rs:112-121,224-242,268-362` |
-| 执行上下文 / 能力查询 / 内存池 | `src/pipeline/context.rs:13-158` |
-| 配置 trait / 算子档案配置 | `src/config/mod.rs:41-43`；`src/config/operator.rs:13-325` |
-| 档案属性解析 / 版本校验 | `src/config/loader.rs:144,198-208`；`src/config/meta.rs:16-33` |
+| 执行上下文 / 能力查询 / 内存池 | `src/context.rs:13-158` |
+| 配置 trait / 算子档案配置 | `src/profile.rs:41-43`；`src/profile.rs:13-325` |
+| 档案属性解析 / 版本校验 | `src/profile.rs:1062`；`src/meta.rs:18` |
 | 名表宏 / 标量宏文化 | `src/std/name.rs:17-36`；`src/std/scalar.rs:127` |
 | 权重包按名存取 | `src/weight/mod.rs:381-406` |
 | 后端 / 标量约束 | `src/tensor.rs:175`；`src/std/scalar.rs:24` |
