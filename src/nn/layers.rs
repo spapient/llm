@@ -40,6 +40,104 @@ macro_rules! leaf_bag {
     };
 }
 
+/// 无参数单输入激活族：仅持袋、前向把单输入喂给同一算子；族 / 算子 / 标签作参数。
+macro_rules! stateless_layer {
+    ($struct:ident, $doc:expr, $kind:expr, $op:expr, $label:expr) => {
+        #[doc = $doc]
+        pub struct $struct {
+            bag: ParamBag,
+        }
+
+        impl $struct {
+            pub fn new(name: impl Into<String>) -> Self {
+                Self {
+                    bag: ParamBag::new(name),
+                }
+            }
+        }
+
+        impl Layer for $struct {
+            fn kind(&self) -> LayerKind {
+                $kind
+            }
+
+            fn forward_one(
+                &self,
+                ctx: &dyn ExecutionContext,
+                registry: &dyn KernelRegistry,
+                x: &TensorView,
+            ) -> Result<TensorView> {
+                run_one(ctx, registry, $op, std::slice::from_ref(x), $label)
+            }
+        }
+
+        leaf_bag!($struct);
+    };
+}
+
+/// 权重 + `eps` 归一化族：袋持单权重，`eps` 进属性表；前向 `(x, weight)` 喂对应归一化算子。
+macro_rules! norm_layer {
+    ($struct:ident, $doc:expr, $kind:expr, $op:expr, $label:expr) => {
+        #[doc = $doc]
+        pub struct $struct {
+            bag: ParamBag,
+            weight: usize,
+            eps: f32,
+            attrs: AttrMap,
+        }
+
+        impl $struct {
+            pub fn new(name: impl Into<String>, weight: Parameter, eps: f32) -> Self {
+                let mut bag = ParamBag::new(name);
+                let weight = bag.add_param(weight);
+                let mut attrs = AttrMap::default();
+                attrs.set("eps", AttrValue::F32(eps));
+                Self {
+                    bag,
+                    weight,
+                    eps,
+                    attrs,
+                }
+            }
+
+            fn weight(&self) -> &Parameter {
+                self.bag.param(self.weight)
+            }
+
+            pub fn eps(&self) -> f32 {
+                self.eps
+            }
+        }
+
+        impl Layer for $struct {
+            fn kind(&self) -> LayerKind {
+                $kind
+            }
+
+            fn attrs(&self) -> Option<&AttrMap> {
+                Some(&self.attrs)
+            }
+
+            fn forward_one(
+                &self,
+                ctx: &dyn ExecutionContext,
+                registry: &dyn KernelRegistry,
+                x: &TensorView,
+            ) -> Result<TensorView> {
+                run_one(
+                    ctx,
+                    registry,
+                    $op,
+                    &[x.clone(), self.weight().tensor().clone()],
+                    $label,
+                )
+            }
+        }
+
+        leaf_bag!($struct);
+    };
+}
+
 impl<T: LeafBag + Send + Sync> Module for T {
     fn name(&self) -> &str {
         self.bag().name()
@@ -192,189 +290,39 @@ leaf_bag!(Embedding);
 
 // ── 归一化族 ────────────────────────────────────────────────────────────
 
-/// RMS 归一化（LLM 常用，无均值中心化、无 bias）。`eps` 进属性表，供档案 / 内核对账。
-pub struct RmsNorm {
-    bag: ParamBag,
-    weight: usize,
-    eps: f32,
-    attrs: AttrMap,
-}
+norm_layer!(
+    RmsNorm,
+    "RMS 归一化（LLM 常用，无均值中心化、无 bias）。`eps` 进属性表，供档案 / 内核对账。",
+    LayerKind::RmsNorm,
+    OpKind::RmsNorm,
+    "rmsnorm"
+);
 
-impl RmsNorm {
-    pub fn new(name: impl Into<String>, weight: Parameter, eps: f32) -> Self {
-        let mut bag = ParamBag::new(name);
-        let weight = bag.add_param(weight);
-        let mut attrs = AttrMap::default();
-        attrs.set("eps", AttrValue::F32(eps));
-        Self {
-            bag,
-            weight,
-            eps,
-            attrs,
-        }
-    }
-
-    fn weight(&self) -> &Parameter {
-        self.bag.param(self.weight)
-    }
-
-    pub fn eps(&self) -> f32 {
-        self.eps
-    }
-}
-
-impl Layer for RmsNorm {
-    fn kind(&self) -> LayerKind {
-        LayerKind::RmsNorm
-    }
-
-    fn attrs(&self) -> Option<&AttrMap> {
-        Some(&self.attrs)
-    }
-
-    fn forward_one(
-        &self,
-        ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
-        x: &TensorView,
-    ) -> Result<TensorView> {
-        run_one(
-            ctx,
-            registry,
-            OpKind::RmsNorm,
-            &[x.clone(), self.weight().tensor().clone()],
-            "rmsnorm",
-        )
-    }
-}
-
-leaf_bag!(RmsNorm);
-
-/// 层归一化：均值中心化后按方差归一化，再乘可学习权重；无 bias（bias 留 P2）。
-pub struct LayerNorm {
-    bag: ParamBag,
-    weight: usize,
-    eps: f32,
-    attrs: AttrMap,
-}
-
-impl LayerNorm {
-    pub fn new(name: impl Into<String>, weight: Parameter, eps: f32) -> Self {
-        let mut bag = ParamBag::new(name);
-        let weight = bag.add_param(weight);
-        let mut attrs = AttrMap::default();
-        attrs.set("eps", AttrValue::F32(eps));
-        Self {
-            bag,
-            weight,
-            eps,
-            attrs,
-        }
-    }
-
-    fn weight(&self) -> &Parameter {
-        self.bag.param(self.weight)
-    }
-
-    pub fn eps(&self) -> f32 {
-        self.eps
-    }
-}
-
-impl Layer for LayerNorm {
-    fn kind(&self) -> LayerKind {
-        LayerKind::LayerNorm
-    }
-
-    fn attrs(&self) -> Option<&AttrMap> {
-        Some(&self.attrs)
-    }
-
-    fn forward_one(
-        &self,
-        ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
-        x: &TensorView,
-    ) -> Result<TensorView> {
-        run_one(
-            ctx,
-            registry,
-            OpKind::LayerNorm,
-            &[x.clone(), self.weight().tensor().clone()],
-            "layernorm",
-        )
-    }
-}
-
-leaf_bag!(LayerNorm);
+norm_layer!(
+    LayerNorm,
+    "层归一化：均值中心化后按方差归一化，再乘可学习权重；无 bias（bias 留 P2）。",
+    LayerKind::LayerNorm,
+    OpKind::LayerNorm,
+    "layernorm"
+);
 
 // ── 无参数激活族 ─────────────────────────────────────────────────────────
 
-/// Softmax：沿最后一维归约为概率分布；无参数。
-pub struct Softmax {
-    bag: ParamBag,
-}
+stateless_layer!(
+    Softmax,
+    "Softmax：沿最后一维归约为概率分布；无参数。",
+    LayerKind::Softmax,
+    OpKind::Softmax,
+    "softmax"
+);
 
-impl Softmax {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            bag: ParamBag::new(name),
-        }
-    }
-}
-
-impl Layer for Softmax {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Softmax
-    }
-
-    fn forward_one(
-        &self,
-        ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
-        x: &TensorView,
-    ) -> Result<TensorView> {
-        run_one(
-            ctx,
-            registry,
-            OpKind::Softmax,
-            std::slice::from_ref(x),
-            "softmax",
-        )
-    }
-}
-
-leaf_bag!(Softmax);
-
-/// GELU（erf 精确口径）激活；无参数。
-pub struct Gelu {
-    bag: ParamBag,
-}
-
-impl Gelu {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            bag: ParamBag::new(name),
-        }
-    }
-}
-
-impl Layer for Gelu {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Gelu
-    }
-
-    fn forward_one(
-        &self,
-        ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
-        x: &TensorView,
-    ) -> Result<TensorView> {
-        run_one(ctx, registry, OpKind::Gelu, std::slice::from_ref(x), "gelu")
-    }
-}
-
-leaf_bag!(Gelu);
+stateless_layer!(
+    Gelu,
+    "GELU（erf 精确口径）激活；无参数。",
+    LayerKind::Gelu,
+    OpKind::Gelu,
+    "gelu"
+);
 
 // ── 组合容器 ────────────────────────────────────────────────────────────
 
