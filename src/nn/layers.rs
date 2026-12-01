@@ -714,11 +714,8 @@ pub fn subset_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Context;
-    use crate::device::framework::Framework;
-    use crate::device::DeviceId;
     use crate::nn::spec::ParamSpec;
-    use crate::test::{fixture_f32, fixture_reference_registry, read_f32};
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
 
     /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`；工厂可装箱为 `dyn LayerFactory`。
     fn assert_layer_object_safe<T: Layer + ?Sized>() {}
@@ -812,7 +809,7 @@ mod tests {
         seq.push(Box::new(StubLayer::new("b")));
 
         let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = fixture_cpu_ctx();
         let out = seq
             .forward_one(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
             .expect("chain forward");
@@ -822,7 +819,7 @@ mod tests {
     crate::rstest!(residual_wraps_inner_and_adds, [] {
         let residual = Residual::new("res", Box::new(StubLayer::new("inner")));
         let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = fixture_cpu_ctx();
 
         let out = residual
             .forward_one(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
@@ -836,7 +833,7 @@ mod tests {
         let weight = Parameter::trainable("w", fixture_f32(&[3], &[1.0, 1.0, 1.0]));
         let layer = LayerNorm::new("ln", weight, 1e-5);
         let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = fixture_cpu_ctx();
         let out = layer
             .forward_one(&ctx, &registry, &fixture_f32(&[3], &[3.0, 4.0, 5.0]))
             .expect("layernorm forward");
@@ -850,7 +847,7 @@ mod tests {
     crate::rstest!(nn_softmax_forwards_through_registry, [] {
         let layer = Softmax::new("sm");
         let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = fixture_cpu_ctx();
         let out = layer
             .forward_one(&ctx, &registry, &fixture_f32(&[3], &[1.0, 2.0, 3.0]))
             .expect("softmax forward");
@@ -863,7 +860,7 @@ mod tests {
     crate::rstest!(nn_gelu_forwards_through_registry, [] {
         let layer = Gelu::new("gelu");
         let registry = fixture_reference_registry();
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = fixture_cpu_ctx();
         let out = layer
             .forward_one(&ctx, &registry, &fixture_f32(&[3], &[0.0, 1.0, -1.0]))
             .expect("gelu forward");

@@ -169,6 +169,15 @@ pub(crate) fn fixture_reference_registry() -> Dispatcher {
     registry
 }
 
+/// 主机 CPU 原生执行上下文：测试前向统一复用，避免每用例重复构造设备与框架。
+#[cfg(test)]
+pub(crate) fn fixture_cpu_ctx() -> crate::context::Context {
+    crate::context::Context::new(
+        DeviceId::cpu(),
+        crate::device::framework::Framework::native(),
+    )
+}
+
 // ── 设备 / 基线手动基准夹具（feature 门控，release + `--ignored` 触发）─────────────
 // 与主机 CPU 参考路径夹具不同，本段触设备厂商句柄；无对应 feature / 真机时入口空跑跳过。
 

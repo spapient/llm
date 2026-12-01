@@ -407,17 +407,16 @@ impl OptimizerSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Context;
     use crate::contract::Operator;
     use crate::prof::operator::OpDef;
     use crate::prof::parameter::Parameter;
     use crate::registry::Dispatcher;
-    use crate::test::{fixture_f32, fixture_reference_registry, read_f32};
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
     use crate::train::autodiff::GradFn;
 
     /// 两元素可训练参数（权重 `[1.0, 2.0]`、梯度 `[0.5, 1.0]`）+ 参考注册表 / CPU 上下文；
     /// 四个优化器步入口共用同一夹具，用例只声明配置与期望步长。
-    fn two_param_case() -> (ParameterSet, Context, Dispatcher) {
+    fn two_param_case() -> (ParameterSet, crate::context::Context, Dispatcher) {
         let param = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
         let mut params = ParameterSet::new(vec![param]);
         params
@@ -425,10 +424,7 @@ mod tests {
             .expect("param")
             .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
         let registry = fixture_reference_registry();
-        let ctx = Context::new(
-            DeviceId::cpu(),
-            crate::device::framework::Framework::native(),
-        );
+        let ctx = fixture_cpu_ctx();
         (params, ctx, registry)
     }
 

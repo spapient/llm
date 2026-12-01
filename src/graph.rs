@@ -395,9 +395,6 @@ fn ensure_slot(frame: &mut Vec<Option<TensorView>>, slot: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Context;
-    use crate::device::framework::Framework;
-    use crate::device::DeviceId;
     use crate::prof::operator::{OpDef, OpKind};
 
     crate::rstest!(graph_nodes_keep_construction_order, [] {
@@ -452,7 +449,7 @@ mod tests {
     });
 
     crate::rstest!(vm_empty_executable_returns_empty, [] {
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let mut executor = VMExecutor::new(ctx);
         let outputs = executor
             .run(&Executable::default(), &[])

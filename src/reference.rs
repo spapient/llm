@@ -1935,9 +1935,7 @@ mod tests {
         RefEmbedding, RefGelu, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm, RefSilu, RefSoftmax,
         RmsNormAdjoint, SoftmaxAdjoint,
     };
-    use crate::context::Context;
     use crate::contract::Operator;
-    use crate::device::framework::Framework;
     use crate::device::DeviceId;
     use crate::dtype::DType;
     use crate::prof::operator::{Adjoint, OpKind};
@@ -2065,7 +2063,7 @@ mod tests {
     crate::rstest!(reference_matmul_numeric, [] {
         let a = view_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let b = view_f32(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefMatmul
             .run_typed::<f32>(&[a, b], &ctx)
             .expect("matmul runs");
@@ -2075,7 +2073,7 @@ mod tests {
     crate::rstest!(reference_add_broadcasts_trailing_dim, [] {
         let x = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let bias = view_f32(&[2], &[10.0, 20.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefAdd
             .run_typed::<f32>(&[x, bias], &ctx)
             .expect("add runs");
@@ -2085,7 +2083,7 @@ mod tests {
     crate::rstest!(reference_mul_same_shape, [] {
         let x = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let y = view_f32(&[2, 2], &[2.0, 3.0, 4.0, 5.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefMul
             .run_typed::<f32>(&[x, y], &ctx)
             .expect("mul runs");
@@ -2094,7 +2092,7 @@ mod tests {
 
     crate::rstest!(reference_silu_matches_sigmoid_gate, [] {
         let x = view_f32(&[2], &[0.0, 1.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefSilu
             .run_typed::<f32>(&[x], &ctx)
             .expect("silu runs");
@@ -2106,7 +2104,7 @@ mod tests {
     crate::rstest!(reference_rms_norm_scales_by_rms, [] {
         let x = view_f32(&[2], &[3.0, 4.0]);
         let w = view_f32(&[2], &[1.0, 1.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefRmsNorm
             .run_typed::<f32>(&[x, w], &ctx)
             .expect("rms_norm runs");
@@ -2118,7 +2116,7 @@ mod tests {
     crate::rstest!(reference_layer_norm_centers_and_scales, [] {
         let x = view_f32(&[3], &[3.0, 4.0, 5.0]);
         let w = view_f32(&[3], &[1.0, 1.0, 1.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefLayerNorm
             .run_typed::<f32>(&[x, w], &ctx)
             .expect("layer_norm runs");
@@ -2130,7 +2128,7 @@ mod tests {
 
     crate::rstest!(reference_softmax_normalizes_last_dim, [] {
         let x = view_f32(&[3], &[1.0, 2.0, 3.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefSoftmax
             .run_typed::<f32>(&[x], &ctx)
             .expect("softmax runs");
@@ -2144,7 +2142,7 @@ mod tests {
 
     crate::rstest!(reference_gelu_matches_erf_formula, [] {
         let x = view_f32(&[3], &[0.0, 1.0, -1.0]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefGelu
             .run_typed::<f32>(&[x], &ctx)
             .expect("gelu runs");
@@ -2157,7 +2155,7 @@ mod tests {
     crate::rstest!(reference_embedding_looks_up_rows, [] {
         let weight = view_f32(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let ids = view_i32(&[2], &[0, 2]);
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let out = RefEmbedding
             .run_typed::<f32>(&[ids, weight], &ctx)
             .expect("embedding runs");
@@ -2174,7 +2172,7 @@ mod tests {
             .to_vec();
         let storage = Storage::from_host(bytes, DType::F16, DeviceId::cpu());
         let narrow = TensorView::contiguous(storage, Shape::new(&[2])).expect("view");
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let kernel = HostKernel::new(RefAdd, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor);
         let result = kernel.forward(&ctx, &[narrow.clone(), narrow]);
         assert!(matches!(
@@ -2186,7 +2184,7 @@ mod tests {
     crate::rstest!(dispatcher_fallback_runs_reference, [] {
         let mut dispatcher = Dispatcher::new();
         register_reference(&mut dispatcher, DeviceId::cpu());
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let a = view_f32(&[1, 2], &[2.0, 3.0]);
         let b = view_f32(&[2, 1], &[4.0, 5.0]);
         let outs = dispatcher
@@ -2263,7 +2261,7 @@ mod tests {
         );
         graph.set_root(GradEdge { node, slot: 0 });
 
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let mut registry = Dispatcher::new();
         register_reference(&mut registry, DeviceId::cpu());
         let grad = view_f32(&[2], &[1.0, 1.0]);
@@ -2297,7 +2295,7 @@ mod tests {
         );
         graph.set_root(GradEdge { node, slot: 0 });
 
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let mut registry = Dispatcher::new();
         register_reference(&mut registry, DeviceId::cpu());
         let grad = view_f32(&[2], &[1.0, 1.0]);

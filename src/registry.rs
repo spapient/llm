@@ -477,10 +477,9 @@ fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::Context;
     use crate::contract::ExecutionContext;
     use crate::contract::Operator;
-    use crate::device::framework::{CapabilityFlag, Framework};
+    use crate::device::framework::CapabilityFlag;
     use crate::prof::operator::OpDef;
 
     /// 测试桩内核：`fail` 为真时 forward 返回派发错误，模拟候选顺延场景。
@@ -643,7 +642,7 @@ mod tests {
         dispatcher.bind_named("flaky_add".into(), first);
         dispatcher.bind_named("flaky_add".into(), second);
 
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let outs = dispatcher
             .run_named("flaky_add", &ctx, &[], MemoryLayout::RowMajor)
             .expect("second candidate succeeds after first fails");
@@ -659,7 +658,7 @@ mod tests {
         dispatcher.bind_named("always_fail".into(), a);
         dispatcher.bind_named("always_fail".into(), b);
 
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let result = dispatcher.run_named("always_fail", &ctx, &[], MemoryLayout::RowMajor);
         match result {
             Err(FrameError::Dispatch { reason, .. }) => {
@@ -679,7 +678,7 @@ mod tests {
         dispatcher.bind_named("tc_matmul".into(), stub_kernel("tc_matmul", false));
 
         // 主机参考上下文无能力画像；声明需要 tensor_core 的候选被资格谓词拒掉。
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let ctx = crate::test::fixture_cpu_ctx();
         let result = dispatcher.run_named("tc_matmul", &ctx, &[], MemoryLayout::RowMajor);
         match result {
             Err(FrameError::Dispatch { reason, .. }) => {
