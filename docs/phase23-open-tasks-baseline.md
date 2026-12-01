@@ -35,6 +35,7 @@
 - **workspace 依赖方向**：`xtask`/`testkit`/`agent` 单向依赖根包 `llm`；`llm/src` 无反向引用成员，无循环。`agent` 经 `llm::std::toml`、`llm::rstest` 复用根包；`testkit` 直持 `toml` 依赖（直调 `toml::from_str`，必需）。
 - **档案发现机制**：活跃档案分两类装载——`i18n` 按目录扫描 `.cargo/i18n/<lang>.toml`（`std/i18n.rs:9`），后端栈档案同目录按文件名排序合并（`device/registry.rs:760-778`）；二者零硬编码文件名属正常动态发现。8 个零字节档案中，`tile/*.toml` 有代码侧 typed 默认装配点（`tile/config.rs`，三层合并属 P2）；`engine/tensor/weight/nn` 等无路径常量或装载器，为 P2 目录预留，保守保留。
 - **pub 零消费面**：533 个唯一 pub 名中，文本计数仅定义、src 与三成员均零引用的候选 15 个；14 个逐一定性为非孤立死代码：成对访问器 / 登记族 / 构建 visitor 属类型公开 API 面（`in_dim`/`out_dim`、`feature_of`、`bind_named_fallback`、`bind`、Graph `set_inputs`/`add_constant`/`accept_mut`），所属类型（`FrameworkArchive`/`DevicePipeline`/`Dispatcher`/`Graph`）均活跃接线；Engine `with_default_kv`/`load_weights`、`ParallelDim` 及并行判定属 P2 执行 / 并行预留边界。`weight/merkle.rs` 整模块（`leaf`/`root`/`prove`/`verify_proof`/`Proof`/`hash_bytes`）为 P2 权重完整性契约桩，6 条模块测试锁定不变量，按 `architecture-audit.md:468` 裁定保留。剩余 1 个 `CompareReport::diagnostic` 为零调用、未进 re-export 的孤立格式化方法，已由 C5 移除（commit `27db099`，净减 25 NCLOC）；`compare`/`allclose`/`CompareReport`/`Mismatch` 判定链路保留。
+- **档案值 ↔ 代码枚举对账**：算子族 `OpKind`（`prof/operator.rs:53-77`）25 族与 `operators.toml` 的 `kind` 去重 25 个双向一致，无悬空值、无缺登；策略 `KernelStrategy`（`strategy.rs:27-30`）档案 3 值（reference/vectorized/vendor）均落枚举内，`blas` 仅代码侧使用；dtype 档案 `f16/f32/i8` 均在 `DType`（`dtype.rs:9-41`）名表内；容器 `FormatKind`（`weight/mod.rs:103-143`）5 个 short 名与档案 `format` 5 容器（l2mf/safetensors/gguf/torch/numpy）一一对应。
 
 ## 3. 五条开放待办逐条拆解
 
