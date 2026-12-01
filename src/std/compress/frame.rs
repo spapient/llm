@@ -116,12 +116,8 @@ fn wrap(mark: u8, body: Vec<u8>, checksum: Option<u32>) -> Vec<u8> {
 
 /// 单块择优：rANS 帧严格更小时保留熵编码，否则原样存储。
 fn compress_single(src: &[u8], checksum: Option<u32>) -> Vec<u8> {
-    let frame = super::rans::encode_rans(src);
-    if frame.len() < src.len() {
-        wrap(RANS, frame, checksum)
-    } else {
-        wrap(STORE, src.to_vec(), checksum)
-    }
+    let (entropy, body) = super::rans::pick_entropy(src);
+    wrap(if entropy { RANS } else { STORE }, body, checksum)
 }
 
 /// 压缩一块字节，按 [`CodecConfig`] 在单块 rANS 与块级聚合间择优。

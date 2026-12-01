@@ -21,7 +21,7 @@
 //! - [`cov`]：覆盖率契约——边界场景登记 + 阈值裁决纯函数，行覆盖统计本体走外部 llvm-cov；
 //! - [`mutate`]：变异测试汇总——cargo-mutants `mutants.out` 四清单解析、kill rate 与门槛裁决。
 //!
-//! 用例登记原语 `rstest!` 由主 crate `llm2` 的测试基座导出（测试模块内 `use llm2::rstest;`
+//! 用例登记原语 `rstest!` 由主 crate `llm2` 的测试基座导出（测试模块内 `use llm::rstest;`
 //! 后调用 `rstest!`）；本 crate 只持有 `bench!` / `iai!` 两个基准登记宏。各文件内部的
 //! `mod tests` 仍只在 `cfg(test)` 下编译。
 //! 真实 libfuzzer 进程与覆盖率反馈、设备侧内核执行、权重加载与采样落地属 P2；本层只固化

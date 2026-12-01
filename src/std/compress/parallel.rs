@@ -1,6 +1,6 @@
 //! 块级独立流并行聚合：切块、块表索引与并发调度，熵内核复用 rANS。
 
-use super::rans::{decode_rans, encode_rans};
+use super::rans::{decode_rans, pick_entropy};
 use super::wire::{
     put_u32_le, put_u8, read_u32_le, read_u8, size_mismatch, trailing, unknown_mark,
 };
@@ -121,12 +121,8 @@ fn join_or_resume<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
 
 /// 编码单块：rANS 帧严格更小时走熵编码，否则原样存储。返回 `(kind, body)`。
 fn encode_block(block: &[u8]) -> (u8, Vec<u8>) {
-    let frame = encode_rans(block);
-    if frame.len() < block.len() {
-        (KIND_RANS, frame)
-    } else {
-        (KIND_STORE, block.to_vec())
-    }
+    let (entropy, body) = pick_entropy(block);
+    (if entropy { KIND_RANS } else { KIND_STORE }, body)
 }
 
 /// 编码为聚合帧体（不含外层标记）；不足并行条件或单块时返回 `None`。

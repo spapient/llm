@@ -217,6 +217,17 @@ pub(crate) fn encode_rans(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// rANS 帧严格更小时返回熵编码体，否则返回原样块；`(是否熵编码, 产出体)`。
+/// 单块与块级聚合共用同一条择优口径，阈值只在此处一处。
+pub(crate) fn pick_entropy(block: &[u8]) -> (bool, Vec<u8>) {
+    let frame = encode_rans(block);
+    if frame.len() < block.len() {
+        (true, frame)
+    } else {
+        (false, block.to_vec())
+    }
+}
+
 /// 解码端重规范化：状态不足 `STATE_MIN` 时补 1–2 字节。
 #[inline]
 fn renorm(state: &mut u32, stream: &mut &[u8]) -> Result<()> {

@@ -7,8 +7,8 @@
 //! 取舍：骨架阶段不引 quickcheck / proptest，也不实现自动缩减压栈；属性只做覆盖性抽查，
 //! 失败用例由种子复现，示例最小化与失败快照留 P2。
 
-use llm2::dtype::DType;
-use llm2::std::shape::Shape;
+use llm::dtype::DType;
+use llm::std::shape::Shape;
 
 pub use crate::rng::Rng;
 use crate::shrink::Shrinkable;
@@ -179,9 +179,9 @@ mod tests {
 
     use super::*;
     use crate::unit::fixture_view;
-    use llm2::rstest;
-    use llm2::std::shape::{MemoryLayout, Strides};
-    use llm2::weight::{WeightBag, WeightEntry};
+    use llm::rstest;
+    use llm::std::shape::{MemoryLayout, Strides};
+    use llm::weight::{WeightBag, WeightEntry};
 
     struct ShapeNumelProduct;
 
@@ -309,7 +309,7 @@ mod tests {
             let rows = 2 + rng.below(7);
             let cols = 1 + rng.below(8);
             let view = fixture_view(&[rows, cols]).map_err(|e| e.to_string())?;
-            let mut bag = WeightBag::new(llm2::weight::FormatKind::L2m);
+            let mut bag = WeightBag::new(llm::weight::FormatKind::L2m);
             bag.insert("w", WeightEntry::new(view))
                 .map_err(|e| e.to_string())?;
 

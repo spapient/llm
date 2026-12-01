@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use llm2::format::FormatKind;
+use llm::format::FormatKind;
 use toml::{Table, Value};
 
 /// 仓根目录：testkit 清单目录的上一级。
@@ -593,7 +593,7 @@ fn kind_of(name: &str) -> Option<FormatKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     fn parse_table(text: &str) -> Table {
         toml::from_str(text).expect("valid toml")

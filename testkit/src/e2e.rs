@@ -4,18 +4,18 @@
 //! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、参考档回退、指令派发）在
 //! 整条链路上成立。图寄存器帧路径仍走桩前向；真实设备内核执行、权重二进制加载属 P2。
 
-use llm2::context::Context;
-use llm2::contract::ExecutionContext;
-use llm2::contract::{Kernel, OpKey, Operator};
-use llm2::format::{read_as, write, FormatKind};
-use llm2::graph::{Executable, VMExecutor, VMInstruction};
-use llm2::pipeline::assemble_dispatcher;
-use llm2::prof::operator::{OpDef, OpKind};
-use llm2::registry::Dispatcher;
-use llm2::std::error::{FrameError, Result};
-use llm2::std::shape::MemoryLayout;
-use llm2::tensor::TensorView;
-use llm2::weight::{WeightBag, WeightEntry};
+use llm::context::Context;
+use llm::contract::ExecutionContext;
+use llm::contract::{Kernel, OpKey, Operator};
+use llm::format::{read_as, write, FormatKind};
+use llm::graph::{Executable, VMExecutor, VMInstruction};
+use llm::pipeline::assemble_dispatcher;
+use llm::prof::operator::{OpDef, OpKind};
+use llm::registry::Dispatcher;
+use llm::std::error::{FrameError, Result};
+use llm::std::shape::MemoryLayout;
+use llm::tensor::TensorView;
+use llm::weight::{WeightBag, WeightEntry};
 use std::sync::Arc;
 
 /// 回路阶段报告：阶段名、是否通过与失败原因（通过时为 `None`）。
@@ -177,7 +177,7 @@ fn run_passthrough_graph(ctx: &Context) -> Result<Vec<TensorView>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(shipped_archive_assembly_loop, [] {
         let report = run().expect("e2e assembly loop runs");

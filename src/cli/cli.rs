@@ -5,8 +5,8 @@
 
 use crate::app::{self, Action, Ctx};
 use crate::cmd::{self, Handler, ParseFailure, COMMANDS};
-use llm2::profile::ProfileConfig;
-use llm2::FrameError;
+use llm::profile::ProfileConfig;
+use llm::FrameError;
 
 /// 进程入口：解析参数并执行，返回退出码。
 pub fn run(args: Vec<String>) -> i32 {
@@ -91,7 +91,7 @@ fn print_help(list_only: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(run_version_command_succeeds, [] {
         assert_eq!(run(vec!["version".to_owned()]), 0);

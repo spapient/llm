@@ -139,7 +139,7 @@ fn by_id(id: &str) -> Option<&'static Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(parse_empty_returns_no_command, [] {
         let selection = parse(Vec::new()).expect("no command requested");

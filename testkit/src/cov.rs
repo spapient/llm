@@ -97,7 +97,7 @@ pub fn scenarios_in(area: &str) -> Vec<&'static Scenario> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(cov_percent_weighted, [] {
         let counts = CoverageCounts {

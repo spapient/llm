@@ -11,5 +11,5 @@ name = "xtask"
 path = "main.rs"
 
 [dependencies]
-llm2 = { path = ".." }
+llm = { path = ".." }
 testkit = { path = "../testkit" }

@@ -610,7 +610,7 @@ fn two_tailed(sorted: &[Duration], confidence: f64) -> (Duration, Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     fn durations(samples: &[u64]) -> Vec<Duration> {
         samples.iter().map(|&n| Duration::from_nanos(n)).collect()

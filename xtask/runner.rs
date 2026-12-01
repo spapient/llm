@@ -1,13 +1,13 @@
 //! 阶段执行：dry-run、耗时计量、入口缺失归类与失败聚合。
 //!
 //! 所选阶段全部跑完再汇总，不因首条失败短路；退出码 `0` 全过、`1` 有失败、
-//! `2` 为参数或阶段表自洽缺陷。提示文案统一经 `llm2::std::i18n::render` 取字典。
+//! `2` 为参数或阶段表自洽缺陷。提示文案统一经 `llm::std::i18n::render` 取字典。
 
 use std::io::Write;
 use std::process::Command;
 use std::time::Instant;
 
-use llm2::std::i18n::render;
+use llm::std::i18n::render;
 use testkit::baseline::report_from_text;
 use testkit::gate::GateConfig;
 use testkit::mutate;
@@ -446,7 +446,7 @@ fn format_elapsed(started: Instant) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     /// 构造局部测试阶段（命令拼装类纯函数不要求 `'static` 生命周期）。
     fn stage(id: &'static str, program: &'static str, args: &'static [&'static str]) -> Stage {

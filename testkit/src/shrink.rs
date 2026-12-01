@@ -201,7 +201,7 @@ pub fn minimize<V: Clone + std::fmt::Debug>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(u64_shrinks_monotonically, [] {
         for v in [0u64, 1, 2, 3, 7, 100, u64::MAX] {

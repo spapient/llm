@@ -59,7 +59,7 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// 并发用例各自的独立目录，避免同 pid 下并行测试互相覆盖清单。

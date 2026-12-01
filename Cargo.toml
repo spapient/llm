@@ -25,7 +25,7 @@ objc2-metal-performance-shaders = { version = "0.3.2", optional = true }
 objc2-metal-performance-shaders-graph = { version = "0.3.2", optional = true }
 
 [lib]
-name = "llm2"
+name = "llm"
 path = "src/lib.rs"
 
 [[bin]]

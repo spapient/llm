@@ -21,9 +21,9 @@
 use crate::corpus::Corpus;
 use crate::rng::Rng;
 use crate::shrink::{minimize, shrink_bytes};
-use llm2::std::error::Result;
+use llm::std::error::Result;
 
-/// 框架标准结果（错误类型已钉死在 [`FrameError`](llm2::std::error::FrameError)）。
+/// 框架标准结果（错误类型已钉死在 [`FrameError`](llm::std::error::FrameError)）。
 type StdResult<T> = Result<T>;
 
 /// 模糊目标：一段只接受字节、不触碰设备侧的纯逻辑入口。
@@ -279,12 +279,12 @@ mod tests {
     }
 
     use super::*;
-    use llm2::device::framework::Framework;
-    use llm2::device::{DeviceKind, IsaPreference, Vendor};
-    use llm2::dtype::DType;
-    use llm2::format::{le_u32, le_u64};
-    use llm2::profile::parse_operators;
-    use llm2::rstest;
+    use llm::device::framework::Framework;
+    use llm::device::{DeviceKind, IsaPreference, Vendor};
+    use llm::dtype::DType;
+    use llm::format::{le_u32, le_u64};
+    use llm::profile::parse_operators;
+    use llm::rstest;
 
     /// 格式识别：任意字节头不得在探测路径上 panic。
     struct DetectFormat;
@@ -295,7 +295,7 @@ mod tests {
         }
 
         fn feed(&self, data: &[u8]) -> StdResult<()> {
-            let _ = llm2::format::detect(data);
+            let _ = llm::format::detect(data);
             Ok(())
         }
     }

@@ -6,22 +6,22 @@
 
 use crate::gate::CaseSpec;
 use crate::unit::{fixture_operators_text, fixture_profile, fixture_view};
-use llm2::context::Context;
-use llm2::device::framework::Framework;
-use llm2::device::DeviceId;
-use llm2::dtype::DType;
-use llm2::engine::paged_kv::{PagedKvConfig, PagedKvManager};
-use llm2::engine::sampler::{GreedySampler, Sampler, SamplingConfig, TopPSampler};
-use llm2::format::{detect, read, write, FormatKind};
-use llm2::prof::parameter::{Parameter, ParameterSet};
-use llm2::profile::parse_operators;
-use llm2::reference::register_reference;
-use llm2::registry::Dispatcher;
-use llm2::std::shape::{MemoryLayout, Shape, Strides};
-use llm2::storage::Storage;
-use llm2::tensor::TensorView;
-use llm2::train::optimizer::{AdamW, AdamWConfig, Optimizer, Sgd, SgdConfig};
-use llm2::weight::{WeightBag, WeightEntry};
+use llm::context::Context;
+use llm::device::framework::Framework;
+use llm::device::DeviceId;
+use llm::dtype::DType;
+use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
+use llm::engine::sampler::{GreedySampler, Sampler, SamplingConfig, TopPSampler};
+use llm::format::{detect, read, write, FormatKind};
+use llm::prof::parameter::{Parameter, ParameterSet};
+use llm::profile::parse_operators;
+use llm::reference::register_reference;
+use llm::registry::Dispatcher;
+use llm::std::shape::{MemoryLayout, Shape, Strides};
+use llm::storage::Storage;
+use llm::tensor::TensorView;
+use llm::train::optimizer::{AdamW, AdamWConfig, Optimizer, Sgd, SgdConfig};
+use llm::weight::{WeightBag, WeightEntry};
 
 /// 基准边界契约：待测操作 + 标签 + 归属区域 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
 pub trait Boundary {

@@ -3,8 +3,8 @@
 //! 本层只做取值与格式化，不做参数解析、档案装载与退出码编排；上下文装配与派发归
 //! [`cli`](super::cli)。检视命令只读随仓档案，不启设备句柄；真实推理 / 训练装配留 P2。
 
-use llm2::profile::ProfileConfig;
-use llm2::{FrameError, Result};
+use llm::profile::ProfileConfig;
+use llm::{FrameError, Result};
 
 /// 处理器上下文：入口按命令需要装载画像后下发；处理器经 [`Ctx::profile`] 取只读引用。
 pub struct Ctx<'a> {
@@ -26,7 +26,7 @@ pub type Action = fn(&Ctx) -> Result<()>;
 /// 版本 / schema 检视：不依赖档案装载。
 pub fn version(_ctx: &Ctx) -> Result<()> {
     println!("llm2 {}", env!("CARGO_PKG_VERSION"));
-    println!("schema {}", llm2::meta::SCHEMA_VERSION);
+    println!("schema {}", llm::meta::SCHEMA_VERSION);
     Ok(())
 }
 

@@ -11,5 +11,5 @@ name = "testkit"
 path = "src/lib.rs"
 
 [dependencies]
-llm2 = { path = ".." }
+llm = { path = ".." }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }

@@ -221,7 +221,7 @@ pub fn report_from_text(text: &str, archive_dir: &str, limit: f64) -> Vec<Regres
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(parse_latency_line_takes_p999, [] {
         let record = parse_line("[shape] min=10.0µs mean=12.0µs p50=11.0µs p999=18.0µs")

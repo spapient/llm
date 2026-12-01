@@ -68,7 +68,7 @@ pub mod test;
 
 pub use std::error::{FrameError, Result};
 
-// ── 核心类型统一再导出，上层 `use llm2::prelude::*;` 即可 ──────────────
+// ── 核心类型统一再导出，上层 `use llm::prelude::*;` 即可 ──────────────
 pub mod prelude {
     pub use crate::context::Context;
     pub use crate::contract::{

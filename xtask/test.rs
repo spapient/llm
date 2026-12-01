@@ -1,6 +1,6 @@
 //! 阶段选择层单测：默认集、`all`、按 id、分类展开与未知键都可在测试树复核。
 
-use llm2::rstest;
+use llm::rstest;
 
 use crate::stage::{self, Unknown};
 

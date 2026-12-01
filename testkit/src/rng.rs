@@ -56,7 +56,7 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     // 回归用例：曾因取低位导致 below(8) 恒为 0。有界取值必须覆盖全部桶且分布均匀。
     rstest!(below_covers_every_bucket, [] {

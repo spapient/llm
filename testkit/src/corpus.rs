@@ -172,7 +172,7 @@ impl Corpus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm2::rstest;
+    use llm::rstest;
 
     rstest!(witness_roundtrip_all_kinds, [] {
         let cases = [

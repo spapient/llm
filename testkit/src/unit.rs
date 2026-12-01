@@ -1,16 +1,16 @@
 //! 主机 CPU 共享夹具：存储 / 连续视图构造与随仓档案装载入口。
 //!
 //! 夹具一律落在主机 CPU 参考路径，不触设备侧句柄；档案路径回查主 crate 项目配置锚点
-//! （`llm2::meta::archive_paths`），本 crate 不各自拼目录段。
+//! （`llm::meta::archive_paths`），本 crate 不各自拼目录段。
 
-use llm2::device::DeviceId;
-use llm2::dtype::DType;
-use llm2::meta::archive_paths;
-use llm2::profile::ProfileConfig;
-use llm2::std::error::Result;
-use llm2::std::shape::Shape;
-use llm2::storage::Storage;
-use llm2::tensor::TensorView;
+use llm::device::DeviceId;
+use llm::dtype::DType;
+use llm::meta::archive_paths;
+use llm::profile::ProfileConfig;
+use llm::std::error::Result;
+use llm::std::shape::Shape;
+use llm::storage::Storage;
+use llm::tensor::TensorView;
 use std::sync::Arc;
 
 /// 主机 CPU 存储：按元素数 × 单元素字节申请；量化类型按 1B 下限估算。
