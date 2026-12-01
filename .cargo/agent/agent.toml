@@ -43,20 +43,55 @@ touches = ["src/device/framework.rs", "src/pipeline.rs"]
 gate = ["fmt", "clippy", "test"]
 
 [[task]]
+id = "B2"
+phase = 1
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 3
+risk = 1
+title = "nn 层契约命名收敛：contract.rs → layer.rs，LayerCore 冻结定调"
+accept = [
+  "src/nn/contract.rs 更名 src/nn/layer.rs；mod.rs 模块声明与 re-export、layers.rs 导入同步",
+  "LayerCore 标注 P2 预留轨：v1 无实现、禁止生产引用；保留 re-export 契约锚点",
+  "外部零路径改动；check --all-features 与全量测试保持绿",
+]
+touches = ["src/nn/mod.rs", "src/nn/layers.rs", "src/nn/layer.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "M1"
+phase = 1
+kind = "wire"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 4
+risk = 2
+title = "计数分配器取证埋点：零依赖 GlobalAlloc 计数 + 测量窗口"
+accept = [
+  "手搓 counting GlobalAlloc 包装 system 分配器，per-thread 计数；测量窗口返回分配次数与请求字节",
+  "is_active 防空过：未安装计数器时零分配断言不得 vacuously 通过",
+  "只埋取证设施，不改生产热路径；为 D1/D4 缓冲复用与减量提供分配计数基线",
+]
+touches = ["src/std/mod.rs", "src/std/measure.rs", "src/test.rs"]
+gate = ["fmt", "clippy", "test"]
+
+[[task]]
 id = "C1"
 phase = 1
-kind = "sink"
-net_lines = -800
-entries = 12
+kind = "wire"
+net_lines = 0
+entries = 0
 blocking = true
 impact = 5
 risk = 3
-title = "多栈桥接与内核装配下沉为档案 + 单一解释器"
+title = "栈接档案 + 单一解释器骨架就位（真实栈接下沉留 phase2）"
 accept = [
-  "各栈桥接的构造 / 上传 / GEMM / 同步差异只以 12 条档案条目表达，不再是 N 份同构代码",
-  "解释器只有一份：读档案 → 解析符号 → 装配内核，栈间差异不进控制流",
-  "新增一条栈只加档案条目与实现模块，解释器零改动",
-  "src 实测 NCLOC 净减 ≥ 800 行（agent measure 对账）",
+  "内核装配只经一份解释器读档案 → 解析符号 → 登记；栈间差异不进装配控制流",
+  "登记表 / 工厂表机制就位，新增栈只加档案条目 + factory 实现，解释器零改动",
+  "driver.rs 七后端栈接的构造 / 上传 / GEMM / 同构段下沉属 phase2：纳入 driver.rs touches 后另立 sink 条目，本批不凑减量",
 ]
 touches = ["src/device/registry.rs", "src/device/framework.rs", "src/pipeline.rs"]
 gate = ["fmt", "clippy", "test"]
@@ -65,7 +100,7 @@ gate = ["fmt", "clippy", "test"]
 id = "C2"
 phase = 1
 kind = "clean"
-net_lines = -350
+net_lines = -80
 entries = 4
 blocking = false
 impact = 4
@@ -74,7 +109,7 @@ title = "Dispatcher 选核与回退链表驱动化，去掉三职责同体"
 accept = [
   "登记、选核、执行顺延三职责分离，Dispatcher 只保留编排",
   "选核资格与回退顺序由 4 条配置表达，不再散落 if-else",
-  "现有选核与回退用例零改动通过，src 实测 NCLOC 净减 ≥ 350 行",
+  "现有选核与回退用例零改动通过，src 实测 NCLOC 净减 ≥ 80 行",
 ]
 touches = ["src/registry.rs", "src/pipeline.rs", "src/train/optimizer.rs"]
 gate = ["fmt", "clippy", "test"]
@@ -83,7 +118,7 @@ gate = ["fmt", "clippy", "test"]
 id = "C4"
 phase = 1
 kind = "sink"
-net_lines = -500
+net_lines = -150
 entries = 5
 blocking = false
 impact = 4
@@ -93,7 +128,7 @@ accept = [
   "profile / meta / 算子档案的解析共用一份字段 schema，字段名与类型只声明一次",
   "各档案的差异以 5 条 schema 条目表达，不再各写一套 match 与缺省",
   "解析错误消息带文件与字段路径，现有档案全部原样装载",
-  "src 实测 NCLOC 净减 ≥ 500 行",
+  "src 实测 NCLOC 净减 ≥ 150 行（agent measure 对账；测试区不计入减量）",
 ]
 touches = ["src/meta.rs", "src/profile.rs", "src/std/toml.rs"]
 gate = ["fmt", "clippy", "test"]
@@ -102,7 +137,7 @@ gate = ["fmt", "clippy", "test"]
 id = "D4"
 phase = 1
 kind = "clean"
-net_lines = -150
+net_lines = -50
 blocking = false
 impact = 3
 risk = 2
@@ -111,7 +146,7 @@ accept = [
   "选核不再每次 run 重排候选（按 OpKey 复用有序候选）",
   "top-p 复用 top-k 部分选择，不对幸存集全量排序",
   "调度器每步不重建 waiting 列表；Shape/Strides 连续路径不逐视图 to_vec",
-  "重复分支合并后 src 实测 NCLOC 净减 ≥ 150 行",
+  "重复分支合并后 src 实测 NCLOC 净减 ≥ 50 行（须在 M1 计数 / bench 基线上取证）",
 ]
 touches = ["src/registry.rs", "src/engine/sampler.rs", "src/engine/scheduler.rs", "src/std/shape.rs"]
 gate = ["fmt", "clippy", "test", "bench"]

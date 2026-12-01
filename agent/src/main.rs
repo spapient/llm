@@ -302,10 +302,23 @@ fn changed_files() -> Result<Vec<String>, String> {
     let status = git(&["status", "--porcelain"])?;
     Ok(status
         .lines()
-        .filter_map(|line| line.get(3..))
-        .map(|path| path.trim().to_owned())
+        .filter_map(status_path)
         .filter(|path| !path.is_empty())
         .collect())
+}
+
+/// 解析一行 porcelain 状态为归属路径；重命名 `old -> new` 取目标新路径，
+/// 旧路径仅作回滚参考，不参与归属判定。
+fn status_path(line: &str) -> Option<String> {
+    let rest = line.get(3..)?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let path = match rest.split_once(" -> ") {
+        Some((_, new)) => new.trim(),
+        None => rest,
+    };
+    Some(path.to_owned())
 }
 
 /// 跑一条 git 命令；非零退出即带回 stderr。

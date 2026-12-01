@@ -161,6 +161,26 @@ rstest!(attribute_splits_owned_and_orphans, [] {
     assert_eq!(orphans, ["src/graph.rs"]);
 });
 
+rstest!(status_path_resolves_rename_to_target, [] {
+    assert_eq!(
+        crate::status_path(" M src/nn/mod.rs").as_deref(),
+        Some("src/nn/mod.rs")
+    );
+    assert_eq!(
+        crate::status_path("RM src/nn/contract.rs -> src/nn/layer.rs").as_deref(),
+        Some("src/nn/layer.rs")
+    );
+    assert_eq!(
+        crate::status_path("?? src/new.rs").as_deref(),
+        Some("src/new.rs")
+    );
+    assert_eq!(
+        crate::status_path("D  src/old.rs").as_deref(),
+        Some("src/old.rs")
+    );
+    assert_eq!(crate::status_path(""), None);
+});
+
 rstest!(shipped_archive_is_consistent, [] {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../.cargo/agent/agent.toml");
     let spec = Spec::load(path).expect("shipped archive loads");
