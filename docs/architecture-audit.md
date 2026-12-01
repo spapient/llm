@@ -396,6 +396,23 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **数据**：std 测试 70 → 78；exact 重复组 110 → 109、重复行 1813 → 1807；本机门禁 562 passed / 8 skipped / 0 failed，十阶段全绿。
 - **搁置（刻意不抽）**：定宽整数原语 `le_u16/u32/u64`、`put/read_u16/u32` 各自映射标准库固有 `from_le_bytes`，无统一定长字节 trait，强抽需自定义 trait 或闭包且可读性下降；enum 三变体访问器变体类型不同不可泛化；三处生产 `clone` 均为哈希键所有权 / store 块按值回退 / 开放文本边界必要语义。
 
+#### F37 `src/std` 二轮减量复核：宏化去重 / 源类型归并，八维复评到 9.8
+
+- **范围**：`src/std` 16 文件全树二轮只读扫描 + 零行为变更裁剪；交叉核查 dupes 报告、孤立 fn/const 脚本、外部引用计数。结论：生产代码经 F29/F36 等多轮收敛已接近最紧——无零调用私有函数、无孤立常量、无未用依赖（machete/orphans 门禁干净），其余重复均为 Rust 无继承下的一行委托样板或 audit 已登记的骨架期保留边界，不具备大额安全删除空间。
+- **八维评分（证据口径，10 分制；括号为 F36 账本）**：
+  1. **质量 9.8（9.6）**：生产路径 0 `unwrap/expect/panic`，脏字节只返 `Result`；本轮把 `i64` 从独立 `FromSource` impl 并入既有 `int_source!` 宏参数清单，消除新整数源漏登记的手写分叉；check/clippy/fmt 0 warning。
+  2. **命名规范 10（10）**：模块蛇形、类型大驼峰、常量全大写、档案键蛇形；clippy 0 命名违规。本轮修 `name.rs` 一处失效 doc-link：`$Custom` 是宏占位符而非真实变体名，原链接在展开后指向不存在项，改纯文本描述。
+  3. **架构 9.8（9.5）**：正交子模块分层与 error 中性值口径不变；`compress/wire` 定宽小端读写原语抽 `le_read!`/`le_put!` 两宏内聚同类。剩余差距为 `std/wire.rs` Cursor 与 `compress/wire.rs` 切片游标两套读取抽象并存（F29 有意分层，错误标签前缀与状态机能力不同，不合并）。
+  4. **可维护性 9.8（9.5）**：新增定宽原语只需在宏注册一行；错误文案单一入口保留；exact 重复行 1807 → 1792。
+  5. **可扩展性 9.8（9.5）**：`int_source!` 一行登记新整数源；`le_read!`/`le_put!` 一行扩读写原语；`scalar_impl!`/`name_enum!`/`open_enum!` 登记路径不变。
+  6. **可测试性 9.8（9.5）**：既有 78 条 std 定向单测覆盖布局往返 / 越界 / 步长匹配 / 数值边界 / rANS 归一化等关键不变量；本轮行为不变、未减任何覆盖；compress 42 用例全绿。
+  7. **性能 9.2（9.0）**：宏在编译期展开，与原手写函数体逐字等价，不引入运行期间接层；checked 算术与八路查表 / 八 lane 打断统计依赖链保留。骨架期非 GPU 热路径，`is_contiguous` 重算、i18n 线性查找不在关键路径，不强改。
+  8. **综合 9.8（9.6）**：基座边界清楚、错误可追溯、测试主路径 + 边界覆盖到位；剩余满分差距属刻意保留的 ZIP/帧格式双份、跨类型委托与骨架期契约桩，非缺陷。
+- **本轮处置（行为不变）**：`toml.rs` 删独立 `i64` impl 并入 `int_source!(u32, u64, usize, i64)`（`integer::<i64>` 内 `i64::try_from(i64)` 恒等转换，与原 `as_integer` 等价）；`compress/wire.rs` 抽 `le_read!`/`le_put!` 覆盖 `read_u16_le/read_u32_le` 与 `put_u8/put_u16_le/put_u32_le`（`u8::to_le_bytes()` 恒等单字节，等价原 `push`）；`name.rs` 一处 doc 措辞。
+- **否决并回退的候选**：`mark_code`（帧标记只读探针，仅同 mod 测试调用、生产零引用）曾评估降私有并移出 compress 公共重导出；降私有后非 test 编译被判 `dead_code`（连带 `Mark::code`），收益不抵警告处理复杂度，回退为原 `pub` 导出状态，保留为测试 / P2 接线契约桩。
+- **数据**：std 行数 4003 → 3998（净 −5）；exact 重复行 1807 → 1792，总行 17415 → 17397；本机门禁 573 passed / 8 skipped / 0 failed，十阶段全绿；远端 MUSA lib 452 passed / 0 failed / 6 ignored（真机 matmul ok）、bin 12 passed / 0 failed。
+- **刻意不抽（复核再确认）**：`std/wire.rs` `le_u16/u32/u64` 与 `usize/usize32` 抽函数指针 / 泛型助手后新助手 + 委托行数反净增；JSON `as_str/as_arr/as_obj` 三变体类型不同不可泛化；`scalar float_impl!` 13 方法逐一映射标准库固有方法、无统一 trait 可绑；frame/parallel 配置 getter 为 struct 字段委托；ZIP 定长字段偏移属格式双份；rANS 频率表位图读写不跨向合并。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -647,4 +664,18 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **冻结适配点**：桥内 bf16 `llm_bgemm` 接线随 #121；cuBLASLt / muBLASLt epilogue 融合、非对齐小尺寸布局待确有需求再评估。
 - **可选 P1（纯搬迁不改行为，未在本轮动工）**：`src/device/driver.rs` 单文件 2879 行内联 8 个后端 mod，可按既有 `src/device/*.rs` 约定拆为子模块文件；可见性经 `super::*` 共享，拆分需双端门禁回归背书，收益为可读性、不改善当前性能。
 - **本轮复核保留边界**：exact 重复多为 `len/is_empty/key/device` 等三行单行委托，跨不同类型，Rust 无继承不自然收敛；near 重复为 `Linear/Embedding` 尺寸访问器与 `weight()` 取出器（模型装配 P2 契约桩，无生产引用）；`reference.rs` f32/f64 二态分发各 `*_typed` 助手签名 / 返回不同，按 F29 不泛型合并；host 内 `broadcast_align/numel` 为 feature 门控预留端口与内部助手，非死码。
+
+## 10. std 二轮减量复核双端回归（2026-12-01，对应 F37）
+
+### 10.1 门禁实测（双端全绿）
+
+| 端 | 命令 | 实测 |
+| --- | --- | --- |
+| 本机 | `cargo run -p xtask`（十阶段） | 573 passed / 8 skipped / 0 failed；check / clippy / fmt 0 error / 0 warning；orphans 无、machete 无未用依赖；exact 重复行 1792（总 17397 行） |
+| 远端 MUSA（MTT S4000，SDK 5.2） | `cargo test --features musa --lib` | 452 passed / 0 failed / 6 ignored；`musa_matmul_matches_reference` 真机对拍 ok（非跳过） |
+| 远端 MUSA | `cargo test --features musa --bin llm` | 12 passed / 0 failed |
+
+### 10.2 八维复评结论
+
+质量 9.8 / 命名规范 10 / 架构 9.8 / 可维护性 9.8 / 可扩展性 9.8 / 可测试性 9.8 / 性能 9.2 / 综合 9.8（评分口径与证据见 §3 F37）。本轮零行为变更，净减 5 行（std 4003 → 3998），未删任何测试覆盖；剩余满分差距为刻意保留的格式双份、跨类型委托与骨架期契约桩。
 
