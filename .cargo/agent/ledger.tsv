@@ -2,3 +2,5 @@
 #measure	1796150531	ncloc=24879 files=81
 #measure	1796150957	ncloc=24914 files=81
 B1	1796150957	ports_for 六段 cfg if 臂收敛为 PortRule 规则表+any 遍历（命中→driver::ports，未命中→Config 占位，回退语义不变）；assemble_dispatcher 六段同构 register_kernels 收敛登记表+for 遍历；nextest 627 passed/8 skipped/0 failed，clippy 默认集零告警，fmt 干净，default/all-features 双编译通过 · 9d5a904
+#measure	1796151530	ncloc=24914 files=81
+B2	1796151530	nn/contract.rs 更名 layer.rs；mod.rs 模块声明/re-export、layers.rs 导入同步；LayerCore 标注 P2 预留轨（v1 无实现、禁生产引用，保留契约锚点）；628 passed/8 skipped/0 failed，clippy 默认集零告警，fmt 干净，双编译通过 · 903b7b9
