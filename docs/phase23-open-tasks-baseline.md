@@ -9,11 +9,11 @@
 
 | 项 | 实测 | 取证命令 |
 | --- | --- | --- |
-| NCLOC / 文件数 | 24995 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
+| NCLOC / 文件数 | 24970 / 82 | `agent measure`（仅统计根包 `src/*.rs`） |
 | 测试 | 633 passed / 8 skipped / 0 failed | `cargo nextest run --workspace` |
 | `cargo fmt --all --check` | 通过（无差异输出） | — |
 | `cargo clippy --workspace --all-targets` | 0 warning / 0 error | — |
-| 台账已记账批次 | B1 B2 C1 C2 C3 C4 M1 M3 M4 | `ledger.tsv` 完成行 |
+| 台账已记账批次 | B1 B2 C1 C2 C3 C4 C5 M1 M3 M4 | `ledger.tsv` 完成行 |
 | 开放待办 | A1 A3 E1 D1 D4（无完成行） | `ledger.tsv` grep 命中为空 |
 
 > 注：覆盖率 74.99% 行 / 74.75% 指令 / 77.88% 分支、audit 53 crate 无漏洞、machete 无未用依赖、orphans 无孤儿模块，为上一轮四轮审计口径，本轮未重跑。
@@ -34,7 +34,7 @@
 - **feature 双向一致性**：manifest 声明 7 后端轴（cuda/metal/opencl/sycl/vulkan/rocm/musa）+ 4 子能力（cuda-cudnn/cuda-nccl/metal-mps/metal-mpsgraph）+ 聚合 `backends-all`；源码 `cfg(feature=…)` 引用与之一一对应，无未声明被用、无声明零用（聚合位仅在 manifest 启用）。`native` 仅见于 `device/registry.rs:1483` 负向测试档案文本（断言未知 feature 被拒），非代码 cfg。
 - **workspace 依赖方向**：`xtask`/`testkit`/`agent` 单向依赖根包 `llm`；`llm/src` 无反向引用成员，无循环。`agent` 经 `llm::std::toml`、`llm::rstest` 复用根包；`testkit` 直持 `toml` 依赖（直调 `toml::from_str`，必需）。
 - **档案发现机制**：活跃档案分两类装载——`i18n` 按目录扫描 `.cargo/i18n/<lang>.toml`（`std/i18n.rs:9`），后端栈档案同目录按文件名排序合并（`device/registry.rs:760-778`）；二者零硬编码文件名属正常动态发现。8 个零字节档案中，`tile/*.toml` 有代码侧 typed 默认装配点（`tile/config.rs`，三层合并属 P2）；`engine/tensor/weight/nn` 等无路径常量或装载器，为 P2 目录预留，保守保留。
-- **pub 零消费面**：当前 533 个唯一 pub 名，文本计数仅定义、src 与三成员均零引用的候选 15 个，逐一定性后无孤立死代码：成对访问器 / 登记族 / 构建 visitor 属类型公开 API 面（`in_dim`/`out_dim`、`feature_of`、`bind_named_fallback`、`bind`、Graph `set_inputs`/`add_constant`/`accept_mut`）；Engine `with_default_kv`/`load_weights`、`ParallelDim` 及并行判定、merkle `hash_bytes` 属 P2 执行 / 并行 / 去重预留边界；`diagnostic` 随 `compare` 对拍报告模块保留（A1 e2e 对拍依赖设施）。
+- **pub 零消费面**：533 个唯一 pub 名中，文本计数仅定义、src 与三成员均零引用的候选 15 个；14 个逐一定性为非孤立死代码：成对访问器 / 登记族 / 构建 visitor 属类型公开 API 面（`in_dim`/`out_dim`、`feature_of`、`bind_named_fallback`、`bind`、Graph `set_inputs`/`add_constant`/`accept_mut`），Engine `with_default_kv`/`load_weights`、`ParallelDim` 及并行判定、merkle `hash_bytes` 属 P2 执行 / 并行 / 去重预留边界。剩余 1 个 `CompareReport::diagnostic` 为零调用、未进 re-export 的孤立格式化方法，已由 C5 移除（commit `27db099`，净减 25 NCLOC）；`compare`/`allclose`/`CompareReport`/`Mismatch` 判定链路保留。
 
 ## 3. 五条开放待办逐条拆解
 
