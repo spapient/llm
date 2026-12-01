@@ -20,3 +20,5 @@ M4	1796152787	bench/iai 阶段补 --workspace（裸 cargo test 仅测根包，te
 C5	1796155078	移除 reference.rs CompareReport::diagnostic（全仓零调用、未进 re-export、无文案断言）及其空 impl 块；compare/allclose/CompareReport/Mismatch 判定链路与 testkit verify.rs 字段消费不变。gate: fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed；measure 24995→24970 净减 25 NCLOC（承诺 ≥20） · 27db099
 #measure	1796157090	ncloc=24980 files=82
 B3	1796157090	全 12 feature 矩阵 cargo check 0 error（vulkan/rocm 修复前 E0425 host_unregister）；fmt --check 干净；clippy --workspace --all-targets 0 warning；nextest --workspace 633 passed/8 skipped/0 failed；driver.rs 门控对齐 Storage Drop 七栈，native 转发不含 rocm（无桥 no-op） · 87f50e8
+#measure	1796157494	ncloc=24982 files=82
+B4	1796157494	rocm 单 feature clippy unused variable ptr/len 经 cfg(feature=rocm) let _=(ptr,len) 显式占用消除；六栈仍走 native::host_unregister，签名与 no-op 语义不变；rocm/vulkan/default clippy 0 告警，all-features 仅余既有 matches! 观察项；fmt 干净；nextest 633 passed/8 skipped/0 failed · 074b7e3
