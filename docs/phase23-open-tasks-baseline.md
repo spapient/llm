@@ -13,7 +13,7 @@
 | 测试 | 633 passed / 8 skipped / 0 failed | `cargo nextest run --workspace` |
 | `cargo fmt --all --check` | 通过（无差异输出） | — |
 | `cargo clippy --workspace --all-targets` | 0 warning / 0 error | — |
-| 台账已记账批次 | B1 B2 B3 B4 C1 C2 C3 C4 C5 M1 M3 M4 | `ledger.tsv` 完成行 |
+| 台账已记账批次 | B1 B2 B3 B4 C1 C2 C3 C4 C5 M1 M3 M4 A2 | `ledger.tsv` 完成行 |
 | 开放待办 | A1 A3 E1 D1 D4（无完成行） | `ledger.tsv` grep 命中为空 |
 
 > 注：覆盖率 74.99% 行 / 74.75% 指令 / 77.88% 分支、audit 53 crate 无漏洞、machete 无未用依赖、orphans 无孤儿模块，为上一轮四轮审计口径，本轮未重跑。
@@ -89,7 +89,7 @@
 
 **动工终审（本轮逐条款裁决）**
 
-- **链路贯通（accept#2）——主机参考栈已闭环**：`pipeline.rs:200-217` 装配 `Context` + `Dispatcher` 跑 Silu 参考回退并回读 `TensorView`；`testkit/verify.rs:90-175` 八族 oracle 自对 + `BiasKernel` 失配判定（testkit `verify` 5 passed）。`Context → Dispatcher → Kernel → TensorView → compare` 要素齐备，主机口径下该条已满足。
+- **链路贯通（accept#2）——主机参考栈已闭环**：`pipeline.rs:200-217` 装配 `Context` + `Dispatcher` 跑 Silu 参考回退并回读 `TensorView`；`testkit/verify.rs:90-175` 八族 oracle 自对 + `BiasKernel` 失配判定（testkit `verify` 5 passed）。`Context → Dispatcher → Kernel → TensorView → compare` 要素齐备，主机口径下该条已满足。**A2（`bcb02d0`）已把 `testkit/src/e2e.rs` 回路参考档回退从仅形状校验升级为确定性 f32 输入 + `reference_dispatcher` oracle 经 `compare_outputs/all_matched` 容差对账**，不匹配回带 `InvalidState`；复用 verify 设施，未造独立比对。
 - **真实句柄（accept#1）/ 占位清零（accept#3）——阻塞 P2**：`native_handle` 归属内仍返回 `NativeHandle::NULL`；设备侧 `Foreign { opaque: 0 }` 无 host 注册。`contract.rs:25-26` 与 `context.rs:3-4` 明确句柄 / 队列 / 池由具体后端自持、不进中立接缝、骨架期不预埋。本机无原生指针 / queue 可填，造非零 `raw` 属造假（旧仓 SYCL 回退仍挂标签同类教训）；故本轮不补 `close()` / Context 句柄字段等围绕 NULL 的空转封装，避免休眠桩。
 - **解除条件**：真机 FFI 句柄生命周期（open / 懒初始化 / close / Drop，线程安全与早释护栏）落地后，再清 NULL / Foreign 占位；前置清单见 `phase2-unblock-checklist.md` §3.1。
 
