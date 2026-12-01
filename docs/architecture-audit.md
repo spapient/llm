@@ -229,6 +229,12 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **处置**：`test.rs` 补 `fixture_cpu_ctx()` 主机 CPU 原生上下文夹具；optimizer 抽 `two_param_case()` 共用夹具（权重 `[1.0,2.0]`、梯度 `[0.5,1.0]` + 注册表 + 上下文），用例只声明配置与期望步长；替换后清理各模块失效的 `Context`/`Framework`/`DeviceId` use。
 - **数据**：六文件 36 增 40 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529、`--features cuda` 411 全绿，步长断言与对拍行为不变。
 
+#### F26 testkit 配置取值回退样板收敛：`CaseSpec` 五级回退统一到 `resolve`
+
+- **现象**：`gate.rs` 五个取值方法（rounds/warmup/seed/samples/mutations）各写一遍 `self.field.or(defaults.field).unwrap_or(...)` 三级回退；下限 1 仅 rounds/samples/mutations 需要。
+- **处置**：抽 `resolve(field, default, fallback)` 单点三级回退，`.max(1)` 留在需下限的调用方；回退口径（用例显式 > 档案缺省 > 门禁/内置兜底）不变。
+- **数据**：`gate.rs` 19 增 16 删；本机默认 529 全绿、clippy/fmt 干净；远端默认 529 全绿，取值行为不变。
+
 ### P2 — 既有占位（README §7 已登记，本轮不启动）
 
 真实后端句柄 / FFI / 内核注册；设备侧与 BLAS / 厂商加速内核；量化身份轴枚举登记；MXFP4/NVFP4 微缩放；JSON/二进制编解码、mmap、校验和；优化器逐元素张量更新变体；采样器数值实现与分词器词表；分布式通信后端；i18n 环境语言解析与字典缓存；xtask 阶段表改读自有 TOML 注册表。
@@ -250,6 +256,7 @@ exec  中立执行接缝契约（ExecutionContext / ExecutableKernel），graph 
 - **`max_new_tokens` 双份存储**：`Request` 顶层字段与 `SamplingConfig.max_new_tokens` 同值双存；待采样 / 终止边界落地后再收敛单一事实源。
 - **采样器 / 状态机契约桩**：`GreedySampler` / `TopPSampler` 返回 `NotImplemented`，`WaitingForMem` / `Aborted` / `total_tokens` / `status()` / `TopPSampler` 暂无生产调用方；属接线 P2，`Engine` 整体 `#[allow(dead_code)]`，保留契约桩不删。
 - **`step` 结束回收双路径**：`batch.all` 内 `is_finished` 回收与 `take_finished()` 回收并存，`free` 虽幂等，但状态机待前向 / 采样落地后理顺。
+- **fuzz 同输入双喂入**：`run_target_with` 每轮先经 `feed_or_shrink`（`catch_unwind` 吞 panic 检测 shrink）调一次 `target.feed`，外层再调一次统计 `Result::Err`；panic 与 Err 口径不同，合并需让 `feed_or_shrink` 回传判定结果。属 testkit 轻量路径，收益有限，待模糊靶变重负载再合并。
 
 ### P2 — 本轮评估后搁置的 nn 候选（附取舍，不在骨架期预埋）
 
