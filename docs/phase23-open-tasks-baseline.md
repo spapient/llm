@@ -68,6 +68,12 @@
 
 **验收口径**：`native_handle` 返回非 NULL 真实句柄；打开 / 关闭 / 析构路径完整；至少一条后端链路贯通并对拍通过；placeholder / NULL / Foreign 不透明存储命中清零。
 
+**动工终审（本轮逐条款裁决）**
+
+- **链路贯通（accept#2）——主机参考栈已闭环**：`pipeline.rs:200-217` 装配 `Context` + `Dispatcher` 跑 Silu 参考回退并回读 `TensorView`；`testkit/verify.rs:90-175` 八族 oracle 自对 + `BiasKernel` 失配判定（testkit `verify` 5 passed）。`Context → Dispatcher → Kernel → TensorView → compare` 要素齐备，主机口径下该条已满足。
+- **真实句柄（accept#1）/ 占位清零（accept#3）——阻塞 P2**：`native_handle` 归属内仍返回 `NativeHandle::NULL`；设备侧 `Foreign { opaque: 0 }` 无 host 注册。`contract.rs:25-26` 与 `context.rs:3-4` 明确句柄 / 队列 / 池由具体后端自持、不进中立接缝、骨架期不预埋。本机无原生指针 / queue 可填，造非零 `raw` 属造假（旧仓 SYCL 回退仍挂标签同类教训）；故本轮不补 `close()` / Context 句柄字段等围绕 NULL 的空转封装，避免休眠桩。
+- **解除条件**：真机 FFI 句柄生命周期（open / 懒初始化 / close / Drop，线程安全与早释护栏）落地后，再清 NULL / Foreign 占位；前置清单见 `phase2-unblock-checklist.md` §3.1。
+
 **风险（risk5）**：句柄生命周期、跨线程共享、析构早释是最高危项；FFI 边界必须配安全校验。
 
 ### 3.2 A3 单态泛型轨 ↔ 擦除视图装配桥
