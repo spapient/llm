@@ -299,28 +299,30 @@ fn locate_eocd(bytes: &[u8]) -> Result<usize> {
     Err(bad!("zip: EOCD missing"))
 }
 
-/// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]）。条目计数与尺寸走 32 位窄字段， 打包权重包规模远在 u16 / u32 范围内；CRC
-/// 不在读取校验路径上，置 0。
-#[must_use]
-pub(crate) fn build_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut body = Vec::new();
+/// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]），直接追加进 `out`。
+/// 条目计数与尺寸走 32 位窄字段；CRC-32 复用仓内 `std::compress::crc32`，与标准解压工具互通。
+pub(crate) fn build_stored(out: &mut Vec<u8>, entries: &[(&str, &[u8])]) {
+    let base = out.len();
     let mut central = Vec::new();
     for (name, data) in entries {
         let name_bytes = name.as_bytes();
-        let local_offset = body.len() as u32;
+        let local_offset = (out.len() - base) as u32;
+        let crc = crate::std::compress::crc32(data);
         let mut local = [0u8; 30];
         local[0..4].copy_from_slice(&LOCAL_SIG.to_le_bytes());
         local[4..6].copy_from_slice(&20u16.to_le_bytes());
         local[8..10].copy_from_slice(&STORED.to_le_bytes());
+        local[14..18].copy_from_slice(&crc.to_le_bytes());
         local[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        body.extend_from_slice(&local);
-        body.extend_from_slice(name_bytes);
-        body.extend_from_slice(data);
+        out.extend_from_slice(&local);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
 
         let mut cd = [0u8; 46];
         cd[0..4].copy_from_slice(&CD_SIG.to_le_bytes());
         cd[4..6].copy_from_slice(&20u16.to_le_bytes());
         cd[6..8].copy_from_slice(&20u16.to_le_bytes());
+        cd[16..20].copy_from_slice(&crc.to_le_bytes());
         cd[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
         cd[24..28].copy_from_slice(&(data.len() as u32).to_le_bytes());
         cd[28..30].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -328,16 +330,15 @@ pub(crate) fn build_stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
         central.extend_from_slice(&cd);
         central.extend_from_slice(name_bytes);
     }
-    let cd_start = body.len() as u32;
+    let cd_start = (out.len() - base) as u32;
     let cd_size = central.len() as u32;
-    body.extend_from_slice(&central);
+    out.extend_from_slice(&central);
     let mut eocd = [0u8; 22];
     eocd[0..4].copy_from_slice(&EOCD_SIG.to_le_bytes());
     eocd[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
     eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
     eocd[16..20].copy_from_slice(&cd_start.to_le_bytes());
-    body.extend_from_slice(&eocd);
-    body
+    out.extend_from_slice(&eocd);
 }
 
 // ── 索引成员 + 存储成员（torch 检查点）────────────────────────────────────────
@@ -401,7 +402,7 @@ impl WeightCodec for PickleContainer {
                 .map(String::as_str)
                 .zip(planned.iter().map(|item| item.bytes)),
         );
-        out.extend_from_slice(&build_stored(&members));
+        build_stored(out, &members);
         Ok(())
     }
 }
@@ -483,7 +484,7 @@ impl WeightCodec for ArrayContainer {
             .map(String::as_str)
             .zip(members.iter().map(Vec::as_slice))
             .collect();
-        out.extend_from_slice(&build_stored(&entries));
+        build_stored(out, &entries);
         Ok(())
     }
 }
@@ -1179,6 +1180,13 @@ mod stackvm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 独立档案构造（用例夹具）：生产写出直接追加进调用方缓冲。
+    fn stored(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        build_stored(&mut out, entries);
+        out
+    }
     use crate::test::{fixture_f32, read_f32};
     use crate::weight::WeightEntry;
 
@@ -1209,7 +1217,7 @@ mod tests {
     // ── ZIP 核心 ──
 
     crate::rstest!(zip_stored_roundtrip_and_member_lookup, [] {
-        let archive = build_stored(&[("data/a.bin", &[9, 8, 7]), ("data/b.bin", &[1])]);
+        let archive = stored(&[("data/a.bin", &[9, 8, 7]), ("data/b.bin", &[1])]);
         let arch = Archive::parse(&archive).expect("parse");
         assert_eq!(arch.data_where("a.bin", |e| e.name.ends_with("a.bin")).expect("entry"), &[9, 8, 7]);
         let entry = arch.entries().last().expect("entry");
@@ -1217,7 +1225,7 @@ mod tests {
     });
 
     crate::rstest!(zip_rejects_compressed_missing_and_multi_disk, [] {
-        let mut archive = build_stored(&[("data/a.bin", &[9, 8, 7])]);
+        let mut archive = stored(&[("data/a.bin", &[9, 8, 7])]);
         // 中央目录起点 = 本地头 30 + 名长 10 + 载荷 3；方法码在中央目录 +10。
         archive[30 + 10 + 3 + 10] = 8;
         let arch = Archive::parse(&archive).expect("parse");
@@ -1230,13 +1238,13 @@ mod tests {
             Err(FrameError::NotFound(_))
         ));
 
-        let mut archive = build_stored(&[("data/a.bin", &[9, 8, 7])]);
+        let mut archive = stored(&[("data/a.bin", &[9, 8, 7])]);
         let eocd = archive.len() - 22;
         archive[eocd + 4] = 1; // EOCD 起始盘号非 0。
         assert!(Archive::parse(&archive).is_err());
 
         let name = "data/a.bin";
-        let mut archive = build_stored(&[(name, &[9])]);
+        let mut archive = stored(&[(name, &[9])]);
         archive[30 + name.len() + 1 + 34] = 1; // 条目起始盘号非 0。
         assert!(Archive::parse(&archive).is_err());
     });
@@ -1377,12 +1385,12 @@ mod tests {
         // data.pkl: 协议 2 OrderedDict（含 memo 操作），键 `w` 指向 storage 0 的 2 元素 F32 段；
         // 成员带归档根前缀。
         let pkl = torch_pkl("w", 0, &[2]);
-        let archive = build_stored(&[("/data.pkl", &pkl), ("/data/0", &f32_bytes(&[1.0, 2.0]))]);
+        let archive = stored(&[("/data.pkl", &pkl), ("/data/0", &f32_bytes(&[1.0, 2.0]))]);
         let bag = PickleContainer.read(&archive).expect("torch read");
         assert_eq!(bag.entry_count(), 1);
         assert_eq!(value(&bag, "w"), vec![1.0, 2.0]);
 
-        let archive = build_stored(&[("data.pkl", &torch_pkl("w", 0, &[4])), ("data/0", &[0u8; 4])]);
+        let archive = stored(&[("data.pkl", &torch_pkl("w", 0, &[4])), ("data/0", &[0u8; 4])]);
         assert!(PickleContainer.read(&archive).is_err(), "存储成员截断");
     });
 
@@ -1520,7 +1528,7 @@ mod tests {
             .write(&WeightBag::new(FormatKind::Numpy), &mut out)
             .is_err());
         assert!(ArrayContainer
-            .read(&build_stored(&[("readme.txt", b"nothing")]))
+            .read(&stored(&[("readme.txt", b"nothing")]))
             .is_err());
     });
 
@@ -1534,5 +1542,14 @@ mod tests {
         let mut out = Vec::new();
         crate::format::write(FormatKind::Torch, &bag, &mut out).expect("write");
         assert!(crate::format::read_as(FormatKind::Torch, &out).is_err());
+    });
+
+    crate::rstest!(zip_entries_carry_repo_crc32, [] {
+        let data = [1u8, 2, 3, 4];
+        let archive = stored(&[("data/a.bin", &data)]);
+        let expect = crate::std::compress::crc32(&data).to_le_bytes();
+        assert_eq!(&archive[14..18], &expect, "本地头 CRC");
+        let cd = archive.len() - 22 - 46 - "data/a.bin".len();
+        assert_eq!(&archive[cd + 16..cd + 20], &expect, "目录 CRC");
     });
 }
