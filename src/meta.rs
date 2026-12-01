@@ -80,50 +80,30 @@ pub struct ArchivePaths {
     pub llm: PathBuf,
 }
 
+/// 从 `[package.metadata.paths]` 段取键；缺失或非字符串回退约定相对路径。
+fn pick_path<'a>(paths: Option<&'a Table>, key: &str, default: &'a str) -> &'a str {
+    paths
+        .and_then(|paths| extract::<&str>(paths, key))
+        .unwrap_or(default)
+}
+
 impl ArchivePaths {
     /// 从清单表装配；`package.metadata.paths` 段缺失或键非字符串时回退约定相对路径。
     fn from_table(table: &Table) -> Self {
         let paths = extract::<&Table>(table, "package")
             .and_then(|pkg| extract::<&Table>(pkg, "metadata"))
             .and_then(|meta| extract::<&Table>(meta, "paths"));
-        let device = paths
-            .and_then(|paths| extract::<&str>(paths, "device_archive"))
-            .unwrap_or(DEFAULT_DEVICE);
-        let framework = paths
-            .and_then(|paths| extract::<&str>(paths, "framework_archive"))
-            .unwrap_or(DEFAULT_FRAMEWORK);
-        let operators = paths
-            .and_then(|paths| extract::<&str>(paths, "operators_archive"))
-            .unwrap_or(DEFAULT_OPERATORS);
-        let registry = paths
-            .and_then(|paths| extract::<&str>(paths, "registry_archive"))
-            .unwrap_or(DEFAULT_REGISTRY);
-        let driver = paths
-            .and_then(|paths| extract::<&str>(paths, "driver_archive"))
-            .unwrap_or(DEFAULT_DRIVER);
-        let firmware = paths
-            .and_then(|paths| extract::<&str>(paths, "firmware_archive"))
-            .unwrap_or(DEFAULT_FIRMWARE);
-        let format = paths
-            .and_then(|paths| extract::<&str>(paths, "format_archive"))
-            .unwrap_or(DEFAULT_FORMAT);
-        let profile = paths
-            .and_then(|paths| extract::<&str>(paths, "profile_archive"))
-            .unwrap_or(DEFAULT_PROFILE);
-        let llm = paths
-            .and_then(|paths| extract::<&str>(paths, "llm_archive"))
-            .unwrap_or(DEFAULT_LLM);
         let root = workspace_root();
         Self {
-            device: root.join(device),
-            framework: root.join(framework),
-            operators: root.join(operators),
-            registry: root.join(registry),
-            driver: root.join(driver),
-            firmware: root.join(firmware),
-            format: root.join(format),
-            profile: root.join(profile),
-            llm: root.join(llm),
+            device: root.join(pick_path(paths, "device_archive", DEFAULT_DEVICE)),
+            framework: root.join(pick_path(paths, "framework_archive", DEFAULT_FRAMEWORK)),
+            operators: root.join(pick_path(paths, "operators_archive", DEFAULT_OPERATORS)),
+            registry: root.join(pick_path(paths, "registry_archive", DEFAULT_REGISTRY)),
+            driver: root.join(pick_path(paths, "driver_archive", DEFAULT_DRIVER)),
+            firmware: root.join(pick_path(paths, "firmware_archive", DEFAULT_FIRMWARE)),
+            format: root.join(pick_path(paths, "format_archive", DEFAULT_FORMAT)),
+            profile: root.join(pick_path(paths, "profile_archive", DEFAULT_PROFILE)),
+            llm: root.join(pick_path(paths, "llm_archive", DEFAULT_LLM)),
         }
     }
 
