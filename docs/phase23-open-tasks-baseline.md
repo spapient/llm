@@ -29,6 +29,12 @@
 - allow：26 处分门控 / 命名 / feature 门控 / P2 预留四类；Engine `dead_code` 实测不可去（`pipeline`/`sampler` 为 P2 执行边界预留）。
 - dupes：8.3% exact 全为单行字段访问器 / trait 委托 / 单行登记迭代样板，Rust 无属性委托，不可抽公共 helper。
 
+### 2.1 第五轮补充对账（只读核查，无生产改动）
+
+- **feature 双向一致性**：manifest 声明 7 后端轴（cuda/metal/opencl/sycl/vulkan/rocm/musa）+ 4 子能力（cuda-cudnn/cuda-nccl/metal-mps/metal-mpsgraph）+ 聚合 `backends-all`；源码 `cfg(feature=…)` 引用与之一一对应，无未声明被用、无声明零用（聚合位仅在 manifest 启用）。`native` 仅见于 `device/registry.rs:1483` 负向测试档案文本（断言未知 feature 被拒），非代码 cfg。
+- **workspace 依赖方向**：`xtask`/`testkit`/`agent` 单向依赖根包 `llm`；`llm/src` 无反向引用成员，无循环。`agent` 经 `llm::std::toml`、`llm::rstest` 复用根包；`testkit` 直持 `toml` 依赖（直调 `toml::from_str`，必需）。
+- **档案发现机制**：活跃档案分两类装载——`i18n` 按目录扫描 `.cargo/i18n/<lang>.toml`（`std/i18n.rs:9`），后端栈档案同目录按文件名排序合并（`device/registry.rs:760-778`）；二者零硬编码文件名属正常动态发现。8 个零字节档案中，`tile/*.toml` 有代码侧 typed 默认装配点（`tile/config.rs`，三层合并属 P2）；`engine/tensor/weight/nn` 等无路径常量或装载器，为 P2 目录预留，保守保留。
+
 ## 3. 五条开放待办逐条拆解
 
 ### 3.1 A1 真实句柄与端到端对拍
