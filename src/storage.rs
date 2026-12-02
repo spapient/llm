@@ -88,6 +88,53 @@ impl LazySource for LazyOwned {
     }
 }
 
+/// 文件按需读入后端：物化时按区间 `seek` + `read_exact`，不全量映射或读入整份档案。
+pub struct LazyFile {
+    path: std::path::PathBuf,
+    len: usize,
+}
+
+impl LazyFile {
+    /// 打开只读文件并登记总字节数；元数据读取失败归 [`FrameError::Format`]。
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        let len = std::fs::metadata(path)
+            .map_err(|err| FrameError::Format(format!("lazy file: stat {path:?}: {err}")))?
+            .len() as usize;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len,
+        })
+    }
+}
+
+impl LazySource for LazyFile {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| FrameError::Format("lazy file: range overflow".into()))?;
+        if end > self.len {
+            return Err(FrameError::Format("lazy file: range out of bounds".into()));
+        }
+        if out.len() != len {
+            return Err(FrameError::Format(format!(
+                "lazy file: capacity {} != {len}",
+                out.len()
+            )));
+        }
+        let mut file = std::fs::File::open(&self.path)
+            .map_err(|err| FrameError::Format(format!("lazy file: open {err}")))?;
+        std::io::SeekExt::seek(&mut file, std::io::SeekFrom::Start(offset as u64))
+            .map_err(|err| FrameError::Format(format!("lazy file: seek {err}")))?;
+        std::io::Read::read_exact(&mut file, out)
+            .map_err(|err| FrameError::Format(format!("lazy file: read {err}")))?;
+        Ok(())
+    }
+}
+
 /// 文件只读映射块：档案字节由内核驻留，切片视图零拷贝借用，不经过 `Vec` 物化。
 #[cfg(unix)]
 pub struct MmapBlock {

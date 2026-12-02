@@ -1115,8 +1115,9 @@ mod native {
         }
 
         impl VendorKernel {
-            /// 行主序连续主机视图 → 零拷贝 `&[T]` + 形状；dtype/布局/连续性不符或越界返回 `None`，
-            /// 调用方回退 `read_view` 通用解码（f16 无通用解码则报错）。f32/f16 仅元素宽度与类型不同。
+            /// 行主序连续主机视图 → 零拷贝 `&[T]` + 形状；dtype/布局/连续性不符、非类型化归属缓冲
+            /// 或越界返回 `None`，调用方回退 `read_view` 通用解码（f16 无通用解码则报错）。
+            /// 类型化切片直接取自存储的 `Vec<f32>/Vec<u16>`，不在对齐 1 的字节缓冲上派生引用。
             fn host_slice<T>(
                 view: &crate::tensor::TensorView,
                 dtype: DType,
@@ -1127,18 +1128,26 @@ mod native {
                 {
                     return None;
                 }
-                let width = std::mem::size_of::<T>();
-                let bytes = view.storage().host_bytes()?;
-                let off = view.elem_offset().checked_mul(width)?;
                 let numel = view.numel_checked().ok()?;
-                let end = off.checked_add(numel.checked_mul(width)?)?;
-                if end > bytes.len() {
-                    return None;
+                let off = view.elem_offset();
+                let end = off.checked_add(numel)?;
+                let dims = view.shape().dims().to_vec();
+                let storage = view.storage();
+                match dtype {
+                    DType::F32 => {
+                        let s = storage.host_f32()?;
+                        let typed = s.get(off..end)?;
+                        // SAFETY: 本臂仅由 `f32_slice` 以 `T = f32` 单态化；偏移/长度已经 `get` 校验。
+                        Some((unsafe { &*(typed as *const [f32] as *const [T]) }, dims))
+                    }
+                    DType::F16 => {
+                        let s = storage.host_u16()?;
+                        let typed = s.get(off..end)?;
+                        // SAFETY: 本臂仅由 `f16_slice` 以 `T = u16` 单态化；偏移/长度已经 `get` 校验。
+                        Some((unsafe { &*(typed as *const [u16] as *const [T]) }, dims))
+                    }
+                    _ => None,
                 }
-                // SAFETY: 主机存储 width 字节无 padding；偏移按元素对齐；字节范围已校验。
-                let ptr = unsafe { bytes.as_ptr().add(off) } as *const T;
-                let slice = unsafe { std::slice::from_raw_parts(ptr, numel) };
-                Some((slice, view.shape().dims().to_vec()))
             }
 
             /// f32 连续主机视图零拷贝借用（4 字节/元素）。
@@ -1517,6 +1526,120 @@ mod native {
                 op,
                 strategy: *strategy,
             }))
+        }
+
+        /// host_slice 边界守卫负向矩阵：dtype / 布局 / 连续性 / 字节范围不符即回 `None`，
+        /// 不触达 `from_raw_parts` 不安全构造；纯主机路径，可在 miri 下复核切片派生健全性。
+        #[cfg(test)]
+        mod slice_guard {
+            use super::VendorKernel;
+            use crate::device::DeviceId;
+            use crate::dtype::DType;
+            use crate::shape::{MemoryLayout, Shape, Strides};
+            use crate::storage::Storage;
+            use crate::strategy::KernelStrategy;
+            use crate::tensor::TensorView;
+            use std::collections::HashMap;
+            use std::sync::Arc;
+
+            fn f32_storage(elems: Vec<f32>) -> Arc<Storage> {
+                Storage::from_host_f32(elems, DeviceId::cpu())
+            }
+
+            crate::rstest!(host_slice_f32_contiguous_ok, [] {
+                let storage = f32_storage(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+                let view = TensorView::contiguous(storage, Shape::new(&[2, 3])).expect("view");
+                let (slice, dims) =
+                    VendorKernel::host_slice::<f32>(&view, DType::F32).expect("f32 slice");
+                assert_eq!(dims, vec![2, 3]);
+                assert_eq!(slice, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+            });
+
+            crate::rstest!(host_slice_rejects_dtype_mismatch, [] {
+                let f32 = f32_storage(vec![1.0, 2.0, 3.0, 4.0]);
+                let f32_view = TensorView::contiguous(f32, Shape::new(&[2, 2])).expect("view");
+                // f32 存储按 f16(u16) 取片：dtype 不符回 None。
+                assert!(VendorKernel::host_slice::<u16>(&f32_view, DType::F16).is_none());
+
+                let u16 = Storage::from_host_u16(vec![1u16, 2, 3, 4], DeviceId::cpu());
+                let u16_view = TensorView::contiguous(u16, Shape::new(&[2, 2])).expect("view");
+                // f16 存储按 f32 取片：元素宽度不符回 None。
+                assert!(VendorKernel::host_slice::<f32>(&u16_view, DType::F32).is_none());
+            });
+
+            crate::rstest!(host_slice_f16_contiguous_ok, [] {
+                let u16 = Storage::from_host_u16(vec![1u16, 2, 3, 4], DeviceId::cpu());
+                let view = TensorView::contiguous(u16, Shape::new(&[2, 2])).expect("view");
+                let (slice, dims) =
+                    VendorKernel::host_slice::<u16>(&view, DType::F16).expect("f16 slice");
+                assert_eq!(dims, vec![2, 2]);
+                assert_eq!(slice, &[1u16, 2, 3, 4]);
+            });
+
+            crate::rstest!(host_slice_rejects_col_major, [] {
+                let storage = f32_storage(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+                let shape = Shape::new(&[2, 3]);
+                let strides = Strides::col_major_checked(&shape).expect("col strides");
+                let view =
+                    TensorView::new(storage, shape, strides, MemoryLayout::ColMajor).expect("view");
+                assert_eq!(view.layout(), MemoryLayout::ColMajor);
+                assert!(VendorKernel::host_slice::<f32>(&view, DType::F32).is_none());
+            });
+
+            crate::rstest!(host_slice_rejects_non_contiguous, [] {
+                let storage = f32_storage(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+                let cont = TensorView::contiguous(storage, Shape::new(&[2, 3])).expect("view");
+                let transposed = cont.transpose(0, 1).expect("transpose");
+                assert!(!transposed.is_contiguous());
+                assert!(VendorKernel::host_slice::<f32>(&transposed, DType::F32).is_none());
+            });
+
+            // ── 工厂层纯守卫：均在触达 `ctx` / 真机桥前回 `None`，不打开 FFI。 ──
+
+            crate::rstest!(factory_rejects_unsupported_dtype, [] {
+                let map = HashMap::<String, (String, KernelStrategy)>::new();
+                let dev = DeviceId::cpu();
+                assert!(super::factory(
+                    "opencl",
+                    "vendor-matmul",
+                    dev.clone(),
+                    DType::F64,
+                    MemoryLayout::RowMajor,
+                    "vendor-",
+                    &map
+                )
+                .is_none());
+            });
+
+            crate::rstest!(factory_rejects_prefix_mismatch, [] {
+                let map = HashMap::<String, (String, KernelStrategy)>::new();
+                let dev = DeviceId::cpu();
+                assert!(super::factory(
+                    "opencl",
+                    "other-matmul",
+                    dev.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    "vendor-",
+                    &map
+                )
+                .is_none());
+            });
+
+            crate::rstest!(factory_rejects_unknown_op, [] {
+                let map = HashMap::<String, (String, KernelStrategy)>::new();
+                let dev = DeviceId::cpu();
+                assert!(super::factory(
+                    "opencl",
+                    "vendor-matmul",
+                    dev.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    "vendor-",
+                    &map
+                )
+                .is_none());
+            });
         }
     }
 }
@@ -1911,7 +2034,7 @@ mod cuda {
         }
 
         fn cuda_archive() -> KernelArchive {
-            vt::archive("cuda", "cuda-matmul", vec![DType::F32], |e| {
+            vt::archive("cuda", "cuda-matmul", vec![DType::F32, DType::F16], |e| {
                 e.cublas = Some("cublasSgemm".to_string());
             })
         }
@@ -1990,6 +2113,66 @@ mod cuda {
             let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
             let actual = run_cuda(&d, OpKind::Matmul, &[a, b]);
             assert_close(&actual, &expected);
+        });
+
+        // fp16 矩阵乘：桥 llm_hgemm（cuBLAS Hgemm 张量核）vs 主机 f32 oracle（fp16 精度容差）。
+        crate::rstest!(cuda_hgemm_matches_reference, [] {
+            use crate::dtype::float::{f16_to_f32, f32_to_f16};
+            if context().is_none() {
+                return;
+            }
+            let d = cuda_dispatcher();
+            let (m, k, n) = (64usize, 64, 64);
+            let a32: Vec<f32> = (0..m * k)
+                .map(|i| (i as f32 * 0.371).sin() * 0.8)
+                .collect();
+            let b32: Vec<f32> = (0..k * n)
+                .map(|i| (i as f32 * 0.523).cos() * 0.7)
+                .collect();
+            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+            let a = TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(ah, gpu()),
+                crate::shape::Shape::new(&[m, k]),
+            )
+            .expect("a view");
+            let b = TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(bh, gpu()),
+                crate::shape::Shape::new(&[k, n]),
+            )
+            .expect("b view");
+            let af = f32_view(&[m, k], &a32);
+            let bf = f32_view(&[k, n], &b32);
+            let expected =
+                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
+                    .unwrap();
+            let kernel = d
+                .select(
+                    OpKind::Matmul,
+                    gpu(),
+                    DType::F16,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("select cuda f16 kernel");
+            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(gpu()), &[a, b])
+                .expect("forward");
+            let bytes = outs[0].storage().host_bytes().expect("host output");
+            let actual: Vec<f32> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                    "index {i}: cuda f16 {x} vs reference {e}"
+                );
+            }
         });
 
         // 生产装配：cuBLAS 精确键挂 gpu:nvidia:0，cpu 查询走参考兜底。
@@ -2889,7 +3072,8 @@ mod vulkan {
     // L3 仍走上方 libloading 直读系统 Vulkan loader（instance→物理设备→属性枚举）；
     // L4 由 native 引擎编译并装载 vulkan.toml 内嵌桥。桥内为 compute shader GEMM
     // （离线编译 SPIR-V 字节内嵌，运行期 vkCreateShaderModule），A/B/C 经 host
-    // visible coherent 缓冲直通；无 hgemm / softmax 符号，f16 不接。
+    // visible coherent 缓冲直通；f32 走 compute shader，f16 无独立 half 内核，由桥内
+    // 主机转 fp32 复用 sgemm 路径再转回 half；无 softmax 符号。
 
     use super::native;
     use crate::api::Kernel;
@@ -2922,9 +3106,14 @@ mod vulkan {
         use super::super::vendor_test as vt;
 
         fn vk_archive() -> KernelArchive {
-            vt::archive("vulkan", "vulkan-matmul", vec![DType::F32], |e| {
-                e.vulkan = Some("vkSgemm".to_string());
-            })
+            vt::archive(
+                "vulkan",
+                "vulkan-matmul",
+                vec![DType::F32, DType::F16],
+                |e| {
+                    e.vulkan = Some("vkSgemm".to_string());
+                },
+            )
         }
 
         fn vk_dispatcher(device: &DeviceId) -> Dispatcher {
@@ -2965,6 +3154,64 @@ mod vulkan {
                 let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
                 let actual = run_vk(&d, &device, OpKind::Matmul, &[a, b]);
                 assert_close(&actual, &expected);
+            }
+        });
+
+        // fp16 矩阵乘：桥 llm_hgemm（主机转 fp32 复用 compute shader 再转回 half）vs 主机 oracle。
+        crate::rstest!(vulkan_hgemm_matches_reference, [] {
+            use crate::dtype::float::{f16_to_f32, f32_to_f16};
+            let Some(device) = bridge_gpu() else { return };
+            let d = vk_dispatcher(&device);
+            let (m, k, n) = (64usize, 64, 64);
+            let a32: Vec<f32> = (0..m * k)
+                .map(|i| (i as f32 * 0.371).sin() * 0.8)
+                .collect();
+            let b32: Vec<f32> = (0..k * n)
+                .map(|i| (i as f32 * 0.523).cos() * 0.7)
+                .collect();
+            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+            let a = TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(ah, device.clone()),
+                crate::shape::Shape::new(&[m, k]),
+            )
+            .expect("a view");
+            let b = TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(bh, device.clone()),
+                crate::shape::Shape::new(&[k, n]),
+            )
+            .expect("b view");
+            let af = f32_view(&device, &[m, k], &a32);
+            let bf = f32_view(&device, &[k, n], &b32);
+            let expected =
+                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
+                    .unwrap();
+            let kernel = d
+                .select(
+                    OpKind::Matmul,
+                    device.clone(),
+                    DType::F16,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("select vulkan f16 kernel");
+            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(device.clone()), &[a, b])
+                .expect("forward");
+            let bytes = outs[0].storage().host_bytes().expect("host output");
+            let actual: Vec<f32> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                    "index {i}: vulkan f16 {x} vs reference {e}"
+                );
             }
         });
 
@@ -3083,7 +3330,7 @@ mod sycl {
         }
 
         fn sycl_archive() -> KernelArchive {
-            vt::archive("sycl", "sycl-matmul", vec![DType::F32], |e| {
+            vt::archive("sycl", "sycl-matmul", vec![DType::F32, DType::F16], |e| {
                 e.sycl = Some("mklSgemm".to_string());
             })
         }
@@ -3124,6 +3371,66 @@ mod sycl {
                     .unwrap();
             let actual = run_sycl(&d, OpKind::Matmul, &[a, b]);
             assert_close(&actual, &expected);
+        });
+
+        // fp16 矩阵乘：桥 llm_hgemm（oneMKL SYCL half GEMM）vs 主机 f32 oracle（fp16 容差）。
+        crate::rstest!(sycl_hgemm_matches_reference, [] {
+            use crate::dtype::float::{f16_to_f32, f32_to_f16};
+            if context().is_none() {
+                return;
+            }
+            let d = sycl_dispatcher();
+            let (m, k, n) = (64usize, 64, 64);
+            let a32: Vec<f32> = (0..m * k)
+                .map(|i| (i as f32 * 0.371).sin() * 0.8)
+                .collect();
+            let b32: Vec<f32> = (0..k * n)
+                .map(|i| (i as f32 * 0.523).cos() * 0.7)
+                .collect();
+            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+            let a = TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(ah, gpu()),
+                crate::shape::Shape::new(&[m, k]),
+            )
+            .expect("a view");
+            let b = TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(bh, gpu()),
+                crate::shape::Shape::new(&[k, n]),
+            )
+            .expect("b view");
+            let af = f32_view(&[m, k], &a32);
+            let bf = f32_view(&[k, n], &b32);
+            let expected =
+                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
+                    .unwrap();
+            let kernel = d
+                .select(
+                    OpKind::Matmul,
+                    gpu(),
+                    DType::F16,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("select sycl f16 kernel");
+            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(gpu()), &[a, b])
+                .expect("forward");
+            let bytes = outs[0].storage().host_bytes().expect("host output");
+            let actual: Vec<f32> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                    "index {i}: sycl f16 {x} vs reference {e}"
+                );
+            }
         });
 
         // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。

@@ -98,17 +98,7 @@ impl Layer {
                 "view_reshape_numel",
                 "shard_partition",
             ],
-            Self::Fuzz => &[
-                "detect_format",
-                "operator_loader",
-                "enum_names",
-                "le_reader",
-                "manifest_parse",
-                "toml_parse",
-                "json_parse",
-                "format_read",
-                "compress_decompress",
-            ],
+            Self::Fuzz => crate::fuzz::EXECUTORS,
         }
     }
 }
@@ -156,6 +146,15 @@ pub struct LeakGate {
     pub survival_slack: u64,
 }
 
+/// libFuzzer 阶段（`fuzz` 阶段）口径：逐靶有界运行，避免模糊进程在门禁里无限跑。
+#[derive(Clone, Debug)]
+pub struct FuzzGate {
+    /// 每靶 `-runs=N`：有界执行轮次；≥ 1。
+    pub runs: u64,
+    /// 每靶 `-max_total_time=T`：墙钟上限秒数；≥ 1。
+    pub max_total_time: u64,
+}
+
 /// 门禁配置全集；各子段独立装配、独立校验。
 #[derive(Clone, Debug, Default)]
 pub struct GateConfig {
@@ -164,6 +163,7 @@ pub struct GateConfig {
     pub cov: CovGate,
     pub mutants: MutantsGate,
     pub leak: LeakGate,
+    pub fuzz: FuzzGate,
 }
 
 impl Default for BenchGate {
@@ -204,6 +204,15 @@ impl Default for LeakGate {
         Self {
             rounds: 3,
             survival_slack: 0,
+        }
+    }
+}
+
+impl Default for FuzzGate {
+    fn default() -> Self {
+        Self {
+            runs: 2000,
+            max_total_time: 30,
         }
     }
 }
@@ -332,12 +341,27 @@ impl GateConfig {
             None => LeakGate::default(),
         };
 
+        let fuzz = match section(table, "fuzz") {
+            Some(section) => {
+                reject_unknown(section, &["runs", "max_total_time"], "fuzz")?;
+                let base = FuzzGate::default();
+                FuzzGate {
+                    runs: u64_at(section, "runs").unwrap_or(base.runs).max(1),
+                    max_total_time: u64_at(section, "max_total_time")
+                        .unwrap_or(base.max_total_time)
+                        .max(1),
+                }
+            }
+            None => FuzzGate::default(),
+        };
+
         Ok(Self {
             bench,
             iai,
             cov,
             mutants,
             leak,
+            fuzz,
         })
     }
 
@@ -360,6 +384,9 @@ impl GateConfig {
         }
         if self.leak.rounds == 0 {
             return Err("leak.rounds must be >= 1".to_owned());
+        }
+        if self.fuzz.runs == 0 || self.fuzz.max_total_time == 0 {
+            return Err("fuzz.runs and fuzz.max_total_time must be >= 1".to_owned());
         }
         Ok(())
     }
@@ -758,6 +785,8 @@ mod tests {
         assert_eq!(config.bench.iterations, 1000);
         assert_eq!(config.iai.iterations, 100);
         assert_eq!(config.cov.line_floor_pct, 55.0);
+        assert_eq!(config.fuzz.runs, 2000);
+        assert_eq!(config.fuzz.max_total_time, 30);
     });
 
     rstest!(table_overrides_sections, [] {

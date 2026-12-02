@@ -181,7 +181,7 @@ kind = "matmul"
 strategy = "vendor"
 backend = "cuda"
 fallback = false
-dtypes = ["f32"]
+dtypes = ["f32", "f16"]
 cublas = "cublasSgemm"
 
 # ── MUSA muBLAS 精确键（musa 绑定族，配置驱动厂商库内核）─────────────────────
@@ -207,7 +207,7 @@ kind = "matmul"
 strategy = "vendor"
 backend = "sycl"
 fallback = false
-dtypes = ["f32"]
+dtypes = ["f32", "f16"]
 sycl = "mklSgemm"
 
 # ── OpenCL 精确键（libloading 绑定族，native 内嵌桥 OpenCL C 内核）──────────────
@@ -228,12 +228,13 @@ opencl = "sgemmXe"
 # 仅 vulkan feature 编译期登记。标准 Vulkan 生态无厂商 BLAS C ABI，GEMM 为手写
 # compute shader：GLSL 离线经 glslangValidator 编成 SPIR-V 字节数组内嵌桥 source，
 # 运行期 vkCreateShaderModule 装载（桥不链接 shaderc/glslang 运行期库）。vulkan
-# 字段声明桥内 compute GEMM 内核符号 vkSgemm；仅 f32，无 hgemm / softmax。
+# 字段声明桥内 compute GEMM 内核符号 vkSgemm；f32 走 compute shader，f16 无原生 half
+# 内核，由桥内主机侧转 fp32 复用 sgemm 路径再转回 half（类型直通适配，非 fp16 张量核）。
 [[kernels]]
 name = "vulkan-matmul"
 kind = "matmul"
 strategy = "vendor"
 backend = "vulkan"
 fallback = false
-dtypes = ["f32"]
+dtypes = ["f32", "f16"]
 vulkan = "vkSgemm"

@@ -6,6 +6,7 @@
 source = '''
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cstring>
 
 // Windows 动态库需显式导出统一 C ABI 符号；其他平台默认可见。
@@ -76,6 +77,34 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, fl
                                     n, m, k, &alpha, db, n, da, k, &beta, dc, n);
     if (st == CUBLAS_STATUS_SUCCESS) {
         cudaMemcpy(c, dc, nc * 4, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(da); cudaFree(db); cudaFree(dc);
+    return st == CUBLAS_STATUS_SUCCESS ? 0 : (int)st;
+}
+
+// fp16：binary16 位模式直通 cublasHgemm（V100/A3000 均支持 FP16 张量核）；
+// __half 与 uint16_t 同宽同布局，按位重解释不做中间 f32 物化。
+LLM_EXPORT int llm_hgemm(int m, int n, int k,
+                         const uint16_t* a, const uint16_t* b, uint16_t* c) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    cublasHandle_t h = blas();
+    if (!h) return -(3000 + (int)g_create);
+    size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
+    __half *da = nullptr, *db = nullptr, *dc = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&da), na * 2) != cudaSuccess) return -2;
+    if (cudaMalloc(reinterpret_cast<void**>(&db), nb * 2) != cudaSuccess) {
+        cudaFree(da); return -2;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&dc), nc * 2) != cudaSuccess) {
+        cudaFree(da); cudaFree(db); return -2;
+    }
+    cudaMemcpy(da, a, na * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(db, b, nb * 2, cudaMemcpyHostToDevice);
+    __half alpha = __float2half(1.0f), beta = __float2half(0.0f);
+    cublasStatus_t st = cublasHgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+                                     n, m, k, &alpha, db, n, da, k, &beta, dc, n);
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        cudaMemcpy(c, dc, nc * 2, cudaMemcpyDeviceToHost);
     }
     cudaFree(da); cudaFree(db); cudaFree(dc);
     return st == CUBLAS_STATUS_SUCCESS ? 0 : (int)st;

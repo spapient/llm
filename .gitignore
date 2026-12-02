@@ -1,5 +1,7 @@
 # Rust 构建产物
 /target/
+# 离线依赖树（跨机基准采集临时 vendored 副本，不入库）
+/vendor/
 
 # macOS
 .DS_Store
@@ -15,3 +17,9 @@
 
 # cargo-mutants 产出
 mutants.out/
+
+# cargo-fuzz 构建产物与崩溃工件；反馈语料仅入库种子 `seed_*`，哈希名条目为运行期生成。
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/*/*
+!/fuzz/corpus/*/seed_*

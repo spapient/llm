@@ -284,10 +284,17 @@ fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters:
     let per = el / iters as u32;
     let gflops = 2.0 * (m * k * n) as f64 / per.as_secs_f64() / 1e9;
     let peak = 2.0 * (m * k * n) as f64 / best.as_secs_f64() / 1e9;
-    eprintln!(
-        "[bench] {vendor} {dtype:?} matmul {m}×{k}×{n}: {:>10.1?}/iter  (~{gflops:.1} GFLOP/s avg, {peak:.1} GFLOP/s min {:?}, {iters} iters)",
-        per, best
+    let id = format!(
+        "gpu_{}_matmul_{}_{}",
+        Vendor::new(vendor).as_str(),
+        m,
+        dtype.as_str()
     );
+    // 基线可解析行：延迟主指标取均值（手动真机路径无分位采样，p999 同档回填）；
+    // 吞吐行单独打印在非解析后缀，`GFLOPS` 不含 `ops/s`，不会被误归为吞吐档。
+    let per_ns = per.as_nanos() as f64;
+    eprintln!("[{id}] n={iters} mean={per_ns:.0}ns p999={per_ns:.0}ns");
+    eprintln!("[{id}] avg {gflops:.1} GFLOPS peak {peak:.1} GFLOPS min {best:?}");
 }
 
 /// 一档形状序列：小矩阵暴露固定开销，大矩阵暴露有效算力；附 fp16 厂商内核档。
@@ -344,17 +351,17 @@ fn cpu_baseline() {
     }
 }
 
-bench_case!(bench_metal, {
+bench_case!(gpu_metal, {
     #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
     run("apple");
 });
 
-bench_case!(bench_cuda, {
+bench_case!(gpu_cuda, {
     #[cfg(feature = "cuda")]
     run("nvidia");
 });
 
-bench_case!(bench_musa, {
+bench_case!(gpu_musa, {
     #[cfg(feature = "musa")]
     run("mthreads");
 });
@@ -363,13 +370,18 @@ bench_case!(bench_cpu, {
     cpu_baseline();
 });
 
-bench_case!(bench_sycl, {
+bench_case!(gpu_sycl, {
     #[cfg(feature = "sycl")]
     run("intel");
 });
 
 // OpenCL（Intel 核显）：建议单 feature 运行，避免与 sycl 的 vendor 内核互相抢占。
-bench_case!(bench_opencl, {
+bench_case!(gpu_opencl, {
     #[cfg(feature = "opencl")]
+    run("intel");
+});
+
+bench_case!(gpu_vulkan, {
+    #[cfg(feature = "vulkan")]
     run("intel");
 });

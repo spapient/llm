@@ -113,6 +113,52 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k,
         return -1;
     }
 }
+
+// fp16：binary16 位模式直通 oneMKL SYCL half GEMM（sycl::half 与 uint16_t 同宽同布局，
+// 按位 memcpy 不做中间 f32 物化）；缓冲复用口径与 sgemm 一致。
+LLM_EXPORT int llm_hgemm(int m, int n, int k,
+                         const uint16_t *a, const uint16_t *b, uint16_t *c) {
+    try {
+        if (m <= 0 || n <= 0 || k <= 0) return 0;
+        static std::mutex mtx;
+        std::lock_guard<std::mutex> lock(mtx);
+        static sycl::queue *gq = nullptr;
+        if (!gq) gq = new sycl::queue(sycl::gpu_selector_v);
+        sycl::queue &q = *gq;
+        static sycl::half *da = nullptr;
+        static size_t da_n = 0;
+        static sycl::half *db = nullptr;
+        static size_t db_n = 0;
+        static sycl::half *dc = nullptr;
+        static size_t dc_n = 0;
+        const size_t na = (size_t)m * (size_t)k;
+        const size_t nb = (size_t)k * (size_t)n;
+        const size_t nc = (size_t)m * (size_t)n;
+        auto ensure = [&](sycl::half *&buf, size_t &cap, size_t need) {
+            if (need > cap) {
+                if (buf) sycl::free(buf, q);
+                buf = sycl::malloc_shared<sycl::half>(need, q);
+                cap = need;
+            }
+        };
+        ensure(da, da_n, na);
+        ensure(db, db_n, nb);
+        ensure(dc, dc_n, nc);
+        std::memcpy(da, a, na * sizeof(uint16_t));
+        std::memcpy(db, b, nb * sizeof(uint16_t));
+        sycl::half alpha(1.0f), beta(0.0f);
+        oneapi::mkl::blas::row_major::gemm(
+            q,
+            oneapi::mkl::transpose::nontrans,
+            oneapi::mkl::transpose::nontrans,
+            m, n, k, alpha, da, k, db, n, beta, dc, n);
+        q.wait();
+        std::memcpy(c, dc, nc * sizeof(uint16_t));
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
 '''
 [meta]
 name = "sycl"

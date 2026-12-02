@@ -28,3 +28,9 @@ kill_floor_pct = 65.0
 # 计数分配器未安装为全局分配器时夹具回退跳过，不做空过断言。
 rounds = 3
 survival_slack = 0
+
+[fuzz]
+# libFuzzer 逐靶有界运行：-runs=N 轮次 + -max_total_time=T 墙钟秒数；
+# 门禁只做短程冒烟（发现立即崩溃 / sanitizer 报错），深度长时模糊留手动 `cargo fuzz run`。
+runs = 2000
+max_total_time = 30

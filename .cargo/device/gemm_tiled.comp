@@ -1,0 +1,80 @@
+#version 450
+// 行主序 f32 GEMM C(M×N)=A(M×K)·B(K×N)。
+// 工作组 16×16，每线程 2×2 寄存器阻塞（4 累加器），单工作组覆盖 32×32 输出 tile，
+// shared 分块 As[32][16] / Bs[16][32]，BK=16。push constant {M,N,K,R0}
+// （R0=本带起始行，桥按行带分片提交避开核显看门狗）；binding 0=A / 1=B / 2=C，std430。
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Params {
+    int M;
+    int N;
+    int K;
+    int R0;
+} params;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+
+shared float As[32][16];
+shared float Bs[16][32];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint wgx = gl_WorkGroupID.x;
+    uint wgy = gl_WorkGroupID.y;
+
+    const int M = params.M;
+    const int N = params.N;
+    const int K = params.K;
+    const uint row0 = uint(params.R0) + wgy * 32u + ly * 2u;
+    const uint row1 = row0 + 1u;
+    const uint col0 = wgx * 32u + lx * 2u;
+    const uint col1 = col0 + 1u;
+
+    float acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        // A 分块：两行一列线，越界补 0。
+        if (row0 < uint(M) && k0 + int(lx) < K) {
+            As[ly * 2u][lx] = a[row0 * uint(K) + (k0 + int(lx))];
+        } else {
+            As[ly * 2u][lx] = 0.0;
+        }
+        if (row1 < uint(M) && k0 + int(lx) < K) {
+            As[ly * 2u + 1u][lx] = a[row1 * uint(K) + (k0 + int(lx))];
+        } else {
+            As[ly * 2u + 1u][lx] = 0.0;
+        }
+        // B 分块：一行两列线，越界补 0。
+        if (col0 < uint(N) && k0 + int(ly) < K) {
+            Bs[ly][lx * 2u] = b[(k0 + int(ly)) * uint(N) + col0];
+        } else {
+            Bs[ly][lx * 2u] = 0.0;
+        }
+        if (col1 < uint(N) && k0 + int(ly) < K) {
+            Bs[ly][lx * 2u + 1u] = b[(k0 + int(ly)) * uint(N) + col1];
+        } else {
+            Bs[ly][lx * 2u + 1u] = 0.0;
+        }
+        barrier();
+
+        for (int p = 0; p < 16; p++) {
+            float a0 = As[ly * 2u][p];
+            float a1 = As[ly * 2u + 1u][p];
+            float b0 = Bs[p][lx * 2u];
+            float b1 = Bs[p][lx * 2u + 1u];
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
+        }
+        barrier();
+    }
+
+    if (row0 < uint(M) && col0 < uint(N)) c[row0 * uint(N) + col0] = acc00;
+    if (row0 < uint(M) && col1 < uint(N)) c[row0 * uint(N) + col1] = acc01;
+    if (row1 < uint(M) && col0 < uint(N)) c[row1 * uint(N) + col0] = acc10;
+    if (row1 < uint(M) && col1 < uint(N)) c[row1 * uint(N) + col1] = acc11;
+}

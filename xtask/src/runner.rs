@@ -138,20 +138,22 @@ pub(crate) struct Outcome {
     pub(crate) passed: bool,
 }
 
-/// 阶段启动策略：标准流式 spawn、基准输出捕获归档、变异测试 kill-rate 裁决、逐 feature 编译矩阵。
+/// 阶段启动策略：标准流式 spawn、基准输出捕获归档、变异测试 kill-rate 裁决、逐 feature 编译矩阵、libFuzzer 逐靶有界运行。
 enum Launch {
     Standard,
     Benchmark,
     Mutants,
     FeatureMatrix,
+    Fuzz,
 }
 
 /// 阶段专属执行路径单点分派；新增专属阶段只在此映射，不改启动主流程。
 fn launch_strategy(stage: &Stage) -> Launch {
     match stage.id {
-        "bench" => Launch::Benchmark,
+        "bench" | "gpu-bench" => Launch::Benchmark,
         "mutants" => Launch::Mutants,
         "check-features" => Launch::FeatureMatrix,
+        "fuzz" => Launch::Fuzz,
         _ => Launch::Standard,
     }
 }
@@ -220,16 +222,25 @@ fn announce(stage: &Stage) {
 
 /// dry-run：回显最终命令（含注入阈值），不 spawn，记为通过。
 fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
-    if matches!(launch_strategy(stage), Launch::FeatureMatrix) {
-        for check in crate::matrix::feature_check_matrix() {
-            println!(
-                "    {} {} [{}]",
-                stage.program,
-                check.check_args().join(" "),
-                check.label
-            );
+    match launch_strategy(stage) {
+        Launch::FeatureMatrix => {
+            for check in crate::matrix::feature_check_matrix() {
+                println!(
+                    "    {} {} [{}]",
+                    stage.program,
+                    check.check_args().join(" "),
+                    check.label
+                );
+            }
+            return true;
         }
-        return true;
+        Launch::Fuzz => {
+            for target in testkit::fuzz::EXECUTORS {
+                println!("    {}", fuzz_command(target, gate).join(" "));
+            }
+            return true;
+        }
+        _ => {}
     }
     let (_, mut args) = command_line(stage, &[]);
     args = apply_gate_threshold(args, stage, gate);
@@ -251,6 +262,8 @@ fn launch(stage: &Stage, gate: &GateConfig) -> bool {
         launch_per_package(stage, gate)
     } else if matches!(launch_strategy(stage), Launch::FeatureMatrix) {
         launch_feature_matrix(stage, gate)
+    } else if matches!(launch_strategy(stage), Launch::Fuzz) {
+        launch_fuzz(stage, gate)
     } else {
         launch_one(stage, &[], gate)
     }
@@ -264,6 +277,29 @@ fn launch_feature_matrix(stage: &Stage, _gate: &GateConfig) -> bool {
             println!("    [{}]", check.label);
             spawn_standard(stage.program, &check.check_args(), stage)
         })
+}
+
+/// libFuzzer 单靶命令：nightly 工具链选择 + `cargo fuzz run <target>`，`--` 之后收有界
+/// 轮次 / 墙钟上限。门禁口径取 `[fuzz]` 段（见 [`GateConfig::fuzz`]）。
+fn fuzz_command(target: &str, gate: &GateConfig) -> Vec<String> {
+    vec![
+        "+nightly".to_owned(),
+        "fuzz".to_owned(),
+        "run".to_owned(),
+        target.to_owned(),
+        "--".to_owned(),
+        format!("-runs={}", gate.fuzz.runs),
+        format!("-max_total_time={}", gate.fuzz.max_total_time),
+    ]
+}
+
+/// libFuzzer 阶段：逐注册表靶有界运行；任一靶崩溃 / sanitizer 报错 / 非零退出即阶段失败。
+fn launch_fuzz(stage: &Stage, gate: &GateConfig) -> bool {
+    testkit::fuzz::EXECUTORS.iter().all(|target| {
+        println!("    └ {target}");
+        let args = fuzz_command(target, gate);
+        spawn_standard(stage.program, &args, stage)
+    })
 }
 
 /// crate 级工具的追加参数：`-p <pkg>`；双 target 包补 `--lib`。纯拼装，不含 spawn，便于单测复核。
@@ -321,15 +357,19 @@ fn launch_per_package(stage: &Stage, gate: &GateConfig) -> bool {
 /// 单条命令执行：计时并按启动策略归类成败；标准路径区分退出码与入口缺失，基准捕获归档，变异走 kill-rate 裁决。
 fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
     let started = Instant::now();
-    let (program, mut args) = command_line(stage, extra);
+    let mut extra = extra.to_vec();
+    extra.extend(feature_args(stage));
+    let (program, mut args) = command_line(stage, &extra);
     args = apply_gate_threshold(args, stage, gate);
     let strategy = launch_strategy(stage);
     let passed = match strategy {
         Launch::Standard => spawn_standard(&program, &args, stage),
-        Launch::Benchmark => run_bench(&program, &args, gate),
+        Launch::Benchmark => run_bench(&program, &args, stage, gate),
         Launch::Mutants => launch_mutants(&program, &args, gate),
         // 矩阵阶段在 [`launch`] 前置分派到 [`launch_feature_matrix`]；此处只作穷尽兜底。
         Launch::FeatureMatrix => spawn_standard(&program, &args, stage),
+        // fuzz 阶段在 [`launch`] 前置分派到 [`launch_fuzz`]；此处只作穷尽兜底。
+        Launch::Fuzz => launch_fuzz(stage, gate),
     };
     let elapsed = format_elapsed(started);
     if passed {
@@ -371,6 +411,20 @@ fn spawn_standard(program: &str, args: &[String], stage: &Stage) -> bool {
     }
 }
 
+/// gpu-bench 阶段：后端 feature 由 `LLM_BENCH_FEATURES` 注入。cargo 选项须落在 `--` 之前，
+/// 故经 `extra` 通道进入 before-dash；未设或空串不注入，设备用例按 cfg 编译跳过。
+pub(crate) fn feature_args(stage: &Stage) -> Vec<String> {
+    if stage.id != "gpu-bench" {
+        return Vec::new();
+    }
+    match std::env::var("LLM_BENCH_FEATURES") {
+        Ok(features) if !features.trim().is_empty() => {
+            vec!["--features".to_owned(), features.trim().to_owned()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// 按门禁配置向命令行追加阶段专属阈值；其余阶段命令骨架保持不变。
 fn apply_gate_threshold(mut args: Vec<String>, stage: &Stage, gate: &GateConfig) -> Vec<String> {
     if stage.id == "cov" {
@@ -402,16 +456,30 @@ fn launch_mutants(program: &str, args: &[String], gate: &GateConfig) -> bool {
 }
 
 /// 基准阶段：捕获 stdout/stderr 并原样透传，成功后归档自研报告行并比对基线；回归只告警不阻断。
-fn run_bench(program: &str, args: &[String], gate: &GateConfig) -> bool {
+fn run_bench(program: &str, args: &[String], stage: &Stage, gate: &GateConfig) -> bool {
     let Ok(output) = Command::new(program).args(args).output() else {
         return false;
     };
     let _ = std::io::stdout().write_all(&output.stdout);
     let _ = std::io::stderr().write_all(&output.stderr);
     if output.status.success() {
-        report_regressions(&capture_text(&output.stdout, &output.stderr), gate);
+        report_regressions(&capture_text(&output.stdout, &output.stderr), stage, gate);
     }
     output.status.success()
+}
+
+/// 基准归档目录：CPU boundary 基线入 `bench.archive_dir`；GPU 真机基线入其子目录 `gpu/`，
+/// 两档 `persist()` 各自全量覆写、互不清理；基线绑定同一机器画像，跨机器不可直接比较。
+pub(crate) fn bench_archive_dir(stage: &Stage, gate: &GateConfig) -> String {
+    if stage.id == "gpu-bench" {
+        std::path::Path::new(&gate.bench.archive_dir)
+            .join("gpu")
+            .to_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| gate.bench.archive_dir.clone())
+    } else {
+        gate.bench.archive_dir.clone()
+    }
 }
 
 /// 合并捕获的标准输出与错误输出为解析文本；非 UTF-8 字节按替换字符无损降级。
@@ -422,8 +490,9 @@ fn capture_text(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 /// 解析当前报告行，读基线比对并覆写归档；逐条打印回归告警。归档写入失败不阻断阶段成败。
-fn report_regressions(text: &str, gate: &GateConfig) {
-    let regressions = report_from_text(text, &gate.bench.archive_dir, gate.bench.regression_limit);
+fn report_regressions(text: &str, stage: &Stage, gate: &GateConfig) {
+    let archive_dir = bench_archive_dir(stage, gate);
+    let regressions = report_from_text(text, &archive_dir, gate.bench.regression_limit);
     for regression in regressions {
         eprintln!(
             "    {}",

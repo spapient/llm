@@ -32,7 +32,7 @@
 | `framework.rs` | 619 | 适配 trait、`Platform`、两种内置平台、能力画像、平台注册表 + 门控/绑定对账测试 | `src/device/framework.rs:1-619`；决策记录见 `docs/device-framework-architecture.md` |
 | `registry.rs` | 512 | 档案条目结构、解析、校验、派生反查、栈优先级序、键白名单分组，已落地（含测试） | `src/device/registry.rs:1-512` |
 | `hardware.rs` | 58 | 探测端口 `DeviceProbe` + CPU 参考实现 `CpuProbe`（含测试） | `src/device/hardware.rs:1-58` |
-| `driver/` | 676(主) + 9 子文件 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`；`native.rs` 桥引擎、`libload.rs` 装载器、七后端各一文件（含测试） | `src/device/driver/mod.rs` |
+| `driver.rs` | 3460 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`；native 桥引擎、libload 装载器、七后端薄壳与测试全部内联单文件（不拆子文件） | `src/device/driver.rs` |
 | `firmware.rs` | 96 | 上报端口 `FirmwareReport` + CPU 参考实现 `CpuFirmware` + `Health/FirmwareInfo`（含测试） | `src/device/firmware.rs:1-96` |
 
 【事实】三模块已落地端口契约与主机 CPU 参考实现；真实 OS 枚举、FFI 上下文与实测能力仍属 P2 占位（见 §1.4、§11）。
@@ -396,6 +396,23 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 - **Win 合并回归** `--features cuda,opencl,sycl,vulkan --lib device::driver`：**25 passed / 0 failed**（cuda 6 + opencl 7 + sycl 3 + vulkan 3 + 中立桩 6），既有栈未破。
 - **受限口径**：三栈均只接 f32 matmul（musa 另 hgemm 符号；sycl / vulkan 无 hgemm / softmax）；桥 `alloc/free/upload/download` 槽仍 `None`（L5 缓冲族未回填）；无后端 `Backend::Tensor` 对象，GPU 仍走擦除 `dyn Kernel` 轨。
 
+**跨后端一致性矩阵（P2-16 harness，`testkit/src/cross.rs`）**：共享 f32 matmul 形状清单在 `verify.toml [cross.shapes]`（2×3×2 / 16³ / 64³）；runner 遍历 `backend_factories()` 各已编译栈，命中厂商精确键才与主机参考档 oracle 双跑对账，桥缺失 / 回退 cpu 参考档记 `Skipped` 不计失配；`CrossReport` 按「栈 × 形状」记录 matched / skipped / failed 与 max_abs / max_rel，`summary()` 一行式供日志定位。f16 hgemm 对拍仍由各栈驱动单测按精度容差覆盖。
+
+矩阵实测（f32 matmul，max_abs / max_rel，容差内 matched）：
+
+| 栈 / 设备 | 2×3×2 | 16³ | 64³ |
+| --- | --- | --- | --- |
+| cpu-reference（基线） | 0 / 0 | 0 / 0 | 0 / 0 |
+| Metal `gpu:apple:0`（MBP M5 Pro） | 1.118e-8 / 4.360e-7 | 1.192e-7 / 5.222e-5 | 1.103e-6 / 6.930e-4 |
+| CUDA `gpu:nvidia:0`（Win A3000） | 0 / 0 | 1.192e-7 / 7.288e-6 | 1.222e-6 / 1.360e-4 |
+| OpenCL `gpu:intel:0`（Win UHD750） | 1.118e-8 / 4.360e-7 | 1.192e-7 / 5.222e-5 | 1.222e-6 / 1.360e-4 |
+| SYCL `gpu:intel:0`（Win UHD750，oneAPI setvars） | 1.118e-8 / 4.360e-7 | 1.192e-7 / 5.222e-5 | 1.222e-6 / 1.360e-4 |
+| Vulkan `gpu:intel:0`（Win UHD750） | 1.118e-8 / 4.360e-7 | 1.192e-7 / 5.222e-5 | 1.222e-6 / 1.360e-4 |
+
+- 本机 MBP：`cargo test -p testkit --features llm/metal-mps cross::`；Win 四栈：`cargo test --offline -p testkit --features llm/<cuda|opencl|sycl|vulkan> cross::`（SYCL 须先注入 `setvars.bat`）。四栈各 `matched=6 skipped=0`，driver 段既有对拍同轮复核 cuda 12 / opencl 13 / sycl 9 / vulkan 9 passed、0 failed。
+- 口径：Intel 三栈（OpenCL/SYCL/Vulkan）小形状偏差逐位相同，系该尺寸下误差被主机侧输入物化与 f32 求和顺序主导，设备内核差异未显到 3 位有效数字；三栈厂商精确键命中已由各自 driver 探测 / 固件 / 装配单测独立验证。
+- 待回填：region41 V100 CUDA、sha1 S4000 MUSA 容器当前离线（SSH refused）；ROCm 仍骨架占位无 L4 工厂。Win 采集树为 12/02 快照（storage/tensor 旧版），仅定向同步矩阵三件套，当前仓整树同步留待容器恢复后统一复测。
+
 ---
 
 ## 6. 泛型与零成本抽象
@@ -551,7 +568,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 设备大类 / ISA / 厂商 / 实例标识 / CPU 守卫 | `src/device/device.rs:9-176` |
 | 栈标识 / 能力画像 / 能力标志 / 占位句柄 | `src/device/framework.rs:20-105` |
 | 适配 trait / Platform 捆绑 / 平台注册表 | `src/device/framework.rs:107-357` |
-| 探测 / 驱动 / 上报端口与 CPU 参考实现 | `src/device/hardware.rs`；`src/device/driver/mod.rs`；`src/device/firmware.rs` |
+| 探测 / 驱动 / 上报端口与 CPU 参考实现 | `src/device/hardware.rs`；`src/device/driver.rs`；`src/device/firmware.rs` |
 | 档案条目 / 解析 / 校验 / 派生反查 / 合并 / 栈优先级序 | `src/device/registry.rs:23-340` |
 | 档案键白名单（根段 / active / 条目三轴分组） | `src/device/registry.rs:256-280` |
 | 后端抽象（张量侧） | `src/tensor.rs:160-183,191-251` |
@@ -567,7 +584,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 模块 | 端口 / 类型 | 状态 |
 | --- | --- | --- |
 | `hardware.rs` | `DeviceProbe`、`DetectedDevice`、`CpuProbe` | 已落地端口 + CPU 参考实现；OS 设备枚举属 P2 |
-| `driver/mod.rs` | `NativeDriver`、`CpuDriver` | 已落地端口 + CPU 参考实现；FFI 上下文 / 队列属 P2 |
+| `driver.rs` | `NativeDriver`、`CpuDriver` | 已落地端口 + CPU 参考实现；FFI 上下文 / 队列属 P2 |
 | `firmware.rs` | `FirmwareReport`、`FirmwareInfo`、`Health`、`CpuFirmware` | 已落地端口 + CPU 参考实现；版本读取 / 能力实测属 P2 |
 | `framework.rs` | `Platform`（`FrameworkAdapter` 超 trait + 可选 probe/driver/report）、`ReferencePlatform` / `BundlePlatform` | 已落地；加速器平台三端口待对应栈补齐 |
 | 设备后端 | `DeviceBackend`（与 `Backend` 成对） | 提案，未实现 |

@@ -134,8 +134,8 @@ CoW；内存浪费从连续预分配的 60–80% 降到约 4%；调度器 FCFS /
 
 - 占位 / `NotImplemented` 标记约 45 处，集中在 `device/framework.rs`(14)、`format/container.rs`(5)、
   `device/driver.rs`(4)；随 P2 落地需逐条核销。
-- 三条门禁仍挂起（设备 / 工具链边界）：P2-9 真实 libfuzzer 进程 + 覆盖率反馈 corpus；
-  P2-13 miri 与桥负向矩阵；P2-16 跨平台六后端数值一致性对拍。
+- 设备 / 工具链边界残留：P2-16 跨后端矩阵 harness 已闭环，CPU 基线 + Metal + Win CUDA/OpenCL/SYCL/Vulkan 五栈三形状实测匹配；仅 region41 V100、sha1 S4000 容器离线待恢复后回填，ROCm 占位。P2-9 真实 libfuzzer 进程 + 反馈 corpus 本机已闭环（`fuzz/` crate 9 靶 + xtask 有界阶段）。P2-13 部分闭环：本机 miri 已覆盖 host_slice 守卫矩阵、工厂层纯守卫与类型化正向借用（8 例 0 UB），
+  存储层类型化缓冲对齐边界已闭环；桥缺符号等 forward 拒绝臂仍属真机边界（#58）。
 - 部分可恢复边界仍用 `Internal(String) / Format(String)` 字符串打包，未拆成可匹配变体。
 
 ### 3.3 性能（Performance）— 62 / 100
@@ -216,9 +216,9 @@ CoW；内存浪费从连续预分配的 60–80% 降到约 4%；调度器 FCFS /
 
 | 编号 | 事项 | 现状锚点 | 阻塞条件 |
 | --- | --- | --- | --- |
-| P2-9 | 真实 libfuzzer 进程 + 覆盖率反馈 corpus | `testkit/src/fuzz.rs` 已有靶与 corpus 口径 | 需要 nightly fuzz 工具链 / 覆盖率反馈回路 |
-| P2-13 | miri 与桥负向矩阵 | 桥 alloc/free/upload/download 槽位多为 None | 需要 miri 与真机桥句柄 |
-| P2-16 | 跨平台六后端数值一致性对拍 | `reference/compare.rs` 逐元素容差比对在位 | 需要六栈真机（region41 V100 / sha1 S4000 / Win A3000 等） |
+| P2-9 | 真实 libfuzzer 进程 + 覆盖率反馈 corpus（本机已闭环） | `testkit/src/fuzz.rs` 公共 `EXECUTORS/executor/feed` 分发；`fuzz/` 独立 crate 9 靶 + 种子语料；xtask `fuzz` 阶段逐靶有界驱动 | 仅余：深度长时模糊留手动 `cargo fuzz run`；需 nightly 工具链 |
+| P2-13 | miri 与桥负向矩阵（部分闭环） | `driver.rs` slice_guard 8 例；`storage.rs` OwnedBuffer 类型化缓冲 + host_f32/host_u16 访问器。miri 守卫 + 正向借用 8 例 0 UB | 剩余：桥缺符号/arity/秩/k 拒绝臂需真机桥句柄（#58）；存储层类型化对齐边界已闭环（#59） |
+| P2-16 | 跨平台六后端数值一致性对拍（矩阵 harness 已闭环，五栈真机回填） | `reference/compare.rs` 逐元素容差比对；`testkit/src/cross.rs` 配置驱动跨后端矩阵（`verify.toml [cross.shapes]` 共享 f32 matmul 形状），按栈遍历 `backend_factories`，厂商命中双跑对账、桥缺失回退参考档记 skip，聚合 `CrossReport`（matched/skipped/failed + max_abs/max_rel）。已实测：cpu-reference 3 形状 abs=0；Metal `gpu:apple:0` 3 形状匹配（64³ abs=1.103e-6 / rel=6.930e-4）；Win A3000 CUDA + UHD750 OpenCL/SYCL/Vulkan 四栈各 matched=6 skipped=0，三形状容差内匹配（明细见 `src/device/README.md` 矩阵表） | 待回填：region41 V100 CUDA、sha1 S4000 MUSA 容器当前离线（SSH connection refused）；ROCm 骨架占位；Win 采集树为 12/02 旧快照仅定向同步矩阵三件套，整树当前仓复测待容器恢复；f16 hgemm 对拍仍由各栈驱动单测覆盖 |
 | P2-E1 | paged_kv 写时复制（CoW）写路径 | `paged_kv.rs:6,40-53` fork 纯共享引用 | 设备可写物理块落地后接线 |
 | P2-E2 | 内存抢占 / GPU↔CPU 块换出 | `scheduler.rs` 无逐出臂 | 块预留（P1-A3）先行 |
 | P2-E3 | 计算图融合 / 算子 plan 缓存 | 无 Fusion 后端 | 图 lowering 落地后 |

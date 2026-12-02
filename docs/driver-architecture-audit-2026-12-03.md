@@ -558,3 +558,65 @@ measure 行），raw 3458 → 3460（+2），多出的部分是 helper 的 `#[cf
 **门禁**：default / `--all-features` / 七单 feature `check` 0 error；clippy
 `--workspace --all-targets --all-features` 0 warning；`fmt --check` 干净；`cargo test --workspace`
 538 / 23 / 128 / 36 / 18、6 ignored、0 failed；`--all-features` lib 577 passed、0 failed。
+
+### 10.13 P1-R7 version 事实单一来源化（配置驱动去重）
+
+`native_l3!` 宏此前仍携带 `version = $version:literal` 形参，`ports()` 在档案版本缺失时回退到代码内
+品牌字面量（metal=`Metal`、cuda=`CUDA`、musa=`MUSA`），与 `driver.toml` 三条 `version` 双写，
+构成可漂移的第二事实副本；而 libloading 族在 R3 已统一为「版本缺失回退 `driver.name`」。
+
+本切片删去宏的 `version` 形参，回退口径对齐 `libloading_ports`：
+`driver.version` 缺失 → `driver.name`；三壳调用点去掉重复版本字面量。七栈 toml 均显式配置 version，
+运行期取值不变，移除的只是不可达的字面量副本。
+
+**保留边界复核（哪些仍必须留在 Rust，不能上提 toml）**：
+
+- `#[cfg(feature = "...")]` 编译期门控列表：feature 在编译时由 Cargo 决定，toml 是运行期档案，
+  机制上无法承载，必须保留；
+- native 桥 `llm_dev_count` 等 `llm_*` 符号：自编译桥的 C ABI 契约，不是后端装配事实；
+- `vendor_name` 子串归名表（intel/nvidia/amd/arm/apple 关键词）：若上提 toml，需在 archive 新增
+  顶层解析管线与查找结构，registry 净增代码而 driver.rs 仅省数行，跨文件负收益；它是跨栈共享的
+  闭源分类规则，维持 Rust 侧实现。
+
+**门禁**：default / `--all-features` / 七单 feature `check` 0 error；clippy
+`--workspace --all-targets --all-features` 0 warning；`fmt --check` 干净；`cargo test --workspace`
+538 / 23 / 128 / 36 / 18、6 ignored、0 failed；`--all-features` lib 577 passed、0 failed。
+
+**行数复核**：`driver.rs` raw 3460 → 3460（版本串在原调用行内去除，无行增减）；ncloc 持平 26686。
+本切片收益是消除第二份可漂移的版本事实副本（单一真相源），不是行数删除。
+
+### 10.14 P1-R8 死代码 / 未引用字段专项审计（只读裁决：生产代码零删除）
+
+对 `driver.rs` 全部 `pub(crate)/pub` 定义与 18 处 `#[allow(dead_code)]` 逐项跨仓核对引用，
+把「看似未用」的项分成三类，避免误删 ABI 槽位与预留契约。
+
+#### 10.14.1 分类清单与证据
+
+| 类别 | 项 | 裁决依据 |
+| --- | --- | --- |
+| feature 子集编译缺口槽位 | Bridge 全部 `Fn*` 指针槽（count/name/handle/cap_flags/sgemm/sgemm_idx/hgemm/softmax/host_unregister/destroy/alloc/free/upload/download）、`CAP_FP16/BF16`、`device_name/handle_of/caps_of/measure`、native `enumerate/ctx/handle/measure/destroy` | `--all-features` 下均有读者；单 feature 构建对应壳未编译才被 `allow(dead_code)` 抑制，非死代码 |
+| ADR-S-004 / P2-3 预留契约面 | `CopyDirection` 枚举、`NativeDriver.alloc_buffer/free_buffer` 骨架默认实现、`VendorDriver.destroy` 可选槽、Bridge L5 `alloc/free/upload/download` 缓冲原语 | 文档明确登记为计划接通批次的预留签名；现在删除，接通批次须回补 |
+| 存活装配件 | `VendorProbe/VendorDriver/VendorFirmware`、`vendor_ports`、`kernel_map`、`factory`、`Op`、`driver_entry/driver_archive/c_str/host_unregister/ports/CpuDriver` | 生产装配或外部模块引用：`host_unregister←storage.rs:161`，`ports←framework.rs:348`，`CpuDriver←framework.rs:375` |
+
+**结论**：经编译器（clippy 0 warning，未屏蔽的未用导入/变量已为零）+ 人工跨仓引用核对双重确认，
+**可删除的生产死代码为 0**。`allow(dead_code)` 标记对应的是 feature 子集编译缺口与预留契约，
+不是冗余实现。
+
+#### 10.14.2 附带文档勘误（不计入 ncloc）
+
+`src/device/README.md` 三处仍描述重构前的 `driver/` 多文件目录（`676(主)+9 子文件`、
+`driver/mod.rs`），已订正为单文件 `driver.rs`（3460 行）；文件路径锚点同步更新。
+
+#### 10.14.3 减行空间复核
+
+配置可上提的装配事实（库路径 / probe·driver 符号 / vendor / kernel_prefix / vendor_ids /
+version / handle·sync）已基本进 toml；代码内同构（切片、GEMM、回收、占位句柄）已收束。
+剩余 `allow(dead_code)` 项要么是编译期门控、要么是 ABI 契约、要么是预留契约面。**单文件、不拆
+native 引擎的约束下，安全减行已到硬地板**；继续降行数只能依赖将来接通批次落地预留槽位后，
+回填实际实现而非删骨架，或改判「允许拆 native 引擎到独立文件」。
+
+**门禁**：`check --workspace --all-features` 0 error；clippy
+`--workspace --all-targets --all-features` 0 warning；`fmt --check` 干净；`cargo test --workspace`
+538 / 23 / 128 / 36 / 18、6 ignored、0 failed；`--all-features` lib 577 passed、0 failed。
+
+**行数复核**：`driver.rs` 3460 持平，ncloc 26686 持平；本轮为只读审计 + 文档勘误，无生产代码增减。

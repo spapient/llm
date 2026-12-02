@@ -1758,7 +1758,8 @@ mod tests {
         assert_eq!(cuda.len(), 1);
         for entry in &cuda {
             assert!(!entry.fallback);
-            assert_eq!(entry.dtypes, vec![DType::F32]);
+            // matmul 登记 f32+f16（cuBLAS Sgemm/Hgemm），其余算子仅 f32。
+            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：每条 cuda 精确键必须指定 cuBLAS 内核函数名。
             assert!(entry.cublas.as_deref().is_some_and(|c| c.starts_with("cublas")));
@@ -1777,7 +1778,7 @@ mod tests {
         assert_eq!(sycl.len(), 1);
         for entry in &sycl {
             assert!(!entry.fallback);
-            assert_eq!(entry.dtypes, vec![DType::F32]);
+            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式厂商内核：sycl 精确键必须指定 oneMKL SYCL GEMM 预置内核。
             assert!(entry.sycl.as_deref().is_some_and(|c| c.starts_with("mkl")));
@@ -1796,7 +1797,8 @@ mod tests {
         assert_eq!(vulkan.len(), 1);
         for entry in &vulkan {
             assert!(!entry.fallback);
-            assert_eq!(entry.dtypes, vec![DType::F32]);
+            // matmul 登记 f32+f16；f16 为桥内 fp32 物化适配，非原生 half compute 内核。
+            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
             assert!(frameworks.get(&entry.backend).is_some());
             // 声明式内核：vulkan 精确键必须指定内嵌桥的 compute shader GEMM 符号。
             assert_eq!(entry.vulkan.as_deref(), Some("vkSgemm"));

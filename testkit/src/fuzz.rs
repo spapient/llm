@@ -14,14 +14,21 @@
 //!    以 `hex` 行落盘并带 `minimal witness (after N shrink steps)` 原样 panic，定位成本从
 //!    「一屏随机字节」降到「几个关键字节」。
 //!
-//! 边界：真实 libfuzzer 进程、覆盖率反馈与 corpus 持久化由 xtask `fuzz` 阶段接外部工具
-//! 完成，属 P2；本层只固化 harness 契约，保证无第三方依赖下可被常规测试执行。被边界拒绝
-//! （返回 `Err`）属正常行为，不算失败；失败只指实现方在脏字节上 panic / 越界。
+//! 边界：本层固化 harness 契约与 `cargo test` 离线回灌 / 变异 / 缩减；真实 libFuzzer 进程在
+//! 独立 `fuzz/` crate（`fuzz_targets/<靶>.rs`）中经 [`feed`](feed) 复用同一注册表，由 xtask
+//! `fuzz` 阶段逐靶有界驱动；被边界拒绝（返回 `Err`）属正常行为，不算失败；失败只指实现方
+//! 在脏字节上 panic / 越界。
 
 use crate::corpus::Corpus;
 use crate::rng::Rng;
 use crate::shrink::{minimize, shrink_bytes};
+use llm::device::framework::Framework;
+use llm::device::{DeviceKind, IsaPreference, Vendor};
+use llm::dtype::DType;
+use llm::format::{le_u32, le_u64};
+use llm::profile::parse_operators;
 use llm::std::error::Result;
+use llm::weight::FormatKind;
 
 /// 模糊目标：一段只接受字节、不触碰设备侧的纯逻辑入口。
 pub trait FuzzTarget: Send + Sync {
@@ -279,180 +286,201 @@ fn feed_or_shrink(target: &dyn FuzzTarget, corpus: &Corpus, data: &[u8]) -> Feed
     );
 }
 
+/// 已登记模糊靶名清单（与 `.cargo/testkit/test.toml` fuzz 层 executor 一一对齐）；
+/// 常规 `cargo test`  harness 与外部 libfuzzer 进程共用同一注册表，避免两份包装漂移。
+pub const EXECUTORS: &[&str] = &[
+    "detect_format",
+    "operator_loader",
+    "enum_names",
+    "le_reader",
+    "manifest_parse",
+    "toml_parse",
+    "json_parse",
+    "format_read",
+    "compress_decompress",
+];
+
+/// 按登记名选取静态模糊靶；未知名返回 `None`。
+pub fn executor(name: &str) -> Option<&'static dyn FuzzTarget> {
+    Some(match name {
+        "detect_format" => &DetectFormat,
+        "operator_loader" => &OperatorLoader,
+        "enum_names" => &EnumNames,
+        "le_reader" => &LeReader,
+        "manifest_parse" => &ManifestParse,
+        "toml_parse" => &TomlParse,
+        "json_parse" => &JsonParse,
+        "format_read" => &FormatRead,
+        "compress_decompress" => &CompressDecompress,
+        _ => return None,
+    })
+}
+
+/// 按名喂入任意字节；未知靶静默返回 `Ok`（不构成 panic 路径）。供 libfuzzer 靶直接调用。
+pub fn feed(name: &str, data: &[u8]) -> Result<()> {
+    match executor(name) {
+        Some(target) => target.feed(data),
+        None => Ok(()),
+    }
+}
+
+/// 格式识别：任意字节头不得在探测路径上 panic。
+struct DetectFormat;
+
+impl FuzzTarget for DetectFormat {
+    fn name(&self) -> &str {
+        "format::detect"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let _ = llm::format::detect(data);
+        Ok(())
+    }
+}
+
+/// 算子档案解析：任意文本不得在 TOML 解析路径上 panic。
+struct OperatorLoader;
+
+impl FuzzTarget for OperatorLoader {
+    fn name(&self) -> &str {
+        "loader::parse_operators"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(data);
+        let _ = parse_operators(&text);
+        Ok(())
+    }
+}
+
+/// 枚举名解析：任意字符串归 `None`，不得对未知名 panic。
+struct EnumNames;
+
+impl FuzzTarget for EnumNames {
+    fn name(&self) -> &str {
+        "enum name parsers"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(data);
+        let _ = DType::from_name(&text);
+        let _ = DeviceKind::from_name(&text);
+        let _ = Framework::from_name(&text);
+        let _ = Vendor::from_name(&text);
+        let _ = IsaPreference::from_name(&text);
+        Ok(())
+    }
+}
+
+/// 小端定长读取：随机偏移越界必须返回格式错误，不允许切片 panic。
+struct LeReader;
+
+impl FuzzTarget for LeReader {
+    fn name(&self) -> &str {
+        "format le_u32/le_u64"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let at = data
+            .first()
+            .map(|b| *b as usize % (data.len() + 1))
+            .unwrap_or(0);
+        let _ = le_u32(data, at, "fuzz u32");
+        let _ = le_u64(data, at, "fuzz u64");
+        Ok(())
+    }
+}
+
+/// 分片清单 JSON 解析：任意字节归 `Err`，不允许在 UTF-8 / 文法 / 取值路径 panic。
+struct ManifestParse;
+
+impl FuzzTarget for ManifestParse {
+    fn name(&self) -> &str {
+        "weight manifest parse"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let _ = llm::weight::manifest::ShardManifest::parse(data);
+        Ok(())
+    }
+}
+
+/// TOML 档案解析：任意文本归 `Err`，不允许在表 / 键 / 值 / 数组路径 panic。
+struct TomlParse;
+
+impl FuzzTarget for TomlParse {
+    fn name(&self) -> &str {
+        "std toml parse"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(data);
+        let _ = llm::std::toml::parse(&text);
+        Ok(())
+    }
+}
+
+/// JSON 解析：任意字节归 `Err`，不允许在对象 / 数组 / 字符串转义 / 数值路径 panic。
+struct JsonParse;
+
+impl FuzzTarget for JsonParse {
+    fn name(&self) -> &str {
+        "std json parse"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(data);
+        let _ = llm::std::json::parse(&text);
+        Ok(())
+    }
+}
+
+/// 各格式族读取：同一脏字节在五种线格式上都必须归 `Err`，不允许反序列化 panic。
+struct FormatRead;
+
+impl FuzzTarget for FormatRead {
+    fn name(&self) -> &str {
+        "format read_as"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        for kind in [
+            FormatKind::L2m,
+            FormatKind::SafeTensors,
+            FormatKind::Gguf,
+            FormatKind::Torch,
+            FormatKind::Numpy,
+        ] {
+            let _ = llm::format::read_as(kind, data);
+        }
+        Ok(())
+    }
+}
+
+/// 解压帧：截断 / 越界长度 / 坏校验必须归 `Err`，不允许在帧体解码路径 panic。
+struct CompressDecompress;
+
+impl FuzzTarget for CompressDecompress {
+    fn name(&self) -> &str {
+        "compress decompress"
+    }
+
+    fn feed(&self, data: &[u8]) -> Result<()> {
+        let mut dst = vec![0u8; data.len()];
+        let _ = llm::compress::decompress(data, &mut dst);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    /// 按登记名选取模糊靶；新增模糊用例只需在 `.cargo/testkit/test.toml` 追加 `[[cases]]`。
+    /// 按登记名选取模糊靶；委托到顶层注册表（与外部 libfuzzer 进程共用同一靶）。
     fn target(name: &str) -> Option<&'static dyn FuzzTarget> {
-        Some(match name {
-            "detect_format" => &DetectFormat,
-            "operator_loader" => &OperatorLoader,
-            "enum_names" => &EnumNames,
-            "le_reader" => &LeReader,
-            "manifest_parse" => &ManifestParse,
-            "toml_parse" => &TomlParse,
-            "json_parse" => &JsonParse,
-            "format_read" => &FormatRead,
-            "compress_decompress" => &CompressDecompress,
-            _ => return None,
-        })
+        super::executor(name)
     }
 
     use super::*;
-    use llm::device::framework::Framework;
-    use llm::device::{DeviceKind, IsaPreference, Vendor};
-    use llm::dtype::DType;
-    use llm::format::{le_u32, le_u64};
-    use llm::profile::parse_operators;
     use llm::rstest;
-    use llm::weight::FormatKind;
-
-    /// 格式识别：任意字节头不得在探测路径上 panic。
-    struct DetectFormat;
-
-    impl FuzzTarget for DetectFormat {
-        fn name(&self) -> &str {
-            "format::detect"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let _ = llm::format::detect(data);
-            Ok(())
-        }
-    }
-
-    /// 算子档案解析：任意文本不得在 TOML 解析路径上 panic。
-    struct OperatorLoader;
-
-    impl FuzzTarget for OperatorLoader {
-        fn name(&self) -> &str {
-            "loader::parse_operators"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let text = String::from_utf8_lossy(data);
-            let _ = parse_operators(&text);
-            Ok(())
-        }
-    }
-
-    /// 枚举名解析：任意字符串归 `None`，不得对未知名 panic。
-    struct EnumNames;
-
-    impl FuzzTarget for EnumNames {
-        fn name(&self) -> &str {
-            "enum name parsers"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let text = String::from_utf8_lossy(data);
-            let _ = DType::from_name(&text);
-            let _ = DeviceKind::from_name(&text);
-            let _ = Framework::from_name(&text);
-            let _ = Vendor::from_name(&text);
-            let _ = IsaPreference::from_name(&text);
-            Ok(())
-        }
-    }
-
-    /// 小端定长读取：随机偏移越界必须返回格式错误，不允许切片 panic。
-    struct LeReader;
-
-    impl FuzzTarget for LeReader {
-        fn name(&self) -> &str {
-            "format le_u32/le_u64"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let at = data
-                .first()
-                .map(|b| *b as usize % (data.len() + 1))
-                .unwrap_or(0);
-            let _ = le_u32(data, at, "fuzz u32");
-            let _ = le_u64(data, at, "fuzz u64");
-            Ok(())
-        }
-    }
-
-    /// 分片清单 JSON 解析：任意字节归 `Err`，不允许在 UTF-8 / 文法 / 取值路径 panic。
-    struct ManifestParse;
-
-    impl FuzzTarget for ManifestParse {
-        fn name(&self) -> &str {
-            "weight manifest parse"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let _ = llm::weight::manifest::ShardManifest::parse(data);
-            Ok(())
-        }
-    }
-
-    /// TOML 档案解析：任意文本归 `Err`，不允许在表 / 键 / 值 / 数组路径 panic。
-    struct TomlParse;
-
-    impl FuzzTarget for TomlParse {
-        fn name(&self) -> &str {
-            "std toml parse"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let text = String::from_utf8_lossy(data);
-            let _ = llm::std::toml::parse(&text);
-            Ok(())
-        }
-    }
-
-    /// JSON 解析：任意字节归 `Err`，不允许在对象 / 数组 / 字符串转义 / 数值路径 panic。
-    struct JsonParse;
-
-    impl FuzzTarget for JsonParse {
-        fn name(&self) -> &str {
-            "std json parse"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let text = String::from_utf8_lossy(data);
-            let _ = llm::std::json::parse(&text);
-            Ok(())
-        }
-    }
-
-    /// 各格式族读取：同一脏字节在五种线格式上都必须归 `Err`，不允许反序列化 panic。
-    struct FormatRead;
-
-    impl FuzzTarget for FormatRead {
-        fn name(&self) -> &str {
-            "format read_as"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            for kind in [
-                FormatKind::L2m,
-                FormatKind::SafeTensors,
-                FormatKind::Gguf,
-                FormatKind::Torch,
-                FormatKind::Numpy,
-            ] {
-                let _ = llm::format::read_as(kind, data);
-            }
-            Ok(())
-        }
-    }
-
-    /// 解压帧：截断 / 越界长度 / 坏校验必须归 `Err`，不允许在帧体解码路径 panic。
-    struct CompressDecompress;
-
-    impl FuzzTarget for CompressDecompress {
-        fn name(&self) -> &str {
-            "compress decompress"
-        }
-
-        fn feed(&self, data: &[u8]) -> Result<()> {
-            let mut dst = vec![0u8; data.len()];
-            let _ = llm::compress::decompress(data, &mut dst);
-            Ok(())
-        }
-    }
 
     const SEEDS: [&[u8]; 6] = [
         &[],
@@ -564,7 +592,7 @@ mod tests {
         corpus.record_bytes(&[1, 2, 3]);
         corpus.record_bytes(&[4, 5]);
         // 空种子集：全部喂入都应来自语料库回放。
-        let report = super::run_target_with(&DetectFormat, &[], 8, &corpus);
+        let report = super::run_target_with(super::executor("detect_format").unwrap(), &[], 8, &corpus);
         assert_eq!(report.fed, 2);
         assert_eq!(report.replayed, 2);
         assert!(report.ran());
@@ -572,7 +600,8 @@ mod tests {
 
     rstest!(clean_target_never_records, [] {
         let corpus = temp_corpus("clean");
-        let report = super::run_target_with(&DetectFormat, &SEEDS, 32, &corpus);
+        let target = super::executor("detect_format").expect("detect_format registered");
+        let report = super::run_target_with(target, &SEEDS, 32, &corpus);
         assert!(report.fed > SEEDS.len(), "mutations actually ran");
         assert!(corpus.load().is_empty(), "no witness on a clean target");
         assert!(report.distinct_ops() >= 5, "ops {:?}", report.op_counts);

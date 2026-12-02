@@ -203,12 +203,24 @@ pub fn archive_path(archive_dir: &str) -> PathBuf {
     Path::new(archive_dir).join("measure.tsv")
 }
 
-/// 读旧基线比对当前记录，覆写新归档；归档写入失败不阻断，返回本轮回归告警。
+/// 读旧基线比对当前记录，按 `id` upsert 合并后写回；归档写入失败不阻断，返回本轮回归告警。
+///
+/// 合并而非全量覆写：同一机器上不同后端 / 特性（如 cuda 与 opencl）分轮采集时，互不清理
+/// 对方既有基线；本轮未出现的 id 原样保留。记录按 id 排序，保证 TSV 稳定可 diff。
 pub fn persist(current: &[Record], archive_dir: &str, limit: f64) -> Vec<Regression> {
     let path = archive_path(archive_dir);
     let baseline = read_archive(&path);
     let regressions = compare(current, &baseline, limit);
-    let _ = write_archive(&path, current);
+    let mut merged: HashMap<String, Record> = baseline
+        .into_iter()
+        .map(|record| (record.id.clone(), record))
+        .collect();
+    for record in current {
+        merged.insert(record.id.clone(), record.clone());
+    }
+    let mut records: Vec<Record> = merged.into_values().collect();
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+    let _ = write_archive(&path, &records);
     regressions
 }
 
@@ -332,6 +344,27 @@ mod tests {
         assert_eq!(decoded[0].id, "a");
         assert_eq!(decoded[0].kind, BenchKind::Latency);
         assert!((decoded[1].primary - 1.25e6).abs() < 1e-3);
+    });
+
+    rstest!(persist_upsert_keeps_other_backend_rows, [] {
+        let dir = std::env::temp_dir().join(format!("llm-baseline-upsert-{}", std::process::id()));
+        let first = vec![Record {
+            id: "gpu_nvidia_matmul_64_f32".into(),
+            kind: BenchKind::Latency,
+            primary: 100.0,
+        }];
+        persist(&first, dir.to_str().expect("temp dir"), 0.20);
+        let second = vec![Record {
+            id: "gpu_intel_matmul_64_f32".into(),
+            kind: BenchKind::Latency,
+            primary: 200.0,
+        }];
+        persist(&second, dir.to_str().expect("temp dir"), 0.20);
+        let archived = read_archive(&archive_path(dir.to_str().expect("temp dir")));
+        assert_eq!(archived.len(), 2);
+        assert!(archived.iter().any(|record| record.id == "gpu_nvidia_matmul_64_f32"));
+        assert!(archived.iter().any(|record| record.id == "gpu_intel_matmul_64_f32"));
+        let _ = std::fs::remove_dir_all(&dir);
     });
 
     rstest!(report_from_text_first_run_archives_without_regression, [] {

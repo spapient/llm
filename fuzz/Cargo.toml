@@ -1,0 +1,53 @@
+[package]
+name = "llm-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "libFuzzer process targets for the llm parse/format/compress entry points; each target delegates to the shared testkit fuzz registry to avoid duplicated feed wrappers"
+
+# 标记本目录为 cargo-fuzz 目标包；空 [workspace] 使其脱离根 workspace 的成员清单，
+# 路径依赖仍经 ../testkit → ../llm 单向装配。
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+testkit = { path = "../testkit" }
+
+[[bin]]
+name = "detect_format"
+path = "fuzz_targets/detect_format.rs"
+
+[[bin]]
+name = "operator_loader"
+path = "fuzz_targets/operator_loader.rs"
+
+[[bin]]
+name = "enum_names"
+path = "fuzz_targets/enum_names.rs"
+
+[[bin]]
+name = "le_reader"
+path = "fuzz_targets/le_reader.rs"
+
+[[bin]]
+name = "manifest_parse"
+path = "fuzz_targets/manifest_parse.rs"
+
+[[bin]]
+name = "format_read"
+path = "fuzz_targets/format_read.rs"
+
+[[bin]]
+name = "compress_decompress"
+path = "fuzz_targets/compress_decompress.rs"
+
+[[bin]]
+name = "toml_parse"
+path = "fuzz_targets/toml_parse.rs"
+
+[[bin]]
+name = "json_parse"
+path = "fuzz_targets/json_parse.rs"

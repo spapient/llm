@@ -1,8 +1,9 @@
 //! 阶段选择层单测：默认集、`all`、按 id、分类展开与未知键都可在测试树复核。
 
 use llm::rstest;
+use testkit::gate::GateConfig;
 
-use crate::runner::command_line;
+use crate::runner::{bench_archive_dir, command_line};
 use crate::stage::{self, Stage, Unknown};
 
 rstest!(default_selection_tracks_default_flag, [] {
@@ -157,4 +158,27 @@ rstest!(package_extra_appends_without_separator, [] {
     let stage = Stage::cargo("lint", "lint", "clippy", &["clippy", "--workspace"], false);
     let (_program, args) = command_line(&stage, &["-p".into(), "llm".into()]);
     assert_eq!(args, &["clippy", "--workspace", "-p", "llm"]);
+});
+
+rstest!(gpu_bench_stage_registered_in_bench_category, [] {
+    let stage = stage::STAGES
+        .iter()
+        .find(|stage| stage.id == "gpu-bench")
+        .expect("gpu-bench stage");
+    assert_eq!(stage.category, "bench");
+    assert!(stage.args.contains(&"gpu_"));
+});
+
+rstest!(gpu_bench_archive_dir_isolated_from_cpu, [] {
+    let gate = GateConfig::default();
+    let gpu = stage::STAGES
+        .iter()
+        .find(|stage| stage.id == "gpu-bench")
+        .expect("gpu-bench stage");
+    let cpu = stage::STAGES
+        .iter()
+        .find(|stage| stage.id == "bench")
+        .expect("bench stage");
+    assert_eq!(bench_archive_dir(gpu, &gate), "target/bench/gpu");
+    assert_eq!(bench_archive_dir(cpu, &gate), "target/bench");
 });

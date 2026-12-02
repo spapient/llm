@@ -198,6 +198,25 @@ pub const STAGES: &[Stage] = &[
         ],
         false,
     ),
+    // GPU 真机基准：设备 matmul 用例在 llm lib 测试树（`gpu_` 前缀 ignored），须挂本机后端
+    // feature；feature 由 `LLM_BENCH_FEATURES` 环境变量注入（metal-mps / cuda / musa /
+    // sycl / opencl / vulkan），不落死表。归档复用同一 `target/bench/measure.tsv`，靠 id
+    // 前缀 `gpu_` 与 CPU boundary 基线隔离；跨机器数字不可直接比较，基线绑定同一机器画像。
+    Stage::cargo(
+        "gpu-bench",
+        "bench",
+        "gpu",
+        &[
+            "test",
+            "--release",
+            "--lib",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "gpu_",
+        ],
+        false,
+    ),
     Stage::cargo("miri", "miri", "miri", &["+nightly", "miri", "test"], false),
     Stage::cargo("fuzz", "fuzz", "fuzz", &["fuzz"], false),
     // 变异测试是重量级门禁（每个变异体一次编译 + 测试套件），不进默认集。

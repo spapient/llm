@@ -35,6 +35,8 @@ pub mod cases;
 pub mod corpus;
 pub mod cov;
 #[cfg(test)]
+mod cross;
+#[cfg(test)]
 mod e2e;
 pub mod fuzz;
 pub mod gate;
