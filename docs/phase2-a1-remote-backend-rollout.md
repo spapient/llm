@@ -52,14 +52,17 @@
 ### 3.4 OpenCL · Win（UHD750 NEO）
 - 桥档案 `opencl.toml` 现有 sgemm + hgemm；推广补缓冲族（`clCreateBuffer` / `clEnqueueWriteBuffer` / `clEnqueueReadBuffer`，事件同步口径对齐模板）。
 - 设备面：仅 UHD750 GPU + CPU×2，无 NVIDIA OpenCL；对拍目标限定 NEO GPU。
+- **当前仓复测（#76，副本 `llm-sync-20261202`）**：`--features opencl` check 0 error；driver **10 passed / 0 failed**（map / library loaded / probe 枚举 / real_handle / firmware / hgemm / production / matmul 对拍）；桥 `opencl_bridge.dll` 编译产出；testkit e2e `--features llm/opencl` 1 passed，gpu 阶段 `reason=None`（intel 精确键命中），oracle all_matched。留续：L5 缓冲族未落地。
 
 ### 3.5 SYCL · Win（可达性先行）
 - 先激活 oneAPI 环境（source `setvars.sh`/`setvars.bat` 等效脚本），使 `icx-cl` / `sycl-ls` 入 PATH，再枚举 L0 UHD750 + OpenCL 后端。
 - oneMKL blas 在位可接 `mklSgemm`；oneDNN 缺，DNN 角色本批不接。
 - 旧仓 SYCL 教训（归档 `/Users/fei/code/llm.u`）：`mkl_sycl_blas.dll` 缺失回退 OpenCL 时仍挂 Sycl 标签易误记已验证；缺库 / 缺符号栈在台账与 `framework.toml` 保持 placeholder，不得标接通。
+- **当前仓复测（#76，条件接通，非默认接通）**：oneAPI 2026.0 装于 `C:\Program Files (x86)\Intel\oneAPI`，`setvars.bat` 在位；注入环境后 `icx-cl.exe` / `sycl-ls.exe` 可达，枚举 Level-Zero GPU（UHD750 12.1.0）+ OpenCL GPU UHD750 + CPU×2。桥 `sycl_bridge.dll` 经 icx-cl 2026.0 编译产出，依赖 `sycl9.dll`（compiler/bin）+ `mkl_sycl_blas.6.dll`（mkl/bin），导出 dev 族 + `llm_sgemm`。**根因**：默认测试进程 PATH 不含 oneAPI bin，桥运行期依赖解析失败 → `context()` None → matmul/production 早退假通过（探针 `SYCL_CTX_NONE_SKIP`）；外部 `call setvars.bat` 注入 PATH 后桥装载 `SYCL_CTX_SOME`，matmul 经 oneMKL SYCL 对拍一致。仓内 native 装载逻辑尚未把 oneAPI compiler/mkl bin 加入 DLL 搜索路径，**故 SYCL 栈标「编译链可达、注入运行库路径后接通」，不在默认环境记已接通**；运行期库路径接入列为后续改造。
 
 ### 3.6 Vulkan · Win
 - 无 VulkanSDK，首版仅核验 loader 双设备枚举；L4 `vkSgemm` 对拍与缓冲族待 SDK 到位后排期。
+- **当前仓复测（#76）**：系统 loader `vulkan-1.dll` 在 System32 在位；桥 `vulkan_bridge.dll` 依赖 `vulkan-1.dll` + KERNEL32，编译产出、导出 dev 族 + `llm_sgemm`；`bridge_gpu()` 接通 `intel:0`（UHD750），matmul 四形状（2×2、3×5×7、127×129×33、128×64×64）`vkSgemm` 对拍 reference 一致，driver 5 passed / 0 failed。桥 source 自包含内嵌着色器，未依赖外部 SDK 编译产物。留续：L5 缓冲族；A3000 侧 Vulkan 设备选用未专项核验。
 
 ## 4. 仓同步方案与备份边界
 
@@ -115,3 +118,15 @@
 | ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续（锁 D1 常驻复用批同批落地） |
 
 > MUSA 桥 `llm_hgemm` 符号在位，但 Rust 侧 hgemm 索引入参未接（仍主机指针过渡，对齐 CUDA/Metal 现状）；L3 探测族补齐列为 MUSA 栈后续增量。
+
+### 7.3 Win 多栈达成明细（#76，副本 `llm-sync-20261202`，2026-12-02）
+
+| 验收条 | Win · opencl | Win · sycl | Win · vulkan |
+| --- | --- | --- | --- |
+| ① 当前仓同步 + 解析 0 error | ✓ check 0 error | ✓ check 0 error | ✓ check 0 error |
+| ② L3 枚举 + L4 matmul 当前仓无回归 | ✓ driver 10 passed，UHD750 NEO 枚举 + sgemm/hgemm 对拍一致 | ◑ 编译链可达，桥编出 5 符号；**默认环境**桥装载失败 ctx 早退，外部 `setvars.bat` 注入运行库路径后 ctx Some、matmul 对拍一致；仓内未接 oneAPI bin DLL 搜索 | ✓ driver 5 passed，`bridge_gpu()` 命中 intel:0（UHD750），四形状 vkSgemm 对拍一致 |
+| ③ 桥档案缓冲族 `alloc/free/upload/download` + 回环 | ✗ 留续 | ✗ 留续 | ✗ 留续 |
+| ④ e2e Context→Dispatcher→Kernel→TensorView 贯通 + oracle 对账 | ✓ e2e 1 passed，gpu `reason=None` intel 命中，all_matched | ✗ 默认环境未贯通（运行期库路径缺口）；注入后 driver 层对拍 | ◑ driver 层对拍一致；e2e 与 OpenCL 同 vendor intel，遍历撞首栈，未单独取 gpu 命中 |
+| ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续 | ✗ 留续 | ✗ 留续 |
+
+> SYCL 运行期依赖 `sycl9.dll`（compiler/latest/bin）+ `mkl_sycl_blas.6.dll`（mkl/latest/bin）不在默认 PATH；接入方式（仓内装载逻辑补 DLL 目录搜索，或部署约定外部 source setvars）列为待裁决，旧仓「回退别栈仍挂 Sycl 标签」教训为红线，不得把条件接通记为默认已接通。Vulkan 桥 source 自包含内嵌着色器，未依赖外部 VulkanSDK 编译产物。
