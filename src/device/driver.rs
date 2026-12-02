@@ -132,6 +132,23 @@ impl NativeDriver for CpuDriver {
     }
 }
 
+/// 定长 `i8` C 字符串解码：截到首个 NUL，按 UTF-8 lossy 转 `String`；无 NUL 用满缓冲。
+/// native 桥 / ROCm / Vulkan 枚举设备名共用同一口径，避免三处重复 NUL 截断 + 字节映射。
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl",
+    feature = "musa"
+))]
+pub(crate) fn c_str(buf: &[i8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 // ── 厂商绑定族执行器（自 vendor.rs 并入，零新增文件）─────────────────────────
 
 // 配置驱动的厂商库内核执行器（多后端通用：Apple Metal/MPS、NVIDIA CUDA/cuBLAS …）。
@@ -545,9 +562,7 @@ mod native {
             if unsafe { (self.name)(idx, buf.as_mut_ptr(), buf.len() as i32) } != 0 {
                 return String::new();
             }
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
-            String::from_utf8_lossy(&bytes).into_owned()
+            c_str(&buf)
         }
 
         pub fn handle_of(&self, idx: i32) -> u64 {
@@ -2654,9 +2669,7 @@ mod rocm {
                 if name(buf.as_mut_ptr(), buf.len() as i32, i) != HIP_SUCCESS {
                     continue;
                 }
-                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
-                names.push(String::from_utf8_lossy(&bytes).into_owned());
+                names.push(c_str(&buf));
             }
             (!names.is_empty()).then_some(names)
         }
@@ -2858,19 +2871,7 @@ mod vulkan {
                 let mut props =
                     std::mem::MaybeUninit::<VkPhysicalDeviceProperties>::zeroed().assume_init();
                 get_props(dev, &mut props);
-                let end = props
-                    .device_name
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(props.device_name.len());
-                let bytes = props.device_name[..end]
-                    .iter()
-                    .map(|&b| b as u8)
-                    .collect::<Vec<_>>();
-                out.push((
-                    props.vendor_id,
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                ));
+                out.push((props.vendor_id, c_str(&props.device_name)));
             }
             destroy_instance(instance, std::ptr::null());
             (!out.is_empty()).then_some(out)
