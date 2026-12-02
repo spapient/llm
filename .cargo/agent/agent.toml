@@ -417,6 +417,24 @@ touches = ["src/storage.rs"]
 gate = ["fmt", "clippy", "test", "bench"]
 
 [[task]]
+id = "D1b"
+phase = 3
+kind = "perf"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 2
+title = "P2-1-B 后端 buffer 端口契约：alloc/free 默认实现 + CopyDirection 方向枚举（不接通池与 copy 数据通路）"
+accept = [
+  "NativeDriver 补 alloc_buffer(device, bytes, align) -> Result<BufferId>（默认 UnsupportedDevice）与 free_buffer（默认幂等 Ok，对齐 close 口径）；CopyDirection{HostToDevice, DeviceToHost, DeviceToDevice} 枚举登记方向口径（ADR-S-004）",
+  "未落地栈不静默出数；测试桩覆写 alloc 回固定 BufferId、free 继承默认；3 桩覆盖 CPU 默认降级 / 桩覆写分配 / 方向相等性",
+  "不接通池化、不落统一 copy 数据通路（host 指针 / BufferId 双形态签名留 P2-3）、不改算子写出签名；fmt/clippy/test/bench 绿，all-features 0 error，metal-mps driver 无回归",
+]
+touches = ["src/device/driver.rs"]
+gate = ["fmt", "clippy", "test", "bench"]
+
+[[task]]
 id = "M3"
 phase = 3
 kind = "wire"
