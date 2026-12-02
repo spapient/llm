@@ -150,6 +150,10 @@ mod tests {
         assert_eq!(run(vec!["version".to_owned()]), ExitCode::Ok.as_i32());
     });
 
+    rstest!(run_profile_command_succeeds, [] {
+        assert_eq!(run(vec!["profile".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
     rstest!(run_version_flag_succeeds, [] {
         assert_eq!(run(vec!["--version".to_owned()]), ExitCode::Ok.as_i32());
         assert_eq!(run(vec!["-V".to_owned()]), ExitCode::Ok.as_i32());

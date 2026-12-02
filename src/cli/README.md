@@ -41,7 +41,7 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
 | --- | --- | --- | --- |
 | `version` | `version` | 否 | 包版本与档案 schema 版本，不解析任何 TOML 档案 |
 | `devices` | `list_devices` | 是 | 档案登记的设备画像清单 |
-| `profile` | `list_profile` | 是 | 活动设备与精度 / 量化 / 并行画像 |
+| `profile` | `list_profile` | 是 | 活动设备与精度 / 量化 / 并行 / 引擎预算画像 |
 | `operators` | `list_operators` | 是 | 算子档案登记的算子名与族 |
 
 ### 3.1 输出格式（照 `app.rs` 渲染，不另造格式）
@@ -53,13 +53,14 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
   <kind>:<vendor>:<model> | frameworks=<逗号分隔栈清单> dtypes=<逗号分隔精度> isas=<逗号分隔指令集>
   ```
 
-- `profile`：四行
+- `profile`：五行
 
   ```text
   active: <device> [<framework>]
   precision: compute=<dtype> storage=<dtype> kv_cache=<dtype>
   quant: scheme=<方案> group_size=<整数>
   parallel: data=<rank>/<world> tensor=<rank>/<world> pipeline=<stage>/<world>
+  engine: batch=<批大小> seq=<序列长> block=<块长> util=<显存占比> budget=<新 token 上限> memory=<字节|auto>
   ```
 
 - `operators`：每个算子一行——`<name> [<族>]`。
