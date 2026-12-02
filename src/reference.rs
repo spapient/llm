@@ -1961,8 +1961,9 @@ mod tests {
     use super::kernels::ReferenceKernel;
     use super::kernels::{
         AddAdjoint, EmbeddingAdjoint, LayerNormAdjoint, MatmulAdjoint, MulAdjoint, RefAdd,
-        RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm,
-        RefSilu, RefSoftmax, RmsNormAdjoint, SoftmaxAdjoint,
+        RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMaximum, RefMul,
+        RefRecip, RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub, RmsNormAdjoint,
+        SoftmaxAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -2042,11 +2043,68 @@ mod tests {
     });
 
     crate::rstest!(register_reference_loads_shipped_archive, [] {
-        // register_reference 配置驱动：随仓 registry.toml 的 14 个 native 兜底全部装配。
+        // register_reference 配置驱动：随仓 registry.toml 的 native 兜底条目全部装配。
         let mut dispatcher = Dispatcher::new();
         register_reference(&mut dispatcher, DeviceId::cpu());
         for kind in [OpKind::Matmul, OpKind::Add, OpKind::Softmax, OpKind::Embedding] {
             assert!(dispatcher.select(kind, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[]).is_ok());
+        }
+    });
+
+    crate::rstest!(reference_native_coverage_matches_implemented_kinds, [] {
+        // 覆盖边界可枚举：已落地参考族装配后选核命中；OpKind 已声明但参考档未落地的族，
+        // 选核显式报 Dispatch 错误（无内核），不静默回退到空实现。未落地族属能力缺口，待桥 /
+        // 参考内核落地后再补对拍，本测试锁定当前已实现集合不被悄悄漏登记。
+        let mut dispatcher = Dispatcher::new();
+        register_reference(&mut dispatcher, DeviceId::cpu());
+
+        let implemented = [
+            OpKind::Matmul,
+            OpKind::Gemv,
+            OpKind::Gate,
+            OpKind::Add,
+            OpKind::Sub,
+            OpKind::Mul,
+            OpKind::Scale,
+            OpKind::Sqrt,
+            OpKind::Recip,
+            OpKind::Maximum,
+            OpKind::Silu,
+            OpKind::RmsNorm,
+            OpKind::LayerNorm,
+            OpKind::Softmax,
+            OpKind::Gelu,
+            OpKind::Embedding,
+        ];
+        for kind in implemented {
+            assert!(
+                dispatcher
+                    .select(kind.clone(), DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[])
+                    .is_ok(),
+                "implemented kind `{}` should resolve a native fallback",
+                kind.as_str()
+            );
+        }
+
+        let unimplemented = [
+            OpKind::Attention,
+            OpKind::RoPE,
+            OpKind::RouteTopK,
+            OpKind::Quantize,
+            OpKind::Dequantize,
+            OpKind::AllReduce,
+            OpKind::AllGather,
+            OpKind::ReduceScatter,
+            OpKind::Broadcast,
+        ];
+        for kind in unimplemented {
+            assert!(
+                dispatcher
+                    .select(kind.clone(), DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[])
+                    .is_err(),
+                "unimplemented kind `{}` must not silently resolve",
+                kind.as_str()
+            );
         }
     });
 
@@ -2153,6 +2211,57 @@ mod tests {
             .run_typed::<f32>(&[x, y], &ctx)
             .expect("mul runs");
         assert_eq!(read_f32(&out[0]), &[2.0, 6.0, 12.0, 20.0]);
+    });
+
+    crate::rstest!(reference_sub_elementwise, [] {
+        let x = view_f32(&[3], &[6.0, 9.0, 12.0]);
+        let y = view_f32(&[3], &[2.0, 4.0, 6.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSub
+            .run_typed::<f32>(&[x, y], &ctx)
+            .expect("sub runs");
+        assert_eq!(read_f32(&out[0]), &[4.0, 5.0, 6.0]);
+    });
+
+    crate::rstest!(reference_scale_broadcasts_scalar, [] {
+        let x = view_f32(&[3], &[2.0, 3.0, 4.0]);
+        let scalar = view_f32(&[1], &[2.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefScale
+            .run_typed::<f32>(&[x, scalar], &ctx)
+            .expect("scale runs");
+        assert_eq!(read_f32(&out[0]), &[4.0, 6.0, 8.0]);
+    });
+
+    crate::rstest!(reference_sqrt_elementwise, [] {
+        let x = view_f32(&[3], &[4.0, 9.0, 16.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSqrt
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("sqrt runs");
+        assert_eq!(read_f32(&out[0]), &[2.0, 3.0, 4.0]);
+    });
+
+    crate::rstest!(reference_recip_elementwise, [] {
+        let x = view_f32(&[3], &[2.0, 4.0, 5.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefRecip
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("recip runs");
+        let values = read_f32(&out[0]);
+        for (v, e) in values.iter().zip([0.5, 0.25, 0.2].iter()) {
+            assert!((v - e).abs() < 1e-5);
+        }
+    });
+
+    crate::rstest!(reference_maximum_elementwise, [] {
+        let x = view_f32(&[3], &[3.0, 7.0, 2.0]);
+        let y = view_f32(&[3], &[5.0, 2.0, 2.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefMaximum
+            .run_typed::<f32>(&[x, y], &ctx)
+            .expect("maximum runs");
+        assert_eq!(read_f32(&out[0]), &[5.0, 7.0, 2.0]);
     });
 
     crate::rstest!(reference_silu_matches_sigmoid_gate, [] {
