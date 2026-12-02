@@ -95,3 +95,8 @@ D31	1796248635	P2-16 Win 四栈跨后端矩阵真机回填。矩阵三件套（t
 #measure	1796248635	ncloc=28589 files=96
 D32	1796248763	P2-16 矩阵 harness 测试覆盖补全。cross.rs 新增两例 rstest：report_adjudicates_failure_but_skips_pass 锁聚合裁决——Skipped 行不拖累整份报告通过、计数 matched/skipped 正确，Failed 行（含 max_abs/max_rel/reason）判整份不通过；unregistered_gpu_stack_falls_back_to_skipped 用 reference_dispatcher 对未注册 gpu:nvidia:0 选 Matmul，验证回落参考档时 check_stack 归 Skipped 而非误判失配。连同既有端到端 cross_backend_matrix_matches_oracle，cross 段 3 例。门禁：fmt 干净；clippy --workspace --all-targets --all-features 0 warning；test --workspace --all-features 642/18/23/132/38 0 failed（7 ignored）。ncloc 28589 持平，files 96。
 #measure	1796248763	ncloc=28589 files=96
+#measure	1796249642	ncloc=28939 files=96
+D33	1796252795	维度1 张量类型满分补强。dtype.rs 补全 const 类型族谓词 is_signed_int/is_unsigned_int/is_integer/is_bool/is_packed（与既有 is_float/is_quantized 同集互斥守卫，packed 分类与注册表 codec 集合一致）；新增 finfo()->Option<FloatInfo>{epsilon,max,min,min_positive}，F64/F32/F16/BF16 登记、FP8/整型/Bool/量化 None，守不变量与跨精度 epsilon 顺序（f32<f16<bf16）；native_scalar_name() 反向标量表与 Scalar::DTYPE 全量 11 原生族双向守卫且与 as_str 一致；encode_scalar 方法别名委托关联函数并守字节等价。tensor.rs 抽 check_capacity 公共容量守卫，构造与切片派生复用，offset 溢出走 checked_add。prelude 导出 FloatInfo。新增 4 例 dtype 守卫。门禁：fmt 干净；clippy --workspace --all-targets --all-features 0 error/0 非遗留 warning；test --workspace --all-features 678/18/23/132/38 0 failed（7 ignored）；backends-all 663 0 failed；七单 feature check 全绿。封顶项：设备常驻张量/命令队列/跨后端内存语义属 L5 真机边界，量化逐元素 dequant 属 P2 kernel，BackendTensor 归属校验无生产装配调用方按不预留半成品槽约束未加。ncloc 30230 files 96。
+#measure	1796252795	ncloc=30230 files=96
+#measure	1796252791	ncloc=30230 files=96
+#measure	1796253714	ncloc=31503 files=96
