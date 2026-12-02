@@ -1,6 +1,6 @@
 # A1 真机批 · 远端三机多栈接入路线图
 
-> 状态：**CUDA 双机已接当前仓复测**（region41 V100 + Win A3000，L3 枚举 / L4 cuBLAS 对拍 / e2e gpu 精确键对拍均闭合）；sha1 MUSA、Win OpenCL/SYCL/Vulkan 未动工。本图把 region41（CUDA V100）、sha1（MUSA S4000）、Win（CUDA A3000 + OpenCL UHD750 + SYCL/Vulkan）三台远端机的接入现状、依赖顺序、逐栈缺口、同步方案与批次归属固化为可核对清单。
+> 状态：**CUDA 双机 + MUSA 单机已接当前仓复测**（region41 V100、Win A3000 CUDA + sha1 S4000 MUSA，L3 枚举 / L4 厂商 BLAS 对拍 / e2e gpu 精确键对拍均闭合）；Win OpenCL/SYCL/Vulkan 未动工。本图把 region41（CUDA V100）、sha1（MUSA S4000）、Win（CUDA A3000 + OpenCL UHD750 + SYCL/Vulkan）三台远端机的接入现状、依赖顺序、逐栈缺口、同步方案与批次归属固化为可核对清单。
 > 实测基准：旧快照（2026-12-02 盘点）SSH BatchMode 短超时实证，远端均为**落后本机 A6 之前**的非 git 快照，旧快照通过结论不代表当前仓接线状态；当前仓复测副本见 §3.1 / §3.2，结论以目标机实测日志为准。
 > 红线沿用：不加依赖；测试只用自研 rstest；不改 `reference.rs` 数值语义与既有断言；禁 `#[allow]` 压 dead_code；逐批独立 ship 可回滚；缺库 / 缺符号栈不得标已接通。
 
@@ -47,6 +47,7 @@
 - 编译前 `export PATH=/usr/local/musa/bin:$PATH`；桥档案 `musa.toml` 现有 sgemm + hgemm + host_unregister，推广补 `llm_alloc/free/upload/download`（`musaMalloc` / `musaMemcpy` H2D、D2H）。
 - 测试补齐：旧快照缺 probe / real_handle / firmware 与 hgemm 对拍用例，同步当前仓后按 cuda/metal 同构补 L3 探测族与 f16 用例。
 - libmudnn / libmccl 在位，本批不启用 DNN / 集合通信。
+- **当前仓复测（#75，副本 `/root/llm-sync-20261202`，旧 `/root/llm` 保留未删，备份包 `/root/llm-backup-20261202.tar.gz`）**：driver.rs 3450 行 / members / package `llm` 与本机一致；default 与 `--features musa` check 0 error（libloading 0.9.1 编入）；`cargo test --features musa --lib device::driver` **5 passed / 0 failed**（cpu + vendor close + 3 musa）；桥 `libmusa_bridge.so` 现场编译产出（mcc 5.2.0 / clang 14），`nm -D` 导出 `llm_dev_count/dev_name/dev_handle/cap_flags/sgemm/hgemm/host_unregister`；枚举 MTT S4000 48GB、驱动 5.2.0-server / gmi 2.4.2；`musa_matmul_matches_reference` 经桥 `llm_sgemm`→muBLAS 1.13.0 对拍一致。testkit e2e `--features llm/musa` 1 passed，gpu 阶段 `reason=None`（mthreads 精确键命中，非 skip），oracle 对账 all_matched。留续：MUSA 栈**缺** probe / real_handle / firmware L3 探测族测试（当前仓仅 3 项 musa 用例）；L5 缓冲族与 `sgemm_idx` 桥导出未回填；hgemm 符号在位但 Rust 索引入参未接；Foreign `opaque:0` 未退出。
 
 ### 3.4 OpenCL · Win（UHD750 NEO）
 - 桥档案 `opencl.toml` 现有 sgemm + hgemm；推广补缓冲族（`clCreateBuffer` / `clEnqueueWriteBuffer` / `clEnqueueReadBuffer`，事件同步口径对齐模板）。
@@ -102,3 +103,15 @@
 | ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续（锁 D1 常驻复用批同批落地） | ✗ 留续（同左） |
 
 > 双机当前为**主机指针式**上下行：输入主机向量经桥 `cudaMalloc`/`cudaMemcpy` H2D，cuBLAS SGEMM 后 D2H 回读；L5 设备索引缓冲族（登记表索引 / i64 / `-1` 失败口径对齐 Metal 模板）随 D1 批推广。
+
+### 7.2 MUSA 单机达成明细（#75，sha1 S4000，2026-12-02）
+
+| 验收条 | sha1 · musa |
+| --- | --- |
+| ① 旧快照备份 + 当前仓同步 + 解析 0 error | ✓ 旧 `/root/llm` 保留，备份包 `/root/llm-backup-20261202.tar.gz` 在位；副本 `/root/llm-sync-20261202`；default / musa check 0 error |
+| ② L3 枚举 + L4 matmul 当前仓无回归 | ◑ driver 5 passed（cpu + vendor close + 3 musa），桥 `.so` 编译产出、7 符号在位，S4000 枚举 + muBLAS 对拍一致；**缺** probe / real_handle / firmware 探测族用例 |
+| ③ 桥档案缓冲族 `alloc/free/upload/download` + 回环 | ✗ 留续（现走主机指针 `llm_sgemm`） |
+| ④ e2e Context→Dispatcher→Kernel→TensorView 贯通 + oracle 对账 | ✓ testkit e2e 1 passed，gpu `reason=None` mthreads 精确键命中，all_matched |
+| ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续（锁 D1 常驻复用批同批落地） |
+
+> MUSA 桥 `llm_hgemm` 符号在位，但 Rust 侧 hgemm 索引入参未接（仍主机指针过渡，对齐 CUDA/Metal 现状）；L3 探测族补齐列为 MUSA 栈后续增量。
