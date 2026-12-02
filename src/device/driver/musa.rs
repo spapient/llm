@@ -123,7 +123,7 @@ mod tests {
         let fw = VendorFirmware {
             ownership: musa_ownership(),
             ctx: Some(ctx),
-            version: "MUSA",
+            version: "MUSA".to_string(),
             measure,
         };
         assert_eq!(

@@ -118,7 +118,7 @@ mod tests {
         let fw = VendorFirmware {
             ownership,
             ctx: Some(ctx),
-            version: "CUDA",
+            version: "CUDA".to_string(),
             measure,
         };
         assert_eq!(fw.info(&gpu()).expect("info").driver_version.as_deref(), Some("CUDA"));

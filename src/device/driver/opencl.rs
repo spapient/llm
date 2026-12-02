@@ -165,8 +165,12 @@ pub(crate) fn ports(
     firmware: Option<&FirmwareEntry>,
     ownership: &Ownership,
 ) -> Ports {
-    let _ = (driver, firmware);
+    let _ = firmware;
     let ctx = context();
+    let version = driver
+        .version
+        .clone()
+        .unwrap_or_else(|| "OpenCL".to_string());
     vendor_ports(
         ownership,
         ctx,
@@ -174,7 +178,7 @@ pub(crate) fn ports(
         list_devices,
         handle,
         None,
-        "OpenCL",
+        version,
         measure,
     )
 }
@@ -257,7 +261,7 @@ mod tests {
         let fw = VendorFirmware {
             ownership: intel_ownership(),
             ctx: Some(ctx),
-            version: "OpenCL",
+            version: "OpenCL".to_string(),
             measure,
         };
         assert_eq!(fw.info(&intel_gpu()).expect("info").driver_version.as_deref(), Some("OpenCL"));

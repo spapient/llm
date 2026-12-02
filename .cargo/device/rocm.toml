@@ -15,3 +15,4 @@ driver = "init-context"
 driver_symbols = { init = "hipInit", open = "hipCtxCreate" }
 handle = "opaque"
 sync = true
+version = "ROCm"

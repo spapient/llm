@@ -954,3 +954,4 @@ driver = "opencl-queue"
 driver_symbols = { platform = "clGetPlatformIDs", context = "clCreateContext", queue = "clCreateCommandQueue" }
 handle = "queue"
 sync = true
+version = "OpenCL"

@@ -114,3 +114,4 @@ probe = "cuda-enum"
 driver = "cuda-context"
 handle = "opaque"
 sync = true
+version = "CUDA"

@@ -147,3 +147,4 @@ probe = "none"
 driver = "none"
 handle = "opaque"
 sync = true
+version = "SYCL"

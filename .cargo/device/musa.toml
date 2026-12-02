@@ -195,3 +195,4 @@ probe = "musa-enum"
 driver = "musa-context"
 handle = "opaque"
 sync = true
+version = "MUSA"

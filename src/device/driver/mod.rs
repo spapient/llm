@@ -261,7 +261,7 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
 pub(crate) struct VendorFirmware<C> {
     pub(crate) ownership: Ownership,
     pub(crate) ctx: Option<Arc<C>>,
-    pub(crate) version: &'static str,
+    pub(crate) version: String,
     pub(crate) measure: fn(&C, &Capability) -> Capability,
 }
 
@@ -280,7 +280,7 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
             return Err(FrameError::UnsupportedDevice(device.to_string()));
         }
         Ok(FirmwareInfo {
-            driver_version: Some(self.version.into()),
+            driver_version: Some(self.version.clone()),
             firmware_version: None,
         })
     }
@@ -322,7 +322,7 @@ pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
     enumerate: fn(&C) -> Vec<DetectedDevice>,
     handle: fn(&C) -> usize,
     destroy: Option<fn(&C) -> i32>,
-    version: &'static str,
+    version: String,
     measure: fn(&C, &Capability) -> Capability,
 ) -> Ports {
     Ports::new(
@@ -396,8 +396,12 @@ macro_rules! native_l3 {
             firmware: Option<&FirmwareEntry>,
             ownership: &Ownership,
         ) -> Ports {
-            let _ = (driver, firmware);
+            let _ = firmware;
             let ctx = context();
+            let version = driver
+                .version
+                .clone()
+                .unwrap_or_else(|| $version.to_string());
             vendor_ports(
                 ownership,
                 ctx,
@@ -405,7 +409,7 @@ macro_rules! native_l3 {
                 enumerate,
                 handle,
                 Some(destroy),
-                $version,
+                version,
                 measure,
             )
         }

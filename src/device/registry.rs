@@ -730,6 +730,8 @@ pub struct DriverEntry {
     pub driver_symbols: HashMap<String, String>,
     pub handle: HandleKind,
     pub sync: bool,
+    /// 固件上报的驱动版本串（Metal / CUDA / MUSA / ROCm / SYCL …）；缺失回退代码内默认。
+    pub version: Option<String>,
 }
 
 /// 驱动档案：一条栈一条登记条目。
@@ -865,6 +867,7 @@ fn parse_driver(table: &Table) -> Result<DriverEntry> {
     let driver_symbols = parse_symbols(table, "driver_symbols");
     let handle = toml::enum_opt(table, "handle", &name, HandleKind::from_name)?.unwrap_or_default();
     let sync = extract::<bool>(table, "sync").unwrap_or(false);
+    let version = extract::<String>(table, "version");
     Ok(DriverEntry {
         name,
         binding,
@@ -875,6 +878,7 @@ fn parse_driver(table: &Table) -> Result<DriverEntry> {
         driver_symbols,
         handle,
         sync,
+        version,
     })
 }
 
@@ -1273,6 +1277,7 @@ const DRIVER_ENTRY_KEYS: &[&str] = &[
     "driver_symbols",
     "handle",
     "sync",
+    "version",
 ];
 /// 固件档案根表允许的段。
 const FIRMWARE_ARCHIVE_KEYS: &[&str] = &["meta", "firmwares"];
@@ -1612,6 +1617,20 @@ mod tests {
         let opencl = drivers.get("opencl").expect("opencl driver");
         assert!(opencl.library.iter().any(|l| l.platform.as_deref() == Some("linux")));
         assert_eq!(opencl.handle, HandleKind::Queue);
+        // 固件版本串上提为档案配置：七栈各自声明，代码侧只留通用装配与字面量回退。
+        let expect_version = [
+            ("metal", "Metal"),
+            ("cuda", "CUDA"),
+            ("musa", "MUSA"),
+            ("opencl", "OpenCL"),
+            ("rocm", "ROCm"),
+            ("vulkan", "Vulkan"),
+            ("sycl", "SYCL"),
+        ];
+        for (name, want) in expect_version {
+            let entry = drivers.get(name).expect(name);
+            assert_eq!(entry.version.as_deref(), Some(want), "{name} version");
+        }
     });
 
     crate::rstest!(firmware_archive_loads_with_capability_map, [] {

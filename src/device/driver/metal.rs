@@ -351,7 +351,7 @@ mod tests {
         let fw = VendorFirmware {
             ownership: apple_ownership(),
             ctx: Some(ctx_or_skip()),
-            version: "Metal",
+            version: "Metal".to_string(),
             measure,
         };
         let info = fw.info(&gpu()).expect("info");

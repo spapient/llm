@@ -330,3 +330,4 @@ probe = "metal-devices"
 driver = "metal-queue"
 handle = "queue"
 sync = true
+version = "Metal"

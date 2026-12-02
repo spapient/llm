@@ -63,10 +63,11 @@ pub(crate) fn ports(
     firmware: Option<&FirmwareEntry>,
     ownership: &Ownership,
 ) -> Ports {
-    let _ = (driver, firmware);
+    let _ = firmware;
     let ctx = context();
+    let version = driver.version.clone().unwrap_or_else(|| "SYCL".to_string());
     vendor_ports(
-        ownership, ctx, context, enumerate, handle, None, "SYCL", measure,
+        ownership, ctx, context, enumerate, handle, None, version, measure,
     )
 }
 

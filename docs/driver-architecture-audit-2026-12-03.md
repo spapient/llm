@@ -234,5 +234,30 @@ native 桥 ABI 类型 / `Bridge` 结构 / 编译装载链（`native.rs`）、三
 - **P1-R1**：libloading 三壳（opencl/rocm/vulkan）的 `OnceLock` 上下文缓存 + `Send/Sync` +
   fallback `measure` + `ports` 骨架抽 `cached_context!` / `SharedCtx<C>`，构造闭包由各壳注入。
 - **P1-C1**：`DriverEntry` 增 `vendor/version/kernel_prefix` 可选字段；`version` 先行（`ports` 已持
-  `&DriverEntry`），`kernel_prefix` 受工厂无 entry 签名阻塞需另案。
+  `&DriverEntry`），`kernel_prefix` 受工厂无 entry 签名阻塞需另案。**本轮已落地 `version`**：
+  档案 `[driver].version` 为事实源，七栈 TOML 各自声明；`VendorFirmware.version` 由 `&'static str`
+  改为 `String`，`ports` 读 `driver.version`、缺失回退代码内字面量。`vendor` / `kernel_prefix`
+  仍受探测回调（`fn(&C)` 无 entry 捕获）与工厂静态签名阻塞，留待下一轮装配期闭包改造。
 - **P1-Q1**：rocm 海光厂商轴按库分支打标；**P1-Q2**：收窄 `host_unregister` 门控。
+
+### 9.5 配置化切片：固件版本串上提档案（2026-12-03）
+
+方向纠偏：减代码不是拆文件，而是把「功能职责相同、仅参数不同」的差异上提 TOML，一份通用装配
+代码复用七栈。本轮先收敛最干净的一条轴——固件上报版本串：
+
+- **schema**：`DriverEntry` 新增 `version: Option<String>`，`parse_driver` 经 `extract::<String>`
+  解析，键白名单 `DRIVER_ENTRY_KEYS` 同步加 `version`；缺省 `None`，旧档案向后兼容。
+- **通用装配**：`VendorFirmware.version` / `vendor_ports` 形参由 `&'static str` 改 `String`；
+  `native_l3!` 宏与 opencl/rocm/vulkan/sycl 四壳 `ports` 统一读 `driver.version`，字面量仅作回退。
+- **档案**：七份 `<name>.toml` `[driver]` 各补 `version`（Metal / CUDA / MUSA / OpenCL / ROCm /
+  Vulkan / SYCL），代码侧不再把版本串作为事实源。
+- **测试**：registry 档案装载断言七栈 `version` 与档案值一一对应；壳固件夹具 `version` 改
+  `.to_string()`。
+- **门禁**：默认 / `--all-features` / 七单 feature `cargo check` 0 error；clippy 0 warning；
+  fmt 干净；`cargo test --workspace` 538 / 23 / 128 / 36 / 18，`--all-features` lib 577 passed，
+  0 failed。
+
+**仍留代码侧的差异轴（下一轮）**：`vendor` 标签经 `enumerate: fn(&C)` 回调在探测期归厂商，
+`kernel_prefix` 烤进无 entry 的静态工厂 `KernelFactoryFn`；两者都需要把 entry 配置在装配期
+闭包/上下文中捕获，属同一处签名改造，不在本轮硬上。ABI 常量、C ABI 符号类型、`e.$field`
+访问器、Rust 链接期符号、PCI 厂商表、FNV 常量仍必须留代码（见 §3 判决矩阵）。

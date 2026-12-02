@@ -495,3 +495,4 @@ driver = "vulkan-chain"
 driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue", destroy = "vkDestroyInstance" }
 handle = "queue"
 sync = true
+version = "Vulkan"
