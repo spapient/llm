@@ -2044,6 +2044,54 @@ mod musa {
             assert!(!map.contains_key("softmax"));
         });
 
+        fn musa_ownership() -> Ownership {
+            let mut ownership = Ownership::default();
+            ownership
+                .entry(crate::device::DeviceKind::Gpu)
+                .or_default()
+                .insert(Box::from("mthreads"), Capability::default());
+            ownership
+        }
+
+        crate::rstest!(musa_probe_enumerates_real_device, [] {
+            if context().is_none() {
+                return; // 无摩尔线程设备跳过
+            }
+            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
+            assert!(!devices.is_empty(), "本机应枚举到 MUSA 设备");
+            assert_eq!(devices[0].id.vendor.as_str(), "mthreads");
+            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
+        });
+
+        crate::rstest!(musa_driver_real_handle, [] {
+            let Some(ctx) = context() else { return };
+            let driver = VendorDriver {
+                ownership: musa_ownership(),
+                ctx: Some(ctx),
+                handle,
+                destroy: None,
+            };
+            assert!(driver.supports(&gpu()));
+            assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
+            let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
+            assert!(!driver.supports(&nvidia));
+        });
+
+        crate::rstest!(musa_firmware_reports_real, [] {
+            let Some(ctx) = context() else { return };
+            let fw = VendorFirmware {
+                ownership: musa_ownership(),
+                ctx: Some(ctx),
+                version: "MUSA",
+                measure,
+            };
+            assert_eq!(
+                fw.info(&gpu()).expect("info").driver_version.as_deref(),
+                Some("MUSA")
+            );
+            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
+        });
+
         // 矩阵乘：真机 muBLAS 厂商内核 vs 主机 oracle（摩尔线程 GPU 真机对拍）。
         crate::rstest!(musa_matmul_matches_reference, [] {
             if context().is_none() {
