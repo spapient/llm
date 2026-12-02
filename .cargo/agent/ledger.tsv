@@ -38,3 +38,5 @@ G7	1796161399	backend_factories() 从 pipeline cfg 数组抽取公开口、assem
 #measure	1796181739	ncloc=25319 files=82
 #measure	1796183193	ncloc=25282 files=82
 A9	1796183301	fmt 干净；clippy --all-targets 0 warning；nextest 633 passed/8 skipped/0 failed；all-features check 0 error；metal-mps driver 14 passed；testkit e2e 1 passed；NCLOC 25319→25282 · 04c5b21
+#measure	1796205100	ncloc=25337 files=82
+D1a	1796205100	P2-1-A 中立标识簿籍：BufferId=usize 别名；StorageKind Foreign{opaque}→Device{buffer_id}；Storage::from_device 构造器（align>0 + 非 CPU 校验）；buffer_id() 访问器；host_bytes Device→None；Drop 骨架 no-op 零值不解引用；4 桩测试（簿籍/零值占位/CPU 拒/align 拒）。fmt 干净；clippy --all-targets 0；nextest 637 passed/8 skipped/0 failed；all-features check 0 error；metal-mps driver 14 passed；bench 阶段通过 · 29ec6ee

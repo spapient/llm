@@ -399,6 +399,24 @@ touches = ["src/reference.rs", "src/storage.rs", "src/context.rs"]
 gate = ["fmt", "clippy", "test", "bench"]
 
 [[task]]
+id = "D1a"
+phase = 3
+kind = "perf"
+net_lines = 0
+entries = 0
+blocking = false
+impact = 2
+risk = 2
+title = "P2-1-A 设备缓冲标识簿籍：BufferId + StorageKind::Device 中立接缝（不接后端分配）"
+accept = [
+  "BufferId=usize 别名（与 NativeHandle.raw 同口径）；StorageKind::Foreign{opaque} 替换为 Device{buffer_id}；中立 Storage 只簿籍 dtype/device/align/byte_len/buffer_id，不持后端指针类型（ADR-S-001）",
+  "Storage::from_device 构造器校验 align>0 与非 CPU；buffer_id() 访问器；host_bytes() 对 Device 返 None；Drop 骨架 no-op、零值 buffer_id 不解引用（ADR-S-005）；4 桩测试覆盖簿籍 / 零值占位 / CPU 拒绝 / align 拒绝",
+  "不接具体后端分配、不接通池化与算子 &mut 写出签名；fmt/clippy/test/bench 门禁绿，all-features 0 error，metal-mps driver 14 passed，既有数值对拍断言不破",
+]
+touches = ["src/storage.rs"]
+gate = ["fmt", "clippy", "test", "bench"]
+
+[[task]]
 id = "M3"
 phase = 3
 kind = "wire"
