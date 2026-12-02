@@ -1,5 +1,5 @@
 //! 底层内存块。`TensorView` 只是它的视图：共享 `Arc<Storage>`，
-//! 视图之间不复制字节；块归属（Owned / Slice / Foreign）与字节长度在构造期固定，
+//! 视图之间不复制字节；块归属（Owned / Slice / Device）与字节长度在构造期固定，
 //! 复用池与跨块分配属 P2 接线边界，骨架期不经池中转。
 
 use crate::device::DeviceId;
@@ -117,6 +117,10 @@ impl Drop for MmapBlock {
     }
 }
 
+/// 后端分配回写的不透明设备缓冲标识；零值为骨架占位，主机侧不解引用（ADR-S-001）。
+/// 与 [`crate::device::framework::NativeHandle`] 的 `raw` 同口径；真实索引由后端端口回写。
+pub type BufferId = usize;
+
 /// 存储归属。
 pub enum StorageKind {
     /// 本进程持有并拥有的字节向量。
@@ -127,8 +131,9 @@ pub enum StorageKind {
         byte_offset: usize,
         len: usize,
     },
-    /// 设备侧不透明句柄：内核指针 / USM / 显存引用，主机侧不解引用。
-    Foreign { opaque: usize },
+    /// 设备常驻缓冲：仅簿籍后端回写的 [`BufferId`]，主机侧不解引用；
+    /// 真实分配 / 释放由后端适配端口收口，中立层不持后端指针类型（ADR-S-001）。
+    Device { buffer_id: BufferId },
 }
 
 #[cfg(any(
@@ -143,7 +148,9 @@ pub enum StorageKind {
 impl Drop for Storage {
     fn drop(&mut self) {
         // native 桥持久页锁定联动：host 内存释放前通知已加载桥按区间注销。
-        // CPU / Foreign（设备句柄）无 host 注册，直接返回；字段在 drop 之后才释放，区间仍有效。
+        // CPU / Device 无 host 注册，直接返回；Device 的 buffer 释放走后端适配端口
+        // （ADR-S-005），骨架态端口缺省为 no-op，零值 buffer_id 不解引用。字段在 drop
+        // 之后才释放，host 区间仍有效。
         if self.device.is_cpu() {
             return;
         }
@@ -160,7 +167,7 @@ impl std::fmt::Debug for StorageKind {
             StorageKind::Slice {
                 byte_offset, len, ..
             } => write!(f, "Slice@{byte_offset}+{len}B"),
-            StorageKind::Foreign { opaque } => write!(f, "Foreign(0x{opaque:x})"),
+            StorageKind::Device { buffer_id } => write!(f, "Device({buffer_id})"),
         }
     }
 }
@@ -176,7 +183,7 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// 在指定设备上按字节数分配主机侧存储（设备侧分配走 `Foreign` 句柄路径）。
+    /// 在指定设备上按字节数分配主机侧存储（设备侧分配经后端端口回写 [`BufferId`]）。
     pub fn alloc(
         byte_len: usize,
         dtype: DType,
@@ -196,15 +203,41 @@ impl Storage {
                 byte_len,
             }))
         } else {
-            // 设备侧：由 framework 适配返回不透明句柄，这里仅登记占用。
+            // 设备侧：后端端口尚未接通（P2-1 骨架），仅以零值标识登记占用，不解引用。
             Ok(Arc::new(Self {
-                kind: StorageKind::Foreign { opaque: 0 },
+                kind: StorageKind::Device { buffer_id: 0 },
                 dtype,
                 device,
                 align,
                 byte_len,
             }))
         }
+    }
+
+    /// 装配一块归属设备的常驻缓冲（P2-1 标识簿籍）：仅登记后端回写的 `buffer_id`，
+    /// 中立层不分配、不解引用；主机侧访问经 [`host_bytes`](Self::host_bytes) 返回 `None`。
+    pub fn from_device(
+        buffer_id: BufferId,
+        dtype: DType,
+        device: DeviceId,
+        align: usize,
+        byte_len: usize,
+    ) -> Result<Arc<Self>> {
+        if align == 0 {
+            return Err(FrameError::InvalidState("storage align must be > 0".into()));
+        }
+        if device.is_cpu() {
+            return Err(FrameError::InvalidState(
+                "device storage requires a non-CPU device".into(),
+            ));
+        }
+        Ok(Arc::new(Self {
+            kind: StorageKind::Device { buffer_id },
+            dtype,
+            device,
+            align,
+            byte_len,
+        }))
     }
 
     /// 由主机字节块装配已就绪存储（参考内核产出 / 测试夹具用）；对齐按 1 处理。
@@ -318,7 +351,15 @@ impl Storage {
                 byte_offset,
                 len,
             } => Some(&base.bytes()[*byte_offset..*byte_offset + len]),
-            StorageKind::Foreign { .. } => None,
+            StorageKind::Device { .. } => None,
+        }
+    }
+
+    /// 设备缓冲标识；主机归属块（Owned / Slice）返回 `None`。
+    pub fn buffer_id(&self) -> Option<BufferId> {
+        match &self.kind {
+            StorageKind::Device { buffer_id } => Some(*buffer_id),
+            StorageKind::Owned { .. } | StorageKind::Slice { .. } => None,
         }
     }
 }
@@ -351,7 +392,7 @@ fn vec_u16_into_bytes(v: Vec<u16>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceId;
+    use crate::device::{DeviceId, Vendor};
     use crate::dtype::DType;
 
     struct Bytes(Vec<u8>);
@@ -375,6 +416,35 @@ mod tests {
 
     crate::rstest!(alloc_zero_align_rejected, [] {
         assert!(Storage::alloc(16, DType::F32, DeviceId::cpu(), 0).is_err());
+    });
+
+    crate::rstest!(device_storage_registers_buffer_id, [] {
+        let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        let storage =
+            Storage::from_device(7, DType::F32, gpu.clone(), 16, 64).expect("device storage");
+        assert_eq!(storage.byte_len(), 64);
+        assert_eq!(storage.dtype(), DType::F32);
+        assert_eq!(storage.align(), 16);
+        assert!(!storage.device().is_cpu());
+        assert_eq!(storage.buffer_id(), Some(7));
+        assert!(storage.host_bytes().is_none());
+        assert!(format!("{storage:?}").contains("Device(7)"));
+    });
+
+    crate::rstest!(device_storage_zero_id_is_placeholder, [] {
+        let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        let storage = Storage::from_device(0, DType::F32, gpu, 1, 4).expect("placeholder");
+        assert_eq!(storage.buffer_id(), Some(0));
+        assert!(storage.host_bytes().is_none());
+    });
+
+    crate::rstest!(device_storage_cpu_rejected, [] {
+        assert!(Storage::from_device(1, DType::F32, DeviceId::cpu(), 1, 4).is_err());
+    });
+
+    crate::rstest!(device_storage_zero_align_rejected, [] {
+        let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        assert!(Storage::from_device(1, DType::F32, gpu, 0, 4).is_err());
     });
 
     crate::rstest!(from_block_within_bounds, [] {
