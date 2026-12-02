@@ -1,6 +1,6 @@
 # 设备常驻 Storage 抽象设计（主机块 ↔ 设备常驻缓冲接缝）
 
-状态：设计定稿，未动代码。锚点：`src/storage.rs`（`Storage` / `StorageKind` / `MemoryBlock`）、`src/context.rs`（`MemoryPool` 簿籍）、`src/device/framework.rs`（`FrameworkAdapter` / `NativeHandle`）、`src/device/driver.rs`（桥 C ABI / `host_unregister` Drop 联动）。
+状态：设计定稿，未动代码。锚点：`src/storage.rs`（`Storage` / `StorageKind` / `MemoryBlock`）、`src/context.rs`（上下文仅 device/framework/adapter 三槽，池簿籍为 P2 预留）、`src/device/framework.rs`（`FrameworkAdapter` / `NativeHandle`）、`src/device/driver.rs`（桥 C ABI / `host_unregister` Drop 联动）。
 
 ## 1. 现状与目标
 
@@ -12,7 +12,7 @@
   - `Foreign { opaque: usize }`：设备侧不透明句柄占位，主机侧不解引用；当前 `alloc` 在非 CPU 设备上只建 `Foreign { opaque: 0 }`，**仅登记占用，无真实设备分配**。
 - `host_bytes()`：`Owned` / `Slice` 返回主机字节块，`Foreign` 返回 `None`；reference 主机内核读视图在此显式拒绝设备存储。
 - Drop 联动：非 CPU 且 `host_bytes()` 存在时，`Storage::drop` 调 `driver::host_unregister(ptr, len)`，把释放区间广播给所有已加载 native 桥，注销桥内持久 pin 注册表；CPU / Foreign 无 host 注册，直接返回。
-- `MemoryPool`（`context.rs`）是**纯簿籍层**：尺寸类空闲槽 `BTreeMap<usize, Vec<usize>>` + `allocated_bytes` 记账 + `cap` 占位（`usize::MAX/4`）；不持有任何真实指针，也不区分 host / device。
+- 池簿籍属 **P2 预留**：`context.rs:3-4` 注释明令骨架期不在上下文预埋池 / 休眠设施，当前 `Context` 仅持 `device / framework / adapter` 三槽，无尺寸类空闲槽、字节记账或容量字段。下列 ADR-S-002 / S-003 描述的 `MemoryPool` 簿籍层为后端落地时的设计目标，非现状在位实现。
 - `FrameworkAdapter` 现有端口：`framework / supports / native_handle / capability`；**无 buffer 分配 / 拷贝 / 释放方法**。`NativeHandle { raw: usize }` 为上下文 / 队列不opaque句柄，零值占位。
 - 桥统一 C ABI 现有符号：`llm_dev_count / llm_dev_name / llm_dev_handle / llm_cap_flags / llm_sgemm / llm_hgemm / llm_softmax / llm_host_unregister`；无设备 buffer `alloc / free / copy` 符号。
 - `TensorView` 持有 `Arc<Storage>`；reshape / slice 只改视图元数据，不复制字节。
@@ -87,7 +87,7 @@ graph TD
 
 ### ADR-S-002 权重常驻与激活临时缓冲分簿籍，不共用一条回收路径
 
-- **现状**：`MemoryPool` 未区分生命周期；真机证据显示重复 H2D 主因是激活 / 权重每轮重上行。
+- **现状**：池簿籍尚未落地（骨架期上下文无池槽）；真机证据显示重复 H2D 主因是激活 / 权重每轮重上行，P2 池化需先区分两类生命周期。
 - **决策**：两类设备缓冲分簿籍：
   - **权重常驻（persistent）**：权重加载期经一次 H2D 落到设备 buffer，模型存活期内驻留；不进激活空闲链，Drop（模型卸载）才走后端 `free`。对齐 Burn persistent memory：长期驻留张量独立于临时池。
   - **激活临时（scoped）**：前向中间量经 `MemoryPool` 尺寸类槽复用；前向结束回收入空闲链，供下一轮同尺寸类命中复用。
@@ -98,9 +98,9 @@ graph TD
 
 ### ADR-S-003 MemoryPool 保持簿籍层，真实设备指针由后端 buffer 句柄托管
 
-- **现状**：池只出槽号（`next_slot` / 空闲链），不持有指针；`cap` 占位 `usize::MAX/4`，释放不回收 `allocated_bytes`（P2 已知项）。
+- **现状**：骨架期无池实现；下列簿籍口径（出槽号不持指针、容量上限、字节记账）为 P2 落地目标，当前源码不存在 `next_slot` / 空闲链 / `cap` / `allocated_bytes` 字段。
 - **决策**：池职责不变——尺寸类匹配 + 槽号分配 + 字节记账。设备 buffer 的真实指针 / VA / USM 地址由后端端口返回的 `BufferId` 托管，池只记录槽号与字节数。P2 接通时按 `device` 分簿籍（host 池与各 device 池分立），`cap` 由探测显存 × `gpu_memory_utilization` 回填。
-- **后果**：池可先于后端落地存在（当前骨架态）；后端替换不影响簿籍算法。尺寸类策略沿用现有 `size_class`（对齐到幂二）。
+- **后果**：池为中立簿籍层，落地后后端替换不影响簿籍算法；尺寸类策略沿用现有 `size_class`（对齐到幂二）。
 - **备选**：*池直接持有后端 buffer 指针* —— 否决。池在 `context` 中立层，持有指针会把后端类型引入簿籍层；且 host mmap 块与设备 buffer 生命周期语义不同，不宜同结构。
 
 ### ADR-S-004 拷贝原语收口为后端适配端口，Storage 自身不内联 memcpy
@@ -121,7 +121,7 @@ graph TD
 
 ### ADR-S-006 流与并发归属 Context；骨架期单流同步，多流异步留 P2
 
-- **现状**：`Context` 持有 `StreamQueue`（轮询多流占位）；桥内 gemm 提交后 `q.wait()` 同步。
+- **现状**：骨架期 `Context` 未持流 / 队列（`context.rs:3-4`）；桥内 gemm 提交后同步等待。多流队列为 P2 预留，当前源码不存在 `StreamQueue`。
 - **决策**：buffer 分配 / 拷贝 / 内核提交绑定 `Context` 当前流；设备 buffer 不跨流共享未同步的写入。骨架期维持同步口径；多流并发、计算 / 拷贝异步重叠（pinned 路径可再评估，见 F21）随激活池化落地一并接入。
 - **后果**：骨架期无竞态窗口；异步流水不预埋未接线的流依赖。
 - **备选**：*buffer 自持有独立流队列* —— 否决。流归属执行上下文，buffer 自管流会造成上下文 / 缓冲两套调度口径。

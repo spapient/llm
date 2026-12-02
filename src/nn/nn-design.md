@@ -606,7 +606,7 @@ eps = 1e-5
 | 视图零拷贝 | `TensorView` 共享 `Arc<Storage>`，视图不复制字节【`src/tensor.rs:18,93`】 | 层间传递视图句柄；装配 / 前向不序列化权重 |
 | 参数树遍历 | `state_dict` 一次递归收集【`src/prof/module.rs:31-52`】 | 容器登记单一注册源，避免双重遍历；遍历结果可缓存为扁平索引 |
 | 选核执行 | `run_one` 单算子路径复用【`src/pipeline.rs:52-61`】 | 层前向仍逐算子走注册表，不在层内旁路自研内核 |
-| 资源池化 | `MemoryPool` 尺寸类空闲槽复用【`src/context.rs:52-79`】 | 层不自行分配中间缓冲；中间量经 `Context` 结果表 / 池流转 |
+| 资源池化 | 【P2 预留】尺寸类空闲槽池簿籍，骨架期未在 `Context` 预埋（`src/context.rs:3-4`） | 层不自行分配中间缓冲；中间量经 `Context` 结果表 / 池流转 |
 | 装配解析 | 注册表按设备选适配【`src/device/framework.rs:331`】 | 【提案】`LayerRegistry` 族→工厂用 `HashMap` 索引，装配查询 O(1) |
 | 单态内联 | release `opt-level=3` + thin LTO【`Cargo.toml:19-21`】 | 泛型核心保持单态可内联；擦除边界不污染热点 |
 | 权重查找 | `ParameterSet::get` 线性 `find`【`src/prof/parameter.rs:106-108`】 | 【提案】装配期按名建索引；前向热路径不重复按名扫描 |

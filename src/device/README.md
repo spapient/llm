@@ -236,7 +236,7 @@ pub trait DeviceProbe: Send + Sync {
 
 #### 4.4.2 `driver.rs` —— 驱动 / 库资源层
 
-职责：原生库加载、句柄生命周期。命令流归属 pipeline 层 `StreamQueue`，设备端口不回引 pipeline（保持单向分层）；流工厂待 `DeviceBackend`（§4.2）落地时再挂接。
+职责：原生库加载、句柄生命周期。命令流 / 流队列属 P2 接线边界，骨架期未落地（`src/context.rs:3-4` 注释：不在上下文预埋休眠设施）；设备端口不回引 pipeline（保持单向分层）；流工厂待 `DeviceBackend`（§4.2）落地时再挂接。
 
 ```rust
 /// 一条原生栈的驱动实例；持有库句柄 / 上下文生命周期。【已落地：`src/device/driver.rs`】
@@ -251,7 +251,7 @@ pub trait NativeDriver: Send + Sync {
 ```
 
 衔接点：
-- 内存分配对接 `MemoryPool` 簿籍层；真实指针/VA 由驱动托管，池只记尺寸类与槽位【`src/context.rs`】。
+- 内存分配 / 池簿籍属 P2 预留：骨架期未在上下文预埋池槽（`src/context.rs:3-4`）；真实指针 / VA 由后端驱动托管，尺寸类簿籍待后端落地后接入。
 - 句柄所有权与 `Send/Sync` 约定随驱动实现显式论证（见 6.4）。
 
 #### 4.4.3 `firmware.rs` —— 固件 / 实测层
@@ -425,8 +425,8 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 机制 | 现状依据 | 后续要点 |
 | --- | --- | --- |
 | 视图零拷贝 | `TensorView` 共享 `Arc<Storage>`，视图不复制字节【`src/tensor.rs:17`】 | 设备缓冲跨边界也经视图出口，不做序列化拷贝 |
-| 资源池化 | `MemoryPool` 按尺寸类挂空闲槽位复用【`src/context.rs`】 | 驱动分配对接同一簿籍；真实 VA 由驱动托管 |
-| 命令流轮转 | `StreamQueue` 多流轮转【`src/context.rs`】 | 驱动 `make_stream` 产出的流接入该队列 |
+| 资源池化 | 【P2 预留】尺寸类空闲槽池簿籍，骨架期未在 `Context` 预埋（`src/context.rs:3-4`） | 驱动分配对接同一簿籍；真实 VA 由驱动托管 |
+| 命令流轮转 | 【P2 预留】多流轮转队列，骨架期未落地（`src/context.rs:3-4`） | 驱动 `make_stream` 产出的流接入该队列 |
 | 适配解析缓存 | 归属快照按 `kind + vendor` 命中，查询不回扫设备档案【`src/device/framework.rs`】 | 活动设备适配在 `Context` 内缓存一次 |
 | 选核索引 | 现状 `config_by_kind` 为线性 `values().find`【`src/registry.rs`】 | 【提案】族→配置名、设备→条目建 `HashMap`，查询 O(1) |
 | 代价模型 | `autotune_cost` 默认 0，策略位次排序【`src/contract.rs`】 | 【提案】固件/基准实测代价回填，多栈并存时按代价选核 |
