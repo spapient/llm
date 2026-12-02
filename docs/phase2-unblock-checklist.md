@@ -78,6 +78,7 @@
 **环境前提**
 - [x] 首条贯通栈选定：优先 CPU 参考栈（native reference）先把链路跑通对拍，不依赖真机；真机栈作为第二步回读句柄。A2（`bcb02d0`）已把 e2e 回路参考档回退从形状校验升级为 oracle 容差对账，主机参考栈对拍闭环。
 - [x] 真机候选复测：本机 Metal（`--features metal-mps` 11 项 driver 测试全过：probe 枚举、real_handle registryID 非零、firmware Healthy、matmul/hgemm/softmax 对拍 reference 一致 + A6 close 四分支；本轮复测 `nextest` 633/8/0、default clippy 0、clang++ 21 在位、桥缓存命中）。远端三机**旧快照** L3/L4 已本轮 SSH 实测：region41 V100 CUDA 7 passed（12.6 库，对拍一致）、sha1 S4000 MUSA 4 passed（对拍一致）、Win A3000 CUDA 7 passed + UHD750 OpenCL 8 passed（对拍一致）；远端仓均落后本机 A6，**当前仓同步后须复测无回归**；Win SYCL/Vulkan、sha1 hgemm 尚未验证。
+- [x] **CUDA 双机当前仓复测（#74）**：region41 V100（副本 `/root/llm-sync-20261202`）与 Win A3000（副本 `llm-sync-20261202`）同步当前仓后 default / cuda check 0 error，driver **8 passed / 0 failed**，桥产物与 5 符号在位，e2e gpu 阶段 `reason=None` 精确键命中、oracle all_matched。Win 根因：`cuda.toml` windows 段缺 vcvars env 致 nvcc 找不到 cl.exe（桥未编译、ctx 早退假通过），已补 vcvars64 env。双机 L5 缓冲族 / Foreign `opaque:0` 退出仍留续；sha1 MUSA、Win OpenCL/SYCL/Vulkan 当前仓复测未动工。
 
 **接线前提**（在位能力与 G1–G9 缺口、S1–S5 子切片见 `phase2-a1-x2-metal-gap.md`；Rust↔桥 FFI 签名 / 所有权 / 待定裁决见 `phase2-a1-s1s3-ffi-contract.md`；行号级落码步骤 / 签名 / 门禁 / 回滚见 `phase2-a1-build-execution.md`）
 - [~] `FrameworkAdapter::native_handle`（`device/framework.rs:143`）返回真实句柄，替换 `placeholder_handle`（`:514`）的 `NativeHandle::NULL`（`:131`）占位。A4（`b237b41`）已打通 adapter→driver 委托接缝；真机设备 / 队列对象句柄上提仍待 X2-G1（桥 `llm_queue` 导出 + 内核缓存队列位）。
@@ -163,7 +164,7 @@ D4 热路径去重复用 ─────┘
 
 ## 5. 不臆断声明
 
-- region41 / sha1 / Win 本轮已在**旧快照**上离线编译本仓并跑通 L3 探针 + L4 matmul 回读对拍（见 §1.2–1.4 实测行）；但这些快照落后本机 A6 之前，**不代表当前仓接线状态**，且 L5 设备缓冲（alloc/free/upload/download/Foreign 登记）在所有远端栈均未落地。接入当前代码前须先备份旧快照并同步 src/.cargo/device/Cargo.toml/Cargo.lock/成员目录，同步后在目标机复测无回归。
+- region41 / sha1 / Win 本轮已在**旧快照**上离线编译本仓并跑通 L3 探针 + L4 matmul 回读对拍（见 §1.2–1.4 实测行）；但这些快照落后本机 A6 之前，**不代表当前仓接线状态**，且 L5 设备缓冲（alloc/free/upload/download/Foreign 登记）在所有远端栈均未落地。接入当前代码前须先备份旧快照并同步 src/.cargo/device/Cargo.toml/Cargo.lock/成员目录，同步后在目标机复测无回归。**进展（#74）**：region41 V100 与 Win A3000 CUDA 已按此边界完成当前仓同步复测（副本目录、旧快照保留、check 0 error、driver 8 passed、e2e gpu 命中对拍）；sha1 MUSA 与 Win OpenCL/SYCL/Vulkan 仍停留在旧快照结论，待同步复测。
 - 除 r20 与本轮旧快照已观测的 Metal / OpenCL / CUDA / MUSA L4 条件路径外，各栈 L4 f16 回读、L5 常驻队列与缓冲、异步同步、数值边界与性能均为 `unknown`，动工前须在目标机复测并留日志。
 - 环境表中标 `memory` 的库版本 / 设备能力可能已漂移，不得作为已验证结论引用；接入前以目标机 `sycl-ls` / `clinfo` / `nvidia-smi` / Vulkan 枚举与实际加载结果为准。
 - 本清单是动工前置核对表，不替代台账 `agent.toml` 的 accept / touches / gate 定义；条目口径冲突以台账为准。

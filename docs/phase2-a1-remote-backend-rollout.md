@@ -1,7 +1,7 @@
 # A1 真机批 · 远端三机多栈接入路线图
 
-> 状态：盘点定稿；**远端生产接入未动工**。本图把 region41（CUDA V100）、sha1（MUSA S4000）、Win（CUDA A3000 + OpenCL UHD750 + SYCL/Vulkan）三台远端机的接入现状、依赖顺序、逐栈缺口、同步方案与批次归属固化为可核对清单。
-> 实测基准：本轮（2026-12-02）SSH BatchMode 短超时实证；远端均为**落后本机 A6 之前**的非 git 旧快照，旧快照通过结论不代表当前仓接线状态。
+> 状态：**CUDA 双机已接当前仓复测**（region41 V100 + Win A3000，L3 枚举 / L4 cuBLAS 对拍 / e2e gpu 精确键对拍均闭合）；sha1 MUSA、Win OpenCL/SYCL/Vulkan 未动工。本图把 region41（CUDA V100）、sha1（MUSA S4000）、Win（CUDA A3000 + OpenCL UHD750 + SYCL/Vulkan）三台远端机的接入现状、依赖顺序、逐栈缺口、同步方案与批次归属固化为可核对清单。
+> 实测基准：旧快照（2026-12-02 盘点）SSH BatchMode 短超时实证，远端均为**落后本机 A6 之前**的非 git 快照，旧快照通过结论不代表当前仓接线状态；当前仓复测副本见 §3.1 / §3.2，结论以目标机实测日志为准。
 > 红线沿用：不加依赖；测试只用自研 rstest；不改 `reference.rs` 数值语义与既有断言；禁 `#[allow]` 压 dead_code；逐批独立 ship 可回滚；缺库 / 缺符号栈不得标已接通。
 
 ## 1. 本轮实测现状矩阵（旧快照 offline）
@@ -33,11 +33,15 @@
 - 桥档案 `cuda.toml` 现仅 `llm_cap_flags/dev_count/dev_handle/dev_name/sgemm`；推广补 `llm_alloc/free/upload/download`（`cudaMalloc` / `cudaMemcpy` H2D、D2H），索引 i64 / `-1` 失败口径与 Metal 模板一致。
 - 无 hgemm 用例：首版 f32 SGEMM 对齐现状；f16 列为后续增量。
 - 系统 `/usr/lib` 另有 cuDNN9 全套与 `libnccl.so.2`（非 CUDA 目录），本批不启用 cudnn/nccl 子能力。
+- **当前仓复测（#74，副本 `/root/llm-sync-20261202`，旧 `/root/llm` 保留未删，备份包 `/root/llm-backup-20261202-054710.tar.gz`）**：driver.rs 3450 行 / members xtask-testkit-agent / package `llm` 与本机一致；`cargo check --workspace` 与 `--features cuda` 均 0 error（cudarc 0.19.10 / libloading 0.9.1 编入）；`cargo test --features cuda --lib device::driver` **8 passed / 0 failed**；桥 `libcuda_bridge.so` 现场编译产出（nvcc 12.6.85 + gcc），`nm -D` 导出 `llm_dev_count/dev_name/dev_handle/cap_flags/sgemm`；枚举 Tesla V100-SXM2-32GB sm70 32768 MiB、驱动 580.105.08；`cuda_matmul_matches_reference` 经桥 `llm_sgemm`→cuBLAS 12.6.4.1 对拍一致（主机指针上下行）。testkit e2e `--features llm/cuda` 1 passed，gpu 阶段 `reason=None`（nvidia 精确键命中，非 skip），oracle 对账 all_matched。留续：L5 缓冲族 `alloc/free/upload/download` 与 `sgemm_idx` 未回填；Foreign `opaque:0` 未退出；无 hgemm 用例。
 
 ### 3.2 CUDA · Win（A3000 sm86）
 - nvcc 13.3 在 sm86 实测可编译、matmul 对拍一致；13.x 运行库版本约束仅适用 sm70，sm86 不强制回 12.6。
 - 桥档案补同 3.1 缓冲族；缺 cudnn/nccl，`cuda-cudnn`/`cuda-nccl` feature 本批不接。
 - 旧快照既有 `unused variable: path` 告警在同步当前仓后复核是否消除。
+- **编译环境根因与修复（#74）**：nvcc 在 Windows 以 MSVC `cl.exe` 作主机编译器；`cuda.toml` 原 `[build.windows]` 未注入 vcvars，`cl.exe` 不在 PATH → `nvcc fatal: Cannot find compiler 'cl.exe' in PATH` → 桥 `.dll` 编译失败 → `bridge`/`ctx` 降级 `None`，测试 `context().is_none()` 早退记 ok（假通过，非真机接通）。已在 `[build.windows]` 补 `env = call "<VS18 BuildTools>\VC\Auxiliary\Build\vcvars64.bat"`，与 opencl/vulkan 同口径；MSVC 工具集 14.51.36231 在 `D:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools`。
+- **当前仓复测（#74，副本 `C:\Users\fei\llm-sync-20261202`，旧 `llm-verify` 2870 行保留未删）**：driver.rs 3450 行 / members / package `llm` 与本机一致；default 与 `--features cuda` check 0 error；`cargo test --features cuda --lib device::driver` **8 passed / 0 failed**；桥 `cuda_bridge.dll` 由仓内 env 自包含首次编译产出（vcvars x64 初始化 → nvcc 13.3），dumpbin 导出 `llm_dev_count/dev_name/dev_handle/cap_flags/sgemm`；枚举 RTX A3000 12GB Laptop sm86 12288 MiB、驱动 621.14；`cuda_matmul_matches_reference` 经桥 `llm_sgemm`→cuBLAS 对拍一致。testkit e2e `--features llm/cuda` 1 passed，gpu 阶段 `reason=None`（nvidia 精确键命中，非 skip），oracle 对账 all_matched。
+- **跨平台 lint 定性**：`storage.rs:279 mmap_block(path)` 的 `unused variable: path` 告警是 cfg 平台差异——`#[cfg(unix)]` 分支使用 `path`（macOS/Linux 不触发），`#[cfg(not(unix))]` 分支仅返回 Err 不用参数（Win 触发）；非代码回归缺陷，留跨平台 lint 批次统一处置。另：nightly cargo 报 `unused manifest key lints.cargo`，stable 不认/不触发，本机 stable 无此告警。留续：L5 缓冲族与 `sgemm_idx` 未回填；Foreign `opaque:0` 未退出。
 
 ### 3.3 MUSA · sha1（S4000）
 - 编译前 `export PATH=/usr/local/musa/bin:$PATH`；桥档案 `musa.toml` 现有 sgemm + hgemm + host_unregister，推广补 `llm_alloc/free/upload/download`（`musaMalloc` / `musaMemcpy` H2D、D2H）。
@@ -86,3 +90,15 @@
 - [ ] 桥档案 `alloc/free/upload/download` 导出在位；Rust 槽有读取方；缓冲回环 `alloc→upload→download` 逐元素一致；未知索引 / 越界返错误码。
 - [ ] e2e：Context → Dispatcher → Kernel → TensorView 贯通，oracle CPU 参考档 `compare_outputs/all_matched` 容差对账通过。
 - [ ] 占位 / NULL / Foreign `opaque:0` 退出该栈生产路径；缺符号槽 `None` 降级路径有测试覆盖。
+
+### 7.1 CUDA 双机达成明细（#74，region41 V100 + Win A3000，2026-12-02）
+
+| 验收条 | region41 · cuda | Win · cuda |
+| --- | --- | --- |
+| ① 旧快照备份 + 当前仓同步 + 解析 0 error | ✓ 旧 `/root/llm` 保留，备份包在位；副本 `/root/llm-sync-20261202`；default / cuda check 0 error | ✓ 旧 `llm-verify` 保留；副本 `llm-sync-20261202`；default / cuda check 0 error |
+| ② L3 枚举 + L4 matmul 当前仓无回归 | ✓ driver 8 passed，桥 `.so` 编译产出、符号在位，V100 枚举 + cuBLAS 对拍一致 | ✓ driver 8 passed，桥 `.dll` 编译产出、符号在位，A3000 枚举 + cuBLAS 对拍一致 |
+| ③ 桥档案缓冲族 `alloc/free/upload/download` + 回环 | ✗ 留续（现走主机指针 `llm_sgemm`） | ✗ 留续（同左） |
+| ④ e2e Context→Dispatcher→Kernel→TensorView 贯通 + oracle 对账 | ✓ testkit e2e 1 passed，gpu `reason=None` 精确键命中，all_matched | ✓ testkit e2e 1 passed，gpu `reason=None` 精确键命中，all_matched |
+| ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续（锁 D1 常驻复用批同批落地） | ✗ 留续（同左） |
+
+> 双机当前为**主机指针式**上下行：输入主机向量经桥 `cudaMalloc`/`cudaMemcpy` H2D，cuBLAS SGEMM 后 D2H 回读；L5 设备索引缓冲族（登记表索引 / i64 / `-1` 失败口径对齐 Metal 模板）随 D1 批推广。
