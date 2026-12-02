@@ -3,7 +3,7 @@
 //! 对齐 proptest 的 `proptest-regressions/` 与 cargo-fuzz 的 `corpus/` 实践：随机测试最大的
 //! 浪费是「找到一个 bug、修了、几周后又悄悄回来」——因为那个触发输入随下一次随机抽样
 //! 消失了。语料库把每个 witness 固化下来：属性层的失败 `seed`、缩减后的最小值、模糊层的
-//! 崩溃字节串，都按**靶名**分文件存于 `.cargo/testkit/regressions/<target>.txt`，
+//! 崩溃字节串，都按**靶名**分文件存于 `.cargo/testkit/corpus/<target>.txt`，
 //! 入库进版本控制，各 harness 在任何新随机抽样之前先回放它们。
 //!
 //! 行格式（一目标一文件，一行一 witness，`#` 起头为注释）：
@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 /// 语料库目录（相对工作区根）；路径锚点见 [`crate::gate`]。
-pub const CORPUS_DIR: &str = ".cargo/testkit/regressions";
+pub const CORPUS_DIR: &str = ".cargo/testkit/corpus";
 
 /// 一条 witness 记录。
 #[derive(Clone, Debug, PartialEq, Eq)]

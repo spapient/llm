@@ -31,7 +31,7 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
 | `lib.rs` | `run`（薄再导出）、`app` / `cli` / `cmd` 子模块 | CLI 单元根：声明子模块并把编排入口 `cli::run` 再导出到根；本身不写编排逻辑 |
 | `cli.rs` | `run`、`ExitCode`、`execute`、`run_action`、`handler_for`、`fail`、`command_list`、`print_help`、`print_command_help` | 编排：健康自检、解析分流、按 `needs_profile` 装载画像、绑定动作、退出码映射 |
 | `cmd.rs` | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health` | 命令目录事实源与参数解析；选择层纯函数，不触档案、不启进程 |
-| `app.rs` | `Ctx`、`Action`、`version`、`list_devices`、`list_profile`、`list_operators` | 检视处理器：从上下文取画像并格式化写屏；返回 `Result<()>` |
+| `app.rs` | `Ctx`、`Action`、`version`、`list_devices`、`list_profile`、`list_operators`、`list_frameworks`、`list_drivers`、`list_firmwares`、`list_kernels`、`list_compress` | 检视处理器：从上下文取画像并格式化写屏；返回 `Result<()>` |
 
 ## 3. 命令目录（与 `cmd::COMMANDS` 一一对应）
 
@@ -42,7 +42,12 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
 | `version` | `version` | 否 | 包版本与档案 schema 版本，不解析任何 TOML 档案 |
 | `devices` | `list_devices` | 是 | 档案登记的设备画像清单 |
 | `profile` | `list_profile` | 是 | 活动设备与精度 / 量化 / 并行 / 引擎预算画像 |
-| `operators` | `list_operators` | 是 | 算子档案登记的算子名与族 |
+| `operators` | `list_operators` | 是 | 算子名、族、允许精度、必备能力标志、输入 / 输出签名与属性 |
+| `frameworks` | `list_frameworks` | 是 | 栈登记条目：feature 门控、接通阶段、平台、链接模式、从属栈、绑定依赖 |
+| `drivers` | `list_drivers` | 是 | 驱动条目：绑定族、句柄类别、同步标记、库路径、探测 / 驱动原语与符号表 |
+| `firmwares` | `list_firmwares` | 是 | 固件条目：驱动 / 运行时版本、健康原语、能力实测是否在册 |
+| `kernels` | `list_kernels` | 是 | 内核条目：算子族、策略档位、后端、回退标记、允许精度、厂商预置入口 |
+| `compress` | `list_compress` | 是 | 帧校验策略与块级并行编解码预算 |
 
 ### 3.1 输出格式（照 `app.rs` 渲染，不另造格式）
 
@@ -63,7 +68,48 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
   engine: batch=<批大小> seq=<序列长> block=<块长> util=<显存占比> budget=<新 token 上限> memory=<字节|auto>
   ```
 
-- `operators`：每个算子一行——`<name> [<族>]`。
+- `operators`：每个算子一行
+
+  ```text
+  <name> [<族>] dtypes=<逗号分隔允许精度> requires=<逗号分隔必备能力标志> inputs=<规格,…> outputs=<规格,…> attrs=<key=value,…>
+  ```
+
+  输入 / 输出规格：`[dims,…]:<dtype|->:<layout|->`；属性按 key 升序渲染。
+
+- `frameworks`：每条栈登记一行
+
+  ```text
+  <name> | feature=<crate feature|none> status=<阶段> platforms=<逗号分隔平台> link=<链接模式> requires=<逗号分隔从属栈> deps=<crate@版本,…>
+  ```
+
+- `drivers`：每条驱动一行
+
+  ```text
+  <name> | binding=<绑定族> handle=<句柄类别> sync=<yes|no> libs=<逗号分隔库路径> probe=<探测原语> driver=<驱动原语> probe_sym=<key=value,…> driver_sym=<key=value,…>
+  ```
+
+  符号表按 key 升序渲染；空表落空串。
+
+- `firmwares`：每条固件一行
+
+  ```text
+  <name> | driver=<驱动版本符号> runtime=<运行时版本符号|n/a> health=<健康原语> capability=<yes|no>
+  ```
+
+- `kernels`：每条内核一行
+
+  ```text
+  <name> | kind=<算子族> strategy=<策略档位> backend=<后端> fallback=<yes|no> dtypes=<逗号分隔允许精度> preset=<字段:符号,…>
+  ```
+
+  预置入口字段固定顺序 `mps,cublas,musa,sycl,opencl,vulkan`；未登记落空串。
+
+- `compress`：两行
+
+  ```text
+  frame: checksum=<yes|no>
+  parallel: enabled=<yes|no> block=<块字节> min=<最小并行字节> workers=<整数|auto>
+  ```
 
 ## 4. 开关与解析规则（`cmd::parse`）
 
@@ -93,7 +139,7 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
 ## 6. 内部抽象
 
 - `Command`：目录条目，字段 `id` / `summary` / `handler` / `needs_profile`；`needs_profile` 是执行类别轴，入口据此决定是否装载画像，派发臂不为「免档案命令」与「检视命令」分别写分支。
-- `Handler`：封闭动作轴枚举（`Version / Devices / Profile / Operators`）；编排层 `handler_for` 将其绑定到 `app.rs` 的 `Action`。
+- `Handler`：封闭动作轴枚举（`Version / Devices / Profile / Operators / Frameworks / Drivers / Firmwares / Kernels / Compress`）；编排层 `handler_for` 将其绑定到 `app.rs` 的 `Action`。
 - `Selection`：解析结果（命中命令、`help`、`list`、`version`、`trailing`）。
 - `ParseFailure`：解析失败封闭枚举（`UnknownCommand` / `UnknownFlag`）。
 - `ExitCode`：退出码封闭枚举（`Ok / Fail / Usage`），`as_i32()` 落 0 / 1 / 2。

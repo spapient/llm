@@ -260,4 +260,31 @@ mod tests {
             let _ = std::fs::remove_file(&path);
         }
     });
+
+    crate::rstest!(write_read_as_roundtrips_every_format_in_memory, [] {
+        use crate::test::{fixture_f32, read_f32};
+        // 跨平台内存回路：写出字节 → 同格式按字节读回，逐元素对账；不依赖 mmap 文件映射。
+        for descriptor in REGISTRY {
+            let kind = descriptor.kind;
+            let mut bag = WeightBag::new(kind);
+            bag.insert(
+                "head",
+                WeightEntry::new(fixture_f32(&[3], &[0.5, -0.25, 0.75])),
+            )
+            .expect("valid entry");
+            bag.set_metadata("arch", "persistence-roundtrip");
+
+            let mut archive = Vec::new();
+            write(kind, &bag, &mut archive).expect("write archive");
+            let back = read_as(kind, &archive).expect("read back");
+
+            let (_, entry) = back.entries().next().expect("roundtrip entry");
+            assert_eq!(
+                read_f32(&entry.tensor),
+                vec![0.5, -0.25, 0.75],
+                "{} tensor drifted",
+                kind.short_name()
+            );
+        }
+    });
 }

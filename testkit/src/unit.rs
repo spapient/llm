@@ -8,7 +8,7 @@ use llm::dtype::DType;
 use llm::meta::archive_paths;
 use llm::profile::ProfileConfig;
 use llm::shape::Shape;
-use llm::std::error::Result;
+use llm::std::error::{FrameError, Result};
 use llm::storage::Storage;
 use llm::tensor::TensorView;
 use std::sync::Arc;
@@ -35,4 +35,30 @@ pub fn fixture_operators_text() -> String {
 /// 随仓设备档案装配出的画像配置；基准 / 回路用例共用同一份装载入口。
 pub fn fixture_profile() -> ProfileConfig {
     ProfileConfig::load_shipped().expect("profile loads")
+}
+
+/// 由 f32 元素向量在指定设备装配主机连续视图；元素数须与形状乘积一致。
+/// 装配细节（`Storage::from_host_f32` + 连续视图）只收敛在本入口，夹具层不重复组装。
+pub fn f32_view_on(device: DeviceId, dims: &[usize], elems: &[f32]) -> Result<TensorView> {
+    let storage = Storage::from_host_f32(elems.to_vec(), device);
+    TensorView::contiguous(storage, Shape::new(dims))
+}
+
+/// 由 f32 元素向量装配主机 CPU 连续视图；元素数须与形状乘积一致。
+pub fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
+    f32_view_on(DeviceId::cpu(), dims, elems).expect("f32 contiguous view")
+}
+
+/// 读回主机连续视图的元素（行主序），按视图 dtype 经公开解码入口转 f32；
+/// 非主机 / 不支持的打包精度 / 越界返回 [`FrameError`]。本侧不假设具体字节序与位宽。
+pub fn read_f32(view: &TensorView) -> Result<Vec<f32>> {
+    let bytes = view
+        .storage()
+        .host_bytes()
+        .ok_or_else(|| FrameError::InvalidState("foreign storage not readable on host".into()))?;
+    let numel = view.numel_checked()?;
+    let dtype = view.dtype();
+    (0..numel)
+        .map(|i| dtype.decode_host_f64(bytes, i).map(|v| v as f32))
+        .collect()
 }

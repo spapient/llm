@@ -345,3 +345,87 @@ mod generic_stub {
         let _ = CpuBackend::new();
     });
 }
+
+#[cfg(test)]
+mod view_tests {
+    //! 视图元数据运行时断言：连续构造、reshape 守恒、切片轴裁剪与偏移、越界与存储不足拒绝。
+
+    use super::*;
+    use crate::test::{fixture_f32, read_f32};
+
+    /// 编译期守卫：`T: Send + Sync`；视图作为存储的只读别名跨线程共享。
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    crate::rstest!(tensor_view_is_send_sync, [] {
+        assert_send_sync::<TensorView>();
+    });
+
+    crate::rstest!(contiguous_view_reads_back_shape, [] {
+        let v = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(v.rank(), 2);
+        assert_eq!(v.shape().dims(), &[2, 3]);
+        assert_eq!(v.numel_checked().expect("numel"), 6);
+        assert_eq!(v.dtype(), DType::F32);
+        assert!(v.device().is_cpu());
+        assert_eq!(v.layout(), MemoryLayout::RowMajor);
+        assert!(v.is_contiguous());
+        assert_eq!(v.elem_offset(), 0);
+        assert_eq!(read_f32(&v), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    });
+
+    crate::rstest!(view_reshape_preserves_numel, [] {
+        let v = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        let flat = v.view(Shape::new(&[6])).expect("reshape to flat");
+        assert_eq!(flat.shape().dims(), &[6]);
+        assert_eq!(flat.numel_checked().expect("numel"), 6);
+        assert!(flat.is_contiguous());
+        assert_eq!(flat.strides().as_slice(), &[1]);
+        assert_eq!(flat.elem_offset(), v.elem_offset());
+
+        let mat = v.view(Shape::new(&[3, 2])).expect("reshape to 3x2");
+        assert_eq!(mat.strides().as_slice(), &[2, 1]);
+        assert!(mat.is_contiguous());
+    });
+
+    crate::rstest!(view_rejects_numel_mismatch, [] {
+        let v = fixture_f32(&[2, 3], &[0.0; 6]);
+        // 元素总数不守恒：6 → 4，拒绝并回带形状不符。
+        assert!(v.view(Shape::new(&[4])).is_err());
+    });
+
+    crate::rstest!(slice_shrinks_axis_and_advances_offset, [] {
+        let v = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        // 行主序 [2,3] 步长 [3,1]；沿末维取 [1,2)，偏移推进 start×stride=1。
+        let s = v.slice(1, 1, 2).expect("slice");
+        assert_eq!(s.shape().dims(), &[2, 1]);
+        assert_eq!(s.strides().as_slice(), &[3, 1]);
+        assert_eq!(s.elem_offset(), 1);
+    });
+
+    crate::rstest!(slice_rejects_out_of_range, [] {
+        let v = fixture_f32(&[2, 3], &[0.0; 6]);
+        assert!(v.slice(0, 0, 5).is_err()); // end 超过该轴维度
+        assert!(v.slice(1, 2, 1).is_err()); // start > end
+    });
+
+    crate::rstest!(slice_rejects_unknown_axis, [] {
+        let v = fixture_f32(&[2, 3], &[0.0; 6]);
+        assert!(v.slice(5, 0, 1).is_err()); // 轴越界
+    });
+
+    crate::rstest!(new_rejects_view_larger_than_storage, [] {
+        // 存储仅容 1 个 f32，视图形状声明 3 个元素：先于 strides 校验回带形状不符。
+        let storage = Storage::alloc(4, DType::F32, DeviceId::cpu(), 1).expect("storage");
+        let shape = Shape::new(&[3]);
+        let strides = Strides::row_major_checked(&shape).expect("strides");
+        assert!(TensorView::new(storage, shape, strides, MemoryLayout::RowMajor).is_err());
+    });
+
+    crate::rstest!(new_rejects_stride_rank_mismatch, [] {
+        let storage = Storage::alloc(12, DType::F32, DeviceId::cpu(), 1).expect("storage");
+        let shape = Shape::new(&[2, 3]);
+        let strides = Strides::from_vec(vec![1]); // 步长秩 1 ≠ 形状秩 2
+        assert!(TensorView::new(storage, shape, strides, MemoryLayout::RowMajor).is_err());
+    });
+}

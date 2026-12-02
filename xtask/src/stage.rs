@@ -100,6 +100,9 @@ pub const STAGES: &[Stage] = &[
         &["check", "--workspace", "--all-features"],
         false,
     ),
+    // 逐 feature 编译矩阵：默认栈 + 每条后端 / 子能力单开 + 全特性，条目由 `matrix` 枚举；
+    // 非默认集，用于捕获单 feature 门控独立编译腐化。
+    Stage::cargo("check-features", "compile", "check-features", &[], false),
     Stage::cargo(
         "clippy",
         "lint",

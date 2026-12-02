@@ -4,6 +4,7 @@
 //! 命令序列。本入口只做编排，不在此重新实现各项检查逻辑。提示文案经
 //! `llm::std::i18n::render` 取自随仓 `.cargo/i18n` 字典。
 
+mod matrix;
 mod runner;
 mod stage;
 

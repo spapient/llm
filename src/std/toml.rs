@@ -164,6 +164,11 @@ pub(crate) fn required_str(table: &Table, key: &str, marker: &str) -> Result<Str
     extract(table, key).ok_or_else(|| FrameError::Format(format!("{marker} entry missing '{key}'")))
 }
 
+/// 单值枚举解析：未知名归 [`FrameError::Format`]；`what` 进错误信息（清单传 `label`，单值传 `key`）。
+fn parse_enum<T>(name: &str, parse: fn(&str) -> Option<T>, owner: &str, what: &str) -> Result<T> {
+    parse(name).ok_or_else(|| FrameError::Format(format!("{owner}: unknown {what} {name}")))
+}
+
 /// 字符串数组 → 枚举清单；未知名报 [`FrameError::Format`]，`owner`/`label` 进错误信息。
 pub(crate) fn enum_list<T>(
     table: &Table,
@@ -174,10 +179,7 @@ pub(crate) fn enum_list<T>(
 ) -> Result<Vec<T>> {
     extract_array::<String>(table, key)
         .iter()
-        .map(|name| {
-            parse(name)
-                .ok_or_else(|| FrameError::Format(format!("{owner}: unknown {label} {name}")))
-        })
+        .map(|name| parse_enum(name, parse, owner, label))
         .collect()
 }
 
@@ -189,9 +191,7 @@ pub(crate) fn enum_opt<T>(
     parse: fn(&str) -> Option<T>,
 ) -> Result<Option<T>> {
     match extract::<String>(table, key) {
-        Some(name) => Ok(Some(parse(&name).ok_or_else(|| {
-            FrameError::Format(format!("{owner}: unknown {key} {name}"))
-        })?)),
+        Some(name) => Ok(Some(parse_enum(&name, parse, owner, key)?)),
         None => Ok(None),
     }
 }

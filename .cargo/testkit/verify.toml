@@ -1,0 +1,40 @@
+# `verify.rs` —— 跨内核对拍场景档案：梯度数值检验 + 模型级金标准前向。
+# 算法（反传图、中心差分、独立标量 oracle）固定在 verify.rs；本档只声明形状、权重、容差与用例。
+
+[gradcheck.chain]
+row = [1, 2]
+w_dims = [2, 2]
+gamma_dims = [2]
+x = [1.0, 0.5]
+w = [0.3, -0.2, 0.1, 0.4]
+b = [0.1, -0.1]
+gamma = [1.0, 1.0]
+
+[gradcheck.gate]
+eps = 0.001
+atol = 0.01
+rtol = 0.01
+
+# break_w_edge = true：故意摘除 matmul→W 反向边；expect_mismatch 标记闸门应变红。
+[[gradcheck.cases]]
+name = "analytic_matches_numeric"
+break_w_edge = false
+expect_mismatch = false
+
+[[gradcheck.cases]]
+name = "broken_edge_detected"
+break_w_edge = true
+expect_mismatch = true
+
+[tiny_net.shape]
+vocab = 3
+seq = 2
+d = 2
+norm_eps = 0.00001
+
+[tiny_net.weights]
+embed = [0.2, -0.1, 0.3, 0.4, -0.2, 0.1]
+ids = [0, 1]
+weight = [0.5, 0.1, -0.3, 0.2]
+bias = [0.05, -0.05, 0.1, 0.0]
+gamma = [1.0, 1.0]

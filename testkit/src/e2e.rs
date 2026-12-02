@@ -14,13 +14,13 @@ use llm::graph::{Executable, VMExecutor, VMInstruction};
 use llm::pipeline::{assemble_dispatcher, backend_factories};
 use llm::prof::operator::{OpDef, OpKind};
 use llm::registry::Dispatcher;
-use llm::shape::{MemoryLayout, Shape};
+use llm::shape::MemoryLayout;
 use llm::std::error::{FrameError, Result};
-use llm::storage::Storage;
 use llm::tensor::TensorView;
 use llm::weight::{WeightBag, WeightEntry};
 use std::sync::Arc;
 
+use crate::unit::f32_view_on;
 use crate::verify;
 
 /// 回路阶段报告：阶段名、是否通过与失败原因（通过时为 `None`）。
@@ -46,7 +46,9 @@ impl Report {
 }
 
 /// 随仓档案装配：跑完整回路并产出阶段报告；各阶段失败回带原因，不提前中断整条回路。
-pub fn run() -> Result<Report> {
+///
+/// 装配型入口（接 llm 档案 / 上下文 / 调度器 / 图），仅本 crate 测试树调用，不进工具公开面。
+fn run() -> Result<Report> {
     let profile = crate::unit::fixture_profile();
     let mut report = Report::default();
 
@@ -96,13 +98,25 @@ pub fn run() -> Result<Report> {
     }
 
     // ⑥ 图指令流经 VM 执行器派发桩内核（寄存器帧 / 指令派发链路）。
-    match run_passthrough_graph(&ctx) {
-        Ok(outputs) => {
-            let ok = outputs.len() == 1;
-            let reason = (!ok).then(|| format!("output count {}", outputs.len()));
-            report.stage("vm executes compiled graph", ok, reason);
+    let outputs = match run_passthrough_graph(&ctx) {
+        Ok(outputs) => outputs,
+        Err(e) => {
+            report.stage("vm executes compiled graph", false, Some(e.to_string()));
+            Vec::new()
         }
-        Err(e) => report.stage("vm executes compiled graph", false, Some(e.to_string())),
+    };
+    let ok = outputs.len() == 1;
+    let reason = (!ok).then(|| format!("output count {}", outputs.len()));
+    report.stage("vm executes compiled graph", ok, reason);
+
+    // ⑦ 串联 tiny 网络前向逐层对拍独立标量 oracle（embedding→matmul→add→silu→rmsnorm→softmax）。
+    match crate::verify::run_tiny_net(&ctx, &dispatcher) {
+        Ok(()) => report.stage("tiny net forward matches golden oracle", true, None),
+        Err(e) => report.stage(
+            "tiny net forward matches golden oracle",
+            false,
+            Some(e.to_string()),
+        ),
     }
 
     Ok(report)
@@ -111,10 +125,7 @@ pub fn run() -> Result<Report> {
 /// 参考档回退实跑：Silu 单元素族；装配链输出与独立参考档 oracle 逐张量容差对账。
 fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> {
     let elems = vec![1.0, 2.0, 3.0, -1.0, 0.5, 2.0];
-    let input = TensorView::contiguous(
-        Storage::from_host_f32(elems, ctx.device()),
-        Shape::new(&[2, 3]),
-    )?;
+    let input = f32_view_on(ctx.device(), &[2, 3], &elems)?;
 
     let actual = dispatcher.run(
         OpKind::Silu,
@@ -152,8 +163,8 @@ fn run_reference_fallback(ctx: &Context, dispatcher: &Dispatcher) -> Result<()> 
 fn run_gpu_matmul(ctx: &Context, dispatcher: &Dispatcher) -> Result<Option<String>> {
     let a: Vec<f32> = (0..12).map(|i| (i as f32 * 0.3).sin()).collect();
     let b: Vec<f32> = (0..8).map(|i| (i as f32 * 0.5).cos()).collect();
-    let av = TensorView::contiguous(Storage::from_host_f32(a, ctx.device()), Shape::new(&[3, 4]))?;
-    let bv = TensorView::contiguous(Storage::from_host_f32(b, ctx.device()), Shape::new(&[4, 2]))?;
+    let av = f32_view_on(ctx.device(), &[3, 4], &a)?;
+    let bv = f32_view_on(ctx.device(), &[4, 2], &b)?;
     let inputs = [av, bv];
 
     let mut vendor: Option<Arc<dyn Kernel>> = None;

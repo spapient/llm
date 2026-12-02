@@ -28,6 +28,16 @@ pub enum Handler {
     Profile,
     /// 列出算子档案登记的算子名与族。
     Operators,
+    /// 列出栈登记档案的编译门控 / 平台 / 绑定条目。
+    Frameworks,
+    /// 列出驱动档案的绑定 / 库路径 / 探测原语条目。
+    Drivers,
+    /// 列出固件档案的版本 / 健康 / 能力实测条目。
+    Firmwares,
+    /// 列出内核档案的族 / 策略 / 后端 / 精度绑定条目。
+    Kernels,
+    /// 打印帧校验与块级并行编解码预算。
+    Compress,
 }
 
 /// 子命令目录；顺序即 help/list 输出顺序。
@@ -54,6 +64,36 @@ pub const COMMANDS: &[Command] = &[
         id: "operators",
         summary: "list operators registered in the operator archive",
         handler: Handler::Operators,
+        needs_profile: true,
+    },
+    Command {
+        id: "frameworks",
+        summary: "list frameworks with feature gate, platform and link mode",
+        handler: Handler::Frameworks,
+        needs_profile: true,
+    },
+    Command {
+        id: "drivers",
+        summary: "list drivers with binding, library paths and probe primitives",
+        handler: Handler::Drivers,
+        needs_profile: true,
+    },
+    Command {
+        id: "firmwares",
+        summary: "list firmware versions, health probes and capability probes",
+        handler: Handler::Firmwares,
+        needs_profile: true,
+    },
+    Command {
+        id: "kernels",
+        summary: "list kernels with operator kind, strategy, backend and dtypes",
+        handler: Handler::Kernels,
+        needs_profile: true,
+    },
+    Command {
+        id: "compress",
+        summary: "print frame checksum and block-level parallel codec budget",
+        handler: Handler::Compress,
         needs_profile: true,
     },
 ];

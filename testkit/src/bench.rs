@@ -11,10 +11,8 @@
 
 use std::time::Duration;
 
-use crate::cases as fixtures;
 use crate::cases::{Boundary, BoundaryOp};
 use crate::gate::GateConfig;
-use crate::gate::{CaseSpec, Defaults};
 use crate::measure::{self, fmt_duration, Summary, ThrReport, Workload};
 
 /// 计时报告：分布汇总、吞吐速率与工作量口径。
@@ -64,17 +62,6 @@ pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64, warmup: u
     report
 }
 
-/// 跑一条档案用例：按执行体名构造夹具，套用档案的轮次 / 暖身与工作量口径。
-pub fn run_case(spec: &CaseSpec, defaults: &Defaults) -> BenchReport {
-    let mut case = fixtures::metered_boundary(spec);
-    run_named(
-        &spec.name,
-        &mut case,
-        spec.rounds(defaults),
-        spec.warmup(defaults),
-    )
-}
-
 /// 基准用例登记宏：生成 `#[ignore]` 测试函数；常规 `cargo test` 跳过，
 /// release 下 `cargo test --release -- --ignored --nocapture` 触发计时。
 #[macro_export]
@@ -89,38 +76,28 @@ macro_rules! bench {
     };
 }
 
-fn emit(report: &BenchReport) {
+/// 报告行纯渲染：与墙钟采集解耦，快照黄金样本锁定布局用；`emit` 仅逐行透传。
+pub fn render_lines(report: &BenchReport) -> Vec<String> {
     let tail = measure::quantiles_tail(&report.summary);
-    eprintln!(
+    let mut lines = vec![format!(
         "[{}] n={} warmup={} min={} mean={} {tail}",
         report.name,
         report.iterations,
         report.warmup,
         fmt_duration(report.summary.min),
         fmt_duration(report.summary.mean),
-    );
+    )];
     if let Some(thr) = &report.thr {
-        eprintln!(
+        lines.push(format!(
             "[{}] {:.3} ops/s {:.3} GiB/s",
             report.name, thr.ops_per_sec, thr.gibibytes_per_sec,
-        );
+        ));
     }
+    lines
 }
 
-#[cfg(test)]
-mod cases {
-    use crate::gate::{CaseArchive, Layer};
-
-    /// 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "bench"` 的每条 `[[cases]]` 各计一次时，
-    /// 逐条透出标准报告行供基线建档。**加一条配置即加一个基准**，无需改本文件。
-    #[test]
-    #[ignore = "release benchmark: cargo test --release -- --ignored --nocapture bench"]
-    fn bench_archive() {
-        let archive = CaseArchive::load().expect("test archive loads");
-        let specs = archive.layer(Layer::Bench);
-        assert!(!specs.is_empty(), "bench layer declares cases");
-        for spec in specs {
-            super::run_case(spec, &archive.defaults);
-        }
+fn emit(report: &BenchReport) {
+    for line in render_lines(report) {
+        eprintln!("{line}");
     }
 }

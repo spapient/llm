@@ -1,14 +1,14 @@
-//! 覆盖率层：边界场景登记 + 覆盖阈值裁决纯函数。
+//! 覆盖率层：覆盖阈值裁决、llvm-cov 产物解析与趋势基线。
 //!
-//! 行覆盖统计本体由 xtask `cov` 阶段接外部 `cargo llvm-cov` 产出；本层只固化两件仓内可离线
-//! 复核的事：
-//! - [`Scenario`] 登记表：把测试基座已触达的纯逻辑边界按子系统归类，作为后续场景 ↔ 行覆盖
-//!   映射的锚点；
-//! - [`CoverageCounts`] / [`evaluate`]：覆盖计数、比例与下限裁决的纯函数；下限阈值口径由
-//!   [`crate::gate::CovGate`] 配置提供，与 xtask `cov` 阶段 `--fail-under-lines` 对齐。
+//! 行覆盖统计本体由 xtask `cov` 阶段接外部 `cargo llvm-cov` 产出；本层固化仓内可离线复核的
+//! 纯逻辑：[`CoverageCounts`] / [`evaluate`] 计数与下限裁决；[`parse_llvm_cov_json`] 解析
+//! llvm-cov JSON 产物（逐文件计数 + 汇总）；[`TrendPoint`] / [`trend_delta`] / TSV 渲染
+//! 比对当前覆盖相对历史基线的退化趋势。下限阈值口径由 [`crate::gate::CovGate`] 配置提供，
+//! 与 xtask `cov` 阶段 `--fail-under-lines` 对齐。
 //!
-//! 边界：llvm-cov JSON / HTML 产物解析、场景到源文件行的回挂、覆盖率趋势基线属 P2；本层不
-//! 调外部工具、不读覆盖率产物。
+//! 边界：本层不调外部工具、不触文件系统；产物文本与基线 TSV 由调用方读写后回灌本层纯函数。
+
+use llm::std::error::{FrameError, Result};
 
 /// 覆盖计数：已覆盖行 / 未覆盖行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,21 +77,163 @@ pub fn parse_counts(line: &str) -> Option<CoverageCounts> {
     (total > 0).then_some(CoverageCounts { covered, missed })
 }
 
-/// 覆盖率边界场景：测试基座已触达的纯逻辑入口 + 归属子系统。
+// ── llvm-cov JSON 产物解析 ────────────────────────────────────────────────
+
+/// 单文件行覆盖回挂：源文件路径 + 计数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileCoverage {
+    /// 源码路径（llvm-cov `files[].name`）。
+    pub file: String,
+    /// 该文件的已覆盖 / 未覆盖行数。
+    pub counts: CoverageCounts,
+}
+
+/// llvm-cov JSON 解析结果：逐文件计数 + 全仓汇总计数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageReport {
+    pub files: Vec<FileCoverage>,
+    pub totals: CoverageCounts,
+}
+
+/// 从 `files[]` 条目提取文件名与行计数；缺字段 / 覆盖数超过总数返回 `None`。
+fn file_counts(entry: &llm::std::json::Json) -> Option<FileCoverage> {
+    let file = entry.get("name")?.as_str()?.to_string();
+    let lines = entry.get("summary")?.get("lines")?;
+    let covered = lines.get("covered")?.as_usize()? as u64;
+    let total = lines.get("count")?.as_usize()? as u64;
+    let missed = total.checked_sub(covered)?;
+    Some(FileCoverage {
+        file,
+        counts: CoverageCounts { covered, missed },
+    })
+}
+
+/// 解析 `cargo llvm-cov --json` 产物：汇总 `data[].files[].summary.lines` 计数。
 ///
-/// 结构复用基准边界元数据 [`crate::cases::BoundaryMeta`]；标签与分类由
-/// [`crate::cases::REGISTRY`] 单一登记，不在此双写。
-pub use crate::cases::BoundaryMeta as Scenario;
+/// 只采信 `covered` / `count` 原始计数，百分比由 [`CoverageCounts::percent`] 重算，避免产物
+/// 文本口径漂移；单文件字段缺失时跳过该文件，不污染全仓汇总。
+pub fn parse_llvm_cov_json(text: &str) -> Result<CoverageReport> {
+    let root = llm::std::json::parse(text)?;
+    let data = root
+        .get("data")
+        .and_then(|d| d.as_arr())
+        .ok_or_else(|| FrameError::Format("cov json: missing `data` array".into()))?;
 
-/// 已登记场景清单；顺序沿用基准边界注册表。
-pub const SCENARIOS: &[Scenario] = crate::cases::REGISTRY;
+    let mut files = Vec::new();
+    let mut covered = 0u64;
+    let mut missed = 0u64;
+    for report in data {
+        let Some(entries) = report.get("files").and_then(|f| f.as_arr()) else {
+            continue;
+        };
+        for entry in entries {
+            if let Some(fc) = file_counts(entry) {
+                covered += fc.counts.covered;
+                missed += fc.counts.missed;
+                files.push(fc);
+            }
+        }
+    }
+    Ok(CoverageReport {
+        files,
+        totals: CoverageCounts { covered, missed },
+    })
+}
 
-/// 按子系统区域筛场景；保持清单原序。
-pub fn scenarios_in(area: &str) -> Vec<&'static Scenario> {
-    SCENARIOS
-        .iter()
-        .filter(|scenario| scenario.area == area)
+// ── 趋势基线（TSV）────────────────────────────────────────────────────────
+
+/// 趋势序列中的一个覆盖快照：修订标识 + 计数 + 比例 + 可选时间戳。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrendPoint {
+    pub revision: String,
+    pub percent: f64,
+    pub covered: u64,
+    pub total: u64,
+    pub recorded_at: Option<String>,
+}
+
+/// 当前相对历史基线的趋势裁决：比例变化（百分点）与是否判退化。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrendDelta {
+    /// `current.percent() - baseline.percent`，单位百分点；无基线时为 `f64::NAN`。
+    pub percent_change: f64,
+    /// 跌幅超过 `slack_pct` 百分点判退化；无基线不判退化（退化只在同口径下比较）。
+    pub regression: bool,
+}
+
+/// 取序列中最新一点（末行）作为对比基线。
+pub fn latest_baseline(points: &[TrendPoint]) -> Option<&TrendPoint> {
+    points.last()
+}
+
+/// 比对当前计数与基线：`slack_pct` 为允许的百分点跌幅缓冲。
+pub fn trend_delta(
+    current: CoverageCounts,
+    baseline: Option<&TrendPoint>,
+    slack_pct: f64,
+) -> TrendDelta {
+    match baseline {
+        None => TrendDelta {
+            percent_change: f64::NAN,
+            regression: false,
+        },
+        Some(b) => {
+            let percent_change = current.percent() - b.percent;
+            TrendDelta {
+                percent_change,
+                regression: percent_change < -slack_pct,
+            }
+        }
+    }
+}
+
+/// 解析趋势基线 TSV：表头 `revision\tcovered\ttotal\tpercent\ttimestamp`；逐行解析，
+/// 坏行静默跳过（基线档案允许人工追加备注 / 空行）。
+pub fn parse_trend_tsv(text: &str) -> Vec<TrendPoint> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_end();
+            if line.is_empty() {
+                return None;
+            }
+            let mut cols = line.split('\t');
+            let revision = cols.next()?.trim();
+            if revision == "revision" {
+                return None;
+            }
+            let covered: u64 = cols.next()?.trim().parse().ok()?;
+            let total: u64 = cols.next()?.trim().parse().ok()?;
+            let percent: f64 = cols.next()?.trim().parse().ok()?;
+            let recorded_at = cols
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(TrendPoint {
+                revision: revision.to_string(),
+                percent,
+                covered,
+                total,
+                recorded_at,
+            })
+        })
         .collect()
+}
+
+/// 将趋势序列渲染为确定性 TSV（表头固定，浮点保留两位）。
+pub fn render_trend_tsv(points: &[TrendPoint]) -> String {
+    let mut out = String::from("revision\tcovered\ttotal\tpercent\ttimestamp\n");
+    for p in points {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{:.2}\t{}\n",
+            p.revision,
+            p.covered,
+            p.total,
+            p.percent,
+            p.recorded_at.as_deref().unwrap_or("")
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -144,14 +286,87 @@ mod tests {
         assert!(parse_counts("abc/12").is_none());
     });
 
-    rstest!(cov_scenarios_registered_consistently, [] {
-        let mut seen = std::collections::HashSet::new();
-        for scenario in SCENARIOS {
-            assert!(!scenario.name.is_empty(), "scenario name empty");
-            assert!(!scenario.area.is_empty(), "scenario area empty");
-            assert!(seen.insert(scenario.name), "duplicate scenario {}", scenario.name);
+    const COV_JSON: &str = r#"{
+        "data": [
+            {
+                "files": [
+                    {"name": "src/a.rs", "summary": {"lines": {"count": 100, "covered": 80, "percent": 80.0}}},
+                    {"name": "src/b.rs", "summary": {"lines": {"count": 50, "covered": 30, "percent": 60.0}}}
+                ]
+            }
+        ]
+    }"#;
+
+    rstest!(cov_parses_llvm_cov_json_report, [] {
+        let report = parse_llvm_cov_json(COV_JSON).expect("llvm-cov json parses");
+        assert_eq!(report.files.len(), 2);
+        assert_eq!(report.files[0].file, "src/a.rs");
+        assert_eq!(report.files[0].counts.covered, 80);
+        assert_eq!(report.files[0].counts.missed, 20);
+        // 汇总计数跨文件累加；百分比由计数重算，不采信产物内 percent 字段。
+        assert_eq!(report.totals.covered, 110);
+        assert_eq!(report.totals.missed, 40);
+        assert!((report.totals.percent() - 73.333_3).abs() < 1e-3);
+    });
+
+    rstest!(cov_json_rejects_malformed_and_missing_data, [] {
+        assert!(parse_llvm_cov_json("{not json").is_err());
+        assert!(parse_llvm_cov_json(r#"{"summary": {}}"#).is_err());
+    });
+
+    fn baseline(percent: f64) -> TrendPoint {
+        TrendPoint {
+            revision: "main".into(),
+            percent,
+            covered: 60,
+            total: 100,
+            recorded_at: Some("2026-12-03".into()),
         }
-        assert!(!scenarios_in("format").is_empty());
-        assert!(scenarios_in("nonexistent").is_empty());
+    }
+
+    rstest!(trend_detects_regression_beyond_slack, [] {
+        let current = CoverageCounts {
+            covered: 50,
+            missed: 50,
+        };
+        let delta = trend_delta(current, Some(&baseline(60.0)), 5.0);
+        assert!((delta.percent_change - (-10.0)).abs() < 1e-9);
+        assert!(delta.regression);
+    });
+
+    rstest!(trend_within_slack_is_not_regression, [] {
+        let current = CoverageCounts {
+            covered: 58,
+            missed: 42,
+        };
+        let delta = trend_delta(current, Some(&baseline(60.0)), 5.0);
+        assert!(!delta.regression);
+    });
+
+    rstest!(trend_without_baseline_never_regresses, [] {
+        let current = CoverageCounts {
+            covered: 10,
+            missed: 90,
+        };
+        let delta = trend_delta(current, None, 5.0);
+        assert!(delta.percent_change.is_nan());
+        assert!(!delta.regression);
+    });
+
+    rstest!(trend_tsv_roundtrips_and_skips_header, [] {
+        let points = vec![
+            baseline(60.0),
+            TrendPoint {
+                revision: "HEAD".into(),
+                percent: 58.0,
+                covered: 58,
+                total: 100,
+                recorded_at: None,
+            },
+        ];
+        let text = render_trend_tsv(&points);
+        let parsed = parse_trend_tsv(&text);
+        assert_eq!(parsed, points);
+        assert!(text.starts_with("revision\tcovered\ttotal\tpercent"));
     });
 }

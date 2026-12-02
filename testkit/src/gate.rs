@@ -13,6 +13,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use llm::alloc::AllocStats;
 use llm::format::FormatKind;
 use toml::{Table, Value};
 
@@ -60,11 +61,20 @@ impl Layer {
         }
     }
 
+    /// 层名（与 [`Self::parse`] 闭集互逆，报告行 / 快照渲染用）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bench => "bench",
+            Self::Iai => "iai",
+            Self::Prop => "prop",
+            Self::Fuzz => "fuzz",
+        }
+    }
+
     /// 本层可消费的执行体闭集；档案 `executor` 落在外面即解析期报错，
     /// 杜绝「层 ↔ 执行体错配 → 运行期找不到 → 空跑假绿」。
     ///
-    /// 与各 harness 的注册表一一对应：bench / iai → `cases::boundary`，
-    /// prop → `prop::tests::property`，fuzz → `fuzz::tests::target`。
+    /// 与各 harness 的注册表一一对应：prop → `prop::tests::property`，fuzz → `fuzz::tests::target`。
     pub fn executors(self) -> &'static [&'static str] {
         match self {
             Self::Bench | Self::Iai => &[
@@ -93,6 +103,11 @@ impl Layer {
                 "operator_loader",
                 "enum_names",
                 "le_reader",
+                "manifest_parse",
+                "toml_parse",
+                "json_parse",
+                "format_read",
+                "compress_decompress",
             ],
         }
     }
@@ -132,6 +147,15 @@ pub struct MutantsGate {
     pub kill_floor_pct: f64,
 }
 
+/// 泄漏 / 生命周期门禁（`leak` 阶段）口径。
+#[derive(Clone, Debug)]
+pub struct LeakGate {
+    /// 受控轮次：每轮跑同一闭包，比对跨轮存活是否单调增长。
+    pub rounds: u64,
+    /// 跨轮允许残留基线（受控存活对象数）；超出即判泄漏。
+    pub survival_slack: u64,
+}
+
 /// 门禁配置全集；各子段独立装配、独立校验。
 #[derive(Clone, Debug, Default)]
 pub struct GateConfig {
@@ -139,6 +163,7 @@ pub struct GateConfig {
     pub iai: IaiGate,
     pub cov: CovGate,
     pub mutants: MutantsGate,
+    pub leak: LeakGate,
 }
 
 impl Default for BenchGate {
@@ -172,6 +197,51 @@ impl Default for MutantsGate {
             kill_floor_pct: 100.0,
         }
     }
+}
+
+impl Default for LeakGate {
+    fn default() -> Self {
+        Self {
+            rounds: 3,
+            survival_slack: 0,
+        }
+    }
+}
+
+/// 单轮未释放计数：`alloc − free`（有符号，容纳倒挂快照）。
+fn alive(stats: &AllocStats) -> i64 {
+    stats.alloc_count as i64 - stats.free_count as i64
+}
+
+/// 单窗口对账：释放不得多于分配；残留存活不超受控余量。
+pub fn check_window(stats: &AllocStats, slack: u64) -> Result<(), String> {
+    if stats.free_count > stats.alloc_count {
+        return Err(format!(
+            "free {} exceeds alloc {}",
+            stats.free_count, stats.alloc_count
+        ));
+    }
+    let leftover = (stats.alloc_count - stats.free_count) as u64;
+    if leftover > slack {
+        return Err(format!(
+            "window leaks {leftover} live allocation(s), slack {slack}"
+        ));
+    }
+    Ok(())
+}
+
+/// 跨轮对账：每轮存活相对首轮基线的增量不得超出余量（防多轮间存活单调积累）。
+pub fn check_rounds(rounds: &[AllocStats], slack: u64) -> Result<(), String> {
+    let baseline = rounds.first().map(alive).unwrap_or(0);
+    for (index, stats) in rounds.iter().enumerate() {
+        let extra = alive(stats) - baseline;
+        if extra > slack as i64 {
+            return Err(format!(
+                "round {index} alive grew by {extra}, slack {slack}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl GateConfig {
@@ -249,11 +319,25 @@ impl GateConfig {
             None => MutantsGate::default(),
         };
 
+        let leak = match section(table, "leak") {
+            Some(section) => {
+                reject_unknown(section, &["rounds", "survival_slack"], "leak")?;
+                let base = LeakGate::default();
+                LeakGate {
+                    rounds: u64_at(section, "rounds").unwrap_or(base.rounds).max(1),
+                    survival_slack: u64_at(section, "survival_slack")
+                        .unwrap_or(base.survival_slack),
+                }
+            }
+            None => LeakGate::default(),
+        };
+
         Ok(Self {
             bench,
             iai,
             cov,
             mutants,
+            leak,
         })
     }
 
@@ -274,6 +358,9 @@ impl GateConfig {
         if self.bench.warmup == 0 || self.bench.iterations == 0 || self.iai.iterations == 0 {
             return Err("bench/iai iterations and warmup must be >= 1".to_owned());
         }
+        if self.leak.rounds == 0 {
+            return Err("leak.rounds must be >= 1".to_owned());
+        }
         Ok(())
     }
 }
@@ -287,7 +374,7 @@ pub struct CaseSpec {
     pub area: String,
     /// 消费层。
     pub layer: Layer,
-    /// 执行体登记名（`cases::boundary` / `prop::property` / `fuzz::target`）。
+    /// 执行体登记名（`prop::property` / `fuzz::target` 等）。
     pub executor: String,
     /// 权重格式（`format_roundtrip` 等格式相关执行体消费）。
     pub format: Option<FormatKind>,
@@ -451,10 +538,22 @@ fn str_at(table: &Table, key: &str) -> Option<String> {
 }
 
 /// 浮点取值；整数兼容降级为浮点。
-fn f64_at(table: &Table, key: &str) -> Option<f64> {
+pub(crate) fn f64_at(table: &Table, key: &str) -> Option<f64> {
     table
         .get(key)
         .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+}
+
+/// 布尔取值。
+#[cfg(test)]
+pub(crate) fn bool_at(table: &Table, key: &str) -> Option<bool> {
+    table.get(key).and_then(|v| v.as_bool())
+}
+
+/// 字符串取值；非字符串返回 `None`。
+#[cfg(test)]
+pub(crate) fn text_at_opt(table: &Table, key: &str) -> Option<String> {
+    table.get(key).and_then(|v| v.as_str()).map(str::to_owned)
 }
 
 /// 无符号整数取值；负值或越界返回 `None`。
@@ -493,6 +592,52 @@ fn archive_path() -> std::path::PathBuf {
         .ok()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| archive_anchor("test_archive", ARCHIVE_PATH))
+}
+
+/// 按消费它的源模块名定位场景档案（`.cargo/testkit/<module>.toml`）。
+#[cfg(test)]
+pub(crate) fn harness_path(name: &str) -> std::path::PathBuf {
+    workspace_root()
+        .join(".cargo/testkit")
+        .join(format!("{name}.toml"))
+}
+
+/// 装载某模块的场景档案为 TOML 表；缺失 / 非法 TOML 报错。
+#[cfg(test)]
+pub(crate) fn harness_table(name: &str) -> Result<Table, String> {
+    let path = harness_path(name);
+    let text =
+        std::fs::read_to_string(&path).map_err(|cause| format!("{}: {cause}", path.display()))?;
+    toml::from_str(&text).map_err(|cause| format!("{path:?}: toml: {cause}"))
+}
+
+/// 取档案内同名子表（场景分组段）。
+#[cfg(test)]
+pub(crate) fn table_at<'a>(table: &'a Table, key: &str) -> Option<&'a Table> {
+    table.get(key).and_then(|v| v.as_table())
+}
+
+/// 浮点数组取值；元素为整数时降级为浮点。
+#[cfg(test)]
+pub(crate) fn f32_array(table: &Table, key: &str) -> Option<Vec<f32>> {
+    let arr = table.get(key)?.as_array()?;
+    let out: Vec<f32> = arr
+        .iter()
+        .map(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .collect::<Option<Vec<_>>>()?
+        .iter()
+        .map(|&f| f as f32)
+        .collect();
+    Some(out)
+}
+
+/// 整数数组取值；负值 / 越界返回 `None`。
+#[cfg(test)]
+pub(crate) fn i64_array(table: &Table, key: &str) -> Option<Vec<i64>> {
+    let arr = table.get(key)?.as_array()?;
+    arr.iter()
+        .map(|v| v.as_integer())
+        .collect::<Option<Vec<_>>>()
 }
 
 const CASE_KEYS: &[&str] = &[
@@ -717,5 +862,86 @@ mod tests {
             case.warmup(&archive.defaults),
             GateConfig::resolved().bench.warmup
         );
+    });
+
+    // ── 泄漏 / 生命周期门禁 ──
+
+    use llm::alloc::{measure, CountingAlloc};
+
+    /// 门禁裁决结果。
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum LeakVerdict {
+        /// 全部窗口平衡且跨轮存活未增长；附实际轮次。
+        Balanced { rounds: usize },
+        /// 计数分配器未安装：跳过取证，不计通过也不计失败。
+        SkippedInactive,
+        /// 检出泄漏 / 生命周期越界，附首轮失配原因。
+        Violation(String),
+    }
+
+    /// 按 leak 门禁配置跑多轮同一闭包并裁决；分配器未安装时回退跳过，不空过。
+    fn run_leak_gate<F, R>(round: F) -> LeakVerdict
+    where
+        F: Fn() -> R,
+    {
+        let cfg = GateConfig::resolved();
+        let mut rounds = Vec::with_capacity(cfg.leak.rounds as usize);
+        for _ in 0..cfg.leak.rounds {
+            let Some((stats, _)) = measure(&round) else {
+                return LeakVerdict::SkippedInactive;
+            };
+            rounds.push(stats);
+        }
+
+        if let Err(cause) = check_rounds(&rounds, cfg.leak.survival_slack) {
+            return LeakVerdict::Violation(cause);
+        }
+        for (index, stats) in rounds.iter().enumerate() {
+            if let Err(cause) = check_window(stats, cfg.leak.survival_slack) {
+                return LeakVerdict::Violation(format!("round {index}: {cause}"));
+            }
+        }
+        LeakVerdict::Balanced {
+            rounds: rounds.len(),
+        }
+    }
+
+    fn stats(alloc: usize, free: usize) -> AllocStats {
+        AllocStats {
+            alloc_count: alloc,
+            free_count: free,
+            requested_bytes: 0,
+        }
+    }
+
+    rstest!(window_balanced_passes, [] {
+        assert!(check_window(&stats(4, 4), 0).is_ok());
+    });
+
+    rstest!(window_leftover_within_slack_passes, [] {
+        assert!(check_window(&stats(3, 2), 1).is_ok());
+    });
+
+    rstest!(window_leak_is_flagged, [] {
+        let err = check_window(&stats(5, 3), 0).expect_err("allocated-but-not-freed leaks");
+        assert!(err.contains("leaks 2"));
+    });
+
+    rstest!(rounds_stable_survival_passes, [] {
+        let rounds = vec![stats(2, 2), stats(2, 2), stats(2, 2)];
+        assert!(check_rounds(&rounds, 0).is_ok());
+    });
+
+    rstest!(rounds_growing_survival_is_flagged, [] {
+        let rounds = vec![stats(2, 2), stats(4, 2), stats(6, 2)];
+        let err = check_rounds(&rounds, 0).expect_err("survival accumulates across rounds");
+        assert!(err.contains("grew by 2"));
+    });
+
+    rstest!(inactive_allocator_skips_gate, [] {
+        // lib 测试树不替换全局分配器：裁决必须回退跳过，不得伪零分配通过。
+        assert!(!CountingAlloc::is_active());
+        let verdict = run_leak_gate(|| ());
+        assert_eq!(verdict, LeakVerdict::SkippedInactive);
     });
 }

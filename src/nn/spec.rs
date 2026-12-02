@@ -115,3 +115,139 @@ fn unique_names(label: &str, names: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prof::operator::{AttrValue, OpKind};
+
+    fn attr_eps(eps: f32) -> AttrMap {
+        let mut attrs = AttrMap::default();
+        attrs.set("eps", AttrValue::F32(eps));
+        attrs
+    }
+
+    fn param(name: &str) -> ParamSpec {
+        ParamSpec {
+            name: name.to_string(),
+            rank: 1,
+            dims: vec![3],
+            dtype: None,
+            trainable: true,
+        }
+    }
+
+    fn baseline() -> LayerSpec {
+        LayerSpec {
+            kind: LayerKind::RmsNorm,
+            name: "norm".to_string(),
+            inputs: 1,
+            outputs: 1,
+            attrs: attr_eps(1e-5),
+            params: vec![param("w")],
+            children: vec![],
+            op_chain: vec![OpStep {
+                op: OpKind::RmsNorm,
+                inputs: vec!["x".to_string()],
+                output: "y".to_string(),
+            }],
+        }
+    }
+
+    crate::rstest!(valid_spec_passes_invariants, [] {
+        assert!(baseline().validate().is_ok());
+    });
+
+    crate::rstest!(empty_layer_name_rejected, [] {
+        let mut spec = baseline();
+        spec.name = String::new();
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(zero_io_arcs_rejected, [] {
+        let mut no_in = baseline();
+        no_in.inputs = 0;
+        assert!(no_in.validate().is_err());
+
+        let mut no_out = baseline();
+        no_out.outputs = 0;
+        assert!(no_out.validate().is_err());
+    });
+
+    crate::rstest!(non_positive_eps_rejected, [] {
+        let mut zero = baseline();
+        zero.attrs = attr_eps(0.0);
+        assert!(zero.validate().is_err());
+
+        let mut neg = baseline();
+        neg.attrs = attr_eps(-1.0);
+        assert!(neg.validate().is_err());
+    });
+
+    crate::rstest!(duplicate_param_name_rejected, [] {
+        let mut spec = baseline();
+        spec.params = vec![param("w"), param("w")];
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(duplicate_child_name_rejected, [] {
+        let mut spec = baseline();
+        let child = || {
+            let mut c = baseline();
+            c.name = "child".to_string();
+            c
+        };
+        spec.children = vec![child(), child()];
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(param_rank_dims_mismatch_rejected, [] {
+        let mut spec = baseline();
+        spec.params = vec![ParamSpec {
+            name: "w".to_string(),
+            rank: 2,
+            dims: vec![3],
+            dtype: None,
+            trainable: true,
+        }];
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(param_zero_dim_rejected, [] {
+        let mut spec = baseline();
+        spec.params = vec![ParamSpec {
+            name: "w".to_string(),
+            rank: 1,
+            dims: vec![0],
+            dtype: None,
+            trainable: true,
+        }];
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(param_empty_name_rejected, [] {
+        let mut spec = baseline();
+        spec.params = vec![param("")];
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(op_step_empty_output_rejected, [] {
+        let mut spec = baseline();
+        spec.op_chain[0].output = String::new();
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(op_step_empty_input_rejected, [] {
+        let mut spec = baseline();
+        spec.op_chain[0].inputs = vec![String::new()];
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(child_invalid_spec_propagated, [] {
+        let mut spec = baseline();
+        let mut invalid = baseline();
+        invalid.name = String::new();
+        spec.children = vec![invalid];
+        assert!(spec.validate().is_err());
+    });
+}

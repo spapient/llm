@@ -606,6 +606,169 @@ fn two_tailed<T>(sorted: &[T], confidence: f64, pick: impl Fn(&[T], f64) -> T) -
     (pick(sorted, alpha / 2.0), pick(sorted, 1.0 - alpha / 2.0))
 }
 
+// ── 两样本显著性：方差 / 效应量 / Welch 裁决（零外部统计依赖） ────────────────
+
+/// 显著性裁决默认显著性水平（双侧 p 阈值）。
+pub const DEFAULT_ALPHA: f64 = 0.05;
+/// 最小可接受效应量（Cohen's d）：小效应 0.2，低于此即便统计显著也判噪声。
+pub const MIN_EFFECT_D: f64 = 0.2;
+
+/// 单组样本的汇总统计：样本量、均值与样本方差（`n−1` 口径）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleStats {
+    /// 样本数。
+    pub n: usize,
+    /// 算术均值。
+    pub mean: f64,
+    /// 样本方差（除以 `n−1`）；单样本为 0。
+    pub variance: f64,
+}
+
+impl SampleStats {
+    /// 计算样本统计；空样本返回 `None`。
+    pub fn compute(samples: &[f64]) -> Option<Self> {
+        let n = samples.len();
+        if n == 0 {
+            return None;
+        }
+        let mean = samples.iter().sum::<f64>() / n as f64;
+        let variance = if n < 2 {
+            0.0
+        } else {
+            let ss = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+            ss / (n - 1) as f64
+        };
+        Some(Self { n, mean, variance })
+    }
+}
+
+/// 标准正态分布 CDF：`Φ(z)`，经 Abramowitz–Stegun erf 近似（误差 < 1.5e-7）。
+fn normal_cdf(z: f64) -> f64 {
+    0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))
+}
+
+/// 误差函数近似（A&S 7.1.26，有理逼近）；零外部数学依赖。
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    sign * (1.0 - approx_erfc(x.abs()))
+}
+
+/// 补误差函数逼近；`x ≥ 0`。
+fn approx_erfc(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.470_47 * x);
+    let coeff = 0.254_829_2 * t - 0.284_496_7 * t * t + 1.421_413_7 * t * t * t;
+    coeff * (-x * x).exp()
+}
+
+/// 两组样本的 Welch 显著性裁决结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Significance {
+    /// 样本量 `(n_a, n_b)`。
+    pub n: (usize, usize),
+    /// 均值 `(mean_a, mean_b)`。
+    pub means: (f64, f64),
+    /// 均值差 `mean_a − mean_b`。
+    pub mean_diff: f64,
+    /// Welch t 统计量。
+    pub t: f64,
+    /// Welch–Satterthwaite 自由度。
+    pub df: f64,
+    /// 双侧 p 值（正态近似）。
+    pub p_value: f64,
+    /// Cohen's d 合并标准差标准化效应量。
+    pub cohens_d: f64,
+    /// 是否同时满足 `p < alpha` 与 `|d| ≥ min_effect`。
+    pub significant: bool,
+}
+
+impl Significance {
+    /// 差值方向：`a` 高于 `b` 为正。
+    pub fn direction(&self) -> f64 {
+        self.mean_diff.signum()
+    }
+}
+
+/// 对两组浮点样本做 Welch 两样本 t 检验 + Cohen's d 效应量裁决。
+///
+/// 与配对 bootstrap 区间互补：这里给出可解析的方差 / 显著性 / 效应量口径，回答
+/// 「观测到的差值是真实差异还是抽样噪声」。任一组为空、或两组都不足 2 个样本返回 `None`；
+/// 方差与均值差同口径（纳秒或任意统一浮点单位）。
+///
+/// - `alpha`：双侧 p 阈值（裁剪到 `0..1`）；
+/// - `min_effect`：最小 Cohen's d，低于该效应量即便显著也判不显著，避免「大样本噪声显著」。
+pub fn significance(a: &[f64], b: &[f64], alpha: f64, min_effect: f64) -> Option<Significance> {
+    let sa = SampleStats::compute(a)?;
+    let sb = SampleStats::compute(b)?;
+    if sa.n < 2 || sb.n < 2 {
+        return None;
+    }
+    let mean_diff = sa.mean - sb.mean;
+    let var_a_n = sa.variance / sa.n as f64;
+    let var_b_n = sb.variance / sb.n as f64;
+    let se_sq = var_a_n + var_b_n;
+    let t = if se_sq <= f64::EPSILON {
+        if mean_diff.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            f64::INFINITY.copysign(mean_diff)
+        }
+    } else {
+        mean_diff / se_sq.sqrt()
+    };
+    // Welch–Satterthwaite 自由度；分母为 0 时回退较小样本量。
+    let df_denom =
+        (var_a_n * var_a_n) / (sa.n - 1) as f64 + (var_b_n * var_b_n) / (sb.n - 1) as f64;
+    let df = if df_denom <= f64::EPSILON {
+        (sa.n - 1).min(sb.n - 1) as f64
+    } else {
+        se_sq.powi(2) / df_denom
+    };
+    let p_value = if t.is_infinite() {
+        0.0
+    } else if t.is_nan() {
+        1.0
+    } else {
+        2.0 * (1.0 - normal_cdf(t.abs()))
+    };
+    let pooled_var = ((sa.n - 1) as f64 * sa.variance + (sb.n - 1) as f64 * sb.variance)
+        / (sa.n + sb.n - 2) as f64;
+    let pooled_sd = pooled_var.sqrt();
+    let cohens_d = if pooled_sd <= f64::EPSILON {
+        // 两组都零方差：差值非零即效应量无穷大（不存在组内离散）。
+        if mean_diff.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            f64::INFINITY.copysign(mean_diff)
+        }
+    } else {
+        mean_diff / pooled_sd
+    };
+    let alpha = alpha.clamp(0.0, 1.0);
+    let significant = p_value < alpha && cohens_d.abs() >= min_effect;
+    Some(Significance {
+        n: (sa.n, sb.n),
+        means: (sa.mean, sb.mean),
+        mean_diff,
+        t,
+        df,
+        p_value,
+        cohens_d,
+        significant,
+    })
+}
+
+/// 便捷入口：时长样本转纳秒浮点后做显著性裁决。
+pub fn significance_latency(
+    baseline: &[Duration],
+    candidate: &[Duration],
+    alpha: f64,
+    min_effect: f64,
+) -> Option<Significance> {
+    let a: Vec<f64> = baseline.iter().map(|d| d.as_nanos() as f64).collect();
+    let b: Vec<f64> = candidate.iter().map(|d| d.as_nanos() as f64).collect();
+    significance(&a, &b, alpha, min_effect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +1029,49 @@ mod tests {
         let tail = quantiles_tail(&report);
         assert!(tail.contains("out=0"), "tail={tail}");
         assert!(tail.ends_with("out=0"), "no NOISY suffix on clean sample");
+    });
+
+    // ── 两样本显著性裁决 ────────────────────────────────────────────────────
+
+    rstest!(stats_mean_and_variance, [] {
+        let s = SampleStats::compute(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).expect("非空");
+        assert_eq!(s.n, 8);
+        assert!((s.mean - 5.0).abs() < 1e-9);
+        assert!((s.variance - 4.571_428_57).abs() < 1e-6);
+        assert!(SampleStats::compute(&[]).is_none());
+    });
+
+    rstest!(significance_separated_groups_is_significant, [] {
+        // 两组低方差、间隔远：效应量大、p 低。
+        let a = vec![100.0; 32];
+        let b = vec![120.0; 32];
+        let sig = significance(&a, &b, DEFAULT_ALPHA, MIN_EFFECT_D).expect("两组非空");
+        assert!(sig.significant, "{sig:?}");
+        assert!(sig.p_value < 0.05, "{sig:?}");
+        assert!(sig.cohens_d.abs() > MIN_EFFECT_D, "{sig:?}");
+        assert!(sig.mean_diff < 0.0);
+    });
+
+    rstest!(significance_overlapping_noise_not_significant, [] {
+        // 同分布高方差样本：差值落在噪声内，不显著。
+        let a = vec![100.0, 101.0, 99.0, 100.0, 102.0, 98.0, 100.0, 101.0];
+        let b = vec![101.0, 100.0, 102.0, 99.0, 100.0, 101.0, 99.0, 100.0];
+        let sig = significance(&a, &b, DEFAULT_ALPHA, MIN_EFFECT_D).expect("两组非空");
+        assert!(!sig.significant, "{sig:?}");
+        assert!(sig.p_value >= 0.05, "{sig:?}");
+    });
+
+    rstest!(significance_small_sample_returns_none, [] {
+        assert!(significance(&[1.0], &[2.0], DEFAULT_ALPHA, MIN_EFFECT_D).is_none());
+        assert!(significance(&[], &[2.0, 3.0], DEFAULT_ALPHA, MIN_EFFECT_D).is_none());
+    });
+
+    rstest!(significance_latency_converts_nanos, [] {
+        let base = durations(&[1000; 16]);
+        let cand = durations(&[2000; 16]);
+        let sig = significance_latency(&base, &cand, DEFAULT_ALPHA, MIN_EFFECT_D)
+            .expect("两组非空");
+        assert!(sig.significant, "{sig:?}");
+        assert_eq!(sig.n, (16, 16));
     });
 }

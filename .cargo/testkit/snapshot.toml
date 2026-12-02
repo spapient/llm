@@ -1,0 +1,59 @@
+# `snapshot.rs` —— 文本黄金样本档案：键为样本名，值为归一化黄金文本。
+# 缺失 / 失配样本在 `LLM_SNAPSHOT_ACCEPT=1` 下回写；常规运行缺失即报错，避免新用例静默空过。
+
+bench_report_line = '''[golden_matmul] n=100 warmup=10 min=12.3µs mean=34.6µs out=0
+[golden_matmul] 12345.678 ops/s 9.200 GiB/s'''
+
+case_archive_render = '''golden_matmul [bench] area=weight executor=dispatch_select op=Matmul shape=[2,2] rounds=100 seed=42 samples=-
+golden_shape [prop] area=shape executor=row_major_contiguous op=- shape=[] rounds=- seed=- samples=24'''
+
+i18n_catalog = '''## zh
+error.shape_mismatch = 形状不匹配：期望 [2,2]，实际 [3,4]
+error.dispatch = 在 cpu 上派发 Matmul 失败：kernel miss
+error.unsupported_dtype = 精度 f32 不被支持
+error.unsupported_device = 不支持的设备：cpu
+error.format = 格式错误：boom
+error.out_of_memory = 内存不足：申请 1024B，可用 512B
+error.not_found = 未找到：weights.bin
+error.invalid_state = 状态非法：boom
+error.not_implemented = 尚未实现：fp8
+error.internal = 内部错误：boom
+xtask.unknown = 未知阶段 'bench'：可选：bench fuzz
+xtask.launch = [gate] bench
+xtask.reserved = 保留分类：reserved — draft
+xtask.dry_run = 预演：cargo test
+xtask.ok = 通过（1.20s）
+xtask.exit_failed = 退出码 1
+xtask.spawn_failed = 无法启动 cargo：exit
+xtask.bench_regression = 回归 bench（reserved）：0.20
+xtask.summary_ok = 全部 3 个阶段通过
+xtask.summary_failed = 3 个阶段失败：fuzz
+xtask.list_row = bench [gate/cpu] cargo test
+xtask.no_members = 未发现工作区库成员：bench
+xtask.help = 用法：xtask [--dry-run] [--list] [--help] [--exclude <阶段>] [<阶段|分类|all>...]
+## en
+error.shape_mismatch = shape mismatch: expected [2,2], actual [3,4]
+error.dispatch = dispatch failed for Matmul on cpu: kernel miss
+error.unsupported_dtype = unsupported dtype f32
+error.unsupported_device = unsupported device: cpu
+error.format = format error: boom
+error.out_of_memory = out of memory: requested 1024B, available 512B
+error.not_found = not found: weights.bin
+error.invalid_state = invalid state: boom
+error.not_implemented = not implemented: fp8
+error.internal = internal: boom
+xtask.unknown = unknown stage 'bench': available: bench fuzz
+xtask.launch = [gate] bench
+xtask.reserved = reserved: reserved — draft
+xtask.dry_run = dry-run: cargo test
+xtask.ok = ok (1.20s)
+xtask.exit_failed = exited with code 1
+xtask.spawn_failed = cannot launch cargo: exit
+xtask.bench_regression = regression bench (reserved): 0.20
+xtask.summary_ok = all 3 stages passed
+xtask.summary_failed = 3 stage(s) failed: fuzz
+xtask.list_row = bench [gate/cpu] cargo test
+xtask.no_members = no workspace library members found: bench
+xtask.help = usage: xtask [--dry-run] [--list] [--help] [--exclude <stage>] [<stage|category|all>...]'''
+
+wire_frame_bytes = "ad 47 31 c0 11 00 6c 6c 6d 32 20 73 6e 61 70 73 68 6f 74 20 67 6f 6c 64 65 6e 20 70 61 79 6c 6f 61 64 20 30 31 32 33 34 35 36 37 38 39 8f bf 7b 54"

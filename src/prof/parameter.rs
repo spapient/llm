@@ -125,6 +125,13 @@ mod tests {
     use super::*;
     use crate::test::{fixture_f32, read_f32};
 
+    /// 编译期守卫：`T: Send + Sync`；参数集在训练循环与线程池间共享。
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    crate::rstest!(parameter_set_is_send_sync, [] {
+        assert_send_sync::<ParameterSet>();
+    });
+
     crate::rstest!(parameter_trainable_flag_and_grad_slot, [] {
         let train = Parameter::trainable("w", fixture_f32(&[2], &[1.0, 2.0]));
         let frozen = Parameter::frozen("b", fixture_f32(&[2], &[0.0, 0.0]));

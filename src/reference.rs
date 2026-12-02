@@ -1578,7 +1578,15 @@ mod bridge {
             ctx: &dyn ExecutionContext,
             inputs: &[TensorView],
         ) -> Result<Vec<TensorView>> {
-            match inputs.first().map(TensorView::dtype).unwrap_or(DType::F32) {
+            // 标量类型取首个浮点槽位：embedding 等算子首槽是 I32 索引，权重槽才是 HostScalar；
+            // 全非标量时回退首输入，保留原不支持 dtype 报错口径。
+            let scalar = inputs
+                .iter()
+                .map(TensorView::dtype)
+                .find(|&d| matches!(d, DType::F32 | DType::F64))
+                .or_else(|| inputs.first().map(TensorView::dtype))
+                .unwrap_or(DType::F32);
+            match scalar {
                 DType::F32 => self.op.run_typed::<f32>(inputs, ctx),
                 DType::F64 => self.op.run_typed::<f64>(inputs, ctx),
                 other => Err(FrameError::UnsupportedDtype(other.as_str())),

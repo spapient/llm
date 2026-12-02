@@ -99,6 +99,11 @@ fn handler_for(handler: Handler) -> Action {
         Handler::Devices => app::list_devices,
         Handler::Profile => app::list_profile,
         Handler::Operators => app::list_operators,
+        Handler::Frameworks => app::list_frameworks,
+        Handler::Drivers => app::list_drivers,
+        Handler::Firmwares => app::list_firmwares,
+        Handler::Kernels => app::list_kernels,
+        Handler::Compress => app::list_compress,
     }
 }
 
@@ -152,6 +157,30 @@ mod tests {
 
     rstest!(run_profile_command_succeeds, [] {
         assert_eq!(run(vec!["profile".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
+    rstest!(run_operators_command_succeeds, [] {
+        assert_eq!(run(vec!["operators".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
+    rstest!(run_frameworks_command_succeeds, [] {
+        assert_eq!(run(vec!["frameworks".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
+    rstest!(run_drivers_command_succeeds, [] {
+        assert_eq!(run(vec!["drivers".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
+    rstest!(run_firmwares_command_succeeds, [] {
+        assert_eq!(run(vec!["firmwares".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
+    rstest!(run_kernels_command_succeeds, [] {
+        assert_eq!(run(vec!["kernels".to_owned()]), ExitCode::Ok.as_i32());
+    });
+
+    rstest!(run_compress_command_succeeds, [] {
+        assert_eq!(run(vec!["compress".to_owned()]), ExitCode::Ok.as_i32());
     });
 
     rstest!(run_version_flag_succeeds, [] {

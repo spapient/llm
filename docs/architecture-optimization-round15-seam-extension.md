@@ -225,3 +225,80 @@ pub trait Model: Send + Sync {
 - `cargo test -p testkit`：95 passed / 0 failed / 2 ignored
 - `cargo test -p agent`：18 passed / 0 failed
 - `cargo build -p xtask`：通过
+
+## 14. round18：`src/std` 基座评估（架构 / 性能 / 质量 / 减量）
+
+### 14.1 盘点基线（本轮实测）
+
+`src/std` 共 11 个 `.rs`、2544 行，纯叶子层（不回引 device/tensor/dtype 上层），对内仅再导出 `Table/Value/Json/Digest/Crc32/Archive` 等少数类型，其余 `pub(crate)`。
+
+| 文件 | 行数 | 角色 | 成熟度判定 |
+| --- | --- | --- | --- |
+| error.rs | 127 | 统一 `FrameError` + 源链 + `From<io::Error>` | 对齐良好，保留 |
+| name.rs | 146 | 名表单源宏（`name_enum!/open_enum!/open_label!`） | 对齐良好，保留 |
+| scalar.rs | 207 | 分层能力 trait + blanket impl + 宏登记 | 对齐良好，保留 |
+| toml.rs | 268 | 外部 `toml` crate 薄适配 + `FromSource` 抽取契约 | 已是适配层，保留 |
+| wire.rs | 356 | 字节线原语 + `Cursor/Writer` 对称游标 | 宏驱动、越界判据齐备，保留 |
+| crc.rs | 126 | 八路查表 CRC-32，冻结向量锁定 | 正确，标量实现；见 14.4 |
+| sha2.rs | 284 | 手写 FIPS 180-4 SHA-256，NIST 向量锁定 | 正确，纯标量；见 14.4 |
+| zip.rs | 476 | 手写 ZIP 几何（仅 STORED，复用 crc+wire） | 刻意最小子集；见 14.4 |
+| json.rs | 435 | 手写 JSON 子集（值模型 + 编解码） | 本轮修复缺口；见 14.3 |
+| i18n.rs | 103 | 目录取值 + 占位符插值 | 功能正确，目录重读留 P2 |
+| mod.rs | 16 | 模块清单 | — |
+
+### 14.2 架构结论
+
+- 分层方向正确：std 不反向依赖上层，error/name/scalar/wire 为无状态原语，toml/zip/json 为端口化编解码面；与 Burn 后端分层、Candle Tensor 只认数据不认设备的隔离口径一致。
+- 没有发现需要新增 trait 抽象的热点：现有宏（`scalar_impl!/writer_prims!/cursor_prims!`）已消除定宽原语的 if-else 重复；再抽一层会变成无收益的间接层。
+- 依赖边界清晰：`toml` 是唯一配置解析器三方依赖；JSON 编解码、内核后端均为可选/端口化。是否为 sha2/json 引入三方 crate 属改变依赖策略，未拍板前不擅自加依赖。
+
+### 14.3 本轮落地改进（json 无新依赖；sha2 见 14.3.2）
+
+#### 14.3.1 `src/std/json.rs`（无新依赖）
+
+1. **修复非 ASCII UTF-8 误码（质量缺陷）**：旧 `string()` 把每个字节 `b as char` 单字符回填，多字节 UTF-8 序列被拆成 Latin-1 续接字符（`é`→`Ã©`、`中文` 乱码）。改为按首字节判定序列宽度（`utf8_len`），整段切片后 `from_utf8` 校验再 `push_str`；非法/续接字节由 `from_utf8` 拒绝，闭合失败即报错。
+2. **补齐 UTF-16 代理对（RFC 8259 缺口）**：新增 `read_codepoint()`，高代理（`D800–DBFF`）后紧跟低代理（`DC00–DFFF`）时组合为 `0x10000 + …` 码点；孤立代理回落 `U+FFFD`。
+3. **消除对象键克隆（减量）**：`HashMap::entry` 单次查表完成重复键判定与插入，去掉每条目一次的 `key.clone()`；重复键错误仍携带占用键名。
+4. 回归测试：`non_ascii_string_roundtrip`、`surrogate_pair_roundtrip`（含字面 `\uD83D\uDE00` 转义两条路径）。
+
+#### 14.3.2 `src/std/sha2.rs`：手写实现 → RustCrypto `sha2` 薄适配（P1 已落地）
+
+- **接口不变**：对外仍为 `Digest = [u8; 32]`、`DIGEST_LEN = 32`、`Sha256::new()/update(&[u8])/finish() -> Digest`、自由函数 `digest(&[u8]) -> Digest`；`weight/merkle.rs` 零改动。
+- **实现委托**：内层 `sha2::Sha256`，trait 方法经 `sha2::Digest as Sha2Digest` 引入；`finalize()` 输出 `Array<u8, U32>` 复制进定长数组。NIST 锁定向量（空串 / `abc`）与分块对齐、不同输入不同摘要 4 条测试原样保留并通过。
+- **性能/质量收益**：后端运行期检测 x86 SHA-NI、ARMv8 `sha2`、WASM simd，其余目标 soft 兜底；Merkle 完整性摘要按权重体量喂字节，指令路径数倍于旧标量循环；密码学家族经审计。
+- **减量**：`sha2.rs` 284 → 95 行（−189 行，约 −66%），删除 64 轮常量 `K`、初始链 `H0` 与手写块压缩 `compress`。
+- **依赖代价**：`Cargo.toml` 新增 `sha2 = { version = "0.11" }`（table 形式，兼容 framework 档案对账测试）；传递依赖为纯 Rust 小型密码学工具链 `digest / crypto-common / block-buffer / generic-array / typenum / cpufeatures / hybrid-array / const-oid`，无 C 绑定、无 optional feature 门控（非内核后端，常驻编译）。
+- **口径**：`sha2` 是摘要原语，不是配置解析器、也不是设备后端；TOML 仍是唯一配置解析器依赖。
+
+### 14.4 手写原语换 crate 评估（分级决策，未落地）
+
+调用面已核：`sha2` 仅 `weight/merkle.rs`（完整性 Merkle 树，按权重 blob 喂字节）；`json` 用于 `weight/manifest.rs`、`format/stream.rs`、`format/wire.rs`、`format/container.rs`（内部清单/头编码，非网络边界）；`zip` 仅 `std/zip.rs` 内部；`crc` 用于 `weight/patch.rs`、`compress/frame.rs`、`format/container.rs`、`zip.rs`。
+
+| 原语 | 候选 crate | 收益 | 代价 / 风险 | 分级建议 |
+| --- | --- | --- | --- | --- |
+| sha2.rs | RustCrypto `sha2` 0.11（纯 Rust、no_std 可选、自动 SHA-NI / ARMv8 `sha2` / WASM simd 后端） | 完整性摘要按权重体量跑 megabytes，指令加速数倍于标量循环；家族经安全审计；`Sha256::new/update/finish→[u8;32]` 可做薄适配，`Digest`/`DIGEST_LEN` 类型不变 | 新增一条密码学依赖 + 纯 Rust 传递工具链；NIST 向量回归保留；`finish` 输出映射到定长数组 | **已落地 round18**（见 14.3.2）：薄适配，merkle.rs 语义不变，284→95 行 |
+| json.rs | `serde_json` 1.0（反序列化 500–1000 MB/s、序列化 600–900 MB/s，转义/数字/越界边界长期打磨） | 消除手写解析器的转义、代理对、数字精度等长尾缺陷；若未来开放外部清单边界可直接复用 | 当前是内部值模型（自有 `Json` 枚举、确定键序、重复键拒绝）；换 crate 要么保留枚举只换 parse/encode，要么迁到 `serde_json::Value`，牵动 4 个调用点；引入 serde 依赖树 | **P2 维持**：本轮先修缺口；仅当清单要接外部/不可信 JSON 时再评估 |
+| zip.rs | `zip` 9.1（捆绑 deflate/deflate64/lzma/zstd 等可选 codec）；`zipcore` 为只解析容器的轻量替代 | 标准解压互通已由现有实现保证；几何解析边界已越界锁定 | 本仓只做 STORED 几何，不做压缩；`zip` crate 拉入未用的压缩 codec 与 time 依赖，违背最小子集；`zipcore` 生态年轻 | **维持手写**：刻意不抽象、不换 |
+| crc.rs | `crc32fast`（baseline 16 字节/轮，x86 pclmulqdq / aarch64 crc32 指令加速） | 大流量 CRC 流的 SIMD 提速 | 现有八路查表已属标量优解；调用点多为单帧/单条目校验，非热循环；收益边际 | **P2 暂缓**：仅当压缩帧批处理成为性能热点再评估 |
+
+### 14.5 内部改进与 backlog（无依赖）
+
+#### 本轮已落地
+
+- **i18n 目录缓存（性能）**：`read()` 旧实现每次 `lang()` 都从磁盘重读 `.cargo/i18n/<lang>.toml` 并重跑 TOML 解析。改为 `LazyLock<RwLock<HashMap<lang, HashMap<key, value>>>>`：命中路径只走读锁查键；未命中才读盘解析整条 messages 字典并入缓存，文件缺失记空字典避免重复读盘；读锁中毒按未命中回退，不 panic。新增 `catalog_cache_repeats_stable` 一致性测试。
+- **toml 枚举解析去重（减量）**：`enum_list`/`enum_opt` 抽出共用 `parse_enum(name, parse, owner, what)` 单值解析入口；清单传 `label`、单值传 `key` 进错误信息，文案口径不变。`table_array` 作为 `extract_array` 的可读别名保留命名意图，不强行合并。
+
+#### 维持 P2（附约束理由）
+
+- **json 数字口径**：`Num(f64)` 对超 i64 大整数静默取整；`number()` 词法扫描允许零散的 `.eE+-`，靠 `f64::parse` 失败兜底。当前清单里的维度 / 计数均在 2^53 内，无精度事故场景；拆 `NumInt(i64)/NumFloat(f64)` 会牵动枚举定义、序列化与 4 个调用点，待出现真实大整型键 / 计数再做。
+- **error.rs io 源链**：`From<io::Error>` 映射为 `Format` 时丢弃 `source()` 链。错误基座的既定取向是只持中性值类型、不回引域模块、不持 `dyn Error`；新增 `Box<dyn Error + Send + Sync>` 变体会背离该取向，故维持现状。待结构化 IO 根因追溯成为刚需时，再连同错误展示层一起评审。
+
+## 15. round18 回归证据
+
+- `cargo check --all-targets`：无 error / warning
+- `cargo clippy --all-targets`：本轮 `src/std/{json,sha2,i18n,toml}.rs` 0 warning；全量仅余 `src/compress/parallel.rs:320` 存量 `manual_repeat_n` 一条（既有 WIP，非本轮改动面）
+- `rustfmt --check`（本轮 `src/std/json.rs`、`src/std/sha2.rs`、`src/std/i18n.rs`、`src/std/toml.rs`）：干净
+- `cargo test --lib`：529 passed / 0 failed / 6 ignored（std::json 8、std::sha2 4、std::i18n 7 含缓存一致性测试、weight::merkle 6 均通过）
+- `cargo test -p testkit`：117 passed / 0 failed
+- `cargo test -p agent`：18 passed / 0 failed
+- `cargo build -p xtask`：通过

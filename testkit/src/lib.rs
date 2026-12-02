@@ -15,10 +15,12 @@
 //! - [`shrink`]：缩减原语——失败输入自动最小化为最小可复现 witness（对齐 proptest）；
 //! - [`corpus`]：失败语料库——witness 落盘、下次运行优先回放，缺陷永久成为回归用例；
 //! - [`fuzz`]：任意字节 harness 契约 + 种子语料回灌与确定性变异，脏字节只允许返回 `Result`；
-//! - [`e2e`]：跨层装配回路——档案 → 画像 → 上下文 → 调度器 → 图 → VM 执行；
+//! - [`snapshot`]：文本快照建档/比对，零 llm 依赖的通用工具。
+//!
+//! 契约面在 [`cases`]；装配型模块 [`e2e`] 只在 `#[cfg(test)]` 下编入，不进 lib 公开面。
 //! - [`bench`]：wall-clock 基准——`#[ignore]` 用例在 release 下计时，报分布档位与吞吐；
 //! - [`iai`]：确定性基准——固定轮次无暖身，报 min / median / mean / max 纳秒分布档位；
-//! - [`cov`]：覆盖率契约——边界场景登记 + 阈值裁决纯函数，行覆盖统计本体走外部 llvm-cov；
+//! - [`cov`]：覆盖率契约——覆盖计数与阈值裁决纯函数，行覆盖统计本体走外部 llvm-cov；
 //! - [`mutate`]：变异测试汇总——cargo-mutants `mutants.out` 四清单解析、kill rate 与门槛裁决。
 //!
 //! 用例登记原语 `rstest!` 由主 crate `llm` 的测试基座导出（测试模块内 `use llm::rstest;`
@@ -32,14 +34,18 @@ pub mod bench;
 pub mod cases;
 pub mod corpus;
 pub mod cov;
-pub mod e2e;
+#[cfg(test)]
+mod e2e;
 pub mod fuzz;
 pub mod gate;
 pub mod iai;
 pub mod measure;
 pub mod mutate;
+pub mod numerics;
 pub mod prop;
 pub mod rng;
 pub mod shrink;
+#[cfg(test)]
+mod snapshot;
 pub mod unit;
 pub mod verify;

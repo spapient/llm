@@ -344,4 +344,165 @@ mod tests {
         let picked = sampler.sample(&logits, &cfg).expect("nucleus samples");
         assert!(picked <= 2);
     });
+
+    // ── 分布统计闸门：固定种子跑 trials 轮，经验频率须落在二项 3σ 区间内 ──
+
+    /// 单枚 token 频率 / 概率失配明细。
+    #[derive(Clone, Debug, PartialEq)]
+    struct FrequencyMismatch {
+        index: usize,
+        frequency: f32,
+        probability: f32,
+    }
+
+    /// 采样场景：logits / 温度 / top-p / 种子；统计口径（trials、z、slack）就近内联。
+    struct SamplerScenario {
+        name: &'static str,
+        logits: [f32; 4],
+        temperature: f32,
+        top_p: f32,
+        seed: u64,
+    }
+
+    const TRIALS: usize = 20_000;
+    const GATE_Z: f32 = 3.0;
+    const FREQ_SLACK: f32 = 1e-3;
+
+    const SCENARIOS: [SamplerScenario; 3] = [
+        SamplerScenario {
+            name: "full_softmax",
+            logits: [1.0, 0.5, -0.5, -1.0],
+            temperature: 1.0,
+            top_p: 1.0,
+            seed: 20240101,
+        },
+        SamplerScenario {
+            name: "temperature_sharpen",
+            logits: [1.0, 0.5, -0.5, -1.0],
+            temperature: 0.5,
+            top_p: 1.0,
+            seed: 20240102,
+        },
+        SamplerScenario {
+            name: "nucleus_top_p",
+            logits: [2.0, 1.0, -1.5, -2.0],
+            temperature: 1.0,
+            top_p: 0.6,
+            seed: 20240103,
+        },
+    ];
+
+    /// 独立标量 softmax：与采样器内实现互不依赖，作分布 oracle。
+    fn softmax(vals: &[f32]) -> Vec<f32> {
+        let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let ex: Vec<f32> = vals.iter().map(|v| (v - max).exp()).collect();
+        let sum: f32 = ex.iter().sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            return vec![1.0 / ex.len() as f32; ex.len()];
+        }
+        ex.iter().map(|e| e / sum).collect()
+    }
+
+    /// 核内期望分布：按概率降序累计到 `top_p`，跨越阈值的词保留，其余置零；存活词重归一化。
+    fn nucleus_expected(probs: &[f32], top_p: f32) -> Vec<f32> {
+        let n = probs.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|a, b| {
+            probs[*b]
+                .partial_cmp(&probs[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut keep = vec![false; n];
+        let mut cum = 0.0;
+        for (rank, &i) in order.iter().enumerate() {
+            keep[i] = !(rank > 0 && cum >= top_p);
+            cum += probs[i];
+        }
+
+        let mass: f32 = (0..n).filter(|&i| keep[i]).map(|i| probs[i]).sum();
+        probs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| if keep[i] { p / mass } else { 0.0 })
+            .collect()
+    }
+
+    /// 频率对账：每枚 token 的经验频率落在二项 `3σ` 区间内；返回全部失配明细。
+    fn check_distribution(
+        freqs: &[usize],
+        probs: &[f32],
+        trials: usize,
+        z: f32,
+        slack: f32,
+    ) -> Vec<FrequencyMismatch> {
+        let n = trials as f32;
+        freqs
+            .iter()
+            .zip(probs)
+            .enumerate()
+            .filter_map(|(index, (&count, &prob))| {
+                let frequency = count as f32 / n;
+                let margin = z * (prob * (1.0 - prob) / n).sqrt() + slack;
+                ((frequency - prob).abs() > margin).then_some(FrequencyMismatch {
+                    index,
+                    frequency,
+                    probability: prob,
+                })
+            })
+            .collect()
+    }
+
+    /// 固定种子跑 `trials` 轮采样，返回各 token 命中次数。
+    fn sample_frequencies(scenario: &SamplerScenario, trials: usize) -> Vec<usize> {
+        let view = fixture_f32(&[scenario.logits.len()], &scenario.logits);
+        let cfg = SamplingConfig {
+            temperature: scenario.temperature,
+            top_p: scenario.top_p,
+            ..Default::default()
+        };
+        let sampler = TopPSampler::new(scenario.seed);
+        let mut freqs = vec![0usize; scenario.logits.len()];
+        for _ in 0..trials {
+            let id = sampler.sample(&view, &cfg).expect("nucleus sampler draws");
+            freqs[id as usize] += 1;
+        }
+        freqs
+    }
+
+    crate::rstest!(sampler_cases_match_distribution, [] {
+        for case in &SCENARIOS {
+            let freqs = sample_frequencies(case, TRIALS);
+            let scaled: Vec<f32> = case
+                .logits
+                .iter()
+                .map(|&v| v / case.temperature)
+                .collect();
+            let probs = if case.top_p < 1.0 {
+                nucleus_expected(&softmax(&scaled), case.top_p)
+            } else {
+                softmax(&scaled)
+            };
+            for (i, &p) in probs.iter().enumerate() {
+                if p == 0.0 {
+                    assert_eq!(freqs[i], 0, "tail token {i} leaked into nucleus");
+                }
+            }
+            let mismatches =
+                check_distribution(&freqs, &probs, TRIALS, GATE_Z, FREQ_SLACK);
+            assert!(
+                mismatches.is_empty(),
+                "distribution drift in {}: {mismatches:?}",
+                case.name
+            );
+        }
+    });
+
+    crate::rstest!(distribution_gate_rejects_drift, [] {
+        // 闸门自检：与期望分布显著偏离的合成频率必须被判失配，证明门禁本身能变红。
+        let expected = vec![0.25, 0.25, 0.25, 0.25];
+        let drifted = vec![900, 100, 0, 0];
+        let mismatches = check_distribution(&drifted, &expected, 1000, 3.0, 1e-3);
+        assert!(!mismatches.is_empty(), "drifted distribution must be flagged");
+    });
 }

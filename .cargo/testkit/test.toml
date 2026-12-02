@@ -274,3 +274,33 @@ area = "format"
 layer = "fuzz"
 executor = "detect_format"
 mutations = 64
+
+[[cases]]
+name = "fuzz_manifest_parse"
+area = "weight"
+layer = "fuzz"
+executor = "manifest_parse"
+
+[[cases]]
+name = "fuzz_format_read"
+area = "format"
+layer = "fuzz"
+executor = "format_read"
+
+[[cases]]
+name = "fuzz_compress_decompress"
+area = "compress"
+layer = "fuzz"
+executor = "compress_decompress"
+
+[[cases]]
+name = "fuzz_toml_parse"
+area = "std"
+layer = "fuzz"
+executor = "toml_parse"
+
+[[cases]]
+name = "fuzz_json_parse"
+area = "std"
+layer = "fuzz"
+executor = "json_parse"

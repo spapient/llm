@@ -8,10 +8,13 @@ license = "MIT"
 
 # Kernel backends, JSON codec and mmap remain pluggable behind traits; TOML is the only
 # config parser dependency (std + parse + serde; serde only exposes Value/Table, no derive)
-# so device/operator archives load offline. 原生绑定 crate 均为 optional：只有在对应
+# so device/operator archives load offline. `sha2` is a non-parser crypto primitive for the
+# Merkle integrity tree (RustCrypto, auto SHA-NI/ARMv8 backend with soft fallback); it is
+# not a kernel backend. 原生绑定 crate 均为 optional：只有在对应
 # feature 开启时才参与编译；版本 / 子 feature 以 `.cargo/device/framework.toml` 为事实源。
 [dependencies]
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+sha2 = { version = "0.11" }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-13000"] }
 libloading = { version = "0.9.1", optional = true }
 

@@ -7,10 +7,15 @@
 
 测试配置统一落 **`.cargo/testkit/`**，与代码（`testkit/src/`）严格分离：
 
-| 档案 | 内容 | 清单锚点（`Cargo.toml [package.metadata.paths]`） |
-|---|---|---|
-| `gate.toml` | 门禁口径：bench/iai 轮次、归档目录、回归容差、覆盖下限 | `gate_archive` |
-| `test.toml` | 用例编排：`[[cases]]` 声明四层用例 | `test_archive` |
+| 档案 / 目录 | 消费它的模块 | 内容 | 清单锚点（`Cargo.toml [package.metadata.paths]`） |
+|---|---|---|---|
+| `gate.toml` | `gate.rs` | 门禁口径：bench/iai 轮次、归档目录、回归容差、覆盖下限 | `gate_archive` |
+| `test.toml` | `gate.rs` | 用例编排：`[[cases]]` 声明四层用例 | `test_archive` |
+| `verify.toml` | `verify.rs` | 梯度数值检验 `[gradcheck]` + 金标准前向 `[tiny_net]` 场景 | — |
+| `corpus/<target>.txt` | `corpus.rs` | 失败 witness 按靶名落盘，优先回放 | — |
+| `snapshot.toml` | `snapshot.rs` | 黄金样本建档 / 逐行比对，键为样本名 | — |
+
+档案名与消费它的源模块同名；模块内多组场景以 TOML 段（`[gradcheck]` / `[tiny_net]`）分组。
 
 用例编排的单一事实源是 **`test.toml`**：执行体（夹具 / 不变量 / 模糊靶）在 Rust 侧按名登记一次，
 **形状、格式、算子名、轮次、暖身、种子、抽样数与工作量口径全部写在档案**。
@@ -54,13 +59,14 @@ rounds = 64                      # 参数化：采样轮次（缺省回退 [defa
 | `measure` | 防优化采样、分位汇总、**Tukey IQR 异常值分类与噪声标记**、bootstrap 置信区间与 A/B 裁决 |
 | `rng` | 共享确定性 PRNG（属性 / 模糊 / bootstrap 同一可复现序列）；有界取值只取高位，规避 xorshift64* 低位零段 |
 | `shrink` | 失败最小化：`Shrinkable` 契约、原语缩减（整数 / 浮点 / 布尔 / 向量 / 形状 / 字节）与通用贪心 `minimize` |
-| `corpus` | 失败语料库：witness 按**靶名**落盘 `.cargo/testkit/regressions/<target>.txt`，去重记录、优先回放 |
+| `corpus` | 失败语料库：witness 按**靶名**落盘 `.cargo/testkit/corpus/<target>.txt`，去重记录、优先回放 |
 | `prop` | 属性引擎：确定性种子、有界生成器、不变量批量抽查；失败自动缩减 + 种子 / witness 语料库优先回放 |
 | `fuzz` | 任意字节靶契约 + 7 种**加权随机**变异算子（位翻 / 覆写 / 截断 / 追加 / 有趣值 / 字典 / 块复制）+ 语料库优先回放 + 崩溃自动缩减落盘；单次喂入归类接受 / 拒绝 / panic，不对靶重复执行 |
 | `e2e` | 档案 → 画像 → 上下文 → 调度器 → 图 → VM 装配回路 |
-| `verify` | 参考内核与候选内核双跑对拍 |
+| `verify` | 参考内核与候选内核双跑对拍；场景取 `verify.toml` |
 | `bench` / `iai` | wall-clock / 确定性计时 harness 与报告模型 |
-| `cov` | 覆盖率场景登记与阈值裁决（行覆盖统计本体走外部 llvm-cov） |
+| `cov` | 覆盖计数与阈值裁决；llvm-cov JSON 解析、趋势基线 TSV 比对（行覆盖统计本体走外部 llvm-cov） |
+| `numerics` | 数值退化值矩阵：零 / 次正规 / 正常 / 无穷 / NaN × 退化形状笛卡尔组合 |
 | `mutate` | 变异测试汇总：cargo-mutants `mutants.out` 四清单解析、kill rate 与 `[mutants].kill_floor_pct` 门槛裁决（xtask `mutants` 阶段消费） |
 
 ## 约定

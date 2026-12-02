@@ -143,3 +143,134 @@ impl KernelPolicy {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::framework::{Capability, CapabilityFlag};
+    use crate::dtype::DType;
+    use crate::shape::MemoryLayout;
+
+    const SHAPE: &[usize] = &[2, 3];
+
+    crate::rstest!(empty_eligibility_accepts_anything, [] {
+        let eligibility = KernelEligibility::default();
+        assert!(eligibility.matches(DType::F32, MemoryLayout::RowMajor, SHAPE, None));
+        assert_eq!(
+            eligibility.explain(DType::F32, MemoryLayout::RowMajor, SHAPE, None),
+            None
+        );
+    });
+
+    crate::rstest!(dtype_mismatch_rejected, [] {
+        let eligibility = KernelEligibility {
+            dtypes: vec![DType::F16],
+            ..Default::default()
+        };
+        assert!(!eligibility.matches(DType::F32, MemoryLayout::RowMajor, SHAPE, None));
+        assert_eq!(
+            eligibility.explain(DType::F32, MemoryLayout::RowMajor, SHAPE, None),
+            Some("dtype")
+        );
+        assert!(eligibility.matches(DType::F16, MemoryLayout::RowMajor, SHAPE, None));
+    });
+
+    crate::rstest!(layout_mismatch_rejected, [] {
+        let eligibility = KernelEligibility {
+            layouts: vec![MemoryLayout::ColMajor],
+            ..Default::default()
+        };
+        assert_eq!(
+            eligibility.explain(DType::F32, MemoryLayout::RowMajor, SHAPE, None),
+            Some("layout")
+        );
+        assert!(eligibility.matches(DType::F32, MemoryLayout::ColMajor, SHAPE, None));
+    });
+
+    crate::rstest!(shape_below_min_rejected, [] {
+        let eligibility = KernelEligibility {
+            min_shape: vec![2, 3],
+            ..Default::default()
+        };
+        assert_eq!(
+            eligibility.explain(DType::F32, MemoryLayout::RowMajor, &[2, 2], None),
+            Some("shape")
+        );
+        assert!(eligibility.matches(
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[3, 3],
+            None
+        ));
+    });
+
+    crate::rstest!(capability_none_rejected_when_declared, [] {
+        let eligibility = KernelEligibility {
+            capability: vec![CapabilityFlag::Fp16],
+            ..Default::default()
+        };
+        // 声明了必备能力但无画像：保守拒绝。
+        assert_eq!(
+            eligibility.explain(DType::F32, MemoryLayout::RowMajor, SHAPE, None),
+            Some("capability")
+        );
+    });
+
+    crate::rstest!(capability_unsupported_rejected, [] {
+        let eligibility = KernelEligibility {
+            capability: vec![CapabilityFlag::TensorCore],
+            ..Default::default()
+        };
+        let profile = Capability::default().with(CapabilityFlag::Fp16);
+        assert_eq!(
+            eligibility.explain(
+                DType::F32,
+                MemoryLayout::RowMajor,
+                SHAPE,
+                Some(&profile)
+            ),
+            Some("capability")
+        );
+    });
+
+    crate::rstest!(capability_supported_passes, [] {
+        let eligibility = KernelEligibility {
+            capability: vec![CapabilityFlag::Fp16],
+            ..Default::default()
+        };
+        let profile = Capability::default().with(CapabilityFlag::Fp16);
+        assert!(eligibility.matches(
+            DType::F16,
+            MemoryLayout::RowMajor,
+            SHAPE,
+            Some(&profile)
+        ));
+    });
+
+    crate::rstest!(strategy_chain_empty_falls_back_reference, [] {
+        let policy = KernelPolicy::default();
+        assert_eq!(policy.strategy_chain(), &[KernelStrategy::Reference]);
+
+        let explicit = KernelPolicy {
+            strategy: vec![KernelStrategy::Vendor, KernelStrategy::Blas],
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit.strategy_chain(),
+            &[KernelStrategy::Vendor, KernelStrategy::Blas]
+        );
+    });
+
+    crate::rstest!(validate_zero_tiles_passthrough, [] {
+        let policy = KernelPolicy::default();
+        assert!(policy.validate().is_ok());
+    });
+
+    crate::rstest!(validate_max_tile_rejected, [] {
+        let policy = KernelPolicy {
+            tile_m: usize::MAX,
+            ..Default::default()
+        };
+        assert!(policy.validate().is_err());
+    });
+}

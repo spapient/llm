@@ -138,11 +138,12 @@ pub(crate) struct Outcome {
     pub(crate) passed: bool,
 }
 
-/// 阶段启动策略：标准流式 spawn、基准输出捕获归档、变异测试 kill-rate 裁决。
+/// 阶段启动策略：标准流式 spawn、基准输出捕获归档、变异测试 kill-rate 裁决、逐 feature 编译矩阵。
 enum Launch {
     Standard,
     Benchmark,
     Mutants,
+    FeatureMatrix,
 }
 
 /// 阶段专属执行路径单点分派；新增专属阶段只在此映射，不改启动主流程。
@@ -150,6 +151,7 @@ fn launch_strategy(stage: &Stage) -> Launch {
     match stage.id {
         "bench" => Launch::Benchmark,
         "mutants" => Launch::Mutants,
+        "check-features" => Launch::FeatureMatrix,
         _ => Launch::Standard,
     }
 }
@@ -218,6 +220,17 @@ fn announce(stage: &Stage) {
 
 /// dry-run：回显最终命令（含注入阈值），不 spawn，记为通过。
 fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
+    if matches!(launch_strategy(stage), Launch::FeatureMatrix) {
+        for check in crate::matrix::feature_check_matrix() {
+            println!(
+                "    {} {} [{}]",
+                stage.program,
+                check.check_args().join(" "),
+                check.label
+            );
+        }
+        return true;
+    }
     let (_, mut args) = command_line(stage, &[]);
     args = apply_gate_threshold(args, stage, gate);
     let args = args.join(" ");
@@ -236,9 +249,21 @@ fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
 fn launch(stage: &Stage, gate: &GateConfig) -> bool {
     if stage.per_package {
         launch_per_package(stage, gate)
+    } else if matches!(launch_strategy(stage), Launch::FeatureMatrix) {
+        launch_feature_matrix(stage, gate)
     } else {
         launch_one(stage, &[], gate)
     }
+}
+
+/// 逐 feature 编译矩阵：逐条目 spawn `cargo check`；任一条目失败即矩阵失败。
+fn launch_feature_matrix(stage: &Stage, _gate: &GateConfig) -> bool {
+    crate::matrix::feature_check_matrix()
+        .into_iter()
+        .all(|check| {
+            println!("    [{}]", check.label);
+            spawn_standard(stage.program, &check.check_args(), stage)
+        })
 }
 
 /// crate 级工具的追加参数：`-p <pkg>`；双 target 包补 `--lib`。纯拼装，不含 spawn，便于单测复核。
@@ -303,6 +328,8 @@ fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
         Launch::Standard => spawn_standard(&program, &args, stage),
         Launch::Benchmark => run_bench(&program, &args, gate),
         Launch::Mutants => launch_mutants(&program, &args, gate),
+        // 矩阵阶段在 [`launch`] 前置分派到 [`launch_feature_matrix`]；此处只作穷尽兜底。
+        Launch::FeatureMatrix => spawn_standard(&program, &args, stage),
     };
     let elapsed = format_elapsed(started);
     if passed {

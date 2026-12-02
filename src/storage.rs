@@ -387,6 +387,13 @@ mod tests {
     use crate::device::{DeviceId, Vendor};
     use crate::dtype::DType;
 
+    /// 编译期守卫：`T: Send + Sync`；存储跨上下文共享，上界放松即编译失败。
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    crate::rstest!(storage_is_send_sync, [] {
+        assert_send_sync::<Storage>();
+    });
+
     struct Bytes(Vec<u8>);
 
     impl MemoryBlock for Bytes {

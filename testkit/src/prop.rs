@@ -127,6 +127,116 @@ pub fn gen_dtype(rng: &mut Rng) -> DType {
     rng.pick(&HOST_DTYPES)
 }
 
+// ── 笛卡尔积组合策略 ──────────────────────────────────────────────────────
+
+/// 一条组合 witness：各轴选中下标 + 编码后的扁平序号（语料库回放按序号复现同一组合）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Combo {
+    /// 扁平序号（字典序，首轴为最高位）。
+    pub index: usize,
+    /// 各轴选中值的下标，与轴顺序一一对应。
+    pub picks: Vec<usize>,
+}
+
+/// 组合总数 = 各轴基数之积；任一轴为空或轴表为空时返回 0（无可枚举组合）。
+pub fn combo_count(lengths: &[usize]) -> usize {
+    if lengths.is_empty() || lengths.contains(&0) {
+        return 0;
+    }
+    lengths.iter().product()
+}
+
+/// 各轴步长：`stride[i]` = 第 `i+1..` 轴基数之积；首轴步长最大。
+fn strides(lengths: &[usize]) -> Vec<usize> {
+    let mut stride = vec![1usize; lengths.len()];
+    for i in (0..lengths.len()).rev() {
+        stride[i] =
+            lengths.get(i + 1).copied().unwrap_or(1) * stride.get(i + 1).copied().unwrap_or(1);
+    }
+    stride
+}
+
+/// 把各轴选中下标编码为扁平序号；任一下标越界返回 `None`。
+pub fn combo_encode(lengths: &[usize], picks: &[usize]) -> Option<usize> {
+    if picks.len() != lengths.len() {
+        return None;
+    }
+    let stride = strides(lengths);
+    let mut index = 0usize;
+    for (i, &pick) in picks.iter().enumerate() {
+        if pick >= lengths[i] {
+            return None;
+        }
+        index += pick * stride[i];
+    }
+    Some(index)
+}
+
+/// 按扁平序号解码各轴选中下标；序号越界返回 `None`。
+pub fn combo_decode(lengths: &[usize], index: usize) -> Option<Vec<usize>> {
+    let total = combo_count(lengths);
+    if total == 0 || index >= total {
+        return None;
+    }
+    let stride = strides(lengths);
+    Some(
+        lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| (index / stride[i]) % len)
+            .collect(),
+    )
+}
+
+/// 枚举全部组合（超过 `cap` 只取前 `cap` 个），逐组合跑 `check`；返回所有违背不变量的组合。
+///
+/// 传入 `corpus` 时，失败组合的扁平序号写入语料库（按 seed 回灌），下次运行优先回放，保证已
+/// 暴露的组合缺陷永久成为回归用例。
+pub fn combo_run<F>(
+    lengths: &[usize],
+    cap: usize,
+    corpus: Option<&crate::corpus::Corpus>,
+    check: &F,
+) -> Vec<Combo>
+where
+    F: Fn(&Combo) -> PropResult,
+{
+    let total = combo_count(lengths).min(cap);
+    let mut failures = Vec::new();
+    for index in 0..total {
+        let Some(picks) = combo_decode(lengths, index) else {
+            continue;
+        };
+        let combo = Combo { index, picks };
+        if check(&combo).is_err() {
+            if let Some(corpus) = corpus {
+                corpus.record_seed(index as u64);
+            }
+            failures.push(combo);
+        }
+    }
+    failures
+}
+
+/// 回放语料库中持久化的失败组合序号：解码后重跑 `check`，任一回放组合回归即 panic。
+pub fn combo_replay<F>(corpus: &crate::corpus::Corpus, lengths: &[usize], check: &F)
+where
+    F: Fn(&Combo) -> PropResult,
+{
+    for saved in corpus.replay_seeds() {
+        let Some(picks) = combo_decode(lengths, saved as usize) else {
+            continue;
+        };
+        let combo = Combo {
+            index: saved as usize,
+            picks,
+        };
+        if let Err(reason) = check(&combo) {
+            panic!("property combo REGRESSED on corpus index={saved}: {reason}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -443,5 +553,49 @@ mod tests {
                 .unwrap_or_else(|| panic!("unknown prop executor {:?}", spec.executor));
             super::run_dyn(prop, seed, samples);
         }
+    });
+
+    rstest!(combo_count_matches_product, [] {
+        assert_eq!(super::combo_count(&[2, 3, 4]), 24);
+        assert_eq!(super::combo_count(&[2, 0, 4]), 0);
+        assert_eq!(super::combo_count(&[]), 0);
+    });
+
+    rstest!(combo_encode_decode_roundtrips_every_index, [] {
+        let lengths = [2usize, 3, 2];
+        for index in 0..super::combo_count(&lengths) {
+            let picks = super::combo_decode(&lengths, index).expect("in-range index decodes");
+            let back = super::combo_encode(&lengths, &picks).expect("picks encode");
+            assert_eq!(back, index, "index {index} roundtrip drifted");
+        }
+        assert!(super::combo_decode(&lengths, super::combo_count(&lengths)).is_none());
+        assert!(super::combo_encode(&lengths, &[2, 0, 0]).is_none());
+        assert!(super::combo_encode(&lengths, &[1, 1]).is_none());
+    });
+
+    rstest!(combo_run_collects_and_replays_failing_combo, [] {
+        use crate::corpus::Corpus;
+        let lengths = [2usize, 2];
+        // 不变量：第二轴不能取 1（人为构造缺陷），失败组合应为 index 1 与 3。
+        let check = |combo: &super::Combo| -> Result<(), String> {
+            (combo.picks[1] != 1)
+                .then_some(())
+                .ok_or_else(|| format!("bad pick at {}", combo.index))
+        };
+        let dir = std::env::temp_dir().join(format!("llm-combo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let corpus = Corpus::at(dir.join("combos.txt"));
+
+        let failures = super::combo_run(&lengths, 64, Some(&corpus), &check);
+        let indices: Vec<usize> = failures.iter().map(|c| c.index).collect();
+        assert_eq!(indices, vec![1, 3]);
+        assert_eq!(corpus.replay_seeds(), vec![1, 3]);
+
+        // 回放已持久化的失败组合：缺陷仍在，必须以 REGRESSED 形式复现。
+        let err = std::panic::catch_unwind(|| super::combo_replay(&corpus, &lengths, &check))
+            .expect_err("persisted failing combo must regress");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("REGRESSED"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

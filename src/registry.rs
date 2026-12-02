@@ -521,6 +521,13 @@ mod tests {
     };
     use crate::prof::operator::OpDef;
 
+    /// 编译期守卫：`T: Send + Sync`；调用即把跨线程共享上界绑定进编译产物。
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    crate::rstest!(dispatcher_is_send_sync, [] {
+        assert_send_sync::<Dispatcher>();
+    });
+
     /// 测试桩内核：`fail` 为真时 forward 返回派发错误，模拟候选顺延场景。
     struct StubKernel {
         def: OpDef,

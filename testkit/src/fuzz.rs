@@ -5,7 +5,7 @@
 //! `cargo test` 内回灌种子语料并按**加权随机算子**变异，等价于离线 corpus 过一遍。
 //!
 //! 与属性层共享同一套 proptest / cargo-fuzz 工作流：
-//! 1. **语料库优先**：每次运行先回放 `.cargo/testkit/regressions/<target>.txt` 中的 `hex` witness，
+//! 1. **语料库优先**：每次运行先回放 `.cargo/testkit/corpus/<target>.txt` 中的 `hex` witness，
 //!    再做新随机抽样——已发现的崩溃输入不会随下一次抽样消失；
 //! 2. **算子加权随机**：位翻 / 字节覆写 / 截断 / 追加 / 有趣值插入 / 字典 token 拼接 / 块复制
 //!    按权重抽取，不再 `round % N` 固定轮转（固定轮转会让每个种子在相同轮次做相同变异，
@@ -45,7 +45,7 @@ pub struct Report {
     pub target: String,
     pub fed: usize,
     pub rejected: usize,
-    /// 从 `.cargo/testkit/regressions/` 回放的历史 witness 条数。
+    /// 从 `.cargo/testkit/corpus/` 回放的历史 witness 条数。
     pub replayed: usize,
     /// 各算子被抽中次数，顺序对齐 [`OPS`]；用于验证算子分布不是单点。
     pub op_counts: [usize; OPS.len()],
@@ -64,7 +64,7 @@ impl Report {
 }
 
 /// 单个变异算子：名字（报告）与权重（抽取概率，`u32` 避免浮点累加误差）。
-pub struct Operator {
+struct Operator {
     /// 算子名。
     pub name: &'static str,
     /// 抽取权重。
@@ -72,7 +72,7 @@ pub struct Operator {
 }
 
 /// 变异算子表：闭集、按权重随机抽取。新增算子只需在表中追加一项并在 [`apply`] 实现分支。
-pub const OPS: &[Operator] = &[
+const OPS: &[Operator] = &[
     Operator {
         name: "bitflip",
         weight: 5,
@@ -288,6 +288,11 @@ mod tests {
             "operator_loader" => &OperatorLoader,
             "enum_names" => &EnumNames,
             "le_reader" => &LeReader,
+            "manifest_parse" => &ManifestParse,
+            "toml_parse" => &TomlParse,
+            "json_parse" => &JsonParse,
+            "format_read" => &FormatRead,
+            "compress_decompress" => &CompressDecompress,
             _ => return None,
         })
     }
@@ -299,6 +304,7 @@ mod tests {
     use llm::format::{le_u32, le_u64};
     use llm::profile::parse_operators;
     use llm::rstest;
+    use llm::weight::FormatKind;
 
     /// 格式识别：任意字节头不得在探测路径上 panic。
     struct DetectFormat;
@@ -363,6 +369,87 @@ mod tests {
                 .unwrap_or(0);
             let _ = le_u32(data, at, "fuzz u32");
             let _ = le_u64(data, at, "fuzz u64");
+            Ok(())
+        }
+    }
+
+    /// 分片清单 JSON 解析：任意字节归 `Err`，不允许在 UTF-8 / 文法 / 取值路径 panic。
+    struct ManifestParse;
+
+    impl FuzzTarget for ManifestParse {
+        fn name(&self) -> &str {
+            "weight manifest parse"
+        }
+
+        fn feed(&self, data: &[u8]) -> Result<()> {
+            let _ = llm::weight::manifest::ShardManifest::parse(data);
+            Ok(())
+        }
+    }
+
+    /// TOML 档案解析：任意文本归 `Err`，不允许在表 / 键 / 值 / 数组路径 panic。
+    struct TomlParse;
+
+    impl FuzzTarget for TomlParse {
+        fn name(&self) -> &str {
+            "std toml parse"
+        }
+
+        fn feed(&self, data: &[u8]) -> Result<()> {
+            let text = String::from_utf8_lossy(data);
+            let _ = llm::std::toml::parse(&text);
+            Ok(())
+        }
+    }
+
+    /// JSON 解析：任意字节归 `Err`，不允许在对象 / 数组 / 字符串转义 / 数值路径 panic。
+    struct JsonParse;
+
+    impl FuzzTarget for JsonParse {
+        fn name(&self) -> &str {
+            "std json parse"
+        }
+
+        fn feed(&self, data: &[u8]) -> Result<()> {
+            let text = String::from_utf8_lossy(data);
+            let _ = llm::std::json::parse(&text);
+            Ok(())
+        }
+    }
+
+    /// 各格式族读取：同一脏字节在五种线格式上都必须归 `Err`，不允许反序列化 panic。
+    struct FormatRead;
+
+    impl FuzzTarget for FormatRead {
+        fn name(&self) -> &str {
+            "format read_as"
+        }
+
+        fn feed(&self, data: &[u8]) -> Result<()> {
+            for kind in [
+                FormatKind::L2m,
+                FormatKind::SafeTensors,
+                FormatKind::Gguf,
+                FormatKind::Torch,
+                FormatKind::Numpy,
+            ] {
+                let _ = llm::format::read_as(kind, data);
+            }
+            Ok(())
+        }
+    }
+
+    /// 解压帧：截断 / 越界长度 / 坏校验必须归 `Err`，不允许在帧体解码路径 panic。
+    struct CompressDecompress;
+
+    impl FuzzTarget for CompressDecompress {
+        fn name(&self) -> &str {
+            "compress decompress"
+        }
+
+        fn feed(&self, data: &[u8]) -> Result<()> {
+            let mut dst = vec![0u8; data.len()];
+            let _ = llm::compress::decompress(data, &mut dst);
             Ok(())
         }
     }

@@ -141,6 +141,11 @@ impl AttrMap {
         self.inner.is_empty()
     }
 
+    /// 按 key 升序无关的只读遍历；展示层自行排序以稳定输出。
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &AttrValue)> {
+        self.inner.iter()
+    }
+
     pub fn set(&mut self, key: impl Into<String>, value: AttrValue) {
         self.inner.insert(key.into(), value);
     }

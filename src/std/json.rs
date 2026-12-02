@@ -102,6 +102,17 @@ fn write_num(n: f64, out: &mut String) {
     }
 }
 
+/// 由 UTF-8 首字节判定序列宽度；非法/续接字节按 1 计，交由 `from_utf8` 拒绝。
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
+}
+
 fn write_str(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -198,8 +209,16 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             self.skip_ws();
             let value = self.value()?;
-            if map.insert(key.clone(), value).is_some() {
-                return Err(FrameError::Format(format!("json: duplicate key '{key}'")));
+            match map.entry(key) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    return Err(FrameError::Format(format!(
+                        "json: duplicate key '{}'",
+                        occ.key()
+                    )));
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
             }
             self.skip_ws();
             match self.peek() {
@@ -245,13 +264,16 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut out = String::new();
         loop {
-            let Some(b) = self.bytes.get(self.pos).copied() else {
+            let Some(b) = self.peek() else {
                 return Err(FrameError::Format("json: unterminated string".into()));
             };
-            self.pos += 1;
             match b {
-                b'"' => break,
+                b'"' => {
+                    self.pos += 1;
+                    break;
+                }
                 b'\\' => {
+                    self.pos += 1;
                     let Some(esc) = self.bytes.get(self.pos).copied() else {
                         return Err(FrameError::Format("json: bad escape".into()));
                     };
@@ -266,22 +288,46 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let code = self.unicode_escape()?;
+                            let code = self.read_codepoint()?;
                             out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                         }
                         _ => return Err(FrameError::Format("json: bad escape".into())),
                     }
                 }
                 _ => {
-                    // UTF-8 字节原样回填；控制字符未转义视为非法。
+                    // UTF-8 序列整体回填；控制字符未转义视为非法，续接/非法字节交由 from_utf8 拒绝。
                     if b.is_ascii_control() {
                         return Err(FrameError::Format("json: unescaped control".into()));
                     }
-                    out.push(b as char);
+                    let width = utf8_len(b);
+                    let chunk = self
+                        .bytes
+                        .get(self.pos..self.pos + width)
+                        .ok_or_else(|| FrameError::Format("json: truncated utf-8".into()))?;
+                    let text = std::str::from_utf8(chunk)
+                        .map_err(|_| FrameError::Format("json: invalid utf-8".into()))?;
+                    out.push_str(text);
+                    self.pos += width;
                 }
             }
         }
         Ok(out)
+    }
+
+    /// 读取 `\uXXXX`；若高代理后紧跟低代理，按 UTF-16 组合成对应码点。
+    fn read_codepoint(&mut self) -> Result<u32> {
+        let high = self.unicode_escape()?;
+        if !(0xD800..=0xDBFF).contains(&high) {
+            return Ok(high);
+        }
+        if self.bytes.get(self.pos) == Some(&b'\\') && self.bytes.get(self.pos + 1) == Some(&b'u') {
+            self.pos += 2;
+            let low = self.unicode_escape()?;
+            if (0xDC00..=0xDFFF).contains(&low) {
+                return Ok(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
+            }
+        }
+        Ok(high)
     }
 
     fn unicode_escape(&mut self) -> Result<u32> {
@@ -357,6 +403,22 @@ mod tests {
         let value = Json::Str("quote \" \\ tab \t".into());
         let back = parse(&encode(&value)).expect("parse");
         assert_eq!(back, value);
+    });
+
+    crate::rstest!(non_ascii_string_roundtrip, [] {
+        let value = Json::Str("café ☃ 中文".into());
+        let back = parse(&encode(&value)).expect("parse");
+        assert_eq!(back, value);
+    });
+
+    crate::rstest!(surrogate_pair_roundtrip, [] {
+        // U+1F600 GRINNING FACE，UTF-16 代理对 D83D DE00。
+        let value = Json::Str("😀".into());
+        let back = parse(&encode(&value)).expect("parse");
+        assert_eq!(back, value);
+        // 字面 `\uD83D\uDE00` 转义序列同样应组合成同一码点。
+        let escaped = parse(r#""\uD83D\uDE00""#).expect("parse escaped pair");
+        assert_eq!(escaped, value);
     });
 
     crate::rstest!(rejects_trailing_bytes, [] {

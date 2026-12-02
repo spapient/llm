@@ -82,6 +82,13 @@ mod tests {
     use super::*;
     use crate::profile::ProfileConfig;
 
+    /// 编译期守卫：`T: Send + Sync`；上下文跨线程池共享，上界放松即编译失败。
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    crate::rstest!(context_is_send_sync, [] {
+        assert_send_sync::<Context>();
+    });
+
     crate::rstest!(context_binds_active_adapter_from_profile, [] {
         let profile = ProfileConfig::load_shipped()
             .expect("shipped device.toml loads and validates");

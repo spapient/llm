@@ -312,6 +312,22 @@ mod tests {
         assert_eq!(out, bytes);
     });
 
+    crate::rstest!(parallel_decodes_blocks_in_index_order, [] {
+        // 每块填专属标记：并行调度若按完成序而非块索引回填，区块标记会错位。
+        let cfg = CompressParallelConfig::new(256, 512, 4).expect("boundaries valid");
+        let mut bytes = Vec::with_capacity(1024);
+        for block in 0..4u8 {
+            bytes.extend(std::iter::repeat_n(block + 1, 256));
+        }
+        let body = encode_parallel(&bytes, &cfg).expect("aggregate body produced");
+        let mut out = vec![0u8; bytes.len()];
+        decode_parallel(&body, &mut out).expect("aggregate decodes");
+        for (index, &value) in out.iter().enumerate() {
+            let expected = (index / 256) as u8 + 1;
+            assert_eq!(value, expected, "block {} shuffled", index / 256);
+        }
+    });
+
     crate::rstest!(parallel_mixed_kinds_roundtrip, [] {
         let cfg = CompressParallelConfig::new(777, 256, 4).expect("boundaries valid");
         let bytes = random(0xABCDEF, 3000);

@@ -10,10 +10,6 @@ license = "MIT"
 name = "testkit"
 path = "src/lib.rs"
 
-[[bin]]
-name = "testkit"
-path = "src/main.rs"
-
 [dependencies]
 llm = { path = ".." }
-toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde", "display"] }
