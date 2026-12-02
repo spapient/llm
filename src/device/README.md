@@ -32,7 +32,7 @@
 | `framework.rs` | 619 | 适配 trait、`Platform`、两种内置平台、能力画像、平台注册表 + 门控/绑定对账测试 | `src/device/framework.rs:1-619`；决策记录见 `docs/device-framework-architecture.md` |
 | `registry.rs` | 512 | 档案条目结构、解析、校验、派生反查、栈优先级序、键白名单分组，已落地（含测试） | `src/device/registry.rs:1-512` |
 | `hardware.rs` | 58 | 探测端口 `DeviceProbe` + CPU 参考实现 `CpuProbe`（含测试） | `src/device/hardware.rs:1-58` |
-| `driver.rs` | 61 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`（含测试） | `src/device/driver.rs:1-61` |
+| `driver/` | 676(主) + 9 子文件 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`；`native.rs` 桥引擎、`libload.rs` 装载器、七后端各一文件（含测试） | `src/device/driver/mod.rs` |
 | `firmware.rs` | 96 | 上报端口 `FirmwareReport` + CPU 参考实现 `CpuFirmware` + `Health/FirmwareInfo`（含测试） | `src/device/firmware.rs:1-96` |
 
 【事实】三模块已落地端口契约与主机 CPU 参考实现；真实 OS 枚举、FFI 上下文与实测能力仍属 P2 占位（见 §1.4、§11）。
@@ -551,7 +551,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 设备大类 / ISA / 厂商 / 实例标识 / CPU 守卫 | `src/device/device.rs:9-176` |
 | 栈标识 / 能力画像 / 能力标志 / 占位句柄 | `src/device/framework.rs:20-105` |
 | 适配 trait / Platform 捆绑 / 平台注册表 | `src/device/framework.rs:107-357` |
-| 探测 / 驱动 / 上报端口与 CPU 参考实现 | `src/device/hardware.rs`；`src/device/driver.rs`；`src/device/firmware.rs` |
+| 探测 / 驱动 / 上报端口与 CPU 参考实现 | `src/device/hardware.rs`；`src/device/driver/mod.rs`；`src/device/firmware.rs` |
 | 档案条目 / 解析 / 校验 / 派生反查 / 合并 / 栈优先级序 | `src/device/registry.rs:23-340` |
 | 档案键白名单（根段 / active / 条目三轴分组） | `src/device/registry.rs:256-280` |
 | 后端抽象（张量侧） | `src/tensor.rs:160-183,191-251` |
@@ -567,7 +567,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 模块 | 端口 / 类型 | 状态 |
 | --- | --- | --- |
 | `hardware.rs` | `DeviceProbe`、`DetectedDevice`、`CpuProbe` | 已落地端口 + CPU 参考实现；OS 设备枚举属 P2 |
-| `driver.rs` | `NativeDriver`、`CpuDriver` | 已落地端口 + CPU 参考实现；FFI 上下文 / 队列属 P2 |
+| `driver/mod.rs` | `NativeDriver`、`CpuDriver` | 已落地端口 + CPU 参考实现；FFI 上下文 / 队列属 P2 |
 | `firmware.rs` | `FirmwareReport`、`FirmwareInfo`、`Health`、`CpuFirmware` | 已落地端口 + CPU 参考实现；版本读取 / 能力实测属 P2 |
 | `framework.rs` | `Platform`（`FrameworkAdapter` 超 trait + 可选 probe/driver/report）、`ReferencePlatform` / `BundlePlatform` | 已落地；加速器平台三端口待对应栈补齐 |
 | 设备后端 | `DeviceBackend`（与 `Backend` 成对） | 提案，未实现 |

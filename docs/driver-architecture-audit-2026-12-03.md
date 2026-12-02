@@ -159,7 +159,7 @@ driver (mod.rs 外层)
 
 | 编号 | 维度 | 事项 | 锚点 | 风险 |
 | --- | --- | --- | --- | --- |
-| P1-A1 | 架构 / 精简 | `driver.rs` 拆为 `driver/` 目录，每后端一文件，宏上移 `mod.rs` | §1 区域表 | 中：核对宏可见性与 `super::` 路径，`--all-features` 验证 |
+| P1-A1 | 架构 / 精简 | ~~`driver.rs` 拆为 `driver/` 目录，每后端一文件，宏上移 `mod.rs`~~ **已落地**，见 §9 | §9 文件表 | 已验证：default/all-features/clippy/全测试绿 |
 | P1-A2 | 架构 | 文档显式标注装配桥跨层回引边 | `driver.rs:838,1426,1788` | 低：仅文档 |
 | P1-C1 | 配置化 | `DriverEntry` 增 `vendor/version/kernel_prefix` 可选字段并解析；`ports` 从条目读取，宏实参回退 | `registry.rs:722-733,856-879`；`driver.rs:1322-1385` | 中：schema 向后兼容，补解析 / 默认值测试 |
 | P1-R1 | 复用 | 抽 `cached_context!` 或 `SharedCtx<C>` 收敛 libloading 三壳上下文样板 | `driver.rs:2165,2630,2785` | 中：三壳构造形态略有差异，需泛型化构造闭包 |
@@ -178,6 +178,61 @@ driver (mod.rs 外层)
 
 - 配置边界清晰：库名 / 符号 / 原语 / 句柄类别 / 编译参数已在档案；厂商标签 / 版本串 / 键前缀是下一批
   可上提项；ABI 常量、符号类型、字段访问器必须留代码。
-- 最大架构债是单文件聚合（P1-A1），最大复用债是 libloading 三壳上下文样板（P1-R1）。
+- 最大架构债是单文件聚合（P1-A1，已落地 §9），最大复用债是 libloading 三壳上下文样板（P1-R1）。
 - 本轮仅落地零行为变更的解码样板收敛，未触动设备门控装配；后续切片均以 `--all-features` 编译 +
   全量测试为回归闸门。
+
+## 9. 目录拆分落地（二轮，2026-12-03）
+
+### 9.1 行数基线与「600/800 行」可行性裁决
+
+对 `driver.rs` 3 480 行做 brace 感知测绘（剥离 `#[cfg(test)]` 块）：
+
+| 口径 | 行数 | 占比 |
+| --- | --- | --- |
+| 测试代码（8 个 `mod tests`） | 1 317 | 37.8% |
+| 生产代码（含空行 / 注释） | 2 163 | 62.2% |
+| 其中纯代码 NCLOC | 1 752 | — |
+| 空行 / 注释 | 454 | — |
+
+**结论：聚合口径压到 600–800 行不可行。** 不可削减的硬地板 ≈1 752 行纯代码，由三部分构成：
+native 桥 ABI 类型 / `Bridge` 结构 / 编译装载链（`native.rs`）、三栈 OpenCL/HIP/Vulkan `repr(C)`
+结构与枚举 ABI、VendorKernel 前向算子分派（f32/f16 GEMM、softmax、零拷贝切片、缓冲回环）。
+再删只会丢测试覆盖、ABI 契约或算子正确性。用户感知的「3 千行单文件」主要来自测试占比 +
+七后端堆在一文件；正确的解法是**按职责拆目录**，让主装配文件回到 600–800 行区间，而非删生产代码。
+
+### 9.2 落地文件表（`src/device/driver/`）
+
+| 文件 | 行数 | 职责 | 对应原区域 |
+| --- | --- | --- | --- |
+| `mod.rs` | 676 | 模块文档、导入、`CopyDirection`/`NativeDriver`/`CpuDriver`、`c_str`、通用 L3 套件、两个薄壳宏、`host_unregister`、端口分派、工厂再导出、外层测试 | 头部 + 核心 + L3 + 宏 + 分派 + 测试 |
+| `native.rs` | 848 | 桥 ABI 符号表、`Bridge`、编译 / 装载 / 缓存、`Ctx`、`vendor` 厂商内核工厂 | native 引擎 |
+| `libload.rs` | 64 | 平台匹配 / 厂商归名 / 档案缓存 / `dlopen` 装载器 | libload |
+| `metal.rs` | 363 | MPS 薄壳 + mps 子模块 + 测试 | metal |
+| `cuda.rs` | 167 | cuBLAS 薄壳 + 测试 | cuda |
+| `musa.rs` | 181 | muBLAS 薄壳 + 测试 | musa |
+| `opencl.rs` | 473 | OpenCL ABI 枚举 + L4 桥 + 测试 | opencl |
+| `rocm.rs` | 101 | HIP 枚举骨架 + 端口 | rocm |
+| `vulkan.rs` | 352 | Vulkan 实例 / 物理设备枚举 + L4 桥 + 测试 | vulkan |
+| `sycl.rs` | 198 | oneMKL 桥薄壳 + 测试 | sycl |
+
+- 模块路径不变：外部仍走 `crate::device::driver::{CpuDriver, NativeDriver, ports, host_unregister,
+  *_factory}`，`device/mod.rs` 与 `framework.rs` 无需改动。
+- 宏 `native_l3!` / `native_l4!` 留在 `mod.rs`，子文件经后代作用域可见；`super::native` /
+  `super::libload` 解析为同级兄弟模块，路径不变。
+- 纯代码净变化：driver 目录 2 930 → 2 873（−57，空行折叠 + 框架导入合并）；生产逻辑零删改。
+
+### 9.3 回归门禁
+
+- `cargo check`（默认）、`cargo check --all-features`、七单 feature（opencl/rocm/vulkan/sycl/cuda/musa/metal）
+  均 0 error / 0 warning。
+- `cargo clippy --workspace --all-targets --all-features` 0 warning；`cargo fmt --check` 干净。
+- `cargo test --workspace`：538 / 23 / 128 / 36 / 18 passed，0 failed（与拆分前基线一致）。
+
+### 9.4 仍未落地的 P1（下一批切片）
+
+- **P1-R1**：libloading 三壳（opencl/rocm/vulkan）的 `OnceLock` 上下文缓存 + `Send/Sync` +
+  fallback `measure` + `ports` 骨架抽 `cached_context!` / `SharedCtx<C>`，构造闭包由各壳注入。
+- **P1-C1**：`DriverEntry` 增 `vendor/version/kernel_prefix` 可选字段；`version` 先行（`ports` 已持
+  `&DriverEntry`），`kernel_prefix` 受工厂无 entry 签名阻塞需另案。
+- **P1-Q1**：rocm 海光厂商轴按库分支打标；**P1-Q2**：收窄 `host_unregister` 门控。
