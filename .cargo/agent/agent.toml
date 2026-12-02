@@ -450,3 +450,21 @@ accept = [
 ]
 touches = ["src/reference.rs"]
 gate = ["fmt", "clippy", "test"]
+
+[[task]]
+id = "A9"
+phase = 2
+kind = "perf"
+net_lines = -37
+entries = 0
+blocking = false
+impact = 3
+risk = 2
+title = "VendorKernel 连续输入零拷贝直通：f32 MatMul/SoftMax 借 Cow 复用视图，六栈测试夹具上提共享件"
+accept = [
+  "f32 MatMul 与 SoftMax 连续行主序输入经 Cow::Borrowed 借用桥内核，消除每跳冗余 to_vec 物化；非连续 / 列主序回退 read_view 物化，维度校验与数值语义、既有对拍断言零改动；f16 hgemm 本就零拷贝直通，未动",
+  "六栈（metal/cuda/musa/opencl/vulkan/sycl）测试夹具上提 src/test.rs：通用 GpuCtx(DeviceId)、fixture_frameworks()、gpu_f32_view(device,dims,elems)；删各栈重复本地 struct / framework toml 装载样板，栈内 f32_view 改为委托共享件；无新增依赖，共享件 allow(dead_code) 对齐既有测试夹具口径，无休眠件",
+  "门禁：fmt 干净、clippy --all-targets 0 warning、nextest 633 passed/8 skipped/0 failed、all-features check 0 error、metal-mps driver 14 passed、testkit e2e 1 passed；NCLOC 25319→25282（measure 口径含测试行）",
+]
+touches = ["src/device/driver.rs", "src/test.rs"]
+gate = ["fmt", "clippy", "test"]

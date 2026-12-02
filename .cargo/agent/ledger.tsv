@@ -36,3 +36,5 @@ A8	1796160810	Bridge 补 sgemm_idx 槽并 load 解析 llm_sgemm_idx（缺符号 
 #measure	1796161399	ncloc=25275 files=82
 G7	1796161399	backend_factories() 从 pipeline cfg 数组抽取公开口、assemble_dispatcher 复用；run_gpu_matmul 遍历后端选核，!key.device.is_cpu() 才认定厂商精确命中，族回退 cpu 不计 gpu 命中，无精确键记 skip(ok=true)，命中后 compare_outputs/all_matched 与 reference oracle 对账。门禁：fmt 干净、clippy 0 warning、nextest 633 passed/8 skipped/0 failed、all-features check 0 error、metal-mps driver 14 passed；default e2e gpu 阶段 skip，metal-mps 专项命中 apple 精确键对拍一致 · dc5371f
 #measure	1796181739	ncloc=25319 files=82
+#measure	1796183193	ncloc=25282 files=82
+A9	1796183301	fmt 干净；clippy --all-targets 0 warning；nextest 633 passed/8 skipped/0 failed；all-features check 0 error；metal-mps driver 14 passed；testkit e2e 1 passed；NCLOC 25319→25282 · 04c5b21
