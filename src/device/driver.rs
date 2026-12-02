@@ -844,6 +844,7 @@ mod native {
         use crate::std::shape::MemoryLayout;
         use crate::strategy::KernelStrategy;
         use crate::tensor::TensorView;
+        use std::borrow::Cow;
         use std::collections::HashMap;
         use std::sync::Arc;
 
@@ -1196,46 +1197,57 @@ mod native {
                             )?]);
                         }
                         // f32：行主序连续输入零拷贝借用；不可借用时 read_view 物化。
-                        let (m, k, n, a_elems, b_elems): (usize, usize, usize, Vec<f32>, Vec<f32>) =
-                            if let (Some((sa, da)), Some((sb, db))) =
-                                (Self::f32_slice(a), Self::f32_slice(b))
-                            {
-                                if da.len() != 2 || db.len() != 2 {
-                                    return Err(FrameError::shape_mismatch(
-                                        &[2, 2],
-                                        &[da.len(), db.len()],
-                                    ));
-                                }
-                                let (ma, ka) = (da[0], da[1]);
-                                let (kb, nb) = (db[0], db[1]);
-                                if ka != kb {
-                                    return Err(FrameError::shape_mismatch(&[ka, nb], &[kb, nb]));
-                                }
-                                (ma, ka, nb, sa.to_vec(), sb.to_vec())
-                            } else {
-                                let av = read_view::<f32>(a)?;
-                                let bv = read_view::<f32>(b)?;
-                                if av.dims.len() != 2 || bv.dims.len() != 2 {
-                                    return Err(FrameError::shape_mismatch(
-                                        &[2, 2],
-                                        &[av.dims.len(), bv.dims.len()],
-                                    ));
-                                }
-                                let (ma, ka) = (av.dims[0], av.dims[1]);
-                                let (kb, nb) = (bv.dims[0], bv.dims[1]);
-                                if ka != kb {
-                                    return Err(FrameError::shape_mismatch(&[ka, nb], &[kb, nb]));
-                                }
-                                (ma, ka, nb, av.elems, bv.elems)
-                            };
+                        let (m, k, n, a_elems, b_elems): (
+                            usize,
+                            usize,
+                            usize,
+                            Cow<'_, [f32]>,
+                            Cow<'_, [f32]>,
+                        ) = if let (Some((sa, da)), Some((sb, db))) =
+                            (Self::f32_slice(a), Self::f32_slice(b))
+                        {
+                            if da.len() != 2 || db.len() != 2 {
+                                return Err(FrameError::shape_mismatch(
+                                    &[2, 2],
+                                    &[da.len(), db.len()],
+                                ));
+                            }
+                            let (ma, ka) = (da[0], da[1]);
+                            let (kb, nb) = (db[0], db[1]);
+                            if ka != kb {
+                                return Err(FrameError::shape_mismatch(&[ka, nb], &[kb, nb]));
+                            }
+                            // 连续行主序输入零拷贝借用，避免每跳冗余物化。
+                            (ma, ka, nb, Cow::Borrowed(sa), Cow::Borrowed(sb))
+                        } else {
+                            let av = read_view::<f32>(a)?;
+                            let bv = read_view::<f32>(b)?;
+                            if av.dims.len() != 2 || bv.dims.len() != 2 {
+                                return Err(FrameError::shape_mismatch(
+                                    &[2, 2],
+                                    &[av.dims.len(), bv.dims.len()],
+                                ));
+                            }
+                            let (ma, ka) = (av.dims[0], av.dims[1]);
+                            let (kb, nb) = (bv.dims[0], bv.dims[1]);
+                            if ka != kb {
+                                return Err(FrameError::shape_mismatch(&[ka, nb], &[kb, nb]));
+                            }
+                            (ma, ka, nb, Cow::Owned(av.elems), Cow::Owned(bv.elems))
+                        };
                         // 优先设备索引链路（upload→索引计算→download）；缺符号回退主机指针 sgemm，
                         // 回退路径再过一次缓冲上下行回环贯通原语。
-                        let out = match self.sgemm_idx(&a_elems, &b_elems, m, k, n)? {
-                            Some(v) => v,
-                            None => {
-                                self.buffer_roundtrip(self.sgemm(&a_elems, &b_elems, m, k, n)?)?
-                            }
-                        };
+                        let out =
+                            match self.sgemm_idx(a_elems.as_ref(), b_elems.as_ref(), m, k, n)? {
+                                Some(v) => v,
+                                None => self.buffer_roundtrip(self.sgemm(
+                                    a_elems.as_ref(),
+                                    b_elems.as_ref(),
+                                    m,
+                                    k,
+                                    n,
+                                )?)?,
+                            };
                         // 输出零拷贝入存储：f32 向量重解释为字节，免 encode_run 全量拷贝。
                         Ok(vec![crate::tensor::TensorView::contiguous(
                             crate::storage::Storage::from_host_f32(out, dev),
@@ -1249,14 +1261,20 @@ mod native {
                                 inputs.len()
                             )));
                         };
-                        let a = read_view::<f32>(x)?;
-                        let d = *a
-                            .dims
+                        // 连续行主序输入零拷贝借用；非连续 / 列主序回退 read_view 物化。
+                        let (dims, elems): (Vec<usize>, Cow<'_, [f32]>) = match Self::f32_slice(x) {
+                            Some((slice, shape)) => (shape, Cow::Borrowed(slice)),
+                            None => {
+                                let a = read_view::<f32>(x)?;
+                                (a.dims, Cow::Owned(a.elems))
+                            }
+                        };
+                        let d = *dims
                             .last()
                             .ok_or_else(|| FrameError::shape_mismatch(&[1], &[]))?;
-                        let rows = a.elems.len() / d;
-                        let out = self.softmax(&a.elems, rows, d)?;
-                        Ok(vec![write_view(&a.dims, &out, dev)?])
+                        let rows = elems.len() / d;
+                        let out = self.softmax(elems.as_ref(), rows, d)?;
+                        Ok(vec![write_view(&dims, &out, dev)?])
                     }
                 }
             }
@@ -1407,10 +1425,9 @@ mod metal {
             use super::super::context;
             use super::*;
             use super::{metal_factory, mps_map};
-            use crate::contract::ExecutionContext;
-            use crate::device::{FrameworkArchive, KernelArchive, KernelEntry, Vendor};
+            use crate::device::{KernelArchive, KernelEntry, Vendor};
             use crate::prof::operator::OpKind;
-            use crate::reference::host::{self, read_view, write_view};
+            use crate::reference::host::{self, read_view};
             use crate::registry::Dispatcher;
             use crate::std::shape::MemoryLayout;
             use crate::tensor::TensorView;
@@ -1422,20 +1439,6 @@ mod metal {
 
             fn gpu() -> DeviceId {
                 DeviceId::gpu(Vendor::new("apple"), 0)
-            }
-
-            struct GpuCtx;
-            impl ExecutionContext for GpuCtx {
-                fn device(&self) -> DeviceId {
-                    gpu()
-                }
-            }
-
-            fn shipped_frameworks() -> FrameworkArchive {
-                let paths = crate::meta::archive_paths();
-                let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                    .expect("framework archive parses");
-                FrameworkArchive::from_table(&table).expect("framework archive valid")
             }
 
             fn mps_archive() -> KernelArchive {
@@ -1486,21 +1489,23 @@ mod metal {
                     &mut dispatcher,
                     &mps_archive(),
                     gpu(),
-                    &shipped_frameworks(),
+                    &crate::test::fixture_frameworks(),
                     metal_factory,
                 );
                 dispatcher
             }
 
             fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-                write_view(dims, elems, gpu()).expect("view")
+                crate::test::gpu_f32_view(gpu(), dims, elems)
             }
 
             fn run_mps(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
                 let kernel = dispatcher
                     .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
                     .expect("select metal mps kernel");
-                let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
+                let outs = kernel
+                    .forward(&crate::test::GpuCtx(gpu()), inputs)
+                    .expect("forward");
                 read_view::<f32>(&outs[0]).expect("read output").elems
             }
 
@@ -1637,7 +1642,9 @@ mod metal {
                 let kernel = d
                     .select(OpKind::Matmul, gpu(), DType::F16, MemoryLayout::RowMajor, &[a.clone(), b.clone()])
                     .expect("select metal f16 kernel");
-                let outs = kernel.forward(&GpuCtx, &[a, b]).expect("forward");
+                let outs = kernel
+                    .forward(&crate::test::GpuCtx(gpu()), &[a, b])
+                    .expect("forward");
                 let bytes = outs[0].storage().host_bytes().expect("host output");
                 let actual: Vec<f32> = bytes
                     .as_chunks::<2>()
@@ -1779,30 +1786,15 @@ mod cuda {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::contract::ExecutionContext;
         use crate::device::framework::CapabilityFlag;
-        use crate::device::{FrameworkArchive, KernelArchive, Vendor};
+        use crate::device::{KernelArchive, Vendor};
         use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view, write_view};
+        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
         use crate::tensor::TensorView;
 
         fn gpu() -> DeviceId {
             DeviceId::gpu(Vendor::new("nvidia"), 0)
-        }
-
-        struct GpuCtx;
-        impl ExecutionContext for GpuCtx {
-            fn device(&self) -> DeviceId {
-                gpu()
-            }
-        }
-
-        fn shipped_frameworks() -> FrameworkArchive {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                .expect("framework archive parses");
-            FrameworkArchive::from_table(&table).expect("framework archive valid")
         }
 
         fn cuda_archive() -> KernelArchive {
@@ -1831,21 +1823,23 @@ mod cuda {
                 &mut dispatcher,
                 &cuda_archive(),
                 gpu(),
-                &shipped_frameworks(),
+                &crate::test::fixture_frameworks(),
                 cuda_factory,
             );
             dispatcher
         }
 
         fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            write_view(dims, elems, gpu()).expect("view")
+            crate::test::gpu_f32_view(gpu(), dims, elems)
         }
 
         fn run_cuda(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
             let kernel = dispatcher
                 .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
                 .expect("select cuda kernel");
-            let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(gpu()), inputs)
+                .expect("forward");
             read_view::<f32>(&outs[0]).expect("read output").elems
         }
 
@@ -1964,29 +1958,14 @@ mod musa {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::contract::ExecutionContext;
-        use crate::device::{FrameworkArchive, KernelArchive, Vendor};
+        use crate::device::{KernelArchive, Vendor};
         use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view, write_view};
+        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
         use crate::tensor::TensorView;
 
         fn gpu() -> DeviceId {
             DeviceId::gpu(Vendor::new("mthreads"), 0)
-        }
-
-        struct GpuCtx;
-        impl ExecutionContext for GpuCtx {
-            fn device(&self) -> DeviceId {
-                gpu()
-            }
-        }
-
-        fn shipped_frameworks() -> FrameworkArchive {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                .expect("framework archive parses");
-            FrameworkArchive::from_table(&table).expect("framework archive valid")
         }
 
         fn musa_archive() -> KernelArchive {
@@ -2015,21 +1994,23 @@ mod musa {
                 &mut dispatcher,
                 &musa_archive(),
                 gpu(),
-                &shipped_frameworks(),
+                &crate::test::fixture_frameworks(),
                 musa_factory,
             );
             dispatcher
         }
 
         fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            write_view(dims, elems, gpu()).expect("view")
+            crate::test::gpu_f32_view(gpu(), dims, elems)
         }
 
         fn run_musa(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
             let kernel = dispatcher
                 .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
                 .expect("select musa kernel");
-            let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(gpu()), inputs)
+                .expect("forward");
             read_view::<f32>(&outs[0]).expect("read output").elems
         }
 
@@ -2414,26 +2395,11 @@ mod opencl {
 
         // ── L4：opencl.toml 内嵌桥真机对拍（无设备 / 无编译器时跳过）──────────
 
-        use crate::contract::ExecutionContext;
-        use crate::device::{FrameworkArchive, KernelArchive};
+        use crate::device::KernelArchive;
         use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view, write_view};
+        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
         use crate::tensor::TensorView;
-
-        struct GpuCtx(DeviceId);
-        impl ExecutionContext for GpuCtx {
-            fn device(&self) -> DeviceId {
-                self.0.clone()
-            }
-        }
-
-        fn shipped_frameworks() -> FrameworkArchive {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                .expect("framework archive parses");
-            FrameworkArchive::from_table(&table).expect("framework archive valid")
-        }
 
         /// 桥内首块 GPU；无 OpenCL 设备或本机无 C++ 编译器时为 None（测试跳过）。
         fn bridge_gpu() -> Option<DeviceId> {
@@ -2469,14 +2435,14 @@ mod opencl {
                 &mut dispatcher,
                 &opencl_archive(),
                 device,
-                &shipped_frameworks(),
+                &crate::test::fixture_frameworks(),
                 opencl_factory,
             );
             dispatcher
         }
 
         fn f32_view(dims: &[usize], elems: &[f32], device: DeviceId) -> TensorView {
-            write_view(dims, elems, device).expect("view")
+            crate::test::gpu_f32_view(device, dims, elems)
         }
 
         fn run_opencl(
@@ -2494,7 +2460,9 @@ mod opencl {
                 )
                 .expect("select opencl kernel");
             assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-            let outs = kernel.forward(&GpuCtx(device), inputs).expect("forward");
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(device), inputs)
+                .expect("forward");
             read_view::<f32>(&outs[0]).expect("read output").elems
         }
 
@@ -2575,7 +2543,7 @@ mod opencl {
                     .expect("select opencl f16 kernel");
                 assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
                 let outs = kernel
-                    .forward(&GpuCtx(device.clone()), &[a, b])
+                    .forward(&crate::test::GpuCtx(device.clone()), &[a, b])
                     .expect("forward");
                 let bytes = outs[0].storage().host_bytes().expect("host output");
                 let actual: Vec<f32> = bytes
@@ -2629,7 +2597,7 @@ mod opencl {
                     .unwrap();
             let actual = read_view::<f32>(
                 &gpu_kernel
-                    .forward(&GpuCtx(device), &[a.clone(), b.clone()])
+                    .forward(&crate::test::GpuCtx(device), &[a.clone(), b.clone()])
                     .expect("gpu forward")[0],
             )
             .expect("read gpu out")
@@ -2981,26 +2949,11 @@ mod vulkan {
     mod tests {
         use super::libload::vendor_name;
         use super::*;
-        use crate::contract::ExecutionContext;
-        use crate::device::{FrameworkArchive, KernelArchive};
+        use crate::device::KernelArchive;
         use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view, write_view};
+        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
         use crate::tensor::TensorView;
-
-        struct GpuCtx(DeviceId);
-        impl ExecutionContext for GpuCtx {
-            fn device(&self) -> DeviceId {
-                self.0.clone()
-            }
-        }
-
-        fn shipped_frameworks() -> FrameworkArchive {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                .expect("framework archive parses");
-            FrameworkArchive::from_table(&table).expect("framework archive valid")
-        }
 
         /// 桥内首块 GPU；无 Vulkan 设备或本机无 C++ 编译器时为 None（测试跳过）。
         fn bridge_gpu() -> Option<DeviceId> {
@@ -3036,14 +2989,14 @@ mod vulkan {
                 &mut dispatcher,
                 &vk_archive(),
                 device.clone(),
-                &shipped_frameworks(),
+                &crate::test::fixture_frameworks(),
                 vulkan_factory,
             );
             dispatcher
         }
 
         fn f32_view(device: &DeviceId, dims: &[usize], elems: &[f32]) -> TensorView {
-            write_view(dims, elems, device.clone()).expect("view")
+            crate::test::gpu_f32_view(device.clone(), dims, elems)
         }
 
         fn run_vk(
@@ -3062,7 +3015,7 @@ mod vulkan {
                 )
                 .expect("select vulkan kernel");
             let outs = kernel
-                .forward(&GpuCtx(device.clone()), inputs)
+                .forward(&crate::test::GpuCtx(device.clone()), inputs)
                 .expect("forward");
             read_view::<f32>(&outs[0]).expect("read output").elems
         }
@@ -3123,7 +3076,7 @@ mod vulkan {
                     .unwrap();
             let actual = read_view::<f32>(
                 &gpu_kernel
-                    .forward(&GpuCtx(device.clone()), &[a.clone(), b.clone()])
+                    .forward(&crate::test::GpuCtx(device.clone()), &[a.clone(), b.clone()])
                     .expect("gpu forward")[0],
             )
             .expect("read gpu out")
@@ -3210,29 +3163,14 @@ mod sycl {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::contract::ExecutionContext;
-        use crate::device::{FrameworkArchive, KernelArchive, Vendor};
+        use crate::device::{KernelArchive, Vendor};
         use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view, write_view};
+        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
         use crate::tensor::TensorView;
 
         fn gpu() -> DeviceId {
             DeviceId::gpu(Vendor::new("intel"), 0)
-        }
-
-        struct GpuCtx;
-        impl ExecutionContext for GpuCtx {
-            fn device(&self) -> DeviceId {
-                gpu()
-            }
-        }
-
-        fn shipped_frameworks() -> FrameworkArchive {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(paths.framework.to_str().expect("utf-8"))
-                .expect("framework archive parses");
-            FrameworkArchive::from_table(&table).expect("framework archive valid")
         }
 
         fn sycl_archive() -> KernelArchive {
@@ -3261,21 +3199,23 @@ mod sycl {
                 &mut dispatcher,
                 &sycl_archive(),
                 gpu(),
-                &shipped_frameworks(),
+                &crate::test::fixture_frameworks(),
                 sycl_factory,
             );
             dispatcher
         }
 
         fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            write_view(dims, elems, gpu()).expect("view")
+            crate::test::gpu_f32_view(gpu(), dims, elems)
         }
 
         fn run_sycl(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
             let kernel = dispatcher
                 .select(kind, gpu(), DType::F32, MemoryLayout::RowMajor, inputs)
                 .expect("select sycl kernel");
-            let outs = kernel.forward(&GpuCtx, inputs).expect("forward");
+            let outs = kernel
+                .forward(&crate::test::GpuCtx(gpu()), inputs)
+                .expect("forward");
             read_view::<f32>(&outs[0]).expect("read output").elems
         }
 
@@ -3339,7 +3279,7 @@ mod sycl {
                     .unwrap();
             let actual = read_view::<f32>(
                 &gpu_kernel
-                    .forward(&GpuCtx, &[a.clone(), b.clone()])
+                    .forward(&crate::test::GpuCtx(gpu()), &[a.clone(), b.clone()])
                     .expect("gpu forward")[0],
             )
             .expect("read gpu out")

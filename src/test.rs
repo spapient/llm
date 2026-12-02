@@ -195,15 +195,32 @@ pub(crate) fn fixture_cpu_ctx() -> crate::context::Context {
 // ── 设备 / 基线手动基准夹具（feature 门控，release + `--ignored` 触发）─────────────
 // 与主机 CPU 参考路径夹具不同，本段触设备厂商句柄；无对应 feature / 真机时入口空跑跳过。
 
-/// 最小执行上下文：只回绑设备标识，供厂商内核前向调用。
+/// 最小执行上下文：只回绑设备标识，供厂商内核前向调用。各后端测试 mod 共用。
 #[cfg(test)]
-struct GpuCtx(DeviceId);
+pub(crate) struct GpuCtx(pub(crate) DeviceId);
 
 #[cfg(test)]
 impl ExecutionContext for GpuCtx {
     fn device(&self) -> DeviceId {
         self.0.clone()
     }
+}
+
+/// 随仓 framework 档案夹具：各后端测试 mod 共用同一 toml 事实源，不内联第二份装载样板。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控测试 mod 调用；零后端构建未引用
+pub(crate) fn fixture_frameworks() -> FrameworkArchive {
+    let paths = archive_paths();
+    let table =
+        load_table(paths.framework.to_str().expect("utf-8")).expect("framework archive parses");
+    FrameworkArchive::from_table(&table).expect("framework archive valid")
+}
+
+/// 绑定指定设备的连续 F32 视图：厂商后端测试入参夹具。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控测试 mod 调用；零后端构建未引用
+pub(crate) fn gpu_f32_view(device: DeviceId, dims: &[usize], elems: &[f32]) -> TensorView {
+    write_view(dims, elems, device).expect("view")
 }
 
 /// 测某厂商 GPU matmul 在 (m,k,n) 下每次 forward 的平均延迟与有效 GFLOP/s。
