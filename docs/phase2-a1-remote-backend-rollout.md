@@ -130,3 +130,19 @@
 | ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续 | ✗ 留续 | ✗ 留续 |
 
 > SYCL 运行期依赖 `sycl9.dll`（compiler/latest/bin）+ `mkl_sycl_blas.6.dll`（mkl/latest/bin）不在默认 PATH；接入方式（仓内装载逻辑补 DLL 目录搜索，或部署约定外部 source setvars）列为待裁决，旧仓「回退别栈仍挂 Sycl 标签」教训为红线，不得把条件接通记为默认已接通。Vulkan 桥 source 自包含内嵌着色器，未依赖外部 VulkanSDK 编译产物。
+
+### 7.4 A9 后当前仓回归复测（#83，2026-12-02）
+
+A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合入后，三机副本同步至本机当前仓（`driver.rs` 3438 行 / `test.rs` 375 行 / `Cow` 8 处；`Cargo.lock` 495 / `Cargo.toml` 94 无依赖漂移）。同步前各机副本源码打包备份：region41 `/root/llm-sync-backup-preA9.tar.gz`、sha1 `/root/llm-sync-backup-preA9.tar.gz`、Win `C:\Users\fei\llm-sync-backup-preA9.tar.gz`；`target/` 构建缓存保留。
+
+| 机 / 栈 | 离线 check | driver 测试 | 全量 lib | e2e gpu |
+| --- | --- | --- | --- | --- |
+| region41 · cuda（V100 sm70，12.6 库） | 0 error | ✓ 8 passed / 0 failed | 481 passed / 6 ignored / 0 failed | ✓ 1 passed |
+| sha1 · musa（S4000） | 0 error | ✓ 8 passed / 0 failed | 481 passed / 6 ignored / 0 failed | ✓ 1 passed |
+| Win · cuda（A3000 sm86，nvcc 13.3） | 0 error（仅既有 `path` cfg 告警） | ✓ 8 passed / 0 failed | 478 passed / 6 ignored / 0 failed | ✓ 1 passed |
+| Win · opencl（UHD750 NEO） | — | ✓ 10 passed / 0 failed（含 hgemm） | — | 沿用 #76 intel 命中 |
+| Win · vulkan（UHD750） | — | ✓ 5 passed / 0 failed | — | 沿用 #76 |
+| Win · sycl | — | 未跑（运行期库路径缺口，条件接通口径不变） | — | — |
+
+- Win lib 计数 478 较 Linux 481 少 3，为 `not(unix)` cfg 平台差异（mmap 等主机件不参与），非回归；`storage.rs:279 path` unused 告警与 `lints.cargo` manifest 键为既有跨平台 / nightly 已知项，留 lint 批次统一处置。
+- 留续不变：各栈 L5 缓冲族 `alloc/free/upload/download` 与 `sgemm_idx` 未回填；Foreign `opaque:0` 未退出；MUSA hgemm 索引入参未接；均锁 D1 常驻复用批。
