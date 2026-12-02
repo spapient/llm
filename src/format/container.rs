@@ -938,7 +938,7 @@ mod tests {
         );
         let view = crate::tensor::TensorView::contiguous(
             storage,
-            crate::std::shape::Shape::new(&[3]),
+            crate::shape::Shape::new(&[3]),
         )
         .expect("view");
         let mut bag = WeightBag::new(FormatKind::Torch);
@@ -1061,7 +1061,7 @@ mod tests {
         );
         let view = crate::tensor::TensorView::contiguous(
             storage,
-            crate::std::shape::Shape::new(&[3]),
+            crate::shape::Shape::new(&[3]),
         )
         .expect("view");
         let mut bag = WeightBag::new(FormatKind::Numpy);
@@ -1117,7 +1117,7 @@ mod tests {
     crate::rstest!(zip_entries_carry_repo_crc32, [] {
         let data = [1u8, 2, 3, 4];
         let archive = stored(&[("data/a.bin", &data)]);
-        let expect = crate::std::compress::crc32(&data).to_le_bytes();
+        let expect = crate::std::crc::crc32(&data).to_le_bytes();
         assert_eq!(&archive[14..18], &expect, "本地头 CRC");
         let cd = archive.len() - 22 - 46 - "data/a.bin".len();
         assert_eq!(&archive[cd + 16..cd + 20], &expect, "目录 CRC");

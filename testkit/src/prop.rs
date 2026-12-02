@@ -8,7 +8,7 @@
 //! 失败用例由种子复现，示例最小化与失败快照留 P2。
 
 use llm::dtype::DType;
-use llm::std::shape::Shape;
+use llm::shape::Shape;
 
 pub use crate::rng::Rng;
 use crate::shrink::Shrinkable;
@@ -194,7 +194,7 @@ mod tests {
     use super::*;
     use crate::unit::fixture_view;
     use llm::rstest;
-    use llm::std::shape::{MemoryLayout, Strides};
+    use llm::shape::{MemoryLayout, Strides};
     use llm::weight::{WeightBag, WeightEntry};
 
     struct ShapeNumelProduct;

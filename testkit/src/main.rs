@@ -1,10 +1,10 @@
 //! 性能取证独立入口：在 binary 根部安装计数分配器，按夹具名跑若干轮并输出分配计数基线。
 //!
 //! 全局分配器只能在最终 binary 根部声明（依赖 lib 内声明被忽略）；本入口即为计数取证进程。
-//! lib 单测进程不替换全局分配器，[`llm::std::measure::measure`] 在其中返回 `None` 的防空过
+//! lib 单测进程不替换全局分配器，[`llm::alloc::measure::measure`] 在其中返回 `None` 的防空过
 //! 语义保持不变。本入口只采集主机参考路径的分配流量，不触设备侧句柄。
 
-use llm::std::measure::{self, CountingAlloc};
+use llm::alloc::measure::{self, CountingAlloc};
 use testkit::cases::{self, EXECUTORS};
 use testkit::gate::{CaseSpec, Layer};
 

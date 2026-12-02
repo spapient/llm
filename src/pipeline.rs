@@ -4,16 +4,16 @@
 //! - 流水并行：多阶段分布在不同 rank，阶段间激活经 `Communicator` 传递；
 //! - 张量 / 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
+use crate::api::{ExecutionContext, KernelRegistry, KernelRunner, P2PCommunicator};
 use crate::context::Context;
-use crate::contract::{ExecutionContext, KernelRegistry, KernelRunner, P2PCommunicator};
 use crate::device::DeviceId;
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
 use crate::reference::{reference_factory, register_kernels, KernelFactoryFn};
 use crate::registry::Dispatcher;
+use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::MemoryLayout;
 use crate::tensor::TensorView;
 
 /// 单个流水阶段：一段图 + 绑定的设备上下文。
@@ -38,7 +38,7 @@ impl PipelineStage {
 /// 装配生产调度器：画像算子配置 + `registry.toml` 配置驱动的内核登记。
 ///
 /// 参考档是策略链末位 oracle：后端 / 厂商内核实现同一
-/// [`Kernel`](crate::contract::Kernel) 后经 `register` 精确键登记，优先于
+/// [`Kernel`](crate::api::Kernel) 后经 `register` 精确键登记，优先于
 /// 参考回退；未命中精确键时由参考内核兜底，保证同输入可复算。内核清单 / 后端门控 /
 /// 兜底轨均由内核注册表档案决定，按本机已编译 feature 门控登记。
 /// 已编译后端栈：设备档 + 厂商工厂一次遍历登记；栈名 / 标签前缀 / 内核符号由档案与
@@ -198,7 +198,7 @@ mod tests {
     use crate::context::Context;
     use crate::dtype::DType;
     use crate::prof::operator::OpKind;
-    use crate::std::shape::{MemoryLayout, Shape};
+    use crate::shape::{MemoryLayout, Shape};
     use crate::storage::Storage;
     use crate::tensor::TensorView;
 

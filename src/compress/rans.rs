@@ -3,7 +3,7 @@
 use super::wire::{
     put_u16_le, put_u32_le, read_u16_le, read_u32_le, size_mismatch, take, trailing, truncated,
 };
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
 
 const NSYMBOLS: usize = 256;
 const LOG2_M: u32 = 16;
@@ -163,7 +163,7 @@ fn read_freq(cur: &mut &[u8]) -> Result<[u32; NSYMBOLS]> {
     }
     let sum = freq.iter().try_fold(0u32, |acc, &f| acc.checked_add(f));
     if sum != Some(TOTAL_FREQ) {
-        return Err(crate::std::error::FrameError::Format(
+        return Err(FrameError::Format(
             "compress rans: frequency sum does not equal 65536".into(),
         ));
     }
@@ -299,7 +299,7 @@ pub(crate) fn decode_rans(body: &[u8], dst: &mut [u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::std::compress::support::{random, skew};
+    use crate::compress::support::{random, skew};
 
     crate::rstest!(rans_direct_skew_roundtrips, [] {
         let bytes = skew(1024);

@@ -7,7 +7,7 @@
 //! - [`Executable`]：编译产物（内核索引 + 指令流 + 常量）。
 //! - [`VMExecutor`]：寄存器帧上执行指令流。
 
-use crate::contract::{ExecutableKernel, ExecutionContext};
+use crate::api::{ExecutableKernel, ExecutionContext};
 use crate::prof::operator::OpDef;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;

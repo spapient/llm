@@ -3,7 +3,7 @@
 模型与算子的中性契约：算子族与签名、单态内核 trait、参数持有、模块树与扁平
 state dict。本层只定义「是谁、有什么、怎么遍历 / 回填」，不落地任何后端内核
 发射与设备张量运算；编译期单态核心与擦除态 dyn vtable 之间的装配桥见
-[`crate::contract`](../contract.rs)。
+[`crate::api`](../api/mod.rs)。
 
 ## 文件职责（扁平布局，按职责命名）
 
@@ -27,7 +27,7 @@ state dict。本层只定义「是谁、有什么、怎么遍历 / 回填」，�
 - `Module::load` 按名匹配 state dict：缺键跳过；形状不符返回
   `FrameError::shape_mismatch` 并中止当前回填；形状一致时回填权重并清掉旧梯度。
 - [`KernelOp`](./operator.rs) 为编译期单态核心，不进 dyn vtable；注册到擦除态
-  [`crate::contract::Operator`](../contract.rs) 前由装配桥把 `B::Tensor<E>` 转成
+  [`crate::api::Operator`](../api/mod.rs) 前由装配桥把 `B::Tensor<E>` 转成
   [`TensorView`](../tensor.rs)，在单态边界恢复类型。
 - [`OpKind`](./operator.rs) 经 `open_enum!` 开放：`from_name` 未命中内置族即回退
   `Custom`，不在契约层拒绝拼写漂移；白名单拼写校验在装配层按档案拦截。

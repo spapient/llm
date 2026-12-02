@@ -13,9 +13,9 @@ use crate::dtype::DType;
 pub(crate) use crate::std::error::bad;
 
 use crate::format::limits;
+use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
-use crate::std::shape::Shape;
 use crate::storage::{MemoryBlock, Storage};
 use crate::tensor::TensorView;
 use crate::weight::{QuantMeta, WeightBag, WeightEntry};

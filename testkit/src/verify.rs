@@ -2,14 +2,14 @@
 //!
 //! 分层口径：
 //! - oracle 侧是 [`llm::reference`] 登记的主机参考内核；候选侧是任意实现
-//!   [`Kernel`](llm::contract::Kernel) 的后端 / 厂商 / 优化内核。
+//!   [`Kernel`](llm::api::Kernel) 的后端 / 厂商 / 优化内核。
 //! - 双跑只共享输入视图与上下文，不共享中间状态；产出经
 //!   [`compare`](llm::reference::compare) 逐张量对账，容差按精度取档。
 //! - 本 harness 不绑定具体后端：新增硬件内核后，把候选 `Arc<dyn Kernel>` 传入即可对拍，
 //!   上层装配与测试组织方式不变。
 
+use llm::api::Kernel;
 use llm::context::Context;
-use llm::contract::Kernel;
 use llm::device::DeviceId;
 use llm::profile::ToleranceSpec;
 use llm::reference::register_reference;
@@ -66,12 +66,12 @@ pub fn all_matched(reports: &[CompareReport]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm::contract::ExecutionContext;
-    use llm::contract::{OpKey, Operator};
+    use llm::api::ExecutionContext;
+    use llm::api::{OpKey, Operator};
     use llm::dtype::DType;
     use llm::prof::operator::{OpDef, OpKind};
     use llm::rstest;
-    use llm::std::shape::{MemoryLayout, Shape};
+    use llm::shape::{MemoryLayout, Shape};
     use llm::storage::Storage;
 
     fn ctx() -> Context {

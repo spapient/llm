@@ -45,6 +45,7 @@ pub struct MmapBlock {
 }
 
 #[cfg(unix)]
+// SAFETY: 映射段只读且随 `Arc` 共享生命周期固定；裸指针仅指向内核驻留只读页，跨线程并发读不产生数据竞争。
 unsafe impl Send for MmapBlock {}
 
 #[cfg(unix)]
@@ -68,6 +69,7 @@ impl MmapBlock {
         }
         let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
         let ptr = unsafe {
+            // SAFETY: fd 来自已打开文件；len 由元数据取得；PROT_READ/MAP_PRIVATE 只读私有映射，失败返回 MAP_FAILED。
             mmap_ffi::mmap(
                 std::ptr::null_mut(),
                 len,
@@ -100,6 +102,7 @@ impl MemoryBlock for MmapBlock {
         if self.ptr.is_null() {
             &[]
         } else {
+            // SAFETY: ptr 为 open 成功返回的有效映射段，len 与映射长度一致；切片生命周期受 `Arc<Self>` 约束。
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -109,7 +112,7 @@ impl MemoryBlock for MmapBlock {
 impl Drop for MmapBlock {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // 映射段在块回收时解除；长度登记于构造期，无越界风险。
+            // SAFETY: ptr 为 open 成功映射的段，len 为构造期登记的映射长度；drop 单次解除，无重复 munmap。
             unsafe {
                 mmap_ffi::munmap(self.ptr as *mut std::ffi::c_void, self.len);
             }
@@ -256,7 +259,7 @@ impl Storage {
     /// 仅 f32：其 4 字节布局无 padding，元素数 ×4 恰为字节长度。
     pub fn from_host_f32(elems: Vec<f32>, device: DeviceId) -> Arc<Self> {
         let byte_len = elems.len() * 4;
-        let bytes = vec_f32_into_bytes(elems);
+        let bytes = vec_into_bytes(elems);
         Arc::new(Self {
             kind: StorageKind::Owned { bytes },
             dtype: DType::F32,
@@ -269,7 +272,7 @@ impl Storage {
     /// 由 f16 位模式（u16 元素）向量零拷贝装配；元素数 ×2 恰为字节长度。
     pub fn from_host_u16(elems: Vec<u16>, device: DeviceId) -> Arc<Self> {
         let byte_len = elems.len() * 2;
-        let bytes = vec_u16_into_bytes(elems);
+        let bytes = vec_into_bytes(elems);
         Arc::new(Self {
             kind: StorageKind::Owned { bytes },
             dtype: DType::F16,
@@ -364,29 +367,18 @@ impl Storage {
     }
 }
 
-/// `Vec<f32>` 重解释为 `Vec<u8>`（元素 4 字节、无 padding），免一次全量 memcpy。
-/// 长度 / 容量按 ×4 换算后仍满足 `Vec` 不变量；f32 与 u8 均无对齐敏感布局。
-fn vec_f32_into_bytes(v: Vec<f32>) -> Vec<u8> {
+/// `Vec<T>` 零拷贝重解释为 `Vec<u8>`（元素无 padding，stride = `size_of::<T>()`），免一次全量 memcpy。
+/// 仅用于 `T: Copy` 且位模式布局不依赖对齐敏感 padding 的数值类型（f32 / u16）。
+fn vec_into_bytes<T: Copy>(v: Vec<T>) -> Vec<u8> {
+    let stride = std::mem::size_of::<T>();
     assert!(
-        v.len() <= isize::MAX as usize / 4,
-        "f32 vec byte length overflow"
+        v.len() <= isize::MAX as usize / stride,
+        "vec byte length overflow"
     );
     let mut v = std::mem::ManuallyDrop::new(v);
     let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
-    // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×4 换算。
-    unsafe { Vec::from_raw_parts(ptr as *mut u8, len * 4, cap * 4) }
-}
-
-/// `Vec<u16>`（f16 位模式）重解释为 `Vec<u8>`，长度 / 容量按 ×2 换算。
-fn vec_u16_into_bytes(v: Vec<u16>) -> Vec<u8> {
-    assert!(
-        v.len() <= isize::MAX as usize / 2,
-        "u16 vec byte length overflow"
-    );
-    let mut v = std::mem::ManuallyDrop::new(v);
-    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
-    // SAFETY: 转换前后指向同一分配；u8 无对齐要求；len/cap 均已 ×2 换算。
-    unsafe { Vec::from_raw_parts(ptr as *mut u8, len * 2, cap * 2) }
+    // SAFETY: 转换前后指向同一分配；u8 对齐要求低于 T；len/cap 均按 stride 换算且未超 isize。
+    unsafe { Vec::from_raw_parts(ptr as *mut u8, len * stride, cap * stride) }
 }
 
 #[cfg(test)]

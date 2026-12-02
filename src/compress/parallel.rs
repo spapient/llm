@@ -287,7 +287,7 @@ pub(crate) fn decode_parallel(body: &[u8], dst: &mut [u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::std::compress::support::{random, skew};
+    use crate::compress::support::{random, skew};
 
     crate::rstest!(parallel_default_valid, [] {
         let cfg = CompressParallelConfig::default();

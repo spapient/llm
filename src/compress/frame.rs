@@ -1,9 +1,9 @@
 //! 外层容器帧：魔数 + 版本/标志描述符 + 标记 + 块体 + 可选 CRC-32 帧尾。
 
-use super::crc::crc32;
 use super::parallel::{decode_parallel, encode_parallel, CompressParallelConfig};
 use super::rans::decode_rans;
 use super::wire::{put_u32_le, read_u8, size_mismatch, take, trailing, truncated, unknown_mark};
+use crate::std::crc::crc32;
 use crate::std::error::{FrameError, Result};
 
 const STORE: u8 = 0;
@@ -227,7 +227,7 @@ pub fn mark_code(stored: &[u8]) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::std::compress::support::{blocky, random, skew, HEADER, NSYMBOLS_BITS, TRAILER};
+    use crate::compress::support::{blocky, random, skew, HEADER, NSYMBOLS_BITS, TRAILER};
 
     fn roundtrip(bytes: &[u8]) -> Vec<u8> {
         let frame = compress(bytes);

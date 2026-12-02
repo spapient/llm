@@ -58,19 +58,25 @@ le_read! { read_u16_le -> u16, read_u32_le -> u32 }
 le_put! { put_u8 -> u8, put_u16_le -> u16, put_u32_le -> u32 }
 
 // ── 定宽位打包（LSB-first，位宽 1..=32） ─────────────────────────────────
+// 当前生产路径走 rANS 状态链序列化，位打包原语仅自测覆盖；圈入 cfg(test)，
+// 不进生产二进制，也不产生 dead_code 告警。
 
+#[cfg(test)]
 const MAX_WIDTH: u8 = 32;
 
+#[cfg(test)]
 const fn code_mask(width: u8) -> u64 {
     (1u64 << width) - 1
 }
 
+#[cfg(test)]
 fn width_range(width: u8) -> FrameError {
     FrameError::Format(format!("compress bits: width {width} out of 1..=32"))
 }
 
 /// 把码点按定宽压入位流；尾不满一字节的位落在最后一字节低位。
-pub fn pack_bits(codes: &[u32], width: u8) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn pack_bits(codes: &[u32], width: u8) -> Result<Vec<u8>> {
     if !(1..=MAX_WIDTH).contains(&width) {
         return Err(width_range(width));
     }
@@ -94,7 +100,8 @@ pub fn pack_bits(codes: &[u32], width: u8) -> Result<Vec<u8>> {
 }
 
 /// 从位流解出 `count` 个定宽码点；码流不足截断报错。
-pub fn unpack_bits(src: &[u8], count: usize, width: u8) -> Result<Vec<u32>> {
+#[cfg(test)]
+fn unpack_bits(src: &[u8], count: usize, width: u8) -> Result<Vec<u32>> {
     if !(1..=MAX_WIDTH).contains(&width) {
         return Err(width_range(width));
     }

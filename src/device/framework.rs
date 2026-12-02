@@ -546,29 +546,26 @@ pub(crate) fn compiled(name: &str, frameworks: &FrameworkArchive) -> bool {
     }
 }
 
-/// 编译期 feature 是否启用：`cfg!` 只接受字面量，判定收敛在此一处；档案登记的每个
-/// feature 名与本匹配臂的一致性由对账测试把关，新增栈在此加一行臂。
-fn feature_enabled(feature: &str) -> bool {
-    match feature {
-        "cuda" => cfg!(feature = "cuda"),
-        "cuda-cudnn" => cfg!(feature = "cuda-cudnn"),
-        "cuda-nccl" => cfg!(feature = "cuda-nccl"),
-        "musa" => cfg!(feature = "musa"),
-        "metal" => cfg!(feature = "metal"),
-        "metal-mps" => cfg!(feature = "metal-mps"),
-        "metal-mpsgraph" => cfg!(feature = "metal-mpsgraph"),
-        "opencl" => cfg!(feature = "opencl"),
-        "sycl" => cfg!(feature = "sycl"),
-        "vulkan" => cfg!(feature = "vulkan"),
-        "rocm" => cfg!(feature = "rocm"),
-        _ => false,
-    }
+/// 门控 feature 单一清单：`cfg!` 只接受字面量，宏据此同时生成匹配臂与对账测试枚举；
+/// 新增栈只在清单追加一个字面量，不再手写两份同名列表。
+macro_rules! gated_features {
+    ($($feat:literal),+ $(,)?) => {
+        /// 编译期 feature 是否启用；未登记 feature 一律回落未启用。
+        fn feature_enabled(feature: &str) -> bool {
+            match feature {
+                $($feat => cfg!(feature = $feat),)+
+                _ => false,
+            }
+        }
+
+        /// 档案登记过的 feature 名全集（与匹配臂同源，仅供对账测试枚举）；
+        /// 聚合 feature `backends-all` 只组合主栈，不单独作平台门控，不进本表。
+        #[cfg(test)]
+        const KNOWN_GATED_FEATURES: &[&str] = &[$($feat),+];
+    };
 }
 
-/// 档案登记过的 feature 名全集（与 [`feature_enabled`] 臂同源，仅供对账测试枚举）；
-/// 聚合 feature `backends-all` 只组合主栈，不单独作平台门控，不进本表。
-#[cfg(test)]
-const KNOWN_GATED_FEATURES: &[&str] = &[
+gated_features![
     "cuda",
     "cuda-cudnn",
     "cuda-nccl",
@@ -579,7 +576,7 @@ const KNOWN_GATED_FEATURES: &[&str] = &[
     "opencl",
     "sycl",
     "vulkan",
-    "rocm",
+    "rocm"
 ];
 
 /// 注册表：启动时把各平台装入，运行时按设备解析适配 / 端口。强引用持有全部平台，取用时克隆 `Arc`。

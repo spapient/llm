@@ -8,9 +8,9 @@
 use super::{validate_name, WeightBag, WeightEntry};
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::std::compress::crc32;
+use crate::shape::Shape;
+use crate::std::crc::crc32;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::Shape;
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 

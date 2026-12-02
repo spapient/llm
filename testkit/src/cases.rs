@@ -17,7 +17,7 @@ use llm::prof::parameter::{Parameter, ParameterSet};
 use llm::profile::parse_operators;
 use llm::reference::register_reference;
 use llm::registry::Dispatcher;
-use llm::std::shape::{MemoryLayout, Shape, Strides};
+use llm::shape::{MemoryLayout, Shape, Strides};
 use llm::storage::Storage;
 use llm::tensor::TensorView;
 use llm::train::optimizer::{AdamW, AdamWConfig, Optimizer, Sgd, SgdConfig};

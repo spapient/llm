@@ -5,7 +5,7 @@
 //! 后端分支。位置参数（`trailing`）预留作未来档案覆写通道。
 
 /// 子命令目录条目：`id` 为命令行键，`summary` 供 list/help 展示，`handler` 对齐动作绑定。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command {
     /// 命令行选择键（小写蛇形）。
     pub id: &'static str,
@@ -67,6 +67,8 @@ pub struct Selection {
     pub list: bool,
     /// 打印用法与命令目录后退出。
     pub help: bool,
+    /// 全局版本开关：等同 `version` 子命令，不装载画像。
+    pub version: bool,
     /// 首条命令之后的位置参数（档案覆写通道预留，当前不消费，留 P2）。
     #[allow(dead_code)]
     pub trailing: Vec<String>,
@@ -81,18 +83,20 @@ pub enum ParseFailure {
     UnknownFlag(String),
 }
 
-/// 解析命令行参数：`--help/-h`、`--list/-l` 为全局开关；`-` 前缀其余词判为未知开关；
-/// 首个非开关词命中命令目录，其余非开关词归入 [`Selection::trailing`]。
-pub fn parse(requested: Vec<String>) -> Result<Selection, ParseFailure> {
+/// 解析命令行参数：`--help/-h`、`--list/-l`、`--version/-V` 为全局开关；`-` 前缀其余词判为
+/// 未知开关；首个非开关词命中命令目录，其余非开关词归入 [`Selection::trailing`]。
+pub fn parse(args: Vec<String>) -> Result<Selection, ParseFailure> {
     let mut list = false;
     let mut help = false;
+    let mut version = false;
     let mut command: Option<&'static Command> = None;
     let mut trailing = Vec::new();
 
-    for token in &requested {
+    for token in &args {
         match token.as_str() {
             "--help" | "-h" => help = true,
             "--list" | "-l" => list = true,
+            "--version" | "-V" => version = true,
             flag if flag.starts_with('-') => {
                 return Err(ParseFailure::UnknownFlag(flag.to_owned()));
             }
@@ -113,6 +117,7 @@ pub fn parse(requested: Vec<String>) -> Result<Selection, ParseFailure> {
         command,
         list,
         help,
+        version,
         trailing,
     })
 }
@@ -145,7 +150,16 @@ mod tests {
         let selection = parse(Vec::new()).expect("no command requested");
         assert!(selection.command.is_none());
         assert!(selection.trailing.is_empty());
-        assert!(!selection.help && !selection.list);
+        assert!(!selection.help && !selection.list && !selection.version);
+    });
+
+    rstest!(parse_version_flag_sets_shortcut, [] {
+        let selection = parse(vec!["--version".to_owned()]).expect("version flag");
+        assert!(selection.version);
+        assert_eq!(selection.command, None);
+
+        let short = parse(vec!["-V".to_owned()]).expect("version alias");
+        assert!(short.version);
     });
 
     rstest!(parse_named_command_hits_table, [] {

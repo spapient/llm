@@ -4,7 +4,7 @@
 //! 每层只声明族标识、属性表与前向本体。新增层族 = 层结构体 + 前向 + 工厂登记，
 //! 核心契约与注册表不写按层分支。
 
-use crate::contract::{ExecutionContext, KernelRunner};
+use crate::api::{ExecutionContext, KernelRunner};
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::spec::LayerSpec;
@@ -638,11 +638,7 @@ pub fn builtin_registry() -> LayerRegistry {
 
 /// 校验权重为二维；秩非 2 返回形状错误。维度由访问器按视图形状现取，不在结构体缓存。
 fn ensure_rank2(weight: &Parameter) -> Result<()> {
-    let shape = weight.tensor().shape();
-    if shape.rank() != 2 {
-        return Err(FrameError::shape_mismatch(&[2], shape.dims()));
-    }
-    Ok(())
+    weight.tensor().shape().rank_checked(2)
 }
 
 /// 按 state dict 名前缀批量取权重（供权重加载 / 检查点复用）。

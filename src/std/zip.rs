@@ -2,9 +2,9 @@
 //!
 //! 只承担「不可信字节流 ↔ 成员清单 + 原样字节」职责，不绑定权重 / 张量语义；成员含义由上层
 //! 适配层解释。压缩条目、多盘归档显式拒绝，结构损坏 / 越界归 [`FrameError::Format`]。
-//! CRC-32 复用 [`crate::std::compress::Crc32`]，写出与标准解压工具互通。
+//! CRC-32 复用 [`crate::std::crc::Crc32`]，写出与标准解压工具互通。
 
-use crate::std::compress::Crc32;
+use crate::std::crc::Crc32;
 use crate::std::error::{bad, FrameError, Result};
 use crate::std::wire::{le_u16, le_u32, le_u64};
 
@@ -290,7 +290,7 @@ fn locate_eocd(bytes: &[u8]) -> Result<usize> {
 }
 
 /// 装配窄 ZIP STORED 归档（写出路径；读取侧解析见 [`Archive`]），直接追加进 `out`。
-/// 条目计数与尺寸走 32 位窄字段；CRC-32 复用仓内 `std::compress::crc32`，与标准解压工具互通。
+/// 条目计数与尺寸走 32 位窄字段；CRC-32 复用仓内 `std::crc::crc32`，与标准解压工具互通。
 pub(crate) fn build_stored(out: &mut Vec<u8>, entries: &[(&str, &[&[u8]])]) {
     let base = out.len();
     let mut central = Vec::new();

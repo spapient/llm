@@ -3,11 +3,11 @@
 //! 内联子模块：
 //! - `host`：主机标量编解码、物化视图 / 索引与后端无关的纯数学 helper；
 //! - `kernels`：参考内核私有契约与各族 oracle 实现、同族 adjoint；
-//! - `bridge`：装配桥把单态参考内核接到擦除态 [`Kernel`](crate::contract::Kernel) 注册表，
+//! - `bridge`：装配桥把单态参考内核接到擦除态 [`Kernel`](crate::api::Kernel) 注册表，
 //!   并登记回退实现；
 //! - `compare`：oracle 与候选内核同输入双跑后的逐张量一致性核对。
 //!
-//! 上层调度只见擦除 [`Kernel`](crate::contract::Kernel) 抽象，不接触主机字节 / 标量细节。
+//! 上层调度只见擦除 [`Kernel`](crate::api::Kernel) 抽象，不接触主机字节 / 标量细节。
 //! 范围：当前覆盖线性层 / 逐元素 / 激活 / 归一化 / 查表族的 F32、F64 主机路径；
 //! 窄化精度、量化打包类型与设备侧存储在此边界显式拒绝，不静默降级。
 
@@ -19,9 +19,9 @@ pub(crate) mod host {
 
     use crate::device::DeviceId;
     use crate::dtype::DType;
+    use crate::shape::Shape;
     use crate::std::error::{FrameError, Result};
     use crate::std::scalar::Float;
-    use crate::std::shape::Shape;
     use crate::storage::Storage;
     use crate::tensor::TensorView;
 
@@ -79,6 +79,40 @@ pub(crate) mod host {
             .map_err(|_| FrameError::Format("host bytes width mismatch".into()))
     }
 
+    #[cfg(target_endian = "little")]
+    mod le_fast {
+        /// 小端主机：把校验过长度的字节块整块 memcpy 进新建 `Vec<T>`，跳过逐元素坐标展开。
+        /// 调用方保证：`block` 含 `numel * size_of::<T>()` 有效字节；`T: Copy` 且位模式无
+        /// padding 敏感布局（f32 / f64）。
+        pub(super) fn decode_block<T: Copy>(block: &[u8], numel: usize) -> Vec<T> {
+            let stride = std::mem::size_of::<T>();
+            let mut out = Vec::<T>::with_capacity(numel);
+            // SAFETY: 容量已按 numel 预留；memcpy 覆写全部 numel 个 T 后再 set_len；
+            // T: Copy 可比特复制，源 `block` 与新分配的 `out` 不重叠。
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    block.as_ptr(),
+                    out.as_mut_ptr() as *mut u8,
+                    numel * stride,
+                );
+                out.set_len(numel);
+            }
+            out
+        }
+
+        /// 小端主机：把连续 `&[T]` 视图成字节切片，一次批量 memcpy 替代逐元素写入。
+        /// `T: Copy` 且位模式无 padding 敏感布局（f32 / f64）。
+        pub(super) fn as_bytes<T: Copy>(elems: &[T]) -> &[u8] {
+            // SAFETY: elems 为有效连续切片；T: Copy 可比特复制；字节长度即 size_of_val；u8 对齐要求更低。
+            unsafe {
+                std::slice::from_raw_parts(
+                    elems.as_ptr() as *const u8,
+                    std::mem::size_of_val(elems),
+                )
+            }
+        }
+    }
+
     impl HostScalar for f32 {
         const HOST_DTYPE: DType = DType::F32;
 
@@ -107,16 +141,7 @@ pub(crate) mod host {
                 .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?;
             #[cfg(target_endian = "little")]
             {
-                let mut out = vec![0f32; numel];
-                // SAFETY: block 含 numel*4 有效字节；f32 为 Pod，小端主机字节布局与内存一致，源目的不重叠。
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        block.as_ptr(),
-                        out.as_mut_ptr() as *mut u8,
-                        numel * 4,
-                    );
-                }
-                Ok(out)
+                Ok(le_fast::decode_block(block, numel))
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -130,12 +155,7 @@ pub(crate) mod host {
         fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
             #[cfg(target_endian = "little")]
             {
-                // 小端主机：f32 内存布局即小端字节序，一次批量 memcpy 替代逐元素写入。
-                // SAFETY: f32 为 Pod，elems 为有效连续切片，字节长度恰为 len*4。
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(elems.as_ptr() as *const u8, elems.len() * 4)
-                };
-                out.extend_from_slice(bytes);
+                out.extend_from_slice(le_fast::as_bytes(elems));
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -175,16 +195,7 @@ pub(crate) mod host {
                 .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?;
             #[cfg(target_endian = "little")]
             {
-                let mut out = vec![0f64; numel];
-                // SAFETY: block 含 numel*8 有效字节；f64 为 Pod，小端主机字节布局与内存一致，源目的不重叠。
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        block.as_ptr(),
-                        out.as_mut_ptr() as *mut u8,
-                        numel * 8,
-                    );
-                }
-                Ok(out)
+                Ok(le_fast::decode_block(block, numel))
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -198,12 +209,7 @@ pub(crate) mod host {
         fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
             #[cfg(target_endian = "little")]
             {
-                // 小端主机：f64 内存布局即小端字节序，一次批量 memcpy 替代逐元素写入。
-                // SAFETY: f64 为 Pod，elems 为有效连续切片，字节长度恰为 len*8。
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(elems.as_ptr() as *const u8, elems.len() * 8)
-                };
-                out.extend_from_slice(bytes);
+                out.extend_from_slice(le_fast::as_bytes(elems));
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -257,7 +263,7 @@ pub(crate) mod host {
         let offset = view.elem_offset();
         // 行主序连续快速路径：批量解码，跳过逐元素坐标展开 / 步长换算 / 单元素边界检查。
         // 仅限行主序：列主序连续的物理顺序不同，须走下方通用坐标路径以保持行主序物化。
-        if view.layout() == crate::std::shape::MemoryLayout::RowMajor && view.is_contiguous() {
+        if view.layout() == crate::shape::MemoryLayout::RowMajor && view.is_contiguous() {
             return Ok(Slice {
                 dims,
                 elems: E::decode_run(bytes, offset, numel)?,
@@ -377,18 +383,7 @@ pub(crate) mod host {
     }
 
     fn broadcast_dims(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
-        let rank = a.len().max(b.len());
-        let mut dims = vec![0usize; rank];
-        for (slot, dim) in dims.iter_mut().enumerate() {
-            let da = a.get(slot + rank - a.len()).copied().unwrap_or(1);
-            let db = b.get(slot + rank - b.len()).copied().unwrap_or(1);
-            *dim = match (da, db) {
-                (1, other) | (other, 1) => other,
-                (same, other) if same == other => same,
-                _ => return Err(mismatch(a, b)),
-            };
-        }
-        Ok(dims)
+        Ok(Shape::new(a).broadcast(&Shape::new(b))?.dims().to_vec())
     }
 
     fn index_broadcast<E: Copy>(s: &Slice<E>, out_coord: &[usize]) -> Result<E> {
@@ -835,7 +830,7 @@ pub(crate) mod host {
 mod kernels {
     //! 参考内核私有契约与各族主机 oracle 实现（matmul / add / mul / silu / rms_norm / embedding）。
     //!
-    //! 上层调度只经擦除态 [`crate::contract::Kernel`] 持有本类型；本 trait 的单态方法
+    //! 上层调度只经擦除态 [`crate::api::Kernel`] 持有本类型；本 trait 的单态方法
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
@@ -844,7 +839,7 @@ mod kernels {
         rms_norm, rms_norm_grad, silu, silu_grad, softmax, softmax_grad, unary, write_view,
         HostScalar, Slice, DEFAULT_NORM_EPS,
     };
-    use crate::contract::ExecutionContext;
+    use crate::api::ExecutionContext;
     use crate::dtype::DType;
     use crate::prof::operator::{Adjoint, OpKind};
     use crate::std::error::{FrameError, Result};
@@ -1539,15 +1534,14 @@ mod bridge {
         RefMul, RefRecip, RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub,
         ReferenceKernel,
     };
-    use crate::contract::ExecutionContext;
-    use crate::contract::{Kernel, OpKey, Operator};
+    use crate::api::ExecutionContext;
+    use crate::api::{Kernel, OpKey, Operator};
     use crate::device::{DeviceId, FrameworkArchive, KernelArchive};
     use crate::dtype::DType;
     use crate::prof::operator::{Adjoint, OpDef};
     use crate::registry::Dispatcher;
+    use crate::shape::MemoryLayout;
     use crate::std::error::{FrameError, Result};
-    use crate::std::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
     use crate::tensor::TensorView;
     use std::sync::Arc;
 
@@ -1599,10 +1593,6 @@ mod bridge {
     impl<H: ReferenceKernel> Kernel for HostKernel<H> {
         fn key(&self) -> OpKey {
             self.key.clone()
-        }
-
-        fn strategy(&self) -> KernelStrategy {
-            KernelStrategy::Reference
         }
     }
 
@@ -1858,7 +1848,7 @@ mod compare {
         use super::*;
         use crate::device::DeviceId;
         use crate::dtype::DType;
-        use crate::std::shape::Shape;
+        use crate::shape::Shape;
         use crate::storage::Storage;
 
         fn view_f32(elems: &[f32]) -> TensorView {
@@ -1979,14 +1969,14 @@ mod tests {
         RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMul, RefRmsNorm,
         RefSilu, RefSoftmax, RmsNormAdjoint, SoftmaxAdjoint,
     };
-    use crate::contract::Operator;
+    use crate::api::Operator;
     use crate::device::DeviceId;
     use crate::dtype::DType;
     use crate::prof::operator::{Adjoint, OpKind};
     use crate::prof::parameter::{Parameter, ParameterSet};
     use crate::registry::Dispatcher;
+    use crate::shape::{MemoryLayout, Shape};
     use crate::std::error::FrameError;
-    use crate::std::shape::{MemoryLayout, Shape};
     use crate::storage::Storage;
     use crate::tensor::TensorView;
     use crate::train::autodiff::{GradEdge, GradGraph};
@@ -2014,7 +2004,7 @@ mod tests {
 
     fn select_add(
         dispatcher: &Dispatcher,
-    ) -> crate::std::error::Result<std::sync::Arc<dyn crate::contract::Kernel>> {
+    ) -> crate::std::error::Result<std::sync::Arc<dyn crate::api::Kernel>> {
         dispatcher.select(
             OpKind::Add,
             DeviceId::cpu(),
@@ -2067,8 +2057,8 @@ mod tests {
 
     crate::rstest!(register_kernels_pluggable_factory, [] {
         // 工厂注入：装配循环与具体后端解耦，自定义工厂按名提供内核即可登记，循环不动。
-        fn vendor_factory(name: &str, device: DeviceId, dtype: DType, layout: MemoryLayout) -> Option<std::sync::Arc<dyn crate::contract::Kernel>> {
-            (name == "vendor-add").then(|| std::sync::Arc::new(HostKernel::new(RefAdd, device, dtype, layout)) as std::sync::Arc<dyn crate::contract::Kernel>)
+        fn vendor_factory(name: &str, device: DeviceId, dtype: DType, layout: MemoryLayout) -> Option<std::sync::Arc<dyn crate::api::Kernel>> {
+            (name == "vendor-add").then(|| std::sync::Arc::new(HostKernel::new(RefAdd, device, dtype, layout)) as std::sync::Arc<dyn crate::api::Kernel>)
         }
         let archive = KernelArchive { kernels: vec![kernel_entry("vendor-add", OpKind::Add, "native", true)] };
         let mut dispatcher = Dispatcher::new();

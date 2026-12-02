@@ -16,13 +16,13 @@
 //! 顶层覆写；设备表 / 算子清单档案同链路叠加，最后统一 [`ProfileConfig::resolve`] 校验。
 //! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
 
+use crate::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::device::framework::FrameworkRegistry;
 use crate::device::{
     DeviceArchive, DeviceConfig, DeviceId, DriverArchive, DriverBinding, FirmwareArchive,
     FrameworkAdapter, FrameworkArchive, KernelArchive, LinkMode,
 };
 use crate::meta::{archive_paths, ArchivePaths};
-use crate::std::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::std::error::{FrameError, Result};
 use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
 use crate::strategy::{KernelEligibility, KernelPolicy, KernelStrategy};
@@ -31,7 +31,7 @@ use crate::device::framework::CapabilityFlag;
 use crate::device::IsaPreference;
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
-use crate::std::shape::MemoryLayout;
+use crate::shape::MemoryLayout;
 use crate::std::toml::FromSource;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1211,7 +1211,7 @@ mod tests {
     use super::*;
     use crate::device::framework::Framework;
     use crate::device::IsaPreference;
-    use crate::std::shape::MemoryLayout;
+    use crate::shape::MemoryLayout;
     use crate::std::toml::parse;
 
     // ── 跨档案引用完整性对账（配置契约）：随仓档案正例 + 逐规则负例 ──────────

@@ -142,7 +142,7 @@ mod tests {
             crate::dtype::DType::I8,
             crate::device::DeviceId::cpu(),
         );
-        let view = crate::tensor::TensorView::contiguous(storage, crate::std::shape::Shape::new(&[2]))
+        let view = crate::tensor::TensorView::contiguous(storage, crate::shape::Shape::new(&[2]))
             .expect("view");
         let entry = WeightEntry::new(view);
         assert!(decode_entry_f32(&entry, &[1, 2]).is_err());

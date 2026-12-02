@@ -7,8 +7,8 @@
 use crate::device::framework::{Capability, CapabilityFlag};
 use crate::device::IsaPreference;
 use crate::dtype::DType;
+use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::MemoryLayout;
 
 /// 内核实现策略档位；dispatch 按 [`KernelPolicy::strategy`] 偏好链择优。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `std::wire` | 小端定位读、LE/BE 顺序游标、链式写出器、对齐、长度前缀文本段 | `wire.rs` 再导出，适配器不手写偏移算术 |
 | `std::zip` | ZIP STORED 中央目录 / ZIP64 宽字段解析、成员定位、分段落盘 | `container.rs` 只解释成员含义 |
-| `std::compress::Crc32` | CRC-32 摘要 | ZIP 条目校验和，与标准解压工具互通 |
+| `std::crc::Crc32` | CRC-32 摘要 | ZIP 条目校验和，与标准解压工具互通 |
 | `std::error::bad!` | 格式错误构造单源 | 全层错误文案一处语法 |
 | `std::json` / `std::toml` | JSON / TOML 解析与取值契约 | 头字典、清单、档案装配 |
 

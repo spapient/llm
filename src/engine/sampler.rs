@@ -142,9 +142,7 @@ pub fn sampler_for(cfg: &SamplingConfig) -> Box<dyn Sampler> {
 
 /// 解码一维 logits 为主机 f32 序列；设备侧不透明存储与不支持精度在此显式拒绝。
 fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
-    if view.rank() != 1 {
-        return Err(FrameError::shape_mismatch(&[1], view.shape().dims()));
-    }
+    view.shape().rank_checked(1)?;
     let bytes = view.storage().host_bytes().ok_or_else(|| {
         FrameError::InvalidState("sampler cannot read foreign (device) logits".into())
     })?;

@@ -1,14 +1,14 @@
 //! 注册表装配：`Dispatcher` 双轨登记（精确键 + 族回退 / 按名 + 按名回退），
 //! 候选资格过滤、策略链位次与 autotune 代价排序，执行路径失败依次顺延（redispatch）。
 
-use crate::contract::{ExecutionContext, Kernel, KernelRunner, KernelSelector, OpKey};
+use crate::api::{ExecutionContext, Kernel, KernelRunner, KernelSelector, OpKey};
 use crate::device::framework::Capability;
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::{OpKind, OpLabel};
 use crate::profile::{OperatorConfig, OperatorSetConfig};
+use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
-use crate::std::shape::MemoryLayout;
 use crate::strategy::KernelStrategy;
 use crate::tensor::TensorView;
 use std::borrow::Borrow;
@@ -481,17 +481,21 @@ fn ordered(
     inputs: &[TensorView],
     chain: &[KernelStrategy],
 ) -> Vec<Arc<dyn Kernel>> {
-    let mut ordered = candidates.to_vec();
-    ordered.sort_by(|a, b| {
-        let rank_a = strategy_rank(a.strategy(), chain);
-        let rank_b = strategy_rank(b.strategy(), chain);
-        rank_a.cmp(&rank_b).then_with(|| {
-            a.autotune_cost(inputs)
-                .partial_cmp(&b.autotune_cost(inputs))
-                .unwrap_or(std::cmp::Ordering::Equal)
+    // 位次与代价在比较器外各算一次：排序比较为 O(n log n) 次配对，避免重复调用
+    // `strategy` / `autotune_cost`（代价未来若含实测回填亦不会被重复采样）。
+    let mut ranked: Vec<(usize, f64, Arc<dyn Kernel>)> = candidates
+        .iter()
+        .map(|kernel| {
+            let rank = strategy_rank(kernel.strategy(), chain);
+            let cost = kernel.autotune_cost(inputs);
+            (rank, cost, kernel.clone())
         })
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
     });
-    ordered
+    ranked.into_iter().map(|(_, _, kernel)| kernel).collect()
 }
 
 /// 输入精度取值；空输入按 F32 兜底。
@@ -510,8 +514,8 @@ fn strategy_rank(strategy: KernelStrategy, chain: &[KernelStrategy]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::ExecutionContext;
-    use crate::contract::Operator;
+    use crate::api::ExecutionContext;
+    use crate::api::Operator;
     use crate::device::framework::{
         Capability, CapabilityFlag, Framework, FrameworkAdapter, NativeHandle,
     };
@@ -643,13 +647,13 @@ mod tests {
     // 角色隔离编译期约束：`Dispatcher` 同时满足选核 / 执行子 trait 与组合别名，
     // 且三个角色 trait 对象均对象安全（可被上层按窄面持有）。
     crate::rstest!(dispatcher_satisfies_role_traits, [] {
-        fn assert_role<T: KernelSelector + KernelRunner + crate::contract::KernelRegistry>() {}
+        fn assert_role<T: KernelSelector + KernelRunner + crate::api::KernelRegistry>() {}
         assert_role::<Dispatcher>();
 
         let dispatcher = Dispatcher::new();
         let _selector: &dyn KernelSelector = &dispatcher;
         let _runner: &dyn KernelRunner = &dispatcher;
-        let _registry: &dyn crate::contract::KernelRegistry = &dispatcher;
+        let _registry: &dyn crate::api::KernelRegistry = &dispatcher;
     });
 
     crate::rstest!(dispatcher_loaded_from_profile, [] {

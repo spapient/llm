@@ -7,13 +7,13 @@
 //! 状态生命周期、矩估计 / 衰减顺序与偏差校正系数由本层真实持有；逐元素张量
 //! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组与状态持久化留后续。
 
-use crate::contract::{ExecutionContext, KernelRunner};
+use crate::api::{ExecutionContext, KernelRunner};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::{GradEntry, ParameterSet};
+use crate::shape::Shape;
 use crate::std::error::Result;
-use crate::std::shape::Shape;
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
@@ -450,7 +450,7 @@ impl OptimizerSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::Operator;
+    use crate::api::Operator;
     use crate::prof::operator::OpDef;
     use crate::prof::parameter::Parameter;
     use crate::registry::Dispatcher;
@@ -617,14 +617,14 @@ mod tests {
         def: OpDef,
     }
 
-    impl crate::contract::Operator for KernelWithAdjoint {
+    impl crate::api::Operator for KernelWithAdjoint {
         fn def(&self) -> &OpDef {
             &self.def
         }
 
         fn forward(
             &self,
-            _ctx: &dyn crate::contract::ExecutionContext,
+            _ctx: &dyn crate::api::ExecutionContext,
             _inputs: &[TensorView],
         ) -> Result<Vec<TensorView>> {
             Ok(Vec::new())

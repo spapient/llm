@@ -2,10 +2,10 @@
 //! 单态轨；[`LayerFactory`] + [`LayerRegistry`] 按蓝图族名派发，核心不写按具体层的
 //! `match` 分支。
 //!
-//! 对标 [`Operator`](crate::contract::Operator) 擦除契约与
+//! 对标 [`Operator`](crate::api::Operator) 擦除契约与
 //! [`FrameworkAdapter`](crate::device::framework::FrameworkAdapter) 工厂注册表范式。
 
-use crate::contract::{ExecutionContext, KernelRunner};
+use crate::api::{ExecutionContext, KernelRunner};
 use crate::nn::kind::LayerKind;
 use crate::nn::spec::LayerSpec;
 use crate::prof::module::Module;
@@ -59,7 +59,7 @@ pub trait Layer: Module + Send + Sync + 'static {
 ///
 /// 泛型核心不进 `dyn Layer` vtable；注册到擦除契约前由装配桥把 `B::Tensor<E>` 转成
 /// [`TensorView`]（沿用 [`KernelOp`](crate::prof::operator::KernelOp) ↔
-/// [`crate::contract::Operator`] 分工）。
+/// [`crate::api::Operator`] 分工）。
 ///
 /// **P2 预留轨**：当前后端内核未落地，本 trait 无内置实现、无生产调用方；v1 生产代码
 /// 不得引用 `LayerCore`，待后端单态计算轨落地后再由装配桥对接。保留本定义作为契约锚点。

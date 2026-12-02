@@ -2,11 +2,11 @@
 //!
 //! [`OpKind`] 是算子族枚举；[`AttrMap`] 保存标量 / 结构属性；[`OpDef`] 写输入输出
 //! 形状约束与属性，供 dispatch / 图校验使用。单态编译期核心是 [`KernelOp`]，局部
-//! 反向规则是 [`Adjoint`]；擦除态 dyn vtable 契约见 [`crate::contract::Operator`]。
+//! 反向规则是 [`Adjoint`]；擦除态 dyn vtable 契约见 [`crate::api::Operator`]。
 
+use crate::shape::Shape;
 use crate::std::error::Result;
 use crate::std::scalar::Scalar;
-use crate::std::shape::Shape;
 use crate::tensor::{Backend, TensorView};
 use std::collections::HashMap;
 
@@ -214,7 +214,7 @@ impl OpDef {
 
 /// 局部反向函数契约：与前向算子同族。
 ///
-/// 前向内核可经 [`crate::contract::Operator::adjoint`] 挂出自身的 adjoint；反向图按
+/// 前向内核可经 [`crate::api::Operator::adjoint`] 挂出自身的 adjoint；反向图按
 /// 拓扑逆序调用 [`apply`](Self::apply)。前向 / 反向共用同一份算子族标识与精度上下文，
 /// 避免两套互不关联的算子抽象。
 pub trait Adjoint: Send + Sync {
@@ -228,7 +228,7 @@ pub trait Adjoint: Send + Sync {
 
 /// 编译期单态算子：绑定后端 `B` 与元素精度 `E`。
 ///
-/// 泛型核心不进 vtable；注册到擦除态 [`crate::contract::Operator`] 注册表前，由擦除
+/// 泛型核心不进 vtable；注册到擦除态 [`crate::api::Operator`] 注册表前，由擦除
 /// 适配器把 `B::Tensor<E>` 转成 [`TensorView`]，在装配单态边界恢复类型。这样既保住
 /// 编译期后端 / 精度检查，又不破坏注册表的对象安全。
 pub trait KernelOp<B: Backend, E: Scalar>: Send + Sync {

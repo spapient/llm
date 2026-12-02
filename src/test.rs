@@ -43,7 +43,7 @@ macro_rules! bench_case {
 }
 
 #[cfg(test)]
-use crate::contract::ExecutionContext;
+use crate::api::ExecutionContext;
 #[cfg(test)]
 use crate::device::registry::{DeviceArchive, DriverArchive, FirmwareArchive, FrameworkArchive};
 #[cfg(test)]
@@ -63,11 +63,11 @@ use crate::reference::register_reference;
 #[cfg(test)]
 use crate::registry::Dispatcher;
 #[cfg(test)]
+use crate::shape::MemoryLayout;
+#[cfg(test)]
+use crate::shape::Shape;
+#[cfg(test)]
 use crate::std::error::{FrameError, Result};
-#[cfg(test)]
-use crate::std::shape::MemoryLayout;
-#[cfg(test)]
-use crate::std::shape::Shape;
 #[cfg(test)]
 use crate::std::toml::load_table;
 #[cfg(test)]

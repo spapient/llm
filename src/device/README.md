@@ -64,7 +64,7 @@
 - **三轴正交**：身份轴（`kind/vendor/model`）、软件轴（`frameworks/optimal_framework`）、画像轴（`arch/dtypes/isas/容量/算力/accelerator`）互不存冗余字段；反向关系全部派生【`src/device/registry.rs:1-12,154-182`】。
 - **闭开二分**：`DeviceKind/IsaPreference/CapabilityFlag` 封闭并由 `name_enum!` 同源生成 `as_str/from_name/Display`【`src/device/device.rs:25,47`】；`Vendor/Framework` 开放字符串，由 `open_label!` 同源生成 `as_str/Display`，解析归一复用 `parse_open_label`【`src/std/name.rs`】【`src/device/device.rs:56`】【`src/device/framework.rs:20`】。
 - **目录层 / 运行时层分离**：`DeviceEntry` 存静态目录画像；`Capability` 留给适配器运行时上报【`src/device/registry.rs:37-40`】【`src/device/framework.rs:171,207-220`】。
-- **依赖倒置**：上游 `Context` 只持 `Option<Arc<dyn FrameworkAdapter>>`，不依赖具体厂商【`src/context.rs`】；中立接缝 `ExecutionContext` 只暴露 `device()`【`src/contract.rs`】。
+- **依赖倒置**：上游 `Context` 只持 `Option<Arc<dyn FrameworkAdapter>>`，不依赖具体厂商【`src/context.rs`】；中立接缝 `ExecutionContext` 只暴露 `device()`【`src/api/mod.rs`】。
 - **编译门控与档案归属正交**：`compiled()` 回查栈档案的 feature 名与平台约束，编译期 `cfg!` 判定收敛在 `feature_enabled()` 一处；档案列哪些栈是归属事实，是否随产物链接是构建事实【`src/device/framework.rs:226-248,272-307`】。
 - **最优栈闭环**：`optimal_framework` 不仅参与校验，还经 `framework_order()` 排到同设备栈清单最前（stable，其余保序）；注册表回退选择即按此优先级，无需为厂商写代码分支【`src/device/registry.rs:81-87`】【`src/device/framework.rs:254-290`】。
 - **装配期校验闭环**：键白名单、身份去重、最优值回表对账、未知精度/大类拒绝【`src/device/registry.rs:108,185-225,256-280`】。
@@ -436,7 +436,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 命令流轮转 | 【P2 预留】多流轮转队列，骨架期未落地（`src/context.rs:3-4`） | 驱动 `make_stream` 产出的流接入该队列 |
 | 适配解析缓存 | 归属快照按 `kind + vendor` 命中，查询不回扫设备档案【`src/device/framework.rs`】 | 活动设备适配在 `Context` 内缓存一次 |
 | 选核索引 | 现状 `config_by_kind` 为线性 `values().find`【`src/registry.rs`】 | 【提案】族→配置名、设备→条目建 `HashMap`，查询 O(1) |
-| 代价模型 | `autotune_cost` 默认 0，策略位次排序【`src/contract.rs`】 | 【提案】固件/基准实测代价回填，多栈并存时按代价选核 |
+| 代价模型 | `autotune_cost` 默认 0，策略位次排序【`src/api/mod.rs`】 | 【提案】固件/基准实测代价回填，多栈并存时按代价选核 |
 | 编译期优化 | release `opt-level=3` + thin LTO【`Cargo.toml:19-21`】 | 单态核心保持可内联；擦除边界不污染热点路径 |
 
 > 【事实】骨架期无真实设备内核，以上为预留机制；真实性能数字须待后端落地后以基准复核，当前不得据骨架路径下性能结论。
@@ -558,7 +558,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 单态内核 / 模块前向契约 | `src/prof/operator.rs:222-227`；`src/prof/module.rs:77-87` |
 | 装配桥范式（参考内核） | `src/reference.rs` |
 | 上下文适配持有 | `src/context.rs` |
-| 中立执行接缝 | `src/contract.rs` |
+| 中立执行接缝 | `src/api/mod.rs` |
 | 编译门控 feature | `Cargo.toml:30-48`；`src/device/framework.rs:226-248` |
 | 档案 schema 校验 | `src/meta.rs` |
 

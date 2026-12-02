@@ -4,9 +4,9 @@
 //! 串起来跑一遍，校验跨层契约（档案解析、适配绑定、选核配置、参考档回退、指令派发）在
 //! 整条链路上成立。图寄存器帧路径仍走桩前向；真实设备内核执行、权重二进制加载属 P2。
 
+use llm::api::ExecutionContext;
+use llm::api::{Kernel, OpKey, Operator};
 use llm::context::Context;
-use llm::contract::ExecutionContext;
-use llm::contract::{Kernel, OpKey, Operator};
 use llm::device::DeviceId;
 use llm::dtype::DType;
 use llm::format::{read_as, write, FormatKind};
@@ -14,8 +14,8 @@ use llm::graph::{Executable, VMExecutor, VMInstruction};
 use llm::pipeline::{assemble_dispatcher, backend_factories};
 use llm::prof::operator::{OpDef, OpKind};
 use llm::registry::Dispatcher;
+use llm::shape::{MemoryLayout, Shape};
 use llm::std::error::{FrameError, Result};
-use llm::std::shape::{MemoryLayout, Shape};
 use llm::storage::Storage;
 use llm::tensor::TensorView;
 use llm::weight::{WeightBag, WeightEntry};

@@ -13,10 +13,11 @@
 ### 1.1 分层与依赖方向（自上而下，下层不反向引用上层）
 
 ```text
-main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻辑
- ├─► cli.rs    编排根：目录自检 → 解析 → 按表装载画像 → 动作绑定 → 退出码
- │     ├─► cmd.rs   纯解析：命令目录表 + 封闭动作轴 + 选择结果 + 失败分流 + 健康自检
- │     └─► app.rs   处理器：Ctx 上下文 + 各检视 Action 渲染
+main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::run，零解析 / 派发逻辑
+ └─► lib.rs   CLI 单元根：子模块声明 + 入口薄再导出，本身不含编排 / 解析 / 处理器逻辑
+       ├─► cli.rs   编排根：目录自检 → 解析 → 按表装载画像 → 动作绑定 → 退出码
+       ├─► cmd.rs   纯解析：命令目录表 + 封闭动作轴 + 选择结果 + 失败分流 + 健康自检
+       └─► app.rs   处理器：Ctx 上下文 + 各检视 Action 渲染
  └─► llm lib       app 只依赖 lib 公开 API（profile / meta / FrameError）
 ```
 
@@ -26,10 +27,11 @@ main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻�
 
 | 文件 | 符号 | 职责 |
 | --- | --- | --- |
-| `main.rs` | `main` | bin 根：声明 `mod app / mod cli / mod cmd`，收集 `env::args().skip(1)` 后调 `cli::run`，按返回码退出 |
+| `main.rs` | `main` | bin 根：`#[path = "lib.rs"] mod cli`，收集 `env::args().skip(1)` 后调 `cli::run`，按返回码退出 |
+| `lib.rs` | `run`（薄再导出）、`app` / `cli` / `cmd` 子模块 | CLI 单元根：声明子模块并把编排入口 `cli::run` 再导出到根；本身不写编排逻辑 |
+| `cli.rs` | `run`、`ExitCode`、`execute`、`run_action`、`handler_for`、`fail`、`command_list`、`print_help`、`print_command_help` | 编排：健康自检、解析分流、按 `needs_profile` 装载画像、绑定动作、退出码映射 |
 | `cmd.rs` | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health` | 命令目录事实源与参数解析；选择层纯函数，不触档案、不启进程 |
 | `app.rs` | `Ctx`、`Action`、`version`、`list_devices`、`list_profile`、`list_operators` | 检视处理器：从上下文取画像并格式化写屏；返回 `Result<()>` |
-| `cli.rs` | `run`、`dispatch`、`action`、`fail`、`command_list`、`print_help` | 编排：健康自检、解析分流、按 `needs_profile` 装载画像、绑定动作、退出码映射 |
 
 ## 3. 命令目录（与 `cmd::COMMANDS` 一一对应）
 
@@ -66,31 +68,34 @@ main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻�
 
 | 输入 | 归类 | 行为 |
 | --- | --- | --- |
-| `--help` / `-h` | 全局开关 | 置 `help`，进入帮助视图 |
+| `--help` / `-h` | 全局开关 | 置 `help`；命中命令时打印单命令帮助，否则进入全局帮助视图 |
 | `--list` / `-l` | 全局开关 | 置 `list`，只列命令目录 |
+| `--version` / `-V` | 全局开关 | 置 `version`，等同 `version` 子命令，不装载画像 |
 | 首个非开关词 | 位置参数 | 命中 `COMMANDS` 的命令 id；未命中返回 `ParseFailure::UnknownCommand` |
 | 命令之后的非开关词 | 尾随参数 | 收入 `Selection::trailing`（预留，当前不消费） |
 | 其余 `-` / `--` 前缀词 | 开关 | 未识别即返回 `ParseFailure::UnknownFlag`，不当作命令名 |
 
 - 空参、`--help`、`--list` 且无命令时：编排层回退帮助视图，退出码 `0`。
-- 解析失败分两支：`UnknownCommand`（附可选命令清单）与 `UnknownFlag`，提示文案在 `cli.rs` 渲染。
+- `llm <command> --help`：打印该命令用法、用途与是否需要画像，退出码 `0`。
+- 解析失败分两支：`UnknownCommand`（附可选命令清单）与 `UnknownFlag`（提示 `--help`），提示文案在 `cli.rs` 渲染。
 
-## 5. 退出码（`cli::run`）
+## 5. 退出码（`cli::run` / `ExitCode`）
 
-| 码 | 含义 | 触发 |
-| --- | --- | --- |
-| `0` | 成功 | 帮助视图，或处理器 `Ok(())` |
-| `1` | 执行 / 档案失败 | 画像装载或处理器返回 `Err(FrameError)`，错误透传 stderr |
-| `2` | 目录缺陷 / 未知命令 / 未知开关 | `health` 自检失败、`UnknownCommand`、`UnknownFlag` |
+| 码 | 枚举 | 含义 | 触发 |
+| --- | --- | --- | --- |
+| `0` | `ExitCode::Ok` | 成功 | 帮助视图，或处理器 `Ok(())` |
+| `1` | `ExitCode::Fail` | 执行 / 档案失败 | 画像装载或处理器返回 `Err(FrameError)`，错误透传 stderr |
+| `2` | `ExitCode::Usage` | 目录缺陷 / 未知命令 / 未知开关 | `health` 自检失败、`UnknownCommand`、`UnknownFlag` |
 
-错误统一经 `fail(FrameError)` 一处映射到 stderr 与退出码 `1`，处理器内不重复写退出逻辑。
+退出码以 `ExitCode` 封闭枚举分类，`as_i32()` 落进程整数；错误统一经 `fail(FrameError)` 一处映射到 stderr 与 `ExitCode::Fail`，处理器内不重复写退出逻辑。
 
 ## 6. 内部抽象
 
 - `Command`：目录条目，字段 `id` / `summary` / `handler` / `needs_profile`；`needs_profile` 是执行类别轴，入口据此决定是否装载画像，派发臂不为「免档案命令」与「检视命令」分别写分支。
-- `Handler`：封闭动作轴枚举（`Version / Devices / Profile / Operators`）；编排层 `action` 将其绑定到 `app.rs` 的 `Action`。
-- `Selection`：解析结果（命中命令、`help`、`list`、`trailing`）。
+- `Handler`：封闭动作轴枚举（`Version / Devices / Profile / Operators`）；编排层 `handler_for` 将其绑定到 `app.rs` 的 `Action`。
+- `Selection`：解析结果（命中命令、`help`、`list`、`version`、`trailing`）。
 - `ParseFailure`：解析失败封闭枚举（`UnknownCommand` / `UnknownFlag`）。
+- `ExitCode`：退出码封闭枚举（`Ok / Fail / Usage`），`as_i32()` 落 0 / 1 / 2。
 - `Ctx<'a>`：处理器上下文，持 `Option<&ProfileConfig>`；`Ctx::profile()` 在缺档时返回类型化 `InvalidState`，不取 `expect/unwrap`。
 - `Action`：统一处理器签名 `fn(&Ctx) -> Result<()>`。
 - `health`：目录自洽校验——id 唯一、`id` 与 `summary` 非空；入口启动期调用，目录漂移早失败。
@@ -99,13 +104,15 @@ main.rs   进程边界：收集 argv，转交 cli::run，零解析 / 派发逻�
 
 ```text
 run(args)
-  ├─ health() 目录自检（失败 → 退出码 2）
-  ├─ parse(args) → Selection（失败 → 分流提示，退出码 2）
-  ├─ help/list/无命令 → print_help（退出码 0）
+  ├─ health() 目录自检（失败 → ExitCode::Usage 2）
+  ├─ parse(args) → Selection（失败 → 分流提示，ExitCode::Usage 2）
+  ├─ version 开关 → run_action(Version, None)（ExitCode::Ok 0，不装画像）
+  ├─ list / 无命令 → print_help（ExitCode::Ok 0）
+  ├─ <command> --help → print_command_help（ExitCode::Ok 0）
   ├─ 按 command.needs_profile 决定是否 ProfileConfig::load_shipped()
-  │     └─ 装载失败 → fail(FrameError)（退出码 1）
+  │     └─ 装载失败 → fail(FrameError)（ExitCode::Fail 1）
   ├─ 装配 Ctx { profile }
-  └─ action(handler)(&Ctx) → Ok(()) 退出 0 / Err → fail 退出 1
+  └─ handler_for(handler)(&Ctx) → Ok(()) 退出 0 / Err → fail 退出 1
 ```
 
 ## 7. 扩展一个新命令（最小步骤）
@@ -113,7 +120,7 @@ run(args)
 1. `cmd.rs::Handler` 追加一个变体；
 2. `cmd.rs::COMMANDS` 追加一行：`id`、`summary`、`handler`、`needs_profile`；
 3. `app.rs` 按 `Action` 签名新增一个处理器（需要画像时经 `Ctx::profile()` 取引用）；
-4. `cli.rs::action` 补一条 `Handler::变体 => app::处理器` 映射。
+4. `cli.rs::handler_for` 补一条 `Handler::变体 => app::处理器` 映射。
 
 不新增厂商 / 后端分支；命令的执行类别由表内 `needs_profile` 声明，解析层与处理器不重复判断。
 

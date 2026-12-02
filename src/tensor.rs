@@ -6,9 +6,9 @@
 
 use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::shape::{MemoryLayout, Shape, Strides};
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
-use crate::std::shape::{MemoryLayout, Shape, Strides};
 use crate::storage::Storage;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -123,7 +123,7 @@ impl TensorView {
     /// 沿轴取一个切片视图（`start..end`），元素单位。
     pub fn slice(&self, axis: usize, start: usize, end: usize) -> Result<Self> {
         let dim = self.shape.dim_checked(axis)?;
-        let stride = self.strides.get_checked(axis)?;
+        let stride = self.strides.stride_checked(axis)?;
         if end > dim || start > end {
             return Err(FrameError::InvalidState("slice out of range".into()));
         }
@@ -211,9 +211,7 @@ pub struct TypedTensor<const R: usize, E: Scalar> {
 impl<const R: usize, E: Scalar> TypedTensor<R, E> {
     /// 从擦除视图构造；秩与 dtype 不一致返回形状 / 精度错误。
     pub fn new(view: TensorView) -> Result<Self> {
-        if view.rank() != R {
-            return Err(FrameError::shape_mismatch(&[R], view.shape().dims()));
-        }
+        view.shape().rank_checked(R)?;
         if view.dtype().as_str() != E::DTYPE {
             return Err(FrameError::UnsupportedDtype(view.dtype().as_str()));
         }

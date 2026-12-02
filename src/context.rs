@@ -3,7 +3,7 @@
 //! 命令流 / 显存池 / 阶段结果表属 P2 接线边界：骨架期不在上下文预埋休眠设施，避免保留
 //! 带反向文档的死代码；真实后端接入时经 `FrameworkAdapter` 端口扩展，不在此堆字段。
 
-use crate::contract::ExecutionContext;
+use crate::api::ExecutionContext;
 use crate::device::framework::{Capability, Framework, FrameworkAdapter};
 use crate::device::DeviceId;
 use std::sync::Arc;

@@ -463,12 +463,11 @@ pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
 ))]
 mod native {
     use super::*;
+    use crate::alloc::cache::LazyCache;
     use crate::std::toml::{extract, extract_array, parse, Table};
-    use std::collections::HashMap;
     use std::ffi::{c_char, c_void};
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
 
     pub(crate) type FnDevCount = unsafe extern "C" fn() -> i32;
     pub(crate) type FnDevName = unsafe extern "C" fn(i32, *mut c_char, i32) -> i32;
@@ -734,32 +733,20 @@ mod native {
     }
 
     /// 桥进程级缓存：首次触发编译，后续进程命中磁盘缓存。
-    static BRIDGES: OnceLock<Mutex<HashMap<String, Option<Arc<Bridge>>>>> = OnceLock::new();
+    static BRIDGES: LazyCache<String, Option<Arc<Bridge>>> = LazyCache::new();
 
     /// 按后端名取桥。
     pub(crate) fn bridge(name: &str) -> Option<Arc<Bridge>> {
-        let cache = BRIDGES.get_or_init(|| Mutex::new(HashMap::new()));
-        // 锁中毒仅在持锁线程 panic 后发生；当前单线程骨架不可达。共享线程模型落地时，
-        // 此口径应由 Option 改为上抛 InvalidState，不在此静默当“未装载”。
-        let Ok(mut map) = cache.lock() else {
-            return None;
-        };
-        if let Some(b) = map.get(name) {
-            return b.clone();
-        }
-        let loaded = load(name).map(Arc::new);
-        map.insert(name.to_string(), loaded.clone());
-        loaded
+        // 锁中毒降级口径统一在 [`LazyCache`]；单线程骨架不可达，共享态落地后在该处改上抛。
+        BRIDGES
+            .get_or_insert_with(&name.to_string(), |_| load(name).map(Arc::new))
+            .flatten()
     }
 
     /// host 内存释放联动（Storage Drop）：把释放区间通知所有已加载 native 桥，
     /// 桥内持久页锁定注册表按区间包含注销；未加载的桥不可能持有注册，未导出符号为 no-op。
     pub(crate) fn host_unregister(ptr: *mut u8, len: usize) {
-        let Some(cache) = BRIDGES.get() else { return };
-        let loaded: Vec<Arc<Bridge>> = {
-            let Ok(map) = cache.lock() else { return };
-            map.values().flatten().cloned().collect()
-        };
+        let loaded: Vec<Arc<Bridge>> = BRIDGES.values_cloned().into_iter().flatten().collect();
         for b in loaded {
             if let Some(f) = b.host_unregister {
                 // SAFETY: C ABI；调用发生于 Storage 字段释放前，区间仍有效。
@@ -799,23 +786,17 @@ mod native {
 
     /// 进程级后端上下文（按名缓存）：桥装载成功且有设备才接通，否则 `None` 降级。
     pub(crate) fn ctx(name: &'static str) -> Option<Arc<Ctx>> {
-        type CtxCache = OnceLock<Mutex<HashMap<&'static str, Option<Arc<Ctx>>>>>;
-        static CTXS: CtxCache = OnceLock::new();
-        let cache = CTXS.get_or_init(|| Mutex::new(HashMap::new()));
-        // 同 bridge：中毒在单线程骨架不可达；共享态落地后改上抛 InvalidState。
-        let Ok(mut map) = cache.lock() else {
-            return None;
-        };
-        map.entry(name)
-            .or_insert_with(|| {
-                let bridge = bridge(name)?;
-                // SAFETY: 桥符号为 C ABI；无设备则不接通。
-                if unsafe { (bridge.count)() } <= 0 {
-                    return None;
-                }
-                Some(Arc::new(Ctx { bridge }))
-            })
-            .clone()
+        static CTXS: LazyCache<&'static str, Option<Arc<Ctx>>> = LazyCache::new();
+        // 同 bridge：中毒降级口径统一在 [`LazyCache`]；共享态落地后在该处改上抛。
+        CTXS.get_or_insert_with(&name, |_| {
+            let bridge = bridge(name)?;
+            // SAFETY: 桥符号为 C ABI；无设备则不接通。
+            if unsafe { (bridge.count)() } <= 0 {
+                return None;
+            }
+            Some(Arc::new(Ctx { bridge }))
+        })
+        .flatten()
     }
 
     /// 句柄取设备 0 的稳定非零句柄（Metal registryID / CUDA 序号+1）。
@@ -849,14 +830,14 @@ mod native {
     ))]
     pub(crate) mod vendor {
         use super::{ctx, Ctx};
-        use crate::contract::{ExecutionContext, Kernel, OpKey, Operator};
+        use crate::api::{ExecutionContext, Kernel, OpKey, Operator};
         use crate::device::registry::{KernelArchive, KernelEntry};
         use crate::device::DeviceId;
         use crate::dtype::DType;
         use crate::prof::operator::{OpDef, OpKind};
         use crate::reference::host::{read_view, write_view};
+        use crate::shape::MemoryLayout;
         use crate::std::error::{FrameError, Result};
-        use crate::std::shape::MemoryLayout;
         use crate::strategy::KernelStrategy;
         use crate::tensor::TensorView;
         use std::borrow::Cow;
@@ -926,7 +907,7 @@ mod native {
             /// 调用方回退到 `read_view` 的通用解码路径（逐元素坐标展开 + 物化）。
             fn f32_slice(view: &crate::tensor::TensorView) -> Option<(&[f32], Vec<usize>)> {
                 if view.dtype() != DType::F32
-                    || view.layout() != crate::std::shape::MemoryLayout::RowMajor
+                    || view.layout() != crate::shape::MemoryLayout::RowMajor
                     || !view.is_contiguous()
                 {
                     return None;
@@ -948,7 +929,7 @@ mod native {
             /// 不可借用时返回 `None`（f16 目前无通用解码回退，调用方报错）。
             fn f16_slice(view: &crate::tensor::TensorView) -> Option<(&[u16], Vec<usize>)> {
                 if view.dtype() != DType::F16
-                    || view.layout() != crate::std::shape::MemoryLayout::RowMajor
+                    || view.layout() != crate::shape::MemoryLayout::RowMajor
                     || !view.is_contiguous()
                 {
                     return None;
@@ -1208,7 +1189,7 @@ mod native {
                             let out = self.hgemm(sa, sb, m, k, n)?;
                             return Ok(vec![crate::tensor::TensorView::contiguous(
                                 crate::storage::Storage::from_host_u16(out, dev),
-                                crate::std::shape::Shape::new(&[m, n]),
+                                crate::shape::Shape::new(&[m, n]),
                             )?]);
                         }
                         // f32：行主序连续输入零拷贝借用；不可借用时 read_view 物化。
@@ -1266,7 +1247,7 @@ mod native {
                         // 输出零拷贝入存储：f32 向量重解释为字节，免 encode_run 全量拷贝。
                         Ok(vec![crate::tensor::TensorView::contiguous(
                             crate::storage::Storage::from_host_f32(out, dev),
-                            crate::std::shape::Shape::new(&[m, n]),
+                            crate::shape::Shape::new(&[m, n]),
                         )?])
                     }
                     Op::SoftMax => {
@@ -1423,11 +1404,11 @@ mod metal {
     #[cfg(feature = "metal-mps")]
     mod mps {
         use super::super::native;
-        use crate::contract::Kernel;
+        use crate::api::Kernel;
         use crate::device::registry::KernelEntry;
         use crate::device::DeviceId;
         use crate::dtype::DType;
-        use crate::std::shape::MemoryLayout;
+        use crate::shape::MemoryLayout;
         use crate::strategy::KernelStrategy;
         use std::collections::HashMap;
         use std::sync::{Arc, OnceLock};
@@ -1444,7 +1425,7 @@ mod metal {
             use crate::prof::operator::OpKind;
             use crate::reference::host::{self, read_view};
             use crate::registry::Dispatcher;
-            use crate::std::shape::MemoryLayout;
+            use crate::shape::MemoryLayout;
             use crate::tensor::TensorView;
             use std::sync::Arc;
 
@@ -1641,12 +1622,12 @@ mod metal {
                 let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
                 let a = crate::tensor::TensorView::contiguous(
                     crate::storage::Storage::from_host_u16(ah, gpu()),
-                    crate::std::shape::Shape::new(&[m, k]),
+                    crate::shape::Shape::new(&[m, k]),
                 )
                 .expect("a view");
                 let b = crate::tensor::TensorView::contiguous(
                     crate::storage::Storage::from_host_u16(bh, gpu()),
-                    crate::std::shape::Shape::new(&[k, n]),
+                    crate::shape::Shape::new(&[k, n]),
                 )
                 .expect("b view");
                 let af = f32_view(&[m, k], &a32);
@@ -1784,10 +1765,10 @@ mod metal {
 mod cuda {
     use super::native::{self, destroy, handle, measure, Ctx};
     use super::*;
-    use crate::contract::Kernel;
+    use crate::api::Kernel;
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
-    use crate::std::shape::MemoryLayout;
+    use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
     use std::sync::OnceLock;
@@ -1956,10 +1937,10 @@ mod cuda {
 mod musa {
     use super::native::{self, destroy, handle, measure, Ctx};
     use super::*;
-    use crate::contract::Kernel;
+    use crate::api::Kernel;
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
-    use crate::std::shape::MemoryLayout;
+    use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
     use std::sync::OnceLock;
@@ -2197,24 +2178,28 @@ mod opencl {
             .clone()
     }
 
-    /// SAFETY: get_info 为合法 OpenCL 符号，dev 为枚举所得设备句柄；按两段式查询取字符串。
-    unsafe fn device_string(
+    fn device_string(
         get_info: &libloading::Symbol<FnGetDeviceInfo>,
         dev: ClDeviceId,
         param: u32,
     ) -> String {
-        let mut size: usize = 0;
-        if get_info(dev, param, 0, std::ptr::null_mut(), &mut size) != CL_SUCCESS || size == 0 {
-            return String::new();
+        // SAFETY: get_info 为合法 OpenCL 符号，dev 为枚举所得设备句柄；两段式查询首查定长、
+        // 次查写入按该长度分配的缓冲，返回字符串再剥尾零。
+        unsafe {
+            let mut size: usize = 0;
+            if get_info(dev, param, 0, std::ptr::null_mut(), &mut size) != CL_SUCCESS || size == 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u8; size];
+            if get_info(dev, param, size, buf.as_mut_ptr() as *mut c_void, &mut size) != CL_SUCCESS
+            {
+                return String::new();
+            }
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            String::from_utf8_lossy(&buf).into_owned()
         }
-        let mut buf = vec![0u8; size];
-        if get_info(dev, param, size, buf.as_mut_ptr() as *mut c_void, &mut size) != CL_SUCCESS {
-            return String::new();
-        }
-        while buf.last() == Some(&0) {
-            buf.pop();
-        }
-        String::from_utf8_lossy(&buf).into_owned()
     }
 
     fn enumerate() -> Option<Vec<(ClDeviceId, String, String)>> {
@@ -2331,10 +2316,10 @@ mod opencl {
     // 降级到 baseline / sgemm_block；细粒度 SVM 设备上输入输出走 CPU memcpy 零拷贝。
 
     use super::native;
-    use crate::contract::Kernel;
+    use crate::api::Kernel;
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
-    use crate::std::shape::MemoryLayout;
+    use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
 
@@ -2532,12 +2517,12 @@ mod opencl {
                 let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
                 let a = TensorView::contiguous(
                     crate::storage::Storage::from_host_u16(ah, device.clone()),
-                    crate::std::shape::Shape::new(&[m, k]),
+                    crate::shape::Shape::new(&[m, k]),
                 )
                 .expect("a view");
                 let b = TensorView::contiguous(
                     crate::storage::Storage::from_host_u16(bh, device.clone()),
-                    crate::std::shape::Shape::new(&[k, n]),
+                    crate::shape::Shape::new(&[k, n]),
                 )
                 .expect("b view");
                 let af = f32_view(&[m, k], &a32, device.clone());
@@ -2951,10 +2936,10 @@ mod vulkan {
     // visible coherent 缓冲直通；无 hgemm / softmax 符号，f16 不接。
 
     use super::native;
-    use crate::contract::Kernel;
+    use crate::api::Kernel;
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
-    use crate::std::shape::MemoryLayout;
+    use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
 
@@ -3111,11 +3096,11 @@ mod sycl {
     use super::libload::vendor_name;
     use super::native::{self, Bridge};
     use super::*;
-    use crate::contract::Kernel;
+    use crate::api::Kernel;
     use crate::device::registry::KernelEntry;
     use crate::device::DeviceId;
     use crate::dtype::DType;
-    use crate::std::shape::MemoryLayout;
+    use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
     use std::sync::{Arc, OnceLock};

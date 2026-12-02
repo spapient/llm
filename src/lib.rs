@@ -12,7 +12,7 @@
 //! │ graph         计算图 IR · Pass 流水线 · VM 执行器           │
 //! │ tile          分块 DSL · 数据流/调度解耦 · 路由/量化/门控    │
 //! ├──────────────────────────────────────────────────────────┤
-//! │ contract / registry   算子·内核端口 · 注册表按 Device/DType/Shape 选核 │
+//! │ api / registry       算子·内核端口 · 注册表按 Device/DType/Shape 选核 │
 //! │ strategy / profile    内核策略画像 · 设备/精度/并行/量化档案  │
 //! │ reference             主机 oracle 参考内核与跨内核对拍        │
 //! ├──────────────────────────────────────────────────────────┤
@@ -42,8 +42,10 @@
 
 #![allow(clippy::new_without_default)]
 
+pub mod alloc;
+pub mod api;
+pub mod compress;
 pub mod context;
-pub mod contract;
 pub mod device;
 pub mod dtype;
 pub mod engine;
@@ -56,6 +58,7 @@ pub mod prof;
 pub mod profile;
 pub mod reference;
 pub mod registry;
+pub mod shape;
 pub mod std;
 pub mod storage;
 pub mod strategy;
@@ -70,11 +73,11 @@ pub use std::error::{FrameError, Result};
 
 // ── 核心类型统一再导出，上层 `use llm::prelude::*;` 即可 ──────────────
 pub mod prelude {
-    pub use crate::context::Context;
-    pub use crate::contract::{
+    pub use crate::api::{
         CollectiveCommunicator, Communicator, ExecutableKernel, ExecutionContext, Kernel,
         KernelRegistry, KernelRunner, KernelSelector, OpKey, Operator, P2PCommunicator, ReduceOp,
     };
+    pub use crate::context::Context;
     pub use crate::device::framework::{Framework, FrameworkRegistry};
     pub use crate::device::{
         DeviceArchive, DeviceEntry, DeviceId, DeviceKind, FrameworkArchive, FrameworkEntry, Vendor,
@@ -91,8 +94,8 @@ pub mod prelude {
     pub use crate::prof::store::ParamStore;
     pub use crate::profile::parse_operators;
     pub use crate::profile::*;
+    pub use crate::shape::{MemoryLayout, Rank, RankClass, Shape, Strides};
     pub use crate::std::scalar::{Arithmetic, Comparable, Float, Numeric, One, Scalar, Zero};
-    pub use crate::std::shape::{MemoryLayout, Shape, Strides};
     pub use crate::storage::Storage;
     pub use crate::tensor::{Backend, BackendTensor, TensorView, TypedTensor};
     pub use crate::weight::WeightBag;

@@ -4,21 +4,21 @@
 //! KV 缓存管理器（块池、块表、引用计数）、模型执行器（`DevicePipeline`）、
 //! 输出处理器（sampler 与 detokenize）。
 
+pub mod model;
 pub mod paged_kv;
 pub mod request;
 pub mod sampler;
 pub mod scheduler;
 pub mod tokenizer;
 
+use crate::engine::model::Model;
 use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use crate::engine::request::Request;
 use crate::engine::sampler::{sampler_for, Sampler, SamplingConfig};
 use crate::engine::scheduler::{Scheduler, SchedulerConfig};
 use crate::engine::tokenizer::Tokenizer;
-use crate::pipeline::DevicePipeline;
 use crate::profile::EngineConfig;
 use crate::std::error::{FrameError, Result};
-use crate::weight::WeightBag;
 
 /// 单步输出：新 token + 文本片段 + 是否结束。
 #[derive(Clone, Debug)]
@@ -29,15 +29,13 @@ pub struct EngineOutput {
     pub finished: bool,
 }
 
-#[allow(dead_code)]
 pub struct Engine {
     config: EngineConfig,
     scheduler: Scheduler,
     kv: PagedKvManager,
-    pipeline: DevicePipeline,
+    model: Box<dyn Model>,
     sampler: Box<dyn Sampler>,
     tokenizer: Box<dyn Tokenizer>,
-    weights: WeightBag,
     next_id: u64,
 }
 
@@ -45,9 +43,8 @@ impl Engine {
     pub fn new(
         config: EngineConfig,
         kv: PagedKvManager,
-        pipeline: DevicePipeline,
+        model: Box<dyn Model>,
         tokenizer: Box<dyn Tokenizer>,
-        weights: WeightBag,
     ) -> Self {
         let scheduler_config = SchedulerConfig {
             max_batch: config.max_batch_size,
@@ -58,10 +55,9 @@ impl Engine {
             config,
             scheduler: Scheduler::new(scheduler_config),
             kv,
-            pipeline,
+            model,
             sampler: sampler_for(&SamplingConfig::default()),
             tokenizer,
-            weights,
             next_id: 1,
         }
     }
@@ -71,9 +67,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn with_default_kv(
         config: EngineConfig,
-        pipeline: DevicePipeline,
+        model: Box<dyn Model>,
         tokenizer: Box<dyn Tokenizer>,
-        weights: WeightBag,
         kv_dtype: crate::dtype::DType,
         num_kv_heads: usize,
         head_dim: usize,
@@ -91,9 +86,8 @@ impl Engine {
         Ok(Self::new(
             config,
             PagedKvManager::new(kv_config),
-            pipeline,
+            model,
             tokenizer,
-            weights,
         ))
     }
 
@@ -148,12 +142,7 @@ impl Engine {
         Ok(id)
     }
 
-    /// 加载 / 替换权重包。
-    pub fn load_weights(&mut self, bag: WeightBag) {
-        self.weights = bag;
-    }
-
-    /// 执行一步：调度 → 分配 KV → 前向 → 采样 → 回收结束请求。
+    /// 执行一步：调度 → 分配 KV → 模型前向 → 采样 → 解码 → 回收结束请求。
     pub fn step(&mut self) -> Result<Vec<EngineOutput>> {
         let batch = self.scheduler.schedule(&self.kv);
 
@@ -164,9 +153,47 @@ impl Engine {
             }
         }
 
-        // 执行边界（P2）：logits = pipeline.forward(batch)；token = sampler.sample(logits)，
-        // 解码文本经 tokenizer.decode 回填。骨架期不产真实 token，输出为空。
-        let outputs = Vec::new();
+        // 本步活跃请求 = prefill ∪ decode；先快照序列与采样配置，避免在持有调度器
+        // 可变借用期间跨模型 / 采样器 / 分词器调用，借用边界清晰、无别名泄漏。
+        let active: Vec<u64> = batch
+            .prefill
+            .iter()
+            .copied()
+            .chain(batch.decode.iter().copied())
+            .collect();
+        let vocab = self.tokenizer.vocab_size();
+        let mut outputs = Vec::with_capacity(active.len());
+
+        for id in active {
+            let Some(req) = self.scheduler.get_mut(id) else {
+                continue;
+            };
+            let ids: Vec<u32> = req
+                .prompt
+                .iter()
+                .chain(req.output.iter())
+                .copied()
+                .collect();
+            let sampling = req.sampling.clone();
+
+            let logits = self.model.forward(&ids, vocab)?;
+            let token = self.sampler.sample(&logits, &sampling)?;
+            let text = self.tokenizer.decode(std::slice::from_ref(&token))?;
+            let eos = self.tokenizer.eos_token() == Some(token);
+
+            let finished = if let Some(req) = self.scheduler.get_mut(id) {
+                req.append_token(token);
+                req.is_finished() || eos
+            } else {
+                eos
+            };
+            outputs.push(EngineOutput {
+                request_id: id,
+                token,
+                text,
+                finished,
+            });
+        }
 
         // 回收调度器判定结束的请求块。
         for finished in self.scheduler.take_finished() {
@@ -178,8 +205,136 @@ impl Engine {
     pub fn config(&self) -> &EngineConfig {
         &self.config
     }
+}
 
-    pub fn weights(&self) -> &WeightBag {
-        &self.weights
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceId;
+    use crate::dtype::DType;
+    use crate::engine::model::Model;
+    use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
+    use crate::engine::tokenizer::Tokenizer;
+    use crate::shape::Shape;
+    use crate::storage::Storage;
+    use crate::tensor::TensorView;
+
+    /// 测试分词器：字符映射到词表下标；解码仅回显 token id。
+    struct StubTokenizer {
+        vocab: usize,
+        eos: Option<u32>,
     }
+
+    impl Tokenizer for StubTokenizer {
+        fn encode(&self, text: &str) -> Result<Vec<u32>> {
+            Ok(text.chars().map(|c| c as u32 % self.vocab as u32).collect())
+        }
+
+        fn decode(&self, tokens: &[u32]) -> Result<String> {
+            Ok(tokens
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(","))
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+
+        fn eos_token(&self) -> Option<u32> {
+            self.eos
+        }
+    }
+
+    /// 确定性占位模型：恒定把指定 token 的 logits 置最高，供贪心抽出固定序列。
+    struct FixedModel {
+        pick: u32,
+    }
+
+    impl Model for FixedModel {
+        fn forward(&self, _ids: &[u32], vocab: usize) -> Result<TensorView> {
+            let mut logits = vec![-1.0f32; vocab];
+            let pick = self.pick as usize % vocab;
+            logits[pick] = 1.0;
+            let storage = Storage::from_host_f32(logits, DeviceId::cpu());
+            TensorView::contiguous(storage, Shape::new(&[vocab]))
+        }
+    }
+
+    fn test_engine() -> Engine {
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FixedModel { pick: 1 }),
+            Box::new(StubTokenizer {
+                vocab: 16,
+                eos: None,
+            }),
+        )
+    }
+
+    crate::rstest!(engine_loop_prefill_decode_finish_and_recycle, [] {
+        let mut engine = test_engine();
+        let sampling = SamplingConfig {
+            max_new_tokens: 3,
+            ..SamplingConfig::default()
+        };
+        let id = engine.submit("abc", sampling).expect("submit");
+
+        // 第一步 prefill：产出首个 token，未达上限不结束。
+        let first = engine.step().expect("step prefill");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].request_id, id);
+        assert_eq!(first[0].token, 1);
+        assert!(!first[0].finished);
+
+        // 中间两步 decode：贪心恒定抽同一 token。
+        let second = engine.step().expect("step decode");
+        assert_eq!(second[0].token, 1);
+        let third = engine.step().expect("step decode");
+        assert_eq!(third[0].token, 1);
+        assert!(third[0].finished, "达到 max_new_tokens 即结束");
+
+        // 结束请求被调度器回收，下一步批次为空、不再产出。
+        let recycled = engine.step().expect("step recycle");
+        assert!(recycled.is_empty());
+    });
+
+    crate::rstest!(engine_loop_stops_at_eos_token, [] {
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        let mut engine = Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FixedModel { pick: 7 }),
+            Box::new(StubTokenizer {
+                vocab: 16,
+                eos: Some(7),
+            }),
+        );
+        let sampling = SamplingConfig {
+            max_new_tokens: 8,
+            ..SamplingConfig::default()
+        };
+        let _ = engine.submit("x", sampling).expect("submit");
+
+        let out = engine.step().expect("step");
+        assert_eq!(out[0].token, 7);
+        assert!(out[0].finished, "命中 eos 即结束，不等上限");
+    });
 }

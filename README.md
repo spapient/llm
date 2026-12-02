@@ -127,7 +127,7 @@ archive   算子档案 TOML 表装配
 | `device::registry` | `src/device/registry.rs` | `DeviceConfig`（活动设备 + 框架绑定）/`DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
 | `framework` | `src/device/framework.rs` | `Framework`（开放字符串栈名，档案登记）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archives` 同时回查设备档案与栈档案装配、`resolve(设备, 声明栈)` 优先命中声明框架再回退兜底，`ProfileConfig::active_adapter` 按 `[active]` 段解析活动适配；七主栈挂 feature 编译门控（cuda/metal/opencl/sycl/vulkan/rocm/musa），子能力位（cuda-cudnn/cuda-nccl/metal-mps/metal-mpsgraph）从属主栈，`backends-all` 聚合；CPU 参考路径常驻 |
 | `context` | `src/context.rs` | `Context`（绑定设备 / 框架 / 活动适配与能力画像）；`Context::from_profile` 按画像 `[active]` 段装配；`Context` 实现中立 `ExecutionContext`；命令流 / 显存池 / 结果表属 P2 预留，骨架期未预埋 |
-| `contract` | `src/contract.rs` | 中立接缝契约：`ExecutionContext`（设备标识最小访问面）、`ExecutableKernel`（擦除前向句柄）、`Operator`（擦除算子契约含可选 `adjoint` 反向钩子）、`OpKey`/`Kernel`/`KernelRegistry` 查询执行抽象、`Communicator`/`ReduceOp` 并行通信契约；图编译产物与 VM 执行器只持本契约，不接触具体装配；上层（`nn`/`pipeline`/优化器）只依赖本层抽象 |
+| `api` | `src/api/` | 中立接缝端口，按族分组：`contract` 公共基座（`Port`/`Inputs`/`Outputs`）、`operator` 算子内核族（`ExecutionContext`/`Operator`/`OpKey`/`Kernel`/`ExecutableKernel`）、`dispatch` 选核执行族（`KernelSelector`/`KernelRunner`/`KernelRegistry`）、`communicator` 通信族（`CollectiveCommunicator`/`P2PCommunicator`/`Communicator`/`ReduceOp`）；图编译产物与 VM 执行器只持本端口，不接触具体装配；上层（`nn`/`pipeline`/优化器）只依赖本层抽象 |
 | `scalar` | `src/std/scalar.rs` | 标量能力分层 trait 栈（Scalar/Zero/One/Numeric/Arithmetic/Comparable/Float） |
 | `tensor` | `src/tensor.rs` | `TensorView` 擦除视图、`Backend`（关联 Buffer）、`TypedTensor<R,E>`、`BackendTensor<B>` |
 | `parameter` | `src/prof/parameter.rs` | 可训练参数 + 梯度槽、`ParameterSet` |
