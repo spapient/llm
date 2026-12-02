@@ -127,7 +127,7 @@ impl LazySource for LazyFile {
         }
         let mut file = std::fs::File::open(&self.path)
             .map_err(|err| FrameError::Format(format!("lazy file: open {err}")))?;
-        std::io::SeekExt::seek(&mut file, std::io::SeekFrom::Start(offset as u64))
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset as u64))
             .map_err(|err| FrameError::Format(format!("lazy file: seek {err}")))?;
         std::io::Read::read_exact(&mut file, out)
             .map_err(|err| FrameError::Format(format!("lazy file: read {err}")))?;
