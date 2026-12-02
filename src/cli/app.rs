@@ -35,18 +35,8 @@ pub fn list_devices(ctx: &Ctx) -> Result<()> {
     let profile = ctx.profile()?;
     for entry in &profile.archive.devices {
         let frameworks = entry.framework_order().join(",");
-        let dtypes = entry
-            .dtypes
-            .iter()
-            .map(|dtype| dtype.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let isas = entry
-            .isas
-            .iter()
-            .map(|isa| isa.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
+        let dtypes = join_strs(entry.dtypes.iter().map(|dtype| dtype.as_str()));
+        let isas = join_strs(entry.isas.iter().map(|isa| isa.as_str()));
         println!(
             "{}:{}:{} | frameworks={frameworks} dtypes={dtypes} isas={isas}",
             entry.kind, entry.vendor, entry.model
@@ -55,7 +45,7 @@ pub fn list_devices(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// 打印活动设备与精度 / 量化 / 并行画像。
+/// 打印活动设备与精度 / 量化 / 并行 / 引擎预算画像。
 pub fn list_profile(ctx: &Ctx) -> Result<()> {
     let profile = ctx.profile()?;
     let device = &profile.device;
@@ -84,6 +74,20 @@ pub fn list_profile(ctx: &Ctx) -> Result<()> {
         parallel.pipeline_stage,
         parallel.pipeline_world
     );
+
+    let engine = &profile.engine;
+    let memory = engine
+        .memory_bytes
+        .map(|bytes| bytes.to_string())
+        .unwrap_or_else(|| "auto".to_owned());
+    println!(
+        "engine: batch={} seq={} block={} util={} budget={} memory={memory}",
+        engine.max_batch_size,
+        engine.max_seq_len,
+        engine.block_size,
+        engine.gpu_memory_utilization,
+        engine.token_budget,
+    );
     Ok(())
 }
 
@@ -94,4 +98,9 @@ pub fn list_operators(ctx: &Ctx) -> Result<()> {
         println!("{} [{}]", op.name, op.kind().as_str());
     }
     Ok(())
+}
+
+/// 字符串条目渲染为逗号分隔串；空清单落空串，供设备 / 精度 / 指令集集合并列复用。
+fn join_strs<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    items.into_iter().collect::<Vec<_>>().join(",")
 }
