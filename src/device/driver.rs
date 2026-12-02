@@ -56,17 +56,8 @@ use crate::device::DeviceId;
     feature = "musa"
 ))]
 use crate::device::{FirmwareInfo, FirmwareReport, Health};
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
-use crate::std::error::FrameError;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
+use crate::storage::BufferId;
 #[cfg(any(
     feature = "metal",
     feature = "cuda",
@@ -77,6 +68,19 @@ use crate::std::error::Result;
     feature = "musa"
 ))]
 use std::sync::Arc;
+
+/// 缓冲拷贝方向（ADR-S-004）：主机↔设备、设备↔设备。统一 `copy` 端口随 P2-3 激活池化
+/// 接通批次落签名（host 指针 / 设备标识双形态）；既有 H2D / D2H 上下行经桥 `upload` /
+/// `download` 槽，本枚举先登记方向口径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyDirection {
+    /// host → device。
+    HostToDevice,
+    /// device → host。
+    DeviceToHost,
+    /// device → device。
+    DeviceToDevice,
+}
 
 /// 原生驱动契约：一条栈实现一份，运行时以 `dyn NativeDriver` 注册。
 ///
@@ -94,6 +98,17 @@ pub trait NativeDriver: Send + Sync {
     /// 显式关闭 / 释放设备上下文与队列；重复关闭幂等。未落地栈默认空实现，
     /// 真机后端在 S2 覆写为桥释放回调；关闭后再取句柄须回设备错误，不返回悬垂句柄。
     fn close(&self, _device: &DeviceId) -> Result<()> {
+        Ok(())
+    }
+
+    /// 分配设备缓冲并回写后端缓冲标识；未落地栈回 `UnsupportedDevice`，不静默出数。
+    /// 骨架期无生产调用方；真机栈在接通批次覆写为桥 `alloc` 原语。
+    fn alloc_buffer(&self, device: &DeviceId, _bytes: usize, _align: usize) -> Result<BufferId> {
+        Err(FrameError::UnsupportedDevice(device.to_string()))
+    }
+
+    /// 释放设备缓冲；未落地栈默认幂等空实现，重复释放不报错（对齐 `close` 口径）。
+    fn free_buffer(&self, _device: &DeviceId, _buffer: BufferId) -> Result<()> {
         Ok(())
     }
 }
@@ -3434,5 +3449,54 @@ mod tests {
             destroy: Some(|_: &Stub| 0),
         };
         assert!(orphan.close(&dev).is_err());
+    });
+
+    crate::rstest!(cpu_driver_buffer_port_defaults, [] {
+        let driver = CpuDriver;
+        let cpu = DeviceId::cpu();
+        // 主机参考路径不经设备分配端口：默认 alloc 回 UnsupportedDevice，不静默出数。
+        assert!(driver.alloc_buffer(&cpu, 1024, 64).is_err());
+        // free 默认幂等空实现：重复释放不报错。
+        assert!(driver.free_buffer(&cpu, 0).is_ok());
+        assert!(driver.free_buffer(&cpu, 0).is_ok());
+    });
+
+    crate::rstest!(buffer_port_stub_overrides_alloc, [] {
+        struct StubBuffer {
+            next: BufferId,
+        }
+        impl NativeDriver for StubBuffer {
+            fn supports(&self, _: &DeviceId) -> bool {
+                true
+            }
+            fn open(&self, _: &DeviceId) -> Result<()> {
+                Ok(())
+            }
+            fn handle(&self, _: &DeviceId) -> Result<NativeHandle> {
+                Ok(NativeHandle::NULL)
+            }
+            fn alloc_buffer(
+                &self,
+                _: &DeviceId,
+                _: usize,
+                _: usize,
+            ) -> Result<BufferId> {
+                Ok(self.next)
+            }
+        }
+
+        let dev = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        let stub = StubBuffer { next: 7 };
+        assert_eq!(stub.alloc_buffer(&dev, 4096, 128).expect("stub alloc"), 7);
+        // free 继承默认幂等实现，不覆写也不报错。
+        assert!(stub.free_buffer(&dev, 7).is_ok());
+    });
+
+    crate::rstest!(copy_direction_registered, [] {
+        assert_eq!(CopyDirection::HostToDevice, CopyDirection::HostToDevice);
+        assert_ne!(CopyDirection::HostToDevice, CopyDirection::DeviceToHost);
+        assert_ne!(CopyDirection::DeviceToHost, CopyDirection::DeviceToDevice);
+        let copy = CopyDirection::DeviceToDevice;
+        assert_eq!(copy, CopyDirection::DeviceToDevice);
     });
 }
