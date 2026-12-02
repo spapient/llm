@@ -166,6 +166,31 @@ impl DType {
             other => return Err(FrameError::UnsupportedDtype(other.as_str())),
         })
     }
+
+    /// 把 f64 值按目标原生精度编码为主机小端字节；量化类型不参与 dtype 重排，显式拒绝。
+    ///
+    /// 整数族按 Rust `as` 截断回绕语义编码；窄化浮点走 `float` 模块的 RNE / 钳位转换。
+    pub fn encode_host_scalar(target: DType, value: f64) -> Result<Vec<u8>> {
+        let f = value as f32;
+        Ok(match target {
+            DType::F32 => f.to_le_bytes().to_vec(),
+            DType::F64 => value.to_le_bytes().to_vec(),
+            DType::F16 => crate::dtype::float::f32_to_f16(f).to_le_bytes().to_vec(),
+            DType::BF16 => crate::dtype::float::f32_to_bf16(f).to_le_bytes().to_vec(),
+            DType::F8E4M3 => vec![crate::dtype::float::f32_to_e4m3(f)],
+            DType::F8E5M2 => vec![crate::dtype::float::f32_to_e5m2(f)],
+            DType::I8 => vec![(value as i8) as u8],
+            DType::U8 => vec![value as u8],
+            DType::I16 => (value as i16).to_le_bytes().to_vec(),
+            DType::U16 => (value as u16).to_le_bytes().to_vec(),
+            DType::I32 => (value as i32).to_le_bytes().to_vec(),
+            DType::U32 => (value as u32).to_le_bytes().to_vec(),
+            DType::I64 => (value as i64).to_le_bytes().to_vec(),
+            DType::U64 => (value as u64).to_le_bytes().to_vec(),
+            DType::Bool => vec![(value != 0.0) as u8],
+            other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+        })
+    }
 }
 
 fn le<const N: usize>(chunk: &[u8]) -> [u8; N] {

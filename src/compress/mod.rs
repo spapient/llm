@@ -14,16 +14,20 @@
 //! CRC-32 帧尾摘要属中性校验原语，留在基座 [`crate::std::crc`]，本模块向下复用、不
 //! 反向持有。外层布局：`魔数 4B | 描述符 1B | 标记 1B | 块体 | 可选 CRC-32 4B`。描述符
 //! 高 nibble 存版本，bit0 为帧尾校验和；标记闭集：Store 原样 / Rans 熵帧 / Zero 全零 /
-//! Tans 保留未编译 / Parallel 块级聚合。[`compress`] 先判全零，再在单块 rANS 与块级
+//! Parallel 块级聚合（码位 3 预留给未来 tANS 重新引入，当前未分配）。[`compress`] 先判全零，再在单块 rANS 与块级
 //! 聚合间择优，帧体不严格更小时回退原样存储，保证不放大输入。
 
 mod frame;
 mod parallel;
+mod plane;
 mod rans;
 mod wire;
 
 pub use frame::{compress, compress_with, decompress, mark_code, CodecConfig, FrameConfig};
 pub use parallel::CompressParallelConfig;
+pub use plane::{
+    delta_forward, delta_inverse, delta_inverse_inplace, merge_by_width, split_by_width,
+};
 
 #[cfg(test)]
 mod support {

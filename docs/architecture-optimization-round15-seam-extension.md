@@ -302,3 +302,8 @@ pub trait Model: Send + Sync {
 - `cargo test -p testkit`：117 passed / 0 failed
 - `cargo test -p agent`：18 passed / 0 failed
 - `cargo build -p xtask`：通过
+
+# round19 — 权重格式维度 Parity 达标计划（对照 `~/code/llm.u` 与 burn/candle/mistral.rs/vllm/sglang/unsloth/mlx）
+
+- 专项计划见 `docs/weight-format-parity-plan-2026-12-03.md`：十一维评分卡、按 A 纯档案 / B 薄接线 / C 算法密集三档落地、依赖选型与回归门禁。
+- 基线口径：本仓 format 3206 + weight 2055 + compress 1302 行；格式/weight/compress 135 条 rstest；全仓 608。

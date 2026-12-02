@@ -16,7 +16,7 @@ use crate::format::limits;
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
-use crate::storage::{MemoryBlock, Storage};
+use crate::storage::{LazySource, MemoryBlock, Storage};
 use crate::tensor::TensorView;
 use crate::weight::{QuantMeta, WeightBag, WeightEntry};
 use std::collections::HashMap;
@@ -157,19 +157,26 @@ pub(crate) fn view_host_bytes(view: &TensorView) -> Result<&[u8]> {
         .ok_or_else(|| bad!("format: view bytes truncated"))
 }
 
-/// 读入载体：内存字节段或文件映射块。映射块路径按切片装配张量（零拷贝），
-/// 内存路径拷贝装配；两条路径共用同一套区间校验与视图构造。
+/// 读入载体：内存字节段、文件映射块，或按需读入后端。映射块路径按切片装配张量（零拷贝），
+/// 内存路径拷贝装配；惰性路径装配 [`Storage::from_lazy`]，条目区间物化时再经后端读入。
 pub(crate) enum Body<'a> {
     Bytes(&'a [u8]),
     Block(Arc<dyn MemoryBlock>),
+    /// 按需读入后端：索引 / 头解析不适用本变体（无连续全段视图），仅服务条目装配。
+    /// 端口变体：条目装配回路已接通，整包按需门面（索引与数据读入解耦）属后续专项。
+    #[allow(dead_code)]
+    Lazy(Arc<dyn LazySource>),
 }
 
 impl Body<'_> {
-    /// 解析用字节段：索引 / 头 / 校验和都按它读。
-    pub(crate) fn bytes(&self) -> &[u8] {
+    /// 解析用字节段：索引 / 头 / 校验和都按它读；惰性后端无连续全段视图，显式报错不静默回退。
+    pub(crate) fn bytes(&self) -> Result<&[u8]> {
         match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Block(block) => block.bytes(),
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Block(block) => Ok(block.bytes()),
+            Self::Lazy { .. } => Err(FrameError::InvalidState(
+                "format: lazy body has no contiguous index bytes".into(),
+            )),
         }
     }
 
@@ -178,6 +185,7 @@ impl Body<'_> {
         let device = crate::device::DeviceId::cpu();
         let storage = match self {
             Self::Block(block) => Storage::from_block(block.clone(), at, len, dtype, device)?,
+            Self::Lazy(source) => Storage::from_lazy(source.clone(), at, len, dtype, device)?,
             Self::Bytes(bytes) => {
                 let end = at
                     .checked_add(len)
@@ -324,6 +332,33 @@ pub(crate) fn shape_product(shape: &[usize]) -> Result<usize> {
 /// 形状所述元素数在该精度下的磁盘字节数。
 pub(crate) fn byte_extent(dtype: DType, shape: &[usize]) -> Result<usize> {
     Ok(dtype.byte_len(shape_product(shape)?))
+}
+
+/// 显式偏移记录的跨度核对：区间长度必须等于精度 × 形状推出的磁盘字节数，且起点不大于终点。
+///
+/// 头表只登记偏移的线格式（如 safetensors `data_offsets`）上游可谎报宽度；此处把声明区间
+/// 与类型几何对齐，防越界谎报夹带越界字节。`what` / `name` 为错误标签前缀。
+pub(crate) fn check_explicit_extent(
+    what: &str,
+    name: &str,
+    dtype: DType,
+    shape: &[usize],
+    range: [usize; 2],
+) -> Result<()> {
+    let [begin, end] = range;
+    if begin > end {
+        return Err(bad!("{what}: '{name}' offsets reversed {begin}..{end}"));
+    }
+    let extent = byte_extent(dtype, shape)?;
+    let span = end
+        .checked_sub(begin)
+        .ok_or_else(|| bad!("{what}: '{name}' offset overflow"))?;
+    if span != extent {
+        return Err(bad!(
+            "{what}: '{name}' offset span {span} != dtype/shape extent {extent}"
+        ));
+    }
+    Ok(())
 }
 
 /// 读侧装配：按记录区间从载体装配视图、回写量化元信息并入包。`base` 为记录区间的绝对起点
@@ -557,5 +592,20 @@ mod tests {
         assert_eq!(record.checksum, Some(7));
         assert!(record.quant.is_some());
         assert!(payload(&[0, 1], &record).is_err());
+    });
+
+    crate::rstest!(body_lazy_assembles_deferred_storage, [] {
+        let source = Arc::new(crate::storage::LazyOwned::new(vec![
+            10u8, 20, 30, 40, 50, 60,
+        ]));
+        let body = Body::Lazy(source);
+        let mut bag = WeightBag::new(crate::weight::FormatKind::L2m);
+        let record = Record::at("w", DType::U8, vec![3], 1).expect("record");
+        materialize(&mut bag, record, &body, 0).expect("materialize");
+        let entry = bag.get("w").expect("w");
+        assert!(!entry.tensor.storage().is_resident(), "未物化不计驻留");
+        let bytes = entry.tensor.storage().materialized().expect("handle");
+        assert_eq!(&*bytes, &[20, 30, 40]);
+        assert!(body.bytes().is_err(), "惰性后端无连续索引段");
     });
 }

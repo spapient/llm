@@ -5,7 +5,7 @@
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 #[cfg(unix)]
 mod mmap_ffi {
@@ -35,6 +35,57 @@ pub trait MemoryBlock: Send + Sync {
         self.len() == 0
     }
     fn bytes(&self) -> &[u8];
+}
+
+/// 按需读入后端：条目未物化时按区间把字节拷进调用方缓冲。与整块映射的 [`MemoryBlock`]
+/// 正交——后者交付共享切片，前者按偏移 / 长度供给一次读入，支撑惰性条目首次访问物化。
+pub trait LazySource: Send + Sync {
+    /// 后端承载的总字节数。
+    fn len(&self) -> usize;
+
+    /// 后端是否为空。
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 把 `[offset, offset + len)` 段拷进 `out`；`out` 长度须等于 `len`。
+    ///
+    /// 越界、溢出或容量不符返回 [`FrameError::Format`]；读不出来由具体后端给类别。
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
+}
+
+/// 持有向量的按需读入后端：测试夹具与已物化进内存的装配路径复用。
+pub struct LazyOwned(Vec<u8>);
+
+impl LazyOwned {
+    /// 持有一段字节。
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl LazySource for LazyOwned {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| FrameError::Format("lazy source: range overflow".into()))?;
+        let chunk = self
+            .0
+            .get(offset..end)
+            .ok_or_else(|| FrameError::Format("lazy source: range out of bounds".into()))?;
+        if out.len() != len {
+            return Err(FrameError::Format(format!(
+                "lazy source: capacity {} != {len}",
+                out.len()
+            )));
+        }
+        out.copy_from_slice(chunk);
+        Ok(())
+    }
 }
 
 /// 文件只读映射块：档案字节由内核驻留，切片视图零拷贝借用，不经过 `Vec` 物化。
@@ -124,10 +175,60 @@ impl Drop for MmapBlock {
 /// 与 [`crate::device::framework::NativeHandle`] 的 `raw` 同口径；真实索引由后端端口回写。
 pub type BufferId = usize;
 
+/// 归属主机的已分配缓冲：按元素类型保留原始对齐，避免在对齐 1 的 `Vec<u8>` 上派生
+/// 需更高对齐的 `&[f32]` / `&[u16]` 引用——引用派生与去分配两侧对齐各自一致。
+#[derive(Debug)]
+pub enum OwnedBuffer {
+    Bytes(Vec<u8>),
+    F32(Vec<f32>),
+    U16(Vec<u16>),
+}
+
+impl OwnedBuffer {
+    /// 字节长度（元素数 × stride，无 padding）。
+    fn byte_len(&self) -> usize {
+        match self {
+            OwnedBuffer::Bytes(b) => b.len(),
+            OwnedBuffer::F32(v) => v.len() * std::mem::size_of::<f32>(),
+            OwnedBuffer::U16(v) => v.len() * std::mem::size_of::<u16>(),
+        }
+    }
+
+    /// 按位字节视图：`&[T]` → `&[u8]`，u8 对齐 1 不高于 `T`，方向安全（反向派生才越界）。
+    fn bytes(&self) -> &[u8] {
+        match self {
+            OwnedBuffer::Bytes(b) => b,
+            OwnedBuffer::F32(v) => slice_as_bytes(v.as_slice()),
+            OwnedBuffer::U16(v) => slice_as_bytes(v.as_slice()),
+        }
+    }
+}
+
+/// `&[T]` 按位派生 `&[u8]`（`T: Copy`，布局无 padding）。
+///
+/// SAFETY: 调用方保证元素无 padding 且字节长度 = 元素数 × `size_of::<T>()`；u8 对齐低于 `T`，
+/// 从高对齐分配取低对齐引用不违反引用有效性。
+fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
+    let byte_len = std::mem::size_of_val(slice);
+    if byte_len == 0 {
+        return &[];
+    }
+    // SAFETY: 指针指向 `slice` 分配内、长度不超分配；u8 对齐要求 ≤ `T` 对齐。
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, byte_len) }
+}
+
+/// 惰性物化缓存：成功字节以 `Arc` 句柄共享（可被上层长期持有而不悬空），失败消息留档；
+/// 整槽经 `RwLock` 包裹、可重置——`evict` 淘汰回退清空整槽，允许后端重载。
+#[derive(Default)]
+pub struct LazyCache {
+    bytes: Option<Arc<[u8]>>,
+    error: Option<String>,
+}
+
 /// 存储归属。
 pub enum StorageKind {
-    /// 本进程持有并拥有的字节向量。
-    Owned { bytes: Vec<u8> },
+    /// 本进程持有并拥有的类型化缓冲。
+    Owned { buf: OwnedBuffer },
     /// 指向更大内存块的切片（零拷贝视图 / mmap 段）。
     Slice {
         base: Arc<dyn MemoryBlock>,
@@ -137,6 +238,15 @@ pub enum StorageKind {
     /// 设备常驻缓冲：仅簿籍后端回写的 [`BufferId`]，主机侧不解引用；
     /// 真实分配 / 释放由后端适配端口收口，中立层不持后端指针类型（ADR-S-001）。
     Device { buffer_id: BufferId },
+    /// 惰性按需读入：字节尚未物化，首次经 [`Storage::materialized`] 从 [`LazySource`]
+    /// 读入并缓存；未物化前 [`host_bytes`](Self::host_bytes) 返回 `None`，几何回退精度 × 形状推算。
+    /// 缓存槽可重置：[`evict`](Self::evict) 淘汰后允许重新读入。
+    Lazy {
+        source: Arc<dyn LazySource>,
+        offset: usize,
+        len: usize,
+        cached: Arc<RwLock<LazyCache>>,
+    },
 }
 
 #[cfg(any(
@@ -166,11 +276,12 @@ impl Drop for Storage {
 impl std::fmt::Debug for StorageKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StorageKind::Owned { bytes } => write!(f, "Owned({}B)", bytes.len()),
+            StorageKind::Owned { buf } => write!(f, "Owned({}B)", buf.byte_len()),
             StorageKind::Slice {
                 byte_offset, len, ..
             } => write!(f, "Slice@{byte_offset}+{len}B"),
             StorageKind::Device { buffer_id } => write!(f, "Device({buffer_id})"),
+            StorageKind::Lazy { offset, len, .. } => write!(f, "Lazy@{offset}+{len}B"),
         }
     }
 }
@@ -199,7 +310,9 @@ impl Storage {
         if device.is_cpu() {
             let bytes = vec![0u8; byte_len];
             Ok(Arc::new(Self {
-                kind: StorageKind::Owned { bytes },
+                kind: StorageKind::Owned {
+                    buf: OwnedBuffer::Bytes(bytes),
+                },
                 dtype,
                 device,
                 align,
@@ -247,7 +360,9 @@ impl Storage {
     pub fn from_host(bytes: Vec<u8>, dtype: DType, device: DeviceId) -> Arc<Self> {
         let byte_len = bytes.len();
         Arc::new(Self {
-            kind: StorageKind::Owned { bytes },
+            kind: StorageKind::Owned {
+                buf: OwnedBuffer::Bytes(bytes),
+            },
             dtype,
             device,
             align: 1,
@@ -255,29 +370,30 @@ impl Storage {
         })
     }
 
-    /// 由 f32 元素向量零拷贝装配（重解释为字节，免一次全量 memcpy）。
-    /// 仅 f32：其 4 字节布局无 padding，元素数 ×4 恰为字节长度。
+    /// 由 f32 元素向量装配（保留类型化缓冲，按 4 字节对齐派生引用；元素数 ×4 恰为字节长度）。
     pub fn from_host_f32(elems: Vec<f32>, device: DeviceId) -> Arc<Self> {
-        let byte_len = elems.len() * 4;
-        let bytes = vec_into_bytes(elems);
+        let byte_len = elems.len() * std::mem::size_of::<f32>();
         Arc::new(Self {
-            kind: StorageKind::Owned { bytes },
+            kind: StorageKind::Owned {
+                buf: OwnedBuffer::F32(elems),
+            },
             dtype: DType::F32,
             device,
-            align: 1,
+            align: std::mem::align_of::<f32>(),
             byte_len,
         })
     }
 
-    /// 由 f16 位模式（u16 元素）向量零拷贝装配；元素数 ×2 恰为字节长度。
+    /// 由 f16 位模式（u16 元素）向量装配（保留类型化缓冲，按 2 字节对齐派生引用）。
     pub fn from_host_u16(elems: Vec<u16>, device: DeviceId) -> Arc<Self> {
-        let byte_len = elems.len() * 2;
-        let bytes = vec_into_bytes(elems);
+        let byte_len = elems.len() * std::mem::size_of::<u16>();
         Arc::new(Self {
-            kind: StorageKind::Owned { bytes },
+            kind: StorageKind::Owned {
+                buf: OwnedBuffer::U16(elems),
+            },
             dtype: DType::F16,
             device,
-            align: 1,
+            align: std::mem::align_of::<u16>(),
             byte_len,
         })
     }
@@ -303,6 +419,38 @@ impl Storage {
                 base,
                 byte_offset,
                 len,
+            },
+            dtype,
+            device,
+            align: 1,
+            byte_len: len,
+        }))
+    }
+
+    /// 由按需读入后端装配惰性存储：区间 `[offset, offset + len)` 登记在册，字节暂不读入；
+    /// 首次 [`materialized`](Self::materialized) 触发后端读入并缓存。
+    pub fn from_lazy(
+        source: Arc<dyn LazySource>,
+        offset: usize,
+        len: usize,
+        dtype: DType,
+        device: DeviceId,
+    ) -> Result<Arc<Self>> {
+        if offset
+            .checked_add(len)
+            .map(|end| end > source.len())
+            .unwrap_or(true)
+        {
+            return Err(FrameError::InvalidState(
+                "storage lazy range out of source bounds".into(),
+            ));
+        }
+        Ok(Arc::new(Self {
+            kind: StorageKind::Lazy {
+                source,
+                offset,
+                len,
+                cached: Arc::new(RwLock::new(LazyCache::default())),
             },
             dtype,
             device,
@@ -345,40 +493,151 @@ impl Storage {
         &self.kind
     }
 
-    /// 主机侧可读取字节；设备侧返回 `None`。
+    /// 是否为惰性按需读入条目（供包级水位回退筛选用，不暴露内部变体匹配）。
+    #[must_use]
+    pub fn is_lazy(&self) -> bool {
+        matches!(&self.kind, StorageKind::Lazy { .. })
+    }
+
+    /// 主机侧可读取字节；设备侧 / 未物化 Lazy 返回 `None`。
+    ///
+    /// 已物化 Lazy 的字节存于可重置锁槽，按借用模型不向外借裸切片（避免守卫生命周期逃逸）；
+    /// 取 Lazy 字节请走 [`materialized`](Self::materialized) 所有权句柄。
     pub fn host_bytes(&self) -> Option<&[u8]> {
         match &self.kind {
-            StorageKind::Owned { bytes } => Some(bytes),
+            StorageKind::Owned { buf } => Some(buf.bytes()),
             StorageKind::Slice {
                 base,
                 byte_offset,
                 len,
             } => Some(&base.bytes()[*byte_offset..*byte_offset + len]),
-            StorageKind::Device { .. } => None,
+            StorageKind::Device { .. } | StorageKind::Lazy { .. } => None,
         }
     }
 
-    /// 设备缓冲标识；主机归属块（Owned / Slice）返回 `None`。
+    /// 主机侧驻留字节长度：不借裸切片，仅读槽位状态即可判定 Lazy 是否已物化，供驻留计数使用。
+    /// 设备侧 / 未物化 Lazy 返回 `None`。
+    pub fn resident_len(&self) -> Option<usize> {
+        match &self.kind {
+            StorageKind::Lazy { cached, .. } => {
+                cached.read().unwrap().bytes.as_ref().map(|b| b.len())
+            }
+            _ => self.host_bytes().map(<[u8]>::len),
+        }
+    }
+
+    /// 主机侧已驻留：可直接借出主机字节，或 Lazy 槽位已有缓存字节。未物化 Lazy 与设备侧返回 `false`。
+    pub fn is_resident(&self) -> bool {
+        self.resident_len().is_some()
+    }
+
+    /// 主机侧 f32 类型化切片；非 F32 类型化归属缓冲返回 `None`（其余路径走字节解码回退）。
+    pub fn host_f32(&self) -> Option<&[f32]> {
+        match &self.kind {
+            StorageKind::Owned {
+                buf: OwnedBuffer::F32(v),
+            } => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// 主机侧 f16 位模式（u16）类型化切片；非 U16 类型化归属缓冲返回 `None`。
+    pub fn host_u16(&self) -> Option<&[u16]> {
+        match &self.kind {
+            StorageKind::Owned {
+                buf: OwnedBuffer::U16(v),
+            } => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// 物化并返回所有权句柄：Lazy 从后端读入登记区间并缓存为 `Arc<[u8]>`，命中复用共享句柄；
+    /// 非惰性存储把主机字节克隆为所有权句柄。句柄脱离锁槽独立存活，可被上层长期持有而不悬空。
+    ///
+    /// # Errors
+    /// 后端读入失败（错误留档，淘汰前重试仍返回同一错误）；无主机字节且非惰性存储时返回不变量错误。
+    pub fn materialized(&self) -> Result<Arc<[u8]>> {
+        match &self.kind {
+            StorageKind::Lazy {
+                source,
+                offset,
+                len,
+                cached,
+            } => {
+                if let Some(bytes) = cached.read().unwrap().bytes.clone() {
+                    return Ok(bytes);
+                }
+                if let Some(err) = cached.read().unwrap().error.clone() {
+                    return Err(FrameError::Format(format!(
+                        "storage lazy materialize: {err}"
+                    )));
+                }
+                let mut buf = vec![0u8; *len];
+                if let Err(err) = source.read_into(*offset, *len, &mut buf) {
+                    let msg = err.to_string();
+                    cached.write().unwrap().error = Some(msg.clone());
+                    return Err(FrameError::Format(format!(
+                        "storage lazy materialize: {msg}"
+                    )));
+                }
+                let mut guard = cached.write().unwrap();
+                if guard.bytes.is_none() {
+                    guard.bytes = Some(Arc::from(buf.into_boxed_slice()));
+                    guard.error = None;
+                }
+                Ok(guard.bytes.as_ref().expect("lazy filled").clone())
+            }
+            _ => self
+                .host_bytes()
+                .map(<[u8]>::to_vec)
+                .map(Vec::into_boxed_slice)
+                .map(Arc::from)
+                .ok_or_else(|| {
+                    FrameError::InvalidState("storage: no host bytes to materialize".into())
+                }),
+        }
+    }
+
+    /// 惰性条目显式物化：从后端读入登记区间并缓存；已物化返回缓存字节，物化失败返回缓存错误。
+    /// 非惰性存储直接返回主机字节；无主机字节返回不变量错误。
+    ///
+    /// 裸借用出口不支持 Lazy：可重置锁槽内的字节不能借局部守卫逃逸到 `self` 生命周期；
+    /// Lazy 请改走 [`materialized`](Self::materialized) 所有权句柄。
+    pub fn materialize(&self) -> Result<&[u8]> {
+        match &self.kind {
+            StorageKind::Lazy { .. } => Err(FrameError::InvalidState(
+                "storage: lazy bytes via materialized() handle, not materialize()".into(),
+            )),
+            _ => self.host_bytes().ok_or_else(|| {
+                FrameError::InvalidState("storage: no host bytes to materialize".into())
+            }),
+        }
+    }
+
+    /// 淘汰回收：仅 Lazy 清空已物化字节与留档错误，允许后续重新读入；返回是否清掉了任一缓存。
+    /// 命中的 `Arc<[u8]>` 句柄若仍被上层持有，堆内存存活到句柄释放，不影响槽位状态。
+    pub fn evict(&self) -> bool {
+        match &self.kind {
+            StorageKind::Lazy { cached, .. } => {
+                let mut guard = cached.write().unwrap();
+                let had = guard.bytes.is_some() || guard.error.is_some();
+                guard.bytes = None;
+                guard.error = None;
+                had
+            }
+            _ => false,
+        }
+    }
+
+    /// 设备缓冲标识；主机归属块（Owned / Slice / Lazy）返回 `None`。
     pub fn buffer_id(&self) -> Option<BufferId> {
         match &self.kind {
             StorageKind::Device { buffer_id } => Some(*buffer_id),
-            StorageKind::Owned { .. } | StorageKind::Slice { .. } => None,
+            StorageKind::Owned { .. } | StorageKind::Slice { .. } | StorageKind::Lazy { .. } => {
+                None
+            }
         }
     }
-}
-
-/// `Vec<T>` 零拷贝重解释为 `Vec<u8>`（元素无 padding，stride = `size_of::<T>()`），免一次全量 memcpy。
-/// 仅用于 `T: Copy` 且位模式布局不依赖对齐敏感 padding 的数值类型（f32 / u16）。
-fn vec_into_bytes<T: Copy>(v: Vec<T>) -> Vec<u8> {
-    let stride = std::mem::size_of::<T>();
-    assert!(
-        v.len() <= isize::MAX as usize / stride,
-        "vec byte length overflow"
-    );
-    let mut v = std::mem::ManuallyDrop::new(v);
-    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
-    // SAFETY: 转换前后指向同一分配；u8 对齐要求低于 T；len/cap 均按 stride 换算且未超 isize。
-    unsafe { Vec::from_raw_parts(ptr as *mut u8, len * stride, cap * stride) }
 }
 
 #[cfg(test)]
@@ -406,11 +665,122 @@ mod tests {
         }
     }
 
+    crate::rstest!(lazy_owned_reads_interval_and_rejects_bounds, [] {
+        let source = LazyOwned::new(vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(source.len(), 6);
+        assert!(!source.is_empty());
+        let mut out = [0u8; 3];
+        source.read_into(2, 3, &mut out).expect("read");
+        assert_eq!(out, [3, 4, 5]);
+
+        let mut bad = [0u8; 3];
+        assert!(source.read_into(5, 3, &mut bad).is_err());
+        let mut short = [0u8; 2];
+        assert!(source.read_into(0, 3, &mut short).is_err());
+    });
+
+    crate::rstest!(lazy_source_is_send_sync, [] {
+        assert_send_sync::<LazyOwned>();
+    });
+
+    /// 固定故障后端：`read_into` 恒返回错误，用于验证物化失败结果被缓存。
+    struct FailingSource;
+
+    impl LazySource for FailingSource {
+        fn len(&self) -> usize {
+            8
+        }
+
+        fn read_into(&self, _offset: usize, _len: usize, _out: &mut [u8]) -> Result<()> {
+            Err(FrameError::InvalidState("mock lazy fail".into()))
+        }
+    }
+
+    crate::rstest!(lazy_storage_materializes_once_and_caches, [] {
+        let source = Arc::new(LazyOwned::new(vec![1u8, 2, 3, 4, 5, 6]));
+        let storage =
+            Storage::from_lazy(source, 2, 3, DType::U8, DeviceId::cpu()).expect("lazy");
+        assert_eq!(storage.byte_len(), 3);
+        assert!(storage.host_bytes().is_none(), "未物化不可借裸切片");
+        assert!(!storage.is_resident(), "未物化不计驻留");
+        assert_eq!(storage.resident_len(), None);
+        assert_eq!(storage.buffer_id(), None);
+
+        let bytes = storage.materialized().expect("materialize");
+        assert_eq!(&*bytes, &[3, 4, 5]);
+        assert!(storage.is_resident(), "物化后计入驻留");
+        assert_eq!(storage.resident_len(), Some(3));
+        assert!(storage.host_bytes().is_none(), "Lazy 字节不外借裸切片");
+        let again = storage.materialized().expect("second");
+        assert_eq!(&*again, &[3, 4, 5]);
+        assert!(Arc::ptr_eq(&bytes, &again), "命中同一共享句柄");
+        assert!(format!("{:?}", storage.kind()).contains("Lazy@2+3B"));
+    });
+
+    crate::rstest!(lazy_storage_rejects_out_of_source_range, [] {
+        let source = Arc::new(LazyOwned::new(vec![1u8, 2, 3]));
+        assert!(
+            Storage::from_lazy(source, 2, 3, DType::U8, DeviceId::cpu()).is_err()
+        );
+    });
+
+    crate::rstest!(lazy_storage_materialize_error_cached, [] {
+        let storage = Storage::from_lazy(
+            Arc::new(FailingSource),
+            0,
+            8,
+            DType::U8,
+            DeviceId::cpu(),
+        )
+        .expect("lazy");
+        assert!(storage.materialized().is_err());
+        assert!(storage.materialized().is_err(), "失败结果留档，未淘汰前二次仍报错");
+        assert!(!storage.is_resident());
+        assert!(storage.host_bytes().is_none());
+    });
+
+    crate::rstest!(lazy_storage_evict_clears_cache_allows_reload, [] {
+        let source = Arc::new(LazyOwned::new(vec![9u8, 8, 7, 6, 5, 4]));
+        let storage =
+            Storage::from_lazy(source, 1, 3, DType::U8, DeviceId::cpu()).expect("lazy");
+
+        let handle = storage.materialized().expect("first");
+        assert_eq!(&*handle, &[8, 7, 6]);
+        assert!(storage.is_resident());
+
+        assert!(storage.evict(), "淘汰已物化缓存，返回 true");
+        assert!(!storage.is_resident(), "淘汰后不再驻留");
+        assert_eq!(storage.resident_len(), None);
+
+        // 所有权句柄脱离锁槽独立存活：槽位已清空，上层持有的句柄仍可读旧字节。
+        assert_eq!(&*handle, &[8, 7, 6]);
+
+        let reloaded = storage.materialized().expect("reload");
+        assert_eq!(&*reloaded, &[8, 7, 6]);
+        assert!(storage.is_resident());
+        assert!(storage.evict(), "再次淘汰");
+        assert!(!storage.evict(), "空槽淘汰返回 false");
+    });
+
     crate::rstest!(alloc_cpu_owned, [] {
         let storage = Storage::alloc(16, DType::F32, DeviceId::cpu(), 1).expect("alloc");
         assert_eq!(storage.byte_len(), 16);
         assert_eq!(storage.dtype(), DType::F32);
         assert!(storage.host_bytes().is_some());
+    });
+
+    crate::rstest!(typed_buffer_roundtrip_preserves_elements, [] {
+        let f32 = Storage::from_host_f32(vec![1.5, -2.25, 3.0], DeviceId::cpu());
+        assert_eq!(f32.host_f32(), Some(&[1.5f32, -2.25, 3.0][..]));
+        assert_eq!(f32.host_u16(), None);
+        assert_eq!(f32.align(), std::mem::align_of::<f32>());
+        assert_eq!(f32.host_bytes().expect("host bytes").len(), 12);
+
+        let u16 = Storage::from_host_u16(vec![1u16, 2, 3], DeviceId::cpu());
+        assert_eq!(u16.host_u16(), Some(&[1u16, 2, 3][..]));
+        assert_eq!(u16.host_f32(), None);
+        assert_eq!(u16.align(), std::mem::align_of::<u16>());
+        assert_eq!(u16.host_bytes().expect("host bytes").len(), 6);
     });
 
     crate::rstest!(alloc_zero_align_rejected, [] {

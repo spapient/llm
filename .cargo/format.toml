@@ -13,6 +13,7 @@
 # - `magic`           文件头魔数（可空；safetensors 无魔数，靠头结构识别）。按码位书写：
 #                     `\u0093` 即字节 0x93，不做 UTF-8 编码；超出一字节的码位装载期报错；
 # - `version`         写出线版本（读侧按此校验 / 嗅探字节序）；
+# - `legacy_versions` 读取侧仍兼容的旧线版本清单；未列出的未来 / 过期版本 fail-closed；
 # - `header_cap`      索引段字节上限（防 DoS；0 表示该格式索引段不走长度前缀）；
 # - `alignment`       数据段起点默认对齐；文件级参数（L2MF 清单 / GGUF KV）可覆盖；
 # - `entries_aligned` 条目间是否同样对齐（false 为紧凑排布）；
@@ -39,6 +40,7 @@ name = "l2mf"
 category = "flat"
 magic = "L2MF"
 version = 1
+legacy_versions = []          # 读取侧仍兼容的旧线版本；未列出的版本 fail-closed
 header_cap = 67108864      # 64 MiB 清单上限
 alignment = 32
 entries_aligned = true

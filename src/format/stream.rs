@@ -16,9 +16,9 @@
 use super::wire::bad;
 use crate::dtype::DType;
 use crate::format::wire::{
-    align_up, bounded_count, check_ranges, check_rank, dims, fnv1a32, json_str_map, json_usizes,
-    materialize, payload, plan, prefixed_text, quant_or_zero, str_map_from_json, Body, Cursor,
-    DTypeTable, Endian, Layout, Planned, Record, Writer,
+    align_up, bounded_count, check_explicit_extent, check_ranges, check_rank, dims, fnv1a32,
+    json_str_map, json_usizes, materialize, payload, plan, prefixed_text, quant_or_zero,
+    str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout, Planned, Record, Writer,
 };
 use crate::format::WeightCodec;
 use crate::format::{limits, spec};
@@ -67,7 +67,7 @@ pub(super) trait StreamIndex: Send + Sync {
 /// 读入主干：索引 → 区间校验 → 校验和 → 切片 → 物化。
 fn read<I: StreamIndex>(body: &Body<'_>) -> Result<WeightBag> {
     let what = I::KIND.short_name();
-    let bytes = body.bytes();
+    let bytes = body.bytes()?;
     let index = I::decode_index(bytes)?;
     let data = bytes
         .get(index.data_start..)
@@ -87,6 +87,9 @@ fn read<I: StreamIndex>(body: &Body<'_>) -> Result<WeightBag> {
         }
         materialize(&mut bag, record, body, index.data_start)?;
     }
+    // 装载完成统一几何兜底：主机可读条目段长须等于精度 × 形状推算字节；
+    // 设备侧条目跳过。补齐仅 ST 显式核对跨度的其余格式路径。
+    crate::weight::ledger::check_geometry(&bag)?;
     Ok(bag)
 }
 
@@ -179,6 +182,7 @@ mod json {
             ],
             _ => return Err(bad("offsets must be pair")),
         };
+        check_explicit_extent("safetensors", name, dtype, &shape, range)?;
         Ok(Record::new(name, dtype, shape, range))
     }
 
@@ -592,12 +596,20 @@ mod manifest {
 
     /// 校验魔数、版本与清单上限，返回 `(清单, 清单之后的游标位置, 版本)`。
     fn header(bytes: &[u8]) -> Result<(Manifest, usize, u32)> {
-        if !bytes.starts_with(&spec().magic) {
+        let declared = spec();
+        if !bytes.starts_with(&declared.magic) {
             return Err(bad!("l2mf: bad magic"));
         }
         let version = crate::format::le_u32(bytes, 4, "l2mf version")?;
+        if version != declared.version && !declared.legacy_versions.contains(&version) {
+            return Err(bad!(
+                "l2mf: unsupported version {version} (current {}, legacy {:?})",
+                declared.version,
+                declared.legacy_versions
+            ));
+        }
         let (text, after) =
-            prefixed_text(bytes, MANIFEST_LEN_AT, spec().header_cap, "l2mf manifest")?;
+            prefixed_text(bytes, MANIFEST_LEN_AT, declared.header_cap, "l2mf manifest")?;
         Ok((Manifest::from_json(&parse(text)?)?, after, version))
     }
 
@@ -758,6 +770,15 @@ mod tests {
     crate::rstest!(safetensors_rejects_out_of_bounds_offset, [] {
         // 数据段为空：偏移 [0,999) 必然越界。
         let out = header_only(vec![("bad".into(), entry("F32", vec![2], [0, 999]))]);
+        assert!(read_bytes::<JsonIndex>(&out).is_err());
+    });
+
+    crate::rstest!(safetensors_rejects_offset_span_mismatch_and_reversed, [] {
+        // 跨度谎报：F32×2 几何应为 8B，声明 [0,12) 跨度不符，头表阶段即拒绝。
+        let out = header_only(vec![("w".into(), entry("F32", vec![2], [0, 12]))]);
+        assert!(read_bytes::<JsonIndex>(&out).is_err());
+        // 起点大于终点：倒置区间拒绝。
+        let out = header_only(vec![("w".into(), entry("F32", vec![2], [8, 0]))]);
         assert!(read_bytes::<JsonIndex>(&out).is_err());
     });
 
@@ -985,6 +1006,14 @@ mod tests {
         write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
         bytes.truncate(20);
         assert!(read_bytes::<ManifestIndex>(&bytes).is_err());
+    });
+
+    crate::rstest!(l2mf_rejects_unsupported_version, [] {
+        let mut bytes = Vec::new();
+        write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
+        // 版本字段在魔数之后 4B；改为未登记的未来版本，读侧 fail-closed。
+        bytes[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(ManifestIndex::decode_index(&bytes).is_err());
     });
 
     crate::rstest!(l2mf_respects_manifest_alignment, [] {

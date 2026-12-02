@@ -39,7 +39,7 @@ impl WeightCodec for PickleContainer {
     }
 
     fn read_body(&self, body: &Body<'_>) -> Result<WeightBag> {
-        let archive = Archive::parse(body.bytes(), limits().max_prealloc)?;
+        let archive = Archive::parse(body.bytes()?, limits().max_prealloc)?;
         let declared = spec(FormatKind::Torch);
         let index_name = declared.index_member.as_str();
         let tensors =
@@ -112,7 +112,7 @@ impl WeightCodec for ArrayContainer {
     }
 
     fn read_body(&self, body: &Body<'_>) -> Result<WeightBag> {
-        let bytes = body.bytes();
+        let bytes = body.bytes()?;
         let mut bag = WeightBag::new(FormatKind::Numpy);
         if bytes.starts_with(array_magic()) {
             let record = parse_member(bytes)?;

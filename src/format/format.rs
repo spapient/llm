@@ -5,7 +5,7 @@
 
 use super::wire::{bad, DTypeTable, Layout};
 use crate::std::error::Result;
-use crate::std::toml::{self, extract, table_array, Table, Value};
+use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
 use crate::weight::{CodecCategory, FormatKind, REGISTRY};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -20,6 +20,7 @@ const SPEC_KEYS: &[&str] = &[
     "category",
     "magic",
     "version",
+    "legacy_versions",
     "header_cap",
     "alignment",
     "entries_aligned",
@@ -47,6 +48,8 @@ pub(crate) struct Spec {
     pub(crate) magic: Vec<u8>,
     /// 写出线版本。
     pub(crate) version: u32,
+    /// 读取侧仍兼容的旧线版本清单；未列出的未来 / 过期版本 fail-closed。
+    pub(crate) legacy_versions: Vec<u32>,
     /// 索引段字节上限（防 DoS）。
     pub(crate) header_cap: u64,
     /// 数据段起点默认对齐；文件级参数可覆盖。
@@ -141,6 +144,7 @@ fn spec_of(kind: FormatKind, entry: &Table) -> Result<Spec> {
             label,
         )?,
         version: extract(entry, "version").unwrap_or(0),
+        legacy_versions: extract_array::<u32>(entry, "legacy_versions"),
         header_cap: extract(entry, "header_cap").unwrap_or(0),
         alignment,
         entries_aligned: extract(entry, "entries_aligned").unwrap_or(false),

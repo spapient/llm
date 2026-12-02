@@ -147,6 +147,55 @@ impl TensorView {
             elem_offset,
         })
     }
+
+    /// 交换两轴的视图元数据（形状 / 步长），不复制字节；返回转置视图。
+    ///
+    /// 转置后原连续布局一般变为非连续，元素按新步长寻址；字节仍共享同一份存储。
+    ///
+    /// # Errors
+    /// 任一轴越界返回 [`FrameError::ShapeMismatch`]。
+    pub fn transpose(&self, axis_a: usize, axis_b: usize) -> Result<Self> {
+        let rank = self.shape.rank();
+        if axis_a >= rank || axis_b >= rank {
+            return Err(FrameError::shape_mismatch(
+                &[axis_a.max(axis_b) + 1],
+                self.shape.dims(),
+            ));
+        }
+        let mut dims = self.shape.dims().to_vec();
+        dims.swap(axis_a, axis_b);
+        let mut strides = self.strides.as_slice().to_vec();
+        strides.swap(axis_a, axis_b);
+        Ok(Self {
+            storage: self.storage.clone(),
+            shape: Shape::new(&dims),
+            strides: Strides::from_vec(strides),
+            layout: self.layout,
+            dtype: self.dtype,
+            device: self.device.clone(),
+            elem_offset: self.elem_offset,
+        })
+    }
+
+    /// 主机侧 dtype 重排：逐元素解码源视图、按目标精度重新编码，产出连续新视图；字节拷贝一份。
+    ///
+    /// 形状与元素数守恒，仅精度改变；设备侧视图、量化源 / 量化目标不参与重排，显式拒绝。
+    ///
+    /// # Errors
+    /// 存储无可读主机字节、源精度无法解码或目标精度无法编码时返回对应 [`FrameError`]。
+    pub fn cast(&self, target: DType) -> Result<Self> {
+        let host = self.storage().host_bytes().ok_or_else(|| {
+            FrameError::UnsupportedDevice("tensor cast requires host-readable storage".into())
+        })?;
+        let numel = self.numel_checked()?;
+        let mut out = Vec::with_capacity(target.byte_len(numel));
+        for index in 0..numel {
+            let value = self.dtype.decode_host_f64(host, index)?;
+            out.extend_from_slice(&DType::encode_host_scalar(target, value)?);
+        }
+        let storage = Storage::from_host(out, target, self.device());
+        TensorView::contiguous(storage, self.shape.clone())
+    }
 }
 
 /// 后端张量在类型层必须暴露的擦除视图出口。后端内部可持有强类型句柄 / 设备指针，
@@ -427,5 +476,52 @@ mod view_tests {
         let shape = Shape::new(&[2, 3]);
         let strides = Strides::from_vec(vec![1]); // 步长秩 1 ≠ 形状秩 2
         assert!(TensorView::new(storage, shape, strides, MemoryLayout::RowMajor).is_err());
+    });
+
+    crate::rstest!(transpose_swaps_shape_and_strides, [] {
+        let v = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let t = v.transpose(0, 1).expect("transpose");
+        assert_eq!(t.shape().dims(), &[3, 2]);
+        assert_eq!(t.strides().as_slice(), &[1, 3]);
+        assert!(!t.is_contiguous());
+        assert_eq!(t.elem_offset(), v.elem_offset());
+        assert_eq!(t.dtype(), DType::F32);
+    });
+
+    crate::rstest!(transpose_rejects_out_of_range_axis, [] {
+        let v = fixture_f32(&[2, 3], &[0.0; 6]);
+        assert!(v.transpose(2, 0).is_err());
+        assert!(v.transpose(0, 3).is_err());
+    });
+
+    crate::rstest!(transpose_same_axis_is_identity_view, [] {
+        let v = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let t = v.transpose(0, 0).expect("same axis");
+        assert_eq!(t.shape().dims(), v.shape().dims());
+        assert_eq!(t.strides().as_slice(), v.strides().as_slice());
+    });
+
+    crate::rstest!(cast_recasts_host_dtype_and_keeps_shape, [] {
+        let v = fixture_f32(&[2], &[1.0, 2.0]);
+        let i32_view = v.cast(DType::I32).expect("cast i32");
+        assert_eq!(i32_view.shape().dims(), &[2]);
+        assert_eq!(i32_view.dtype(), DType::I32);
+        let host = i32_view.storage().host_bytes().expect("host");
+        assert_eq!(i32_view.dtype().decode_host_f64(host, 0).expect("dec"), 1.0);
+        assert_eq!(i32_view.dtype().decode_host_f64(host, 1).expect("dec"), 2.0);
+    });
+
+    crate::rstest!(cast_f32_to_f16_roundtrips_small_values, [] {
+        let v = fixture_f32(&[2], &[1.0, -2.0]);
+        let f16_view = v.cast(DType::F16).expect("cast f16");
+        assert_eq!(f16_view.dtype(), DType::F16);
+        let host = f16_view.storage().host_bytes().expect("host");
+        assert_eq!(f16_view.dtype().decode_host_f64(host, 0).expect("dec"), 1.0);
+        assert_eq!(f16_view.dtype().decode_host_f64(host, 1).expect("dec"), -2.0);
+    });
+
+    crate::rstest!(cast_rejects_quantized_target, [] {
+        let v = fixture_f32(&[2], &[1.0, 2.0]);
+        assert!(v.cast(DType::Q8_0).is_err());
     });
 }

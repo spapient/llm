@@ -151,7 +151,11 @@ impl Patch {
                     }
                     let restored = xor(base_bytes, delta);
                     let view = host_view(*dtype, shape, restored)?;
-                    out.insert(name.clone(), WeightEntry::new(view))?;
+                    // Delta 同规格差分：几何不变，量化 / 分片元信息随底档保留，不随重建视图丢失。
+                    let mut restored_entry = WeightEntry::new(view);
+                    restored_entry.quant = baseline.quant.clone();
+                    restored_entry.shard = baseline.shard;
+                    out.insert(name.clone(), restored_entry)?;
                 }
             }
         }
@@ -364,6 +368,7 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
     use crate::test::fixture_f32;
+    use crate::weight::ShardMeta;
 
     fn u8_entry(bytes: &[u8]) -> WeightEntry {
         let storage = Storage::from_host(bytes.to_vec(), DType::U8, DeviceId::cpu());
@@ -417,6 +422,29 @@ mod tests {
             assert_eq!(restored.tensor.shape().dims(), target.tensor.shape().dims());
             assert_eq!(entry_host(restored).expect("bytes"), entry_host(target).expect("bytes"));
         }
+    });
+
+    crate::rstest!(patch_delta_preserves_shard_and_quant_meta, [] {
+        let mut base = WeightBag::new(crate::weight::FormatKind::L2m);
+        let mut cur = WeightBag::new(crate::weight::FormatKind::L2m);
+        let mut base_entry = u8_entry(&[1, 2]);
+        base_entry.shard = Some(ShardMeta {
+            dim: 0,
+            rank: 1,
+            world: 2,
+        });
+        let mut cur_entry = u8_entry(&[1, 9]);
+        cur_entry.shard = base_entry.shard;
+        base.insert("a", base_entry).expect("name");
+        cur.insert("a", cur_entry).expect("name");
+
+        let patch = Patch::diff(&base, &cur).expect("diff");
+        let out = patch.apply(&base).expect("apply");
+        let restored = out.get("a").expect("entry");
+        let shard = restored.shard.expect("shard meta 应随 Delta 保留");
+        assert_eq!(shard.rank, 1);
+        assert_eq!(shard.world, 2);
+        assert_eq!(entry_host(restored).expect("bytes"), &[1, 9]);
     });
 
     crate::rstest!(patch_bytes_roundtrip, [] {

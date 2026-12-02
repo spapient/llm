@@ -88,17 +88,70 @@ pub fn read(bytes: &[u8]) -> Result<WeightBag> {
 pub fn read_file(path: &std::path::Path) -> Result<WeightBag> {
     let block = crate::storage::Storage::mmap_block(path)?;
     let codec = codec_of(detect(block.bytes())?)?;
-    codec.read_body(&Body::Block(block))
+    after_load(codec.read_body(&Body::Block(block))?)
 }
 
 /// 按指定格式族读取。
 pub fn read_as(kind: FormatKind, bytes: &[u8]) -> Result<WeightBag> {
-    codec_of(kind)?.read(bytes)
+    after_load(codec_of(kind)?.read(bytes)?)
+}
+
+/// 装载后处理：套用档案 adapter 规则（transpose / cast）；规则表为空时原样返回，不克隆条目。
+fn after_load(bag: WeightBag) -> Result<WeightBag> {
+    apply_adapters(bag, &crate::weight::config::adapter_config())
+}
+
+/// 装载后处理收口：按给定适配配置套用规则；空配置直通。抽出纯函数便于在测试中注入规则表，
+/// 不必经静态档案装配。
+fn apply_adapters(
+    bag: WeightBag,
+    config: &crate::weight::adapter::AdapterConfig,
+) -> Result<WeightBag> {
+    if config.rules().is_empty() {
+        return Ok(bag);
+    }
+    config.apply(&bag)
 }
 
 /// 以指定格式族写出（追加到 `out`）。
 pub fn write(kind: FormatKind, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
     codec_of(kind)?.write(bag, out)
+}
+
+/// 以指定格式族原子落盘：先写同目录临时 sibling → `sync_all` 刷盘 → `rename` 覆盖目标；
+/// 断电 / 进程中断不留半截权重文件，目标要么完整旧版要么完整新版。对标 burn scratch+rename。
+///
+/// # Errors
+/// 组包、临时文件创建 / 刷盘或原子替换失败时返回 [`FrameError::Format`]；临时文件在替换失败后清理。
+pub fn write_file(kind: FormatKind, bag: &WeightBag, path: &std::path::Path) -> Result<()> {
+    let mut archive = Vec::new();
+    write(kind, bag, &mut archive)?;
+    atomic_replace(path, &archive)
+}
+
+/// 内存字节 → 目标文件的原子替换；`bytes` 为最终落盘的完整档案。
+fn atomic_replace(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| FrameError::Format("write_file: missing file name".into()))?;
+    let mut tmp = parent.join(file_name);
+    tmp.set_extension(format!("llmtmp.{}", std::process::id()));
+
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -261,8 +314,31 @@ mod tests {
         }
     });
 
-    crate::rstest!(write_read_as_roundtrips_every_format_in_memory, [] {
+    crate::rstest!(write_file_atomic_roundtrip_and_no_tmp_left, [] {
         use crate::test::{fixture_f32, read_f32};
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "head",
+            WeightEntry::new(fixture_f32(&[2], &[0.5, -0.5])),
+        )
+        .expect("valid entry");
+        let path = std::env::temp_dir().join(format!("llm-atomic-{}.l2mf", std::process::id()));
+        write_file(FormatKind::L2m, &bag, &path).expect("atomic write");
+
+        let bytes = std::fs::read(&path).expect("written file");
+        let back = read_as(FormatKind::L2m, &bytes).expect("read back");
+        assert_eq!(
+            read_f32(&back.get("head").expect("entry").tensor),
+            vec![0.5, -0.5]
+        );
+
+        // 替换成功后本进程的临时 sibling 不留残。
+        let tmp = path.with_extension(format!("llmtmp.{}", std::process::id()));
+        assert!(!tmp.exists(), "temp sibling left behind");
+        let _ = std::fs::remove_file(&path);
+    });
+
+    crate::rstest!(write_read_as_roundtrips_every_format_in_memory, [] {        use crate::test::{fixture_f32, read_f32};
         // 跨平台内存回路：写出字节 → 同格式按字节读回，逐元素对账；不依赖 mmap 文件映射。
         for descriptor in REGISTRY {
             let kind = descriptor.kind;
@@ -286,5 +362,42 @@ mod tests {
                 kind.short_name()
             );
         }
+    });
+
+    crate::rstest!(after_load_applies_injected_adapter_rules, [] {
+        use crate::dtype::DType;
+        use crate::test::fixture_f32;
+        use crate::weight::adapter::{AdapterConfig, AdapterOp, AdapterRule};
+
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "w.q",
+            WeightEntry::new(fixture_f32(&[2], &[1.0, 2.0])),
+        )
+        .expect("q");
+        bag.insert(
+            "w.k",
+            WeightEntry::new(fixture_f32(&[2], &[3.0, 4.0])),
+        )
+        .expect("k");
+
+        // 空配置直通：条目不丢、精度不变。
+        let passthrough = apply_adapters(bag.clone(), &AdapterConfig::new(vec![])).expect("passthrough");
+        assert_eq!(passthrough.entry_count(), 2);
+        assert_eq!(
+            passthrough.get("w.q").expect("q").tensor.dtype(),
+            DType::F32
+        );
+
+        let rules = vec![AdapterRule::exact(
+            "w.q",
+            AdapterOp::Cast {
+                dtype: DType::I32,
+            },
+        )
+        .expect("rule")];
+        let applied = apply_adapters(passthrough, &AdapterConfig::new(rules)).expect("apply");
+        assert_eq!(applied.get("w.q").expect("q").tensor.dtype(), DType::I32);
+        assert_eq!(applied.get("w.k").expect("k").tensor.dtype(), DType::F32);
     });
 }

@@ -8,6 +8,9 @@
 //! 本结构只承载中性数据；具体格式编解码契约与分派在 [`crate::format`]，避免 weight
 //! 与 format 双向直连。
 
+pub mod adapter;
+pub mod config;
+pub mod ledger;
 pub mod manifest;
 pub mod merkle;
 pub mod naming;
@@ -18,6 +21,7 @@ use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// 支持的格式族；标签记录权重包的来源 / 目标格式，编解码实现见 [`crate::format`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -268,12 +272,13 @@ impl WeightEntry {
 /// E8 体积门：参数级体积比不超过 1/24（24× 无损压缩参考线）。
 pub const E8_RATIO: f64 = 1.0 / 24.0;
 
-/// 容器度量：条目数、参数总数、工件体积、FP16 参考体积与无损标志；由权重包现算，不缓存派生结果。
+/// 容器度量：条目数、参数总数、工件体积、主机驻留体积、FP16 参考体积与无损标志；由权重包现算，不缓存派生结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metrics {
     entries: usize,
     params: u64,
     artifact_bytes: u64,
+    resident_bytes: u64,
     fp16_reference_bytes: u64,
     lossless: bool,
 }
@@ -295,6 +300,12 @@ impl Metrics {
     #[must_use]
     pub fn artifact_bytes(&self) -> u64 {
         self.artifact_bytes
+    }
+
+    /// 主机驻留字节数：已物化 / 主机归属块的实长；未物化 Lazy 与设备侧缓冲不计主机驻留。
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes
     }
 
     /// 全量 FP16 参考体积：Σ `numel × 2`，溢出饱和。
@@ -338,7 +349,7 @@ impl Metrics {
 }
 
 /// 单条目驻留字节：主机存储实长优先，设备侧按精度块布局推算。
-fn entry_bytes(entry: &WeightEntry) -> usize {
+pub(crate) fn entry_bytes(entry: &WeightEntry) -> usize {
     let view = &entry.tensor;
     view.storage()
         .host_bytes()
@@ -392,6 +403,9 @@ pub struct WeightBag {
     tensors: HashMap<String, WeightEntry>,
     metadata: HashMap<String, String>,
     format: FormatKind,
+    /// LRU 访问序：条目最近一次命中的单调时钟序号；未记录视同最久未用。
+    access: HashMap<String, u64>,
+    clock: u64,
 }
 
 impl WeightBag {
@@ -400,15 +414,19 @@ impl WeightBag {
             tensors: HashMap::new(),
             metadata: HashMap::new(),
             format,
+            access: HashMap::new(),
+            clock: 0,
         }
     }
 
-    /// 同格式、同元数据的空袋；分片 / 改名 / 归并重建集合时复用，不复制条目视图。
+    /// 同格式、同元数据的空袋；分片 / 改名 / 归并重建集合时复用，不复制条目视图；访问序重置。
     fn empty_like(source: &WeightBag) -> Self {
         Self {
             tensors: HashMap::new(),
             metadata: source.metadata.clone(),
             format: source.format,
+            access: HashMap::new(),
+            clock: 0,
         }
     }
 
@@ -420,6 +438,7 @@ impl WeightBag {
     pub fn insert(&mut self, name: impl Into<String>, entry: WeightEntry) -> Result<()> {
         let name = name.into();
         validate_name(&name)?;
+        self.access.remove(&name);
         self.tensors.insert(name, entry);
         Ok(())
     }
@@ -442,21 +461,76 @@ impl WeightBag {
         self.tensors.values().map(entry_bytes).sum()
     }
 
-    /// 包级度量：条目数、参数数、工件体积、FP16 参考体积与无损标志，全程饱和求和。
+    /// 主机驻留字节数：已物化 / 主机归属块实长；未物化 Lazy 与设备侧缓冲不计主机驻留。
+    pub fn resident_bytes(&self) -> usize {
+        self.tensors
+            .values()
+            .map(|entry| entry.tensor.storage().resident_len().unwrap_or(0))
+            .sum()
+    }
+
+    /// 标记条目最近被访问（物化命中 / 推理取用时调用），刷新其 LRU 序为最新；
+    /// 内部用单调逻辑时钟序号，避免墙钟粒度在测试与并发下的并列歧义。
+    pub fn touch(&mut self, name: &str) {
+        self.clock = self.clock.saturating_add(1);
+        self.access.insert(name.to_string(), self.clock);
+    }
+
+    /// 水位回退：驻留超 `threshold` 时，按 LRU（最久未用优先）回收已物化惰性条目，直到驻留
+    /// 回落到阈值内或无可淘汰。`threshold` 为 0 表示不启用水位回退。返回实际回收的惰性条目数；
+    /// 回收后条目保留后端锚点，可再次按需物化；访问序一并清除，再次命中时重新记为最新。
+    pub fn evict_lazy_to(&mut self, threshold: usize) -> usize {
+        if threshold == 0 {
+            return 0;
+        }
+        let mut order: Vec<(Option<u64>, &String)> = self
+            .tensors
+            .iter()
+            .filter(|(_, entry)| entry.tensor.storage().is_lazy())
+            .map(|(name, _)| (self.access.get(name).copied(), name))
+            .collect();
+        // 最久未用优先：无访问记录视同最旧；同序号再按名字稳定序兜底。
+        order.sort_by(|(a, na), (b, nb)| a.cmp(b).then_with(|| na.cmp(nb)));
+        let mut evicted = 0;
+        for (_, name) in order {
+            if self.resident_bytes() <= threshold {
+                break;
+            }
+            if let Some(entry) = self.tensors.get(name) {
+                if entry.tensor.storage().evict() {
+                    self.access.remove(name);
+                    evicted += 1;
+                }
+            }
+        }
+        evicted
+    }
+
+    /// 按档案水位软上限回退：阈值取 [`config::runtime_max_resident_bytes`]；`0` 不淘汰。
+    /// 返回回收的惰性条目数，供装载后 / 推理前的驻留压力收口调用。
+    pub fn evict_to_archive_watermark(&mut self) -> usize {
+        self.evict_lazy_to(config::runtime_max_resident_bytes())
+    }
+
+    /// 包级度量：条目数、参数数、工件体积、主机驻留体积、FP16 参考体积与无损标志，全程饱和求和。
     pub fn metrics(&self) -> Result<Metrics> {
         let mut params = 0u64;
         let mut artifact_bytes = 0u64;
+        let mut resident_bytes = 0u64;
         let mut lossless = true;
         for entry in self.tensors.values() {
             let numel = entry.tensor.numel_checked()?;
             params = params.saturating_add(numel as u64);
             artifact_bytes = artifact_bytes.saturating_add(entry_bytes(entry) as u64);
+            resident_bytes = resident_bytes
+                .saturating_add(entry.tensor.storage().resident_len().unwrap_or(0) as u64);
             lossless = lossless && !entry.tensor.dtype().is_quantized();
         }
         Ok(Metrics {
             entries: self.tensors.len(),
             params,
             artifact_bytes,
+            resident_bytes,
             fp16_reference_bytes: params.saturating_mul(2),
             lossless,
         })
@@ -464,6 +538,18 @@ impl WeightBag {
 
     pub fn get(&self, name: &str) -> Option<&WeightEntry> {
         self.tensors.get(name)
+    }
+
+    /// 物化指定条目并取所有权句柄；命中后自动刷新该条目的 LRU 访问序，回路经 Bag 取字节
+    /// 即完成访问串链，无需手动 [`touch`](Self::touch)。
+    pub fn materialized(&mut self, name: &str) -> Result<Arc<[u8]>> {
+        let entry = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| FrameError::InvalidState(format!("weight: unknown entry '{name}'")))?;
+        let bytes = entry.tensor.storage().materialized()?;
+        self.touch(name);
+        Ok(bytes)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -638,6 +724,138 @@ mod tests {
         assert!(metrics.lossless());
         assert!((metrics.ratio() - 2.0).abs() < 1e-12);
         assert!(!metrics.e8_pass());
+    });
+
+    crate::rstest!(resident_bytes_separates_materialized_and_lazy, [] {
+        use std::sync::Arc;
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        // 已物化主机条目：2 个 f32 = 8 字节驻留。
+        bag.insert(
+            "owned",
+            WeightEntry::new(fixture_view(&[2]).expect("view")),
+        )
+        .expect("valid name");
+        // 惰性条目：登记 8 字节，未物化前不计主机驻留。
+        let source = Arc::new(crate::storage::LazyOwned::new(vec![0u8; 8]));
+        let lazy_storage = crate::storage::Storage::from_lazy(
+            source,
+            0,
+            8,
+            DType::F32,
+            crate::device::DeviceId::cpu(),
+        )
+        .expect("lazy");
+        let lazy_view = TensorView::contiguous(
+            lazy_storage,
+            crate::shape::Shape::new(&[2]),
+        )
+        .expect("view");
+        bag.insert("lazy", WeightEntry::new(lazy_view))
+            .expect("valid name");
+
+        assert_eq!(bag.stored_bytes(), 16);
+        assert_eq!(bag.resident_bytes(), 8);
+        let metrics = bag.metrics().expect("metrics");
+        assert_eq!(metrics.artifact_bytes(), 16);
+        assert_eq!(metrics.resident_bytes(), 8);
+
+        // 物化惰性条目后，缓存字节计入主机驻留。
+        bag.get("lazy")
+            .expect("lazy entry")
+            .tensor
+            .storage()
+            .materialized()
+            .expect("materialize");
+        assert_eq!(bag.resident_bytes(), 16);
+        assert_eq!(bag.metrics().expect("metrics").resident_bytes(), 16);
+    });
+
+    crate::rstest!(evict_lazy_to_recycles_resident_entries, [] {
+        use std::sync::Arc;
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        for name in ["b", "a", "c"] {
+            let source = Arc::new(crate::storage::LazyOwned::new(vec![7u8; 8]));
+            let storage = crate::storage::Storage::from_lazy(
+                source,
+                0,
+                8,
+                DType::U8,
+                crate::device::DeviceId::cpu(),
+            )
+            .expect("lazy");
+            let view =
+                TensorView::contiguous(storage, crate::shape::Shape::new(&[8])).expect("view");
+            bag.insert(name, WeightEntry::new(view)).expect("name");
+        }
+        for name in ["a", "b", "c"] {
+            bag.get(name)
+                .expect("e")
+                .tensor
+                .storage()
+                .materialized()
+                .expect("mat");
+        }
+        assert_eq!(bag.resident_bytes(), 24);
+
+        // 阈值 12：未记录访问序视同最旧、同序按名字兜底回收；a、b 被淘汰，c 保留驻留。
+        let evicted = bag.evict_lazy_to(12);
+        assert_eq!(evicted, 2);
+        assert!(bag.resident_bytes() <= 12);
+        assert!(bag.get("c").expect("c").tensor.storage().is_resident());
+
+        // 被淘汰条目保留后端锚点，可重新物化还原字节。
+        let a = bag.get("a").expect("a");
+        assert!(!a.tensor.storage().is_resident());
+        let bytes = a.tensor.storage().materialized().expect("reload");
+        assert_eq!(&*bytes, &[7u8; 8]);
+
+        // 阈值 0：不启用水位回退，不淘汰任何条目。
+        assert_eq!(bag.evict_lazy_to(0), 0);
+        // 档案默认水位 0，门面入口直通同一回退口径。
+        assert_eq!(bag.evict_to_archive_watermark(), 0);
+    });
+
+    crate::rstest!(evict_lru_picks_least_recently_used, [] {
+        use std::sync::Arc;
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        for name in ["a", "b", "c"] {
+            let source = Arc::new(crate::storage::LazyOwned::new(vec![3u8; 8]));
+            let storage = crate::storage::Storage::from_lazy(
+                source,
+                0,
+                8,
+                DType::U8,
+                crate::device::DeviceId::cpu(),
+            )
+            .expect("lazy");
+            let view =
+                TensorView::contiguous(storage, crate::shape::Shape::new(&[8])).expect("view");
+            bag.insert(name, WeightEntry::new(view)).expect("name");
+        }
+        for name in ["a", "b", "c"] {
+            bag.get(name)
+                .expect("e")
+                .tensor
+                .storage()
+                .materialized()
+                .expect("mat");
+        }
+        assert_eq!(bag.resident_bytes(), 24);
+
+        // 访问序：c 最旧 → a → b 最新。若按名字字典序会保留 c，LRU 应保留最新的 b。
+        bag.touch("c");
+        bag.touch("a");
+        bag.touch("b");
+        let evicted = bag.evict_lazy_to(8);
+        assert_eq!(evicted, 2);
+        assert!(bag.get("b").expect("b").tensor.storage().is_resident());
+        assert!(!bag.get("c").expect("c").tensor.storage().is_resident());
+        assert!(!bag.get("a").expect("a").tensor.storage().is_resident());
+
+        // 被淘汰的 c 重新命中后记为最新；再次回退时不再优先淘汰 c。
+        bag.touch("c");
+        let _ = bag.get("c").expect("c").tensor.storage().materialized();
+        assert!(bag.get("c").expect("c").tensor.storage().is_resident());
     });
 
     crate::rstest!(interval_valid_non_overlapping_ok, [] {
