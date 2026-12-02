@@ -505,4 +505,34 @@ mod tests {
         let mismatches = check_distribution(&drifted, &expected, 1000, 3.0, 1e-3);
         assert!(!mismatches.is_empty(), "drifted distribution must be flagged");
     });
+
+    crate::rstest!(top_k_at_or_above_vocab_keeps_every_token, [] {
+        // top-k ≥ 词表长度不触发部分选择，全部词进入核内抽样。
+        let logits = fixture_f32(&[3], &[2.0, 1.0, -2.0]);
+        let sampler = TopPSampler::new(3);
+        let cfg = SamplingConfig {
+            top_k: 5,
+            ..Default::default()
+        };
+        let picked = sampler.sample(&logits, &cfg).expect("sample");
+        assert!(picked < 3);
+    });
+
+    crate::rstest!(zero_seed_escapes_xorshift_dead_state, [] {
+        // seed=0 经 |1 初值偏移，不落入 xorshift 全零死状态，可正常抽样。
+        let logits = fixture_f32(&[3], &[0.1, 0.9, -0.2]);
+        let sampler = TopPSampler::new(0);
+        let picked = sampler
+            .sample(&logits, &SamplingConfig::default())
+            .expect("sample");
+        assert!(picked < 3);
+    });
+
+    crate::rstest!(empty_logits_rejected, [] {
+        let logits = fixture_f32(&[0], &[]);
+        let sampler = GreedySampler;
+        assert!(sampler
+            .sample(&logits, &SamplingConfig::default())
+            .is_err());
+    });
 }

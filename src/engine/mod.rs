@@ -262,6 +262,36 @@ mod tests {
         }
     }
 
+    /// 必失败模型：前向回错，验证引擎 step 把模型错误透传上抛，不吞成空输出。
+    struct FailModel;
+
+    impl Model for FailModel {
+        fn forward(&self, _ids: &[u32], _vocab: usize) -> Result<TensorView> {
+            Err(FrameError::InvalidState("boom".into()))
+        }
+    }
+
+    /// 必失败分词器：编码回错，验证 submit 把分词错误透传上抛。
+    struct FailTokenizer;
+
+    impl Tokenizer for FailTokenizer {
+        fn encode(&self, _text: &str) -> Result<Vec<u32>> {
+            Err(FrameError::InvalidState("encode boom".into()))
+        }
+
+        fn decode(&self, _tokens: &[u32]) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn vocab_size(&self) -> usize {
+            16
+        }
+
+        fn eos_token(&self) -> Option<u32> {
+            None
+        }
+    }
+
     fn test_engine() -> Engine {
         let kv = PagedKvManager::new(PagedKvConfig {
             block_size: 4,
@@ -336,5 +366,125 @@ mod tests {
         let out = engine.step().expect("step");
         assert_eq!(out[0].token, 7);
         assert!(out[0].finished, "命中 eos 即结束，不等上限");
+    });
+
+    crate::rstest!(submit_assigns_increasing_request_ids, [] {
+        let mut engine = test_engine();
+        let sampling = SamplingConfig::default();
+        let first = engine.submit("a", sampling.clone()).expect("submit 1");
+        let second = engine.submit("b", sampling).expect("submit 2");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+    });
+
+    crate::rstest!(config_accessor_returns_engine_budget, [] {
+        let config = EngineConfig {
+            max_batch_size: 7,
+            ..EngineConfig::default()
+        };
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        let engine = Engine::new(
+            config,
+            kv,
+            Box::new(FixedModel { pick: 0 }),
+            Box::new(StubTokenizer {
+                vocab: 16,
+                eos: None,
+            }),
+        );
+        assert_eq!(engine.config().max_batch_size, 7);
+    });
+
+    crate::rstest!(with_default_kv_builds_nonempty_pool, [] {
+        let engine = Engine::with_default_kv(
+            EngineConfig::default(),
+            Box::new(FixedModel { pick: 0 }),
+            Box::new(StubTokenizer {
+                vocab: 16,
+                eos: None,
+            }),
+            DType::F32,
+            1,
+            1,
+            1,
+        )
+        .expect("default kv engine");
+        // 预算推导至少保留一块；占位总显存 + 利用率换算不在骨架期硬编码具体块数。
+        assert!(engine.config().token_budget > 0);
+    });
+
+    crate::rstest!(with_default_kv_rejects_zero_block_bytes, [] {
+        let result = Engine::with_default_kv(
+            EngineConfig::default(),
+            Box::new(FixedModel { pick: 0 }),
+            Box::new(StubTokenizer {
+                vocab: 16,
+                eos: None,
+            }),
+            DType::F32,
+            1,
+            0, // head_dim = 0 → 单块字节为 0，拒绝推导
+            1,
+        );
+        assert!(result.is_err());
+    });
+
+    crate::rstest!(step_propagates_model_forward_error, [] {
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        let mut engine = Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FailModel),
+            Box::new(StubTokenizer {
+                vocab: 16,
+                eos: None,
+            }),
+        );
+        engine
+            .submit("x", SamplingConfig::default())
+            .expect("submit");
+        assert!(engine.step().is_err());
+    });
+
+    crate::rstest!(submit_propagates_tokenizer_encode_error, [] {
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        let mut engine = Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FixedModel { pick: 0 }),
+            Box::new(FailTokenizer),
+        );
+        assert!(engine.submit("x", SamplingConfig::default()).is_err());
+    });
+
+    crate::rstest!(output_text_decodes_sampled_token, [] {
+        let mut engine = test_engine();
+        engine
+            .submit("abc", SamplingConfig::default())
+            .expect("submit");
+        let out = engine.step().expect("step");
+        // 桩分词器把 token id 回显为十进制串。
+        assert_eq!(out[0].text, "1");
     });
 }

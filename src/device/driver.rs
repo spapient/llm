@@ -1836,11 +1836,13 @@ mod metal {
             crate::rstest!(metal_mps_matmul_matches_reference, [] {
                 let _ = ctx_or_skip();
                 let d = mps_dispatcher();
-                let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-                let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-                let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
-                let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
-                assert_close(&actual, &expected);
+                for &(m, k, n) in vt::GEMM_SMALL {
+                    let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                    let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                    let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
+                    let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
+                    assert_close(&actual, &expected);
+                }
             });
 
             // fp16 矩阵乘：桥 llm_hgemm（MPS fp16 内核）vs 主机 f32 oracle（fp16 精度容差）。
@@ -2108,11 +2110,13 @@ mod cuda {
                 return;
             }
             let d = cuda_dispatcher();
-            let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-            let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-            let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
-            let actual = run_cuda(&d, OpKind::Matmul, &[a, b]);
-            assert_close(&actual, &expected);
+            for &(m, k, n) in vt::GEMM_SMALL {
+                let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
+                let actual = run_cuda(&d, OpKind::Matmul, &[a, b]);
+                assert_close(&actual, &expected);
+            }
         });
 
         // fp16 矩阵乘：桥 llm_hgemm（cuBLAS Hgemm 张量核）vs 主机 f32 oracle（fp16 精度容差）。
@@ -2320,13 +2324,15 @@ mod musa {
                 return; // 无摩尔线程设备跳过
             }
             let d = musa_dispatcher();
-            let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-            let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
-            let actual = run_musa(&d, OpKind::Matmul, &[a, b]);
-            assert_close(&actual, &expected);
+            for &(m, k, n) in vt::GEMM_SMALL {
+                let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let expected =
+                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                        .unwrap();
+                let actual = run_musa(&d, OpKind::Matmul, &[a, b]);
+                assert_close(&actual, &expected);
+            }
         });
 
         // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
@@ -2687,8 +2693,7 @@ mod opencl {
         crate::rstest!(opencl_matmul_matches_reference, [] {
             let Some(device) = bridge_gpu() else { return };
             let d = opencl_dispatcher(device.clone());
-            for (m, n, k) in [(2usize, 2usize, 2usize), (3, 5, 7), (127, 129, 33), (128, 64, 64)]
-            {
+            for &(m, k, n) in vt::GEMM_SHAPES {
                 let a_elems: Vec<f32> = (0..m * k)
                     .map(|i| ((i * 7 % 13) as f32 - 6.0) / 8.0)
                     .collect();
@@ -3103,6 +3108,17 @@ mod vulkan {
                 .map(|d| d.id.clone())
         }
 
+        // 枚举层：壳上下文在位时枚举物理设备；句柄为进程内占位，不暴露原生句柄。
+        crate::rstest!(vulkan_probe_enumerates_device, [] {
+            if context().is_none() {
+                return; // 无 Vulkan 设备跳过
+            }
+            let devices = VendorProbe { context, enumerate: list_devices }
+                .probe()
+                .expect("probe");
+            assert!(!devices.is_empty(), "本机应枚举到 Vulkan 设备");
+        });
+
         use super::super::vendor_test as vt;
 
         fn vk_archive() -> KernelArchive {
@@ -3148,7 +3164,7 @@ mod vulkan {
         crate::rstest!(vulkan_matmul_matches_reference, [] {
             let Some(device) = bridge_gpu() else { return };
             let d = vk_dispatcher(&device);
-            for (m, k, n) in [(2usize, 2usize, 2usize), (3, 5, 7), (127, 129, 33), (128, 64, 64)] {
+            for &(m, k, n) in vt::GEMM_SHAPES {
                 let a = f32_view(&device, &[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
                 let b = f32_view(&device, &[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
                 let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
@@ -3351,6 +3367,54 @@ mod sycl {
             vt::close(actual, expected, 1e-3, "sycl")
         }
 
+        fn sycl_ownership() -> Ownership {
+            let mut ownership = Ownership::default();
+            ownership
+                .entry(crate::device::DeviceKind::Gpu)
+                .or_default()
+                .insert(Box::from("intel"), Capability::default());
+            ownership
+        }
+
+        crate::rstest!(sycl_probe_enumerates_real_device, [] {
+            if context().is_none() {
+                return; // 无 SYCL GPU 设备跳过
+            }
+            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
+            assert!(!devices.is_empty(), "本机应枚举到 SYCL 设备");
+            assert_eq!(devices[0].id.vendor.as_str(), "intel");
+            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
+        });
+
+        crate::rstest!(sycl_driver_real_handle, [] {
+            let Some(ctx) = context() else { return };
+            let driver = VendorDriver {
+                ownership: sycl_ownership(),
+                ctx: Some(ctx),
+                handle,
+                destroy: None,
+            };
+            assert!(driver.supports(&gpu()));
+            assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
+            let nvidia = vt::gpu("nvidia");
+            assert!(!driver.supports(&nvidia));
+        });
+
+        crate::rstest!(sycl_firmware_reports_real, [] {
+            let Some(ctx) = context() else { return };
+            let fw = VendorFirmware {
+                ownership: sycl_ownership(),
+                ctx: Some(ctx),
+                version: "SYCL".to_string(),
+                measure,
+            };
+            assert_eq!(
+                fw.info(&gpu()).expect("info").driver_version.as_deref(),
+                Some("SYCL")
+            );
+            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
+        });
+
         // 配置事实源：mkl 映射取自 registry.toml（oneMKL SYCL GEMM 预置内核）。
         crate::rstest!(sycl_map_is_config_driven, [] {
             let map = sycl_map();
@@ -3364,13 +3428,15 @@ mod sycl {
                 return; // 无 SYCL GPU 设备跳过
             }
             let d = sycl_dispatcher();
-            let a = f32_view(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-            let b = f32_view(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
-            let actual = run_sycl(&d, OpKind::Matmul, &[a, b]);
-            assert_close(&actual, &expected);
+            for &(m, k, n) in vt::GEMM_SMALL {
+                let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
+                let expected =
+                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
+                        .unwrap();
+                let actual = run_sycl(&d, OpKind::Matmul, &[a, b]);
+                assert_close(&actual, &expected);
+            }
         });
 
         // fp16 矩阵乘：桥 llm_hgemm（oneMKL SYCL half GEMM）vs 主机 f32 oracle（fp16 容差）。
@@ -3557,6 +3623,9 @@ pub use vulkan::vulkan_factory;
 /// 只写一次；壳侧仅保留厂商标签、档案槽位勾选与工厂函数的差异。`#[cfg(test)]` 下进测试，release 不占产物。
 #[cfg(test)]
 mod vendor_test {
+    // 夹具仅被各后端 feature 的测试壳引用；零后端默认构建无栈可引用，属跨 feature 条件编译常态，不视为生产死代码。
+    #![allow(dead_code)]
+
     use crate::device::registry::{KernelArchive, KernelEntry};
     use crate::device::{DeviceId, Vendor};
     use crate::dtype::DType;
@@ -3567,6 +3636,14 @@ mod vendor_test {
     use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use crate::tensor::TensorView;
+
+    /// f32 GEMM 形状矩阵 `(m, k, n)`：小方形、奇数非对齐、非对齐大、对齐大。
+    /// 已在 opencl / vulkan 远端真机对拍通过；其余栈按自身桥能力选用全表或小形状档。
+    pub(crate) const GEMM_SHAPES: &[(usize, usize, usize)] =
+        &[(2, 2, 2), (3, 5, 7), (127, 129, 33), (128, 64, 64)];
+
+    /// 基础形状档：仅接通朴素 sgemm、未验证非对齐 / 大形状的栈桥回归用。
+    pub(crate) const GEMM_SMALL: &[(usize, usize, usize)] = &[(2, 2, 2), (3, 5, 7)];
 
     pub(crate) fn gpu(label: &str) -> DeviceId {
         DeviceId::gpu(Vendor::new(label), 0)

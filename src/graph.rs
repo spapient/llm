@@ -418,7 +418,36 @@ fn check_label(code: &[VMInstruction], label: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Operator;
     use crate::prof::operator::{OpDef, OpKind};
+    use crate::test::{fixture_cpu_ctx, fixture_f32};
+
+    /// 桩可执行内核：forward 回挂固定输出视图，供 VM 指令路径错误用例装配编译产物。
+    struct StubExec {
+        def: OpDef,
+        outputs: Vec<TensorView>,
+    }
+
+    impl Operator for StubExec {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+
+        fn forward(
+            &self,
+            _ctx: &dyn crate::api::ExecutionContext,
+            _inputs: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
+            Ok(self.outputs.clone())
+        }
+    }
+
+    fn stub_kernel(outputs: Vec<TensorView>) -> Arc<dyn crate::api::ExecutableKernel> {
+        Arc::new(StubExec {
+            def: OpDef::new(OpKind::Add, "stub"),
+            outputs,
+        })
+    }
 
     crate::rstest!(graph_nodes_keep_construction_order, [] {
         let mut graph = Graph::default();
@@ -478,5 +507,132 @@ mod tests {
             .run(&Executable::default(), &[])
             .expect("empty executable runs");
         assert!(outputs.is_empty());
+    });
+
+    crate::rstest!(vm_call_missing_input_register_rejected, [] {
+        let ctx = fixture_cpu_ctx();
+        let mut executor = VMExecutor::new(ctx);
+        let code = vec![VMInstruction::Call {
+            kernel: 0,
+            inputs: vec![9],
+            outputs: vec![],
+        }];
+        let exec = Executable::new(vec![stub_kernel(Vec::new())], code);
+        // 输入寄存器 9 未在上帧写入：显式报缺寄存器，不取到 None 静默继续。
+        assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(vm_call_kernel_index_out_of_bounds_rejected, [] {
+        let ctx = fixture_cpu_ctx();
+        let mut executor = VMExecutor::new(ctx);
+        let code = vec![VMInstruction::Call {
+            kernel: 3,
+            inputs: vec![],
+            outputs: vec![],
+        }];
+        let exec = Executable::new(Vec::new(), code);
+        assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(vm_call_output_slot_mismatch_rejected, [] {
+        let ctx = fixture_cpu_ctx();
+        let mut executor = VMExecutor::new(ctx);
+        let outputs = vec![
+            fixture_f32(&[1], &[1.0]),
+            fixture_f32(&[1], &[2.0]),
+        ];
+        let code = vec![VMInstruction::Call {
+            kernel: 0,
+            inputs: vec![],
+            outputs: vec![0],
+        }];
+        let exec = Executable::new(vec![stub_kernel(outputs)], code);
+        // 内核回 2 个结果但只声明 1 个输出槽：槽数不符提前报错。
+        assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(vm_return_missing_register_rejected, [] {
+        let ctx = fixture_cpu_ctx();
+        let mut executor = VMExecutor::new(ctx);
+        let code = vec![VMInstruction::Ret(vec![0])];
+        let exec = Executable::new(Vec::new(), code);
+        assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(vm_goto_label_out_of_bounds_rejected, [] {
+        let ctx = fixture_cpu_ctx();
+        let mut executor = VMExecutor::new(ctx);
+        let code = vec![VMInstruction::Goto(5)];
+        let exec = Executable::new(Vec::new(), code);
+        assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(vm_if_taken_branch_label_out_of_bounds_rejected, [] {
+        let ctx = fixture_cpu_ctx();
+        let mut executor = VMExecutor::new(ctx);
+        let code = vec![VMInstruction::If { cond: 0, label: 5 }];
+        let exec = Executable::new(Vec::new(), code);
+        // 条件寄存器有值 → 走跳转臂，标签越界须预检报错。
+        assert!(executor
+            .run(&exec, &[fixture_f32(&[1], &[1.0])])
+            .is_err());
+    });
+
+    struct RenameVisitor;
+
+    impl NodeVisitor for RenameVisitor {
+        fn name(&self) -> &str {
+            "rename"
+        }
+
+        fn visit_node_mut(&self, node: &mut Node) -> Result<()> {
+            node.name = "rewritten".into();
+            Ok(())
+        }
+    }
+
+    crate::rstest!(accept_mut_rewrites_each_node, [] {
+        let mut graph = Graph::default();
+        graph.add_node(OpDef::new(OpKind::Add, "a"), Vec::new(), "a");
+        graph.add_node(OpDef::new(OpKind::Mul, "b"), Vec::new(), "b");
+
+        graph.accept_mut(&RenameVisitor).expect("mut visitor walks");
+        assert!(graph.nodes().iter().all(|n| n.name == "rewritten"));
+    });
+
+    struct OrderPass {
+        order: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        tag: &'static str,
+    }
+
+    impl Pass for OrderPass {
+        fn name(&self) -> &str {
+            self.tag
+        }
+
+        fn run(&self, _graph: &mut Graph) -> Result<()> {
+            self.order
+                .lock()
+                .map_err(|_| FrameError::InvalidState("mutex poisoned".into()))?
+                .push(self.tag);
+            Ok(())
+        }
+    }
+
+    crate::rstest!(pass_pipeline_runs_passes_in_push_order, [] {
+        let mut graph = Graph::default();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut pipeline = PassPipeline::new();
+        pipeline.push(Box::new(OrderPass {
+            order: order.clone(),
+            tag: "first",
+        }));
+        pipeline.push(Box::new(OrderPass {
+            order: order.clone(),
+            tag: "second",
+        }));
+
+        pipeline.run(&mut graph).expect("pipeline runs");
+        assert_eq!(*order.lock().expect("lock"), vec!["first", "second"]);
     });
 }

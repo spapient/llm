@@ -48,3 +48,101 @@ pub trait P2PCommunicator: Port {
 pub trait Communicator: CollectiveCommunicator + P2PCommunicator {}
 
 impl<T: CollectiveCommunicator + P2PCommunicator> Communicator for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::std::error::FrameError;
+    use crate::test::fixture_f32;
+
+    /// 内存桩：坐标只读；集合族回显输入（无真实聚合算法，语义属 P2）；
+    /// P2P 发送走通接缝，接收无对端回占位错误。字段仅 Copy 标量，天然 Send+Sync。
+    struct StubComm {
+        rank: u32,
+        world: u32,
+    }
+
+    impl CollectiveCommunicator for StubComm {
+        fn rank(&self) -> u32 {
+            self.rank
+        }
+
+        fn world(&self) -> u32 {
+            self.world
+        }
+
+        fn all_reduce(&self, x: &TensorView, _op: ReduceOp) -> Result<TensorView> {
+            Ok(x.clone())
+        }
+
+        fn all_gather(&self, x: &TensorView, _dim: usize) -> Result<TensorView> {
+            Ok(x.clone())
+        }
+
+        fn reduce_scatter(&self, x: &TensorView, _dim: usize) -> Result<TensorView> {
+            Ok(x.clone())
+        }
+
+        fn broadcast(&self, _x: &mut TensorView, _root: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl P2PCommunicator for StubComm {
+        fn send(&self, _x: &TensorView, _to: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn recv(&self, _from: u32) -> Result<TensorView> {
+            Err(FrameError::InvalidState(
+                "stub communicator has no peer".into(),
+            ))
+        }
+
+        fn barrier(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    crate::rstest!(reduce_op_variants_are_distinct_and_copy, [] {
+        assert_eq!(ReduceOp::Sum, ReduceOp::Sum);
+        assert_ne!(ReduceOp::Sum, ReduceOp::Mean);
+        assert_ne!(ReduceOp::Max, ReduceOp::Min);
+        // 四变体均可构造并经 Copy 复制到数组。
+        let ops = [
+            ReduceOp::Sum,
+            ReduceOp::Mean,
+            ReduceOp::Max,
+            ReduceOp::Min,
+        ];
+        assert_eq!(ops.len(), 4);
+    });
+
+    crate::rstest!(stub_satisfies_combined_communicator_port, [] {
+        let comm = StubComm { rank: 1, world: 2 };
+        // 组合别名：两族同时实现即自动满足 Communicator；Port 边界要求 Send+Sync。
+        fn assert_port<T: Communicator + Port + Send + Sync>(_: &T) {}
+        assert_port(&comm);
+
+        // dyn 分发：集合族坐标读取走得通。
+        let coll: &dyn CollectiveCommunicator = &comm;
+        assert_eq!(coll.rank(), 1);
+        assert_eq!(coll.world(), 2);
+
+        // dyn 分发：P2P 屏障与发送走通接缝，接收无对端回占位错误。
+        let p2p: &dyn P2PCommunicator = &comm;
+        assert!(p2p.barrier().is_ok());
+        let view = fixture_f32(&[2], &[1.0, 2.0]);
+        assert!(p2p.send(&view, 1).is_ok());
+        assert!(p2p.recv(0).is_err());
+    });
+
+    crate::rstest!(stub_collective_echoes_view_on_seam, [] {
+        let comm = StubComm { rank: 0, world: 1 };
+        let view = fixture_f32(&[2, 3], &[1.0; 6]);
+        let out = comm
+            .all_reduce(&view, ReduceOp::Sum)
+            .expect("collective seam echoes view");
+        assert_eq!(out.shape().dims(), view.shape().dims());
+    });
+}

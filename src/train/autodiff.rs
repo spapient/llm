@@ -197,8 +197,8 @@ fn accumulate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prof::parameter::ParameterSet;
-    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry};
+    use crate::prof::parameter::{Parameter, ParameterSet};
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
 
     struct NoopAdjoint;
 
@@ -213,6 +213,25 @@ mod tests {
             _saved: &[TensorView],
         ) -> Result<Vec<TensorView>> {
             Ok(Vec::new())
+        }
+    }
+
+    /// 回传固定梯度的测试 adjoint：忽略上游 gout，便于断言多路径汇聚到叶子后的累加值。
+    struct ConstAdjoint {
+        grad: TensorView,
+    }
+
+    impl GradFn for ConstAdjoint {
+        fn name(&self) -> &str {
+            "const"
+        }
+
+        fn apply(
+            &self,
+            _grad_out: &[TensorView],
+            _saved: &[TensorView],
+        ) -> Result<Vec<TensorView>> {
+            Ok(vec![self.grad.clone()])
         }
     }
 
@@ -246,5 +265,64 @@ mod tests {
             fixture_f32(&[1], &[2.0]),
         ];
         assert!(graph.backward(&two, &mut params, &ctx, &registry).is_err());
+    });
+
+    crate::rstest!(backward_empty_graph_succeeds, [] {
+        let graph = GradGraph::default();
+        let mut params = ParameterSet::new(Vec::new());
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        graph
+            .backward(&[], &mut params, &ctx, &registry)
+            .expect("empty graph backward is a no-op success");
+    });
+
+    crate::rstest!(backward_multi_path_accumulates_into_leaf, [] {
+        let mut graph = GradGraph::default();
+        let leaf = graph.record_leaf("w".into());
+        let grad_a = fixture_f32(&[1], &[1.0]);
+        let grad_b = fixture_f32(&[1], &[2.0]);
+        let op_a = graph.record(
+            Box::new(ConstAdjoint { grad: grad_a }),
+            vec![GradEdge { node: leaf, slot: 0 }],
+            vec![],
+        );
+        let op_b = graph.record(
+            Box::new(ConstAdjoint { grad: grad_b }),
+            vec![GradEdge { node: leaf, slot: 0 }],
+            vec![],
+        );
+        graph.set_root(GradEdge { node: op_a, slot: 0 });
+        graph.set_root(GradEdge { node: op_b, slot: 0 });
+
+        let mut params = ParameterSet::new(vec![Parameter::trainable(
+            "w",
+            fixture_f32(&[1], &[0.0]),
+        )]);
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let root = fixture_f32(&[1], &[1.0]);
+        graph
+            .backward(&[root.clone(), root], &mut params, &ctx, &registry)
+            .expect("multi-path backward propagates");
+
+        // 两条路径的梯度经 Add 内核逐元素累加：1.0 + 2.0 = 3.0，不取首份、不覆盖。
+        let g = read_f32(params.get("w").expect("param").grad().expect("grad"));
+        assert_eq!(g, &[3.0]);
+    });
+
+    crate::rstest!(backward_unknown_leaf_param_is_skipped, [] {
+        let mut graph = GradGraph::default();
+        let leaf = graph.record_leaf("ghost".into());
+        graph.set_root(GradEdge { node: leaf, slot: 0 });
+
+        // 参数集不含该叶子名：AccumulateGrad 分支静默跳过，不报错、不panic。
+        let mut params = ParameterSet::new(Vec::new());
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let grad = fixture_f32(&[1], &[1.0]);
+        graph
+            .backward(&[grad], &mut params, &ctx, &registry)
+            .expect("unknown leaf skipped without error");
     });
 }

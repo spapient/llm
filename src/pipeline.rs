@@ -198,9 +198,11 @@ mod tests {
     use crate::context::Context;
     use crate::dtype::DType;
     use crate::prof::operator::OpKind;
+    use crate::profile::ParallelConfig;
     use crate::shape::{MemoryLayout, Shape};
     use crate::storage::Storage;
     use crate::tensor::TensorView;
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry};
 
     crate::rstest!(assemble_wires_reference_fallback, [] {
         let profile = ProfileConfig::load_shipped().expect("archives load");
@@ -219,5 +221,38 @@ mod tests {
             .expect("reference fallback selected");
         assert_eq!(outs.len(), 1);
         assert_eq!(outs[0].shape(), input.shape());
+    });
+
+    crate::rstest!(pipeline_bind_appends_stage_and_exposes_accessors, [] {
+        let registry = fixture_reference_registry();
+        let mut pipe = DevicePipeline::new(registry, ParallelConfig::default());
+        let ctx = fixture_cpu_ctx();
+        pipe.bind(Graph::default(), ctx.clone())
+            .expect("bind stage 1");
+        pipe.bind(Graph::default(), ctx).expect("bind stage 2");
+
+        assert_eq!(pipe.stage_count(), 2);
+        assert!(!pipe.parallel().is_pipeline_parallel());
+        // 注册表抽象可取，流水层不依赖具体 Dispatcher 结构。
+        let _ = pipe.registry();
+    });
+
+    crate::rstest!(pipeline_forward_rejects_uncompiled_stage, [] {
+        let registry = fixture_reference_registry();
+        let mut pipe = DevicePipeline::new(registry, ParallelConfig::default());
+        let ctx = fixture_cpu_ctx();
+        pipe.bind(Graph::default(), ctx).expect("bind stage");
+
+        // 阶段未编译出 Executable：显式报错，不克隆空产物静默返回空输出。
+        assert!(pipe.forward(&[], None).is_err());
+    });
+
+    crate::rstest!(run_one_dispatches_first_output, [] {
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let input = fixture_f32(&[2], &[0.0, 1.0]);
+        let out = run_one(&ctx, &registry, OpKind::Silu, &[input], "silu")
+            .expect("run_one dispatches");
+        assert_eq!(out.shape().dims(), &[2]);
     });
 }

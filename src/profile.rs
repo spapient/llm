@@ -1876,6 +1876,25 @@ name = "x"
         assert_eq!(base.parallel.tensor_world, 2);
     });
 
+    crate::rstest!(parallel_layer_parses_six_coordinate_fields, [] {
+        let table: Table = parse(
+            "[parallel]\ndata_rank = 1\ndata_world = 4\ntensor_rank = 2\ntensor_world = 3\npipeline_stage = 0\npipeline_world = 2\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        let parallel = &base.parallel;
+        assert_eq!(parallel.data_rank, 1);
+        assert_eq!(parallel.data_world, 4);
+        assert_eq!(parallel.tensor_rank, 2);
+        assert_eq!(parallel.tensor_world, 3);
+        assert_eq!(parallel.pipeline_stage, 0);
+        assert_eq!(parallel.pipeline_world, 2);
+        parallel
+            .validate()
+            .expect("parsed coordinates inside range");
+    });
+
     crate::rstest!(profile_layer_missing_section_keeps_base, [] {
         let table: Table = parse("[engine]\nblock_size = 32\n").expect("toml valid");
         let mut base = ProfileConfig::default();
@@ -1937,5 +1956,84 @@ name = "x"
         assert_eq!(profile.precision.storage, DType::F32);
         assert_eq!(profile.quant.scheme, QuantScheme::None);
         profile.resolve().expect("baseline profile validates");
+    });
+
+    // ── 三维并行坐标：维度判定 + rank/world 越界校验 ──────────────────────────
+
+    crate::rstest!(parallel_default_single_node_valid, [] {
+        let cfg = ParallelConfig::default();
+        assert!(!cfg.is_data_parallel());
+        assert!(!cfg.is_tensor_parallel());
+        assert!(!cfg.is_pipeline_parallel());
+        cfg.validate().expect("single-node defaults validate");
+    });
+
+    crate::rstest!(parallel_flags_by_world_size, [] {
+        let data = ParallelConfig {
+            data_world: 2,
+            ..Default::default()
+        };
+        assert!(data.is_data_parallel());
+        assert!(!data.is_tensor_parallel());
+        assert!(!data.is_pipeline_parallel());
+
+        let tensor = ParallelConfig {
+            tensor_world: 2,
+            ..Default::default()
+        };
+        assert!(tensor.is_tensor_parallel());
+        assert!(!tensor.is_data_parallel());
+
+        let pipeline = ParallelConfig {
+            pipeline_world: 2,
+            ..Default::default()
+        };
+        assert!(pipeline.is_pipeline_parallel());
+        assert!(!pipeline.is_tensor_parallel());
+    });
+
+    crate::rstest!(parallel_rank_below_world_valid, [] {
+        let cfg = ParallelConfig {
+            data_rank: 1,
+            data_world: 4,
+            tensor_rank: 2,
+            tensor_world: 3,
+            pipeline_stage: 0,
+            pipeline_world: 2,
+        };
+        cfg.validate().expect("ranks inside world bounds validate");
+    });
+
+    crate::rstest!(parallel_zero_world_tolerates_zero_rank, [] {
+        // world=0（未启用该维度）时按 max(1) 兜底，rank=0 不判越界。
+        let cfg = ParallelConfig::default();
+        cfg.validate().expect("zero world with zero rank validates");
+    });
+
+    crate::rstest!(parallel_data_rank_out_of_range_rejected, [] {
+        let cfg = ParallelConfig {
+            data_rank: 2,
+            data_world: 2,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(parallel_tensor_rank_out_of_range_rejected, [] {
+        let cfg = ParallelConfig {
+            tensor_rank: 1,
+            tensor_world: 1,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(parallel_pipeline_stage_out_of_range_rejected, [] {
+        let cfg = ParallelConfig {
+            pipeline_stage: 3,
+            pipeline_world: 3,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
     });
 }

@@ -215,4 +215,54 @@ mod tests {
         let mut manager = PagedKvManager::new(config(4));
         assert!(manager.fork(99, 2).is_err());
     });
+
+    crate::rstest!(free_recycles_single_owner_block_to_pool, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        manager.alloc(1, 5).expect("alloc");
+        assert_eq!(manager.available(), 2);
+        manager.free(1);
+        // 独占块引用计数归零，全部归还空闲池。
+        assert_eq!(manager.available(), 4);
+        assert!(manager.table(1).is_none());
+    });
+
+    crate::rstest!(slot_map_maps_block_and_in_block_offset, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        manager.alloc(1, 5).expect("alloc");
+        let slots = manager.slot_map(1);
+        assert_eq!(
+            slots,
+            vec![
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (1, 0),
+            ]
+        );
+    });
+
+    crate::rstest!(unknown_request_has_empty_table_and_slots, [] {
+        let manager = PagedKvManager::new(config(4));
+        assert!(manager.table(99).is_none());
+        assert!(manager.slot_map(99).is_empty());
+    });
+
+    crate::rstest!(alloc_appends_additional_blocks_on_second_call, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        manager.alloc(1, 3).expect("first alloc");
+        assert_eq!(manager.table(1).expect("table").len(), 1);
+        // 追加到 6 token：复用首块，按需补第二块，不重分配已有块。
+        manager.alloc(1, 3).expect("second alloc");
+        assert_eq!(manager.table(1).expect("table").len(), 2);
+        assert_eq!(manager.slot_map(1).len(), 6);
+    });
+
+    crate::rstest!(free_unknown_request_is_silent_noop, [] {
+        let mut manager = PagedKvManager::new(config(4));
+        manager.alloc(1, 4).expect("alloc");
+        let before = manager.available();
+        manager.free(99);
+        assert_eq!(manager.available(), before);
+    });
 }

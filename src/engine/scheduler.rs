@@ -261,4 +261,57 @@ mod tests {
         let batch = scheduler.schedule(&kv_pool(8));
         assert_eq!(batch.prefill, vec![2, 1]);
     });
+
+    crate::rstest!(kv_exhausted_leaves_request_waiting, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
+        scheduler.submit(request(1, vec![1, 2], 4));
+
+        // KV 池无空闲块：预算通过但缓存不可用，请求留在 waiting，不强行 admitted。
+        let batch = scheduler.schedule(&kv_pool(0));
+        assert!(batch.prefill.is_empty());
+        assert_eq!(scheduler.status()["waiting"], 1);
+    });
+
+    crate::rstest!(get_mut_locates_submitted_request, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
+        scheduler.submit(request(1, vec![1], 4));
+
+        let found = scheduler.get_mut(1).expect("submitted request located");
+        assert_eq!(found.id, 1);
+        found.priority = 0.7;
+        assert!(scheduler.get_mut(99).is_none());
+    });
+
+    crate::rstest!(finished_running_request_handed_to_finished_list, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
+        scheduler.submit(request(1, vec![1], 1));
+
+        let first = scheduler.schedule(&kv_pool(8));
+        assert_eq!(first.prefill, vec![1]);
+
+        // 续算补齐到 max_new：第二步调度判定完成，从 running 移入 finished。
+        scheduler
+            .get_mut(1)
+            .expect("running request")
+            .append_token(7);
+        let second = scheduler.schedule(&kv_pool(8));
+        assert!(!second.decode.contains(&1));
+
+        let finished = scheduler.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].id, 1);
+        assert_eq!(finished[0].state, RequestState::Finished);
+    });
+
+    crate::rstest!(status_reports_waiting_running_finished_counts, [] {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
+        scheduler.submit(request(1, vec![1], 4));
+        scheduler.submit(request(2, vec![2], 4));
+        assert_eq!(scheduler.status()["waiting"], 2);
+
+        let _ = scheduler.schedule(&kv_pool(8));
+        assert_eq!(scheduler.status()["waiting"], 0);
+        assert_eq!(scheduler.status()["running"], 2);
+        assert_eq!(scheduler.status()["finished"], 0);
+    });
 }

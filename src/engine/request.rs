@@ -82,4 +82,21 @@ mod tests {
         assert_eq!(req.total_tokens(), 5);
         assert!(req.is_finished());
     });
+
+    crate::rstest!(finished_state_short_circuits_completion, [] {
+        let mut req = Request::new(1, vec![1], 5, SamplingConfig::default());
+        assert!(!req.is_finished());
+        // 外部显式置 Finished（抢占 / 终止）优先于输出长度判定。
+        req.state = RequestState::Finished;
+        assert!(req.is_finished());
+    });
+
+    crate::rstest!(new_request_defaults_to_waiting_with_empty_output, [] {
+        let req = Request::new(7, vec![1, 2], 4, SamplingConfig::default());
+        assert_eq!(req.state, RequestState::Waiting);
+        assert!(req.output.is_empty());
+        assert_eq!(req.priority, 0.0);
+        assert_eq!(req.prefix_match_len, 0);
+        assert_eq!(req.max_new_tokens, 4);
+    });
 }
