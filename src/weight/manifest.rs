@@ -29,18 +29,19 @@ impl ShardRef {
     }
 }
 
-/// 分片清单：按文件名升序排列的分片引用表。
+/// 分片清单：按文件名升序排列的分片引用表，另张量名 → 分片文件反查路由表。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardManifest {
     shards: Vec<ShardRef>,
+    route: HashMap<String, String>,
 }
 
 impl ShardManifest {
     /// 解析 `weight_map` 清单 JSON；`metadata` 段忽略。
     ///
     /// # Errors
-    /// 非 UTF-8、JSON 文法错误、根 / `weight_map` 非对象、文件取值非字符串或张量路径非法时
-    /// 返回 [`FrameError::Format`]。
+    /// 非 UTF-8、JSON 文法错误、根 / `weight_map` 非对象、文件取值非字符串、张量路径非法
+    /// 或同一张量登记到多个分片时返回 [`FrameError::Format`]。
     pub fn parse(index: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(index)
             .map_err(|_| FrameError::Format("shard: index not utf-8".into()))?;
@@ -53,11 +54,17 @@ impl ShardManifest {
             .ok_or_else(|| FrameError::Format("shard: weight_map not an object".into()))?;
 
         let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        let mut route: HashMap<String, String> = HashMap::new();
         for (tensor, file) in entries {
             validate_name(tensor)?;
             let file = file
                 .as_str()
                 .ok_or_else(|| FrameError::Format("shard: file entry not a string".into()))?;
+            if route.insert(tensor.clone(), file.to_string()).is_some() {
+                return Err(FrameError::Format(format!(
+                    "shard: entry '{tensor}' listed in multiple shards"
+                )));
+            }
             grouped
                 .entry(file.to_string())
                 .or_default()
@@ -73,13 +80,43 @@ impl ShardManifest {
             .collect();
         shards.sort_by(|left, right| left.file.cmp(&right.file));
 
-        Ok(Self { shards })
+        Ok(Self { shards, route })
     }
 
     /// 分片引用表，按文件名升序。
     #[must_use]
     pub fn shards(&self) -> &[ShardRef] {
         &self.shards
+    }
+
+    /// 按张量名反查归属分片文件名；清单未登记返回 `None`。
+    #[must_use]
+    pub fn route(&self, name: &str) -> Option<&str> {
+        self.route.get(name).map(String::as_str)
+    }
+
+    /// 清单登记名集与已加载权重包条目名集双向对账：清单有而包内缺失、包内有而清单未登记
+    /// 均拒绝。归并门面在装载后调用；纯校验不改动包内条目。
+    ///
+    /// # Errors
+    /// 任一侧存在对方未登记的条目时返回 [`FrameError::Format`]。
+    pub fn verify_entries(&self, bag: &WeightBag) -> Result<()> {
+        let bag_names: HashSet<&str> = bag.names().map(String::as_str).collect();
+        for name in self.route.keys() {
+            if !bag_names.contains(name.as_str()) {
+                return Err(FrameError::Format(format!(
+                    "shard: entry '{name}' missing in loaded shards"
+                )));
+            }
+        }
+        for name in bag.names() {
+            if !self.route.contains_key(name.as_str()) {
+                return Err(FrameError::Format(format!(
+                    "shard: entry '{name}' not listed in index"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 分片总数。
@@ -249,6 +286,37 @@ mod tests {
             let tensors = shard.tensors();
             assert!(tensors.windows(2).all(|w| w[0] <= w[1]));
         }
+    });
+
+    crate::rstest!(manifest_routes_entry_to_shard_file, [] {
+        let manifest = ShardManifest::parse(&two_shard_index()).expect("parse");
+        assert_eq!(manifest.route("w.a"), Some("a.safetensors"));
+        assert_eq!(manifest.route("w.b"), Some("b.safetensors"));
+        assert_eq!(manifest.route("w.missing"), None);
+    });
+
+    crate::rstest!(manifest_rejects_entry_listed_in_two_shards, [] {
+        assert!(ShardManifest::parse(
+            br#"{"weight_map": {"w.x": "a.safetensors", "w.x": "b.safetensors"}}"#
+        )
+        .is_err());
+    });
+
+    crate::rstest!(manifest_verify_entries_rejects_missing_and_extra, [] {
+        let manifest = ShardManifest::parse(&two_shard_index()).expect("parse");
+
+        let partial = bag("w.a");
+        assert!(manifest.verify_entries(&partial).is_err());
+
+        let mut complete = bag("w.a");
+        let b_entry = bag("w.b").get("w.b").expect("b").clone();
+        complete.insert("w.b", b_entry).expect("b");
+        assert!(manifest.verify_entries(&complete).is_ok());
+
+        let mut extra = complete.clone();
+        let x_entry = bag("w.x").get("w.x").expect("x").clone();
+        extra.insert("w.extra", x_entry).expect("extra");
+        assert!(manifest.verify_entries(&extra).is_err());
     });
 
     crate::rstest!(manifest_rejects_malformed_index, [] {

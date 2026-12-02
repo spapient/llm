@@ -238,7 +238,7 @@ pub fn inspect_lazy_file(path: &std::path::Path) -> Result<InspectedFile> {
 /// 索引读取 / 解析失败、分片缺件、跨片重名、分片格式族不一致或清单与条目名集不符时返回 [`FrameError`]。
 pub fn read_shard_pack(index_path: &std::path::Path) -> Result<WeightBag> {
     let (manifest, base) = manifest_from_index(index_path)?;
-    load_shards(&manifest, &base, |path| read_file(path))
+    load_shards(&manifest, &base, read_file)
 }
 
 /// 惰性装载多分片权重包：逐分片走 [`read_lazy_file`]，条目挂各自分片按需后端；归并与对账口径
@@ -248,7 +248,7 @@ pub fn read_shard_pack(index_path: &std::path::Path) -> Result<WeightBag> {
 /// 同 [`read_shard_pack`]；分片惰性读取不支持的格式族随各自门面返回显式错误。
 pub fn read_lazy_shard_pack(index_path: &std::path::Path) -> Result<WeightBag> {
     let (manifest, base) = manifest_from_index(index_path)?;
-    load_shards(&manifest, &base, |path| read_lazy_file(path))
+    load_shards(&manifest, &base, read_lazy_file)
 }
 
 /// 读取并解析分片索引；返回清单与其所在目录（分片相对路径基目录）。
@@ -939,5 +939,120 @@ mod tests {
         let applied = apply_adapters(passthrough, &AdapterConfig::new(rules)).expect("apply");
         assert_eq!(applied.get("w.q").expect("q").tensor.dtype(), DType::I32);
         assert_eq!(applied.get("w.k").expect("k").tensor.dtype(), DType::F32);
+    });
+
+    // ── 多分片 routing 门面 ──
+
+    fn shard_pack_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("llm-shard-pack-{}-{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create pack dir");
+        dir
+    }
+
+    fn write_shard(dir: &std::path::Path, file: &str, items: &[(&str, &[f32])]) {
+        use crate::test::fixture_f32;
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        for (name, elems) in items {
+            bag.insert(*name, WeightEntry::new(fixture_f32(&[elems.len()], elems)))
+                .expect("insert entry");
+        }
+        let mut archive = Vec::new();
+        write(FormatKind::L2m, &bag, &mut archive).expect("write shard");
+        std::fs::write(dir.join(file), &archive).expect("write shard file");
+    }
+
+    fn f32_le(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    crate::rstest!(read_shard_pack_merges_two_shards, [] {
+        use crate::test::read_f32;
+        let dir = shard_pack_dir("full");
+        write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
+        write_shard(&dir, "b.l2mf", &[("w.b", &[2.0, 3.0])]);
+        let index = dir.join("model.index.json");
+        std::fs::write(
+            &index,
+            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
+        )
+        .expect("index");
+
+        let merged = read_shard_pack(&index).expect("merge pack");
+        assert_eq!(merged.format(), FormatKind::L2m);
+        assert_eq!(merged.entry_count(), 2);
+        assert_eq!(
+            read_f32(&merged.get("w.a").expect("a").tensor),
+            vec![1.0]
+        );
+        assert_eq!(
+            read_f32(&merged.get("w.b").expect("b").tensor),
+            vec![2.0, 3.0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    crate::rstest!(read_lazy_shard_pack_materializes_per_shard, [] {
+        let dir = shard_pack_dir("lazy");
+        write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
+        write_shard(&dir, "b.l2mf", &[("w.b", &[2.0, 3.0])]);
+        let index = dir.join("model.index.json");
+        std::fs::write(
+            &index,
+            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
+        )
+        .expect("index");
+
+        let mut merged = read_lazy_shard_pack(&index).expect("lazy pack");
+        assert_eq!(merged.entry_count(), 2);
+        for (_, entry) in merged.entries() {
+            assert!(
+                entry.tensor.storage().is_lazy(),
+                "条目应挂各自分片惰性后端"
+            );
+        }
+        let a = merged.materialized("w.a").expect("mat a");
+        let b = merged.materialized("w.b").expect("mat b");
+        assert_eq!(f32_le(&a), vec![1.0]);
+        assert_eq!(f32_le(&b), vec![2.0, 3.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    crate::rstest!(read_shard_pack_rejects_entry_unlisted_in_index, [] {
+        let dir = shard_pack_dir("extra");
+        write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
+        // b 片含清单登记的 w.b，另夹带未登记的 w.extra → 双向对账拒绝。
+        write_shard(
+            &dir,
+            "b.l2mf",
+            &[("w.b", &[2.0]), ("w.extra", &[3.0])],
+        );
+        let index = dir.join("model.index.json");
+        std::fs::write(
+            &index,
+            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
+        )
+        .expect("index");
+        assert!(read_shard_pack(&index).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    crate::rstest!(read_shard_pack_rejects_missing_shard_file, [] {
+        let dir = shard_pack_dir("missing");
+        write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
+        // 清单登记 b.l2mf，但该分片未落盘。
+        let index = dir.join("model.index.json");
+        std::fs::write(
+            &index,
+            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
+        )
+        .expect("index");
+        assert!(read_shard_pack(&index).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }
