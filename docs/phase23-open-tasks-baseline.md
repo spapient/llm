@@ -240,6 +240,13 @@
 
 **#86 D1b 落地（2026-12-02，P2-1-B 后端 buffer 端口契约，commit `d703941`）**：`NativeDriver` 端口族补 `alloc_buffer(device, bytes, align) -> Result<BufferId>`（缺省 `UnsupportedDevice`，`driver.rs:106`）与 `free_buffer`（缺省幂等 `Ok`，`:111`，对齐 `close` 口径）；新增 `CopyDirection { HostToDevice / DeviceToHost / DeviceToDevice }` 方向枚举（`:76`）；`FrameError` 导入改为无条件以支持默认构造错误。3 桩测试覆盖 CPU 默认降级 / 桩覆写分配回固定 id / 方向相等性。门禁：fmt/clippy/test/bench 绿，nextest 640 passed/8 skipped/0 failed（基线 637 + 3），clippy 0，all-features check 0 error，metal-mps driver 17 passed；NCLOC 25337→25382/82。**仍未兑现**：统一 `copy` 数据通路（host 指针 / BufferId 双形态签名）与桥 `alloc/free/copy` C ABI 符号位留 P2-3；Context 池化、算子 `&mut [E]` 写出、counting 单跳降 ≥50% 三条 accept 仍阻塞 P2；端口无生产调用方，native 产出仍 `from_host_f32/u16` 主机物化。
 
+**#87 MUSA / SYCL / Vulkan 三栈真机对拍补验（2026-12-02，纯真机取证，无生产 .rs 改动；远端副本同步本机工作树快照后跑测）**：
+- **MUSA**（sha1 容器，MTT S4000 48GB，驱动 5.2.0-server，mcc 5.2.0 / libmublas 1.13.0 / libmusart 5.2.0）：`cargo test --features musa --lib` **488 passed / 6 ignored / 0 failed**；driver 段 11 passed，含 5 例 musa 真机（探测枚举 / 句柄 / 固件 / matmul muBLAS 对拍 / 生产装配）+ 配置事实源；桥 `libmusa_bridge.so`（mcc `-x musa`，链 mublas/musart）缓存于 `$TMPDIR/llm-native/musa/`；hgemm 桥符号在位。
+- **SYCL**（Win 对拍机，Intel UHD Graphics 750，oneAPI 2026.0 icx-cl 2026.0.0，mkl_sycl_blas_dll / mkl_sycl_dll / mkl_core_dll / mkl_tbb_thread_dll 在位）：`cargo test --features sycl --lib device::driver` **8 passed / 0 failed**，含 3 例 sycl 真机（配置事实源 / oneMKL row-major gemm 对拍 / 生产装配）；桥 `sycl_bridge.dll`（icx-cl `/fsycl`）缓存于 `%TEMP%\llm-native\sycl\`；设备探针经 OpenCL 后端枚举到 2 枚 UHD750，**无 level-zero 设备**。
+- **Vulkan**（Win 对拍机，SDK 1.4.363.1，物理设备 UHD750 + RTX A3000）：`cargo test --features vulkan --lib device::driver` **8 passed / 0 failed**，含 3 例 vulkan 真机（配置事实源 / compute shader GEMM 对拍 4 组形状 2×2×2、3×5×7、127×129×33、128×64×64 / 生产装配）；桥 `vulkan_bridge.dll`（cl `/LD`，链 vulkan-1.lib，内嵌 SPIR-V）缓存于 `%TEMP%\llm-native\vulkan\`；桥设备表仅选到 UHD750（A3000 未入可用 compute 设备）。
+- **Win 合并回归** `--features cuda,opencl,sycl,vulkan --lib device::driver`：**25 passed / 0 failed**（cuda 6 + opencl 7 + sycl 3 + vulkan 3 + 中立桩 6），既有栈未破。
+- **受限口径**：三栈均只接 f32 matmul（musa 另 hgemm 符号；sycl / vulkan 无 hgemm / softmax）；桥 `alloc/free/upload/download` 槽仍 `None`（L5 缓冲族未回填）；无后端 `Backend::Tensor` 对象，GPU 仍走擦除 `dyn Kernel` 轨；rocm 仍骨架占位；region41 容器副本未同步本轮新树（无 oneAPI / Vulkan dev 依赖，不承担此三栈）。
+
 **风险（risk4）**：复用缓冲的别名 / 生命周期、跨跳形状失配、线程安全；复用实现一旦出错会直接污染对拍数值，必须基线锁死。
 
 ### 3.5 D4 热路径去重与缓冲复用
