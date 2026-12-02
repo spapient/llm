@@ -894,4 +894,20 @@ mod tests {
         let path = std::env::temp_dir().join("llm-storage-mmap-absent.bin");
         assert!(Storage::mmap_block(&path).is_err());
     });
+
+    crate::rstest!(lazy_file_reads_interval_and_rejects_missing, [] {
+        let path = std::env::temp_dir().join("llm-storage-lazy-file.bin");
+        std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
+        let source = LazyFile::open(&path).expect("open");
+        assert_eq!(source.len(), 6);
+        let storage =
+            Storage::from_lazy(Arc::new(source), 1, 3, DType::U8, DeviceId::cpu()).expect("lazy");
+        assert!(!storage.is_resident());
+        let bytes = storage.materialized().expect("materialize");
+        assert_eq!(&*bytes, &[20, 30, 40]);
+
+        let absent = std::env::temp_dir().join("llm-storage-lazy-file-absent.bin");
+        assert!(LazyFile::open(&absent).is_err());
+        let _ = std::fs::remove_file(&path);
+    });
 }

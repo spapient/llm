@@ -257,6 +257,8 @@ pub struct WeightEntry {
     pub tensor: TensorView,
     pub quant: Option<QuantMeta>,
     pub shard: Option<ShardMeta>,
+    /// 待决算子：Lazy 条目的 cast 不在装配期物化重编码，命中物化后再重放。
+    pub pending: Option<adapter::AdapterOp>,
 }
 
 impl WeightEntry {
@@ -265,6 +267,7 @@ impl WeightEntry {
             tensor,
             quant: None,
             shard: None,
+            pending: None,
         }
     }
 }
@@ -543,11 +546,35 @@ impl WeightBag {
     /// 物化指定条目并取所有权句柄；命中后自动刷新该条目的 LRU 访问序，回路经 Bag 取字节
     /// 即完成访问串链，无需手动 [`touch`](Self::touch)。
     pub fn materialized(&mut self, name: &str) -> Result<Arc<[u8]>> {
-        let entry = self
+        let pending = match self.tensors.get(name) {
+            Some(entry) => entry.pending,
+            None => {
+                return Err(FrameError::InvalidState(format!(
+                    "weight: unknown entry '{name}'"
+                )))
+            }
+        };
+        let bytes = self
             .tensors
             .get(name)
-            .ok_or_else(|| FrameError::InvalidState(format!("weight: unknown entry '{name}'")))?;
-        let bytes = entry.tensor.storage().materialized()?;
+            .expect("entry")
+            .tensor
+            .storage()
+            .materialized()?;
+        if let Some(op) = pending {
+            let entry = self.tensors.get_mut(name).expect("entry");
+            // cast 重编码需主机可读缓冲：物化句柄字节先落 host，再套待决算子；transpose 直接复用视图。
+            if matches!(op, adapter::AdapterOp::Cast { .. }) {
+                let host = crate::storage::Storage::from_host(
+                    bytes.to_vec(),
+                    entry.tensor.dtype(),
+                    entry.tensor.device().clone(),
+                );
+                entry.tensor = TensorView::contiguous(host, entry.tensor.shape().clone())?;
+            }
+            entry.tensor = op.apply(&entry.tensor)?;
+            entry.pending = None;
+        }
         self.touch(name);
         Ok(bytes)
     }
@@ -856,6 +883,41 @@ mod tests {
         bag.touch("c");
         let _ = bag.get("c").expect("c").tensor.storage().materialized();
         assert!(bag.get("c").expect("c").tensor.storage().is_resident());
+    });
+
+    crate::rstest!(materialized_auto_touches_lru_order, [] {
+        use std::sync::Arc;
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        for name in ["a", "b", "c"] {
+            let source = Arc::new(crate::storage::LazyOwned::new(vec![5u8; 8]));
+            let storage = crate::storage::Storage::from_lazy(
+                source,
+                0,
+                8,
+                DType::U8,
+                crate::device::DeviceId::cpu(),
+            )
+            .expect("lazy");
+            let view =
+                TensorView::contiguous(storage, crate::shape::Shape::new(&[8])).expect("view");
+            bag.insert(name, WeightEntry::new(view)).expect("name");
+        }
+        // 直接物化全部（不经 Bag，不记访问序）。
+        for name in ["a", "b", "c"] {
+            bag.get(name)
+                .expect("e")
+                .tensor
+                .storage()
+                .materialized()
+                .expect("mat");
+        }
+        // 经 Bag 取 b 字节：自动刷新 b 为最新，无需手动 touch。
+        let _ = bag.materialized("b").expect("materialize");
+        let evicted = bag.evict_lazy_to(8);
+        assert_eq!(evicted, 2);
+        assert!(bag.get("b").expect("b").tensor.storage().is_resident());
+        assert!(!bag.get("a").expect("a").tensor.storage().is_resident());
+        assert!(!bag.get("c").expect("c").tensor.storage().is_resident());
     });
 
     crate::rstest!(interval_valid_non_overlapping_ok, [] {
