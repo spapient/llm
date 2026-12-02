@@ -133,6 +133,8 @@
 - **accept#3（消除手写视图转换）——暂不适用**：生产调用面（reference 内核 / registry / engine）全走 `TensorView` 擦除轨，不存在手写单态 ↔ 视图转换；该条待单态内核落地后才谈得上收敛。
 - **本轮可独立 ship 的生产改动：0**。测试树 `generic_stub`（`tensor.rs:272-348`）已立 trait 编译期边界断言；不再提前补桥脚手架（YAGNI）。解锁仍依赖 A1 给出真实 Context / 句柄 / 后端张量，届时先定义桥适配器、再补下沉成套与断言、最后在 Composition Root 登记。
 
+**#77/#78 后复核（2026-12-02，阻塞仍成立）**：A1 真机句柄与设备张量进出 / Foreign 登记已落地（`VendorKernel` 持 `Arc<Ctx>`，e2e gpu 对拍贯通），但生产面复核结论未变——`impl Backend` 全仓仍仅测试桩 `CpuBackend`（`tensor.rs:291`）；`KernelOp` 实现仅 `StubOp` 桩；`LayerCore` 仍零实现且注释禁令保持。native 真机栈经 `contract::Kernel` 擦除轨直装（`VendorKernel` / `HostKernel` → `Arc<dyn Kernel>`），设计接入路径（mediator-analysis §7.3）同样要求后端实现擦除 `Kernel`，不走 `Backend`/`KernelOp` 单态轨。故桥两端仍无可装配的生产 `Backend` 对象；`ExecutionContext` 仅暴露 `device()`/`capability()`，无 downcast 到 `&B` 的出口，桥须自持 `Arc<B>`，而生产无此 `B`。**解锁前置修正为**：先在设备缓冲落地批次产出首个生产 `impl Backend { type Tensor<E> }` 关联张量（当前 `Storage` 设备分支仍 `Foreign{opaque:0}` 占位），再定义桥适配器 + 下沉成套断言 + Composition Root 登记；LayerCore 桥待层单态内核出现后再接，本批不预埋。
+
 **风险（risk4）**：dyn 不能直接吃泛型（对象安全）；擦除后精度回退；断言漏检会让形状 / dtype 错配溜进执行。
 
 ### 3.3 E1 归一化 eps 下沉去硬编码
@@ -267,7 +269,7 @@ D4 热路径去重复用 ─────┘
 | 条目 | 骨架期可达生产改动 | 解锁外部条件 | 前置依赖 | gate |
 | --- | --- | --- | --- | --- |
 | A1 | 0（主机参考链路 e2e 已闭环；真机句柄 / 占位清零阻塞） | 真机 / 参考栈 FFI 句柄生命周期落地 | — | fmt/clippy/test |
-| A3 | 0（两端签名就位，桥未写；生产无 Backend 内核对象） | 真实后端张量 + Context | A1 | fmt/clippy/test |
+| A3 | 0（两端签名就位，桥未写；#77/#78 复核生产仍无 `impl Backend` 关联张量，native 走擦除 `Kernel` 轨） | 设备缓冲落地批次产出首个生产 `Backend::Tensor<E>` 对象 | A1 | fmt/clippy/test |
 | E1 | 0（`from_f64` 可绕 precision cast，但反向依赖 / 净增行 / 归属未定，通道未通） | 擦除态属性通道 | A3 | fmt/clippy/test |
 | D1 | 0（无池接线、无原地写出签名） | 缓冲池 + `&mut [E]` + 计数基线 | A 链贯通 | fmt/clippy/test/bench |
 | D4 | 0（候选稀少，重排无可测收益） | 计数 / bench 基线取证收益 | A 链贯通 | fmt/clippy/test/bench |
