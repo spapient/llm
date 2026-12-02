@@ -92,6 +92,9 @@ aperture_class = "gpu"
 
 [build.windows]
 compiler = "nvcc"
+# nvcc 在 Windows 以 MSVC cl.exe 作主机编译器；先注入 vcvars64 的 INCLUDE/LIB/PATH，
+# 否则 `nvcc fatal: Cannot find compiler 'cl.exe' in PATH`，桥编译失败后 ctx 降级为 None。
+env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat\""
 flags = ["-shared", "-O2", "-x", "cu"]
 libs = ["-lcublas", "-lcudart", "-lcuda"]
 output = "cuda_bridge.dll"
