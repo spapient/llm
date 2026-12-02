@@ -26,6 +26,25 @@ pub struct TensorView {
 }
 
 impl TensorView {
+    /// 校验视图元素区间 `[elem_offset, elem_offset + numel)` 不越出存储可容纳元素数；
+    /// 量化块类型按 1B 下限估算。派生视图（切片推进偏移）与构造入口共用同一口径。
+    fn check_capacity(
+        storage: &Storage,
+        dtype: DType,
+        elem_offset: usize,
+        numel: usize,
+    ) -> Result<()> {
+        let width = dtype.scalar_bytes().max(1);
+        let storage_numel = storage.byte_len() / width;
+        let end = elem_offset
+            .checked_add(numel)
+            .ok_or_else(|| FrameError::InvalidState("tensor view offset overflow".into()))?;
+        if end > storage_numel {
+            return Err(FrameError::shape_mismatch(&[storage_numel], &[end]));
+        }
+        Ok(())
+    }
+
     pub fn new(
         storage: Arc<Storage>,
         shape: Shape,
@@ -37,10 +56,7 @@ impl TensorView {
         let device = storage.device();
         // 视图元素数不得超过存储可容纳的元素数（量化块类型按 1B 下限估算）。
         let view_numel = shape.numel_checked()?;
-        let storage_numel = storage.byte_len() / dtype.scalar_bytes().max(1);
-        if view_numel > storage_numel {
-            return Err(FrameError::shape_mismatch(&[storage_numel], shape.dims()));
-        }
+        Self::check_capacity(&storage, dtype, 0, view_numel)?;
         Ok(Self {
             storage,
             shape,
@@ -137,9 +153,12 @@ impl TensorView {
             .elem_offset
             .checked_add(offset)
             .ok_or_else(|| FrameError::InvalidState("slice offset overflow".into()))?;
+        let shape = Shape::new(&dims);
+        let numel = shape.numel_checked()?;
+        Self::check_capacity(&self.storage, self.dtype, elem_offset, numel)?;
         Ok(Self {
             storage: self.storage.clone(),
-            shape: Shape::new(&dims),
+            shape,
             strides: Strides::from_vec(strides),
             layout: self.layout,
             dtype: self.dtype,

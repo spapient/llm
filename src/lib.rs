@@ -82,7 +82,7 @@ pub mod prelude {
     pub use crate::device::{
         DeviceArchive, DeviceEntry, DeviceId, DeviceKind, FrameworkArchive, FrameworkEntry, Vendor,
     };
-    pub use crate::dtype::DType;
+    pub use crate::dtype::{DType, FloatInfo};
     pub use crate::graph::{Graph, VMExecutor};
     pub use crate::nn::{
         Embedding, GatedMlp, Gelu, Layer, LayerKind, LayerNorm, LayerRegistry, Linear, Residual,
