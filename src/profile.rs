@@ -24,7 +24,7 @@ use crate::device::{
 };
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
+use crate::std::toml::{self, extract, extract_array, extract_or, table_array, Table, Value};
 use crate::strategy::{KernelEligibility, KernelPolicy, KernelStrategy};
 
 use crate::device::framework::CapabilityFlag;
@@ -32,7 +32,6 @@ use crate::device::IsaPreference;
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::shape::MemoryLayout;
-use crate::std::toml::FromSource;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1052,11 +1051,6 @@ pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
     };
     parse_operators(&contents)
         .map_err(|cause| FrameError::Format(format!("operators {path}: {cause}")))
-}
-
-/// 按键取标量；缺失或类型不符回退默认值。类型由目标字段回推。
-fn extract_or<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str, default: T) -> T {
-    extract(table, key).unwrap_or(default)
 }
 
 fn parse_operator(table: &Table) -> Result<OperatorConfig> {

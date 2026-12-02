@@ -831,7 +831,7 @@ mod native {
     pub(crate) mod vendor {
         use super::{ctx, Ctx};
         use crate::api::{ExecutionContext, Kernel, OpKey, Operator};
-        use crate::device::registry::{KernelArchive, KernelEntry};
+        use crate::device::registry::KernelEntry;
         use crate::device::DeviceId;
         use crate::dtype::DType;
         use crate::prof::operator::{OpDef, OpKind};
@@ -875,15 +875,7 @@ mod native {
         pub(crate) fn kernel_map(
             select: fn(&KernelEntry) -> Option<String>,
         ) -> HashMap<String, (String, KernelStrategy)> {
-            let paths = crate::meta::archive_paths();
-            let table = crate::std::toml::load_table(
-                paths
-                    .registry
-                    .to_str()
-                    .expect("registry archive path utf-8"),
-            )
-            .expect("registry archive parses");
-            let archive = KernelArchive::from_table(&table).expect("registry archive valid");
+            let archive = crate::device::registry::shipped_kernel_archive();
             archive
                 .kernels
                 .iter()

@@ -1697,7 +1697,7 @@ mod bridge {
     /// 登记清单由 `registry.toml` 决定（native 后端常驻），不再硬编码类型清单；
     /// 上层 `Dispatcher` 只见 [`Kernel`] 抽象。
     pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
-        let archive = shipped_kernel_archive();
+        let archive = crate::device::registry::shipped_kernel_archive();
         register_kernels(
             dispatcher,
             &archive,
@@ -1705,19 +1705,6 @@ mod bridge {
             &FrameworkArchive::default(),
             reference_factory,
         );
-    }
-
-    /// 读随仓内核注册表档案；测试与装配入口共享同一路径事实源。
-    pub(crate) fn shipped_kernel_archive() -> KernelArchive {
-        let paths = crate::meta::archive_paths();
-        let table = crate::std::toml::load_table(
-            paths
-                .registry
-                .to_str()
-                .expect("registry archive path utf-8"),
-        )
-        .expect("registry archive parses");
-        KernelArchive::from_table(&table).expect("registry archive valid")
     }
 }
 
@@ -2474,7 +2461,7 @@ mod tests {
     crate::rstest!(archive_ref_entries_resolve_to_factory, [] {
         // 档案 ↔ 参考工厂闭包：native 条目名必须被工厂认出，族名必须命中已知固定变体；
         // 拼写漂移 / 缺工厂在此硬失败，不靠 Custom 臂或工厂返回 None 静默跳过。
-        let archive = super::bridge::shipped_kernel_archive();
+        let archive = crate::device::registry::shipped_kernel_archive();
         for entry in &archive.kernels {
             if entry.backend != "native" {
                 continue;

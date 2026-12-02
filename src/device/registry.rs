@@ -1204,6 +1204,23 @@ impl KernelArchive {
     }
 }
 
+/// 随仓内核注册表档案：厂商内核映射与参考兜底轨共享同一路径事实源。
+///
+/// 路径 UTF-8 / TOML 解析 / 档案校验均为随仓资源的构建期不变量，失效即硬失败；
+/// 装载三段断言在此集中一次，避免装配入口重复内联。运行期可恢复错误仍由
+/// [`KernelArchive::from_table`] 返回 [`Result`] 上报。
+pub(crate) fn shipped_kernel_archive() -> KernelArchive {
+    let paths = crate::meta::archive_paths();
+    let table = crate::std::toml::load_table(
+        paths
+            .registry
+            .to_str()
+            .expect("registry archive path utf-8"),
+    )
+    .expect("registry archive parses");
+    KernelArchive::from_table(&table).expect("registry archive valid")
+}
+
 fn parse_kernel(table: &Table) -> Result<KernelEntry> {
     toml::reject_unknown(table, KERNEL_ENTRY_KEYS, "kernel")?;
     let name = toml::required_str(table, "name", "kernel")?;

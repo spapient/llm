@@ -135,6 +135,15 @@ pub(crate) fn extract<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str)
     value(table, key).and_then(from_source)
 }
 
+/// 取单值并回退默认：缺失、类型不符或越界返回 `default`；类型由目标字段回推。
+pub(crate) fn extract_or<'a, T: FromSource<'a, Value>>(
+    table: &'a Table,
+    key: &str,
+    default: T,
+) -> T {
+    extract(table, key).unwrap_or(default)
+}
+
 /// 取自有元素数组（`String` / `u32` / `u64` 等）；不符条目跳过，缺省为空。
 pub(crate) fn extract_array<'a, T: FromSource<'a, Value>>(table: &'a Table, key: &str) -> Vec<T> {
     entries(table, key).map(from_many).unwrap_or_default()
