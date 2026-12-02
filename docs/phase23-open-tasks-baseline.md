@@ -135,6 +135,8 @@
 
 **#77/#78 后复核（2026-12-02，阻塞仍成立）**：A1 真机句柄与设备张量进出 / Foreign 登记已落地（`VendorKernel` 持 `Arc<Ctx>`，e2e gpu 对拍贯通），但生产面复核结论未变——`impl Backend` 全仓仍仅测试桩 `CpuBackend`（`tensor.rs:291`）；`KernelOp` 实现仅 `StubOp` 桩；`LayerCore` 仍零实现且注释禁令保持。native 真机栈经 `contract::Kernel` 擦除轨直装（`VendorKernel` / `HostKernel` → `Arc<dyn Kernel>`），设计接入路径（mediator-analysis §7.3）同样要求后端实现擦除 `Kernel`，不走 `Backend`/`KernelOp` 单态轨。故桥两端仍无可装配的生产 `Backend` 对象；`ExecutionContext` 仅暴露 `device()`/`capability()`，无 downcast 到 `&B` 的出口，桥须自持 `Arc<B>`，而生产无此 `B`。**解锁前置修正为**：先在设备缓冲落地批次产出首个生产 `impl Backend { type Tensor<E> }` 关联张量（当前 `Storage` 设备分支仍 `Foreign{opaque:0}` 占位），再定义桥适配器 + 下沉成套断言 + Composition Root 登记；LayerCore 桥待层单态内核出现后再接，本批不预埋。
 
+**#82 复核（2026-12-02，A9 零拷贝 / 测试夹具上提后，阻塞仍成立）**：全仓 census 复现——`impl Backend` 唯一为测试桩 `CpuBackend`（`tensor.rs:291`，`#[cfg(test)] mod generic_stub`）；`impl KernelOp` 唯一 `StubOp`（`:320`）；`impl Forward` 唯一 `StubModule`（`:336`）；`LayerCore` 零实现，禁令 `layer.rs:64-65` 保持。`ExecutionContext`（`contract.rs:27-35`）仍仅 `device()`/`capability()`，无 downcast 到 `&B`。A9 只动 native 引擎输入借用与测试夹具，未新增任何生产 `Backend`/关联张量，桥两端仍无可装配对象。
+
 **风险（risk4）**：dyn 不能直接吃泛型（对象安全）；擦除后精度回退；断言漏检会让形状 / dtype 错配溜进执行。
 
 ### 3.3 E1 归一化 eps 下沉去硬编码
@@ -168,6 +170,8 @@
 **阻塞根因**：P2 擦除态属性通道——eps 要从层字段 / OpKey 经 A3 的桥传进内核；前向属性透传尚未接通。属性表可观测性已就位，缺的是传输通道。
 
 **解锁前置**：A3 属性通道贯通后，eps 进 OpKey / 属性表 → 内核读取；f32 / f64 口径在桥层统一，不碰 reference 常量语义。
+
+**#82 复核（2026-12-02，通道仍未通）**：`run_one`（`pipeline.rs:109-118`）→ `registry.run`（`registry.rs:327-346`）签名仅 `(op, ctx, inputs, layout)`，无属性 / eps 参数；层 `eps`（`layers.rs:85-108`）写进层 `AttrMap` 但不进派发入参。`HostKernel::new`（`reference.rs:1572`）构造空 attrs 的 `OpDef`，归一化 `run_typed` 仍以 `E::from_f64(DEFAULT_NORM_EPS)` 收口（`:1253/:1296/:1391`），无 `def().attrs` 读取出口。装配兜底裸 `1e-5`（`layers.rs:579/:587`）保持。属性透传缺口与 A3 桥绑定，本批不预埋通道。
 
 **验收口径**：缺省 ε 收口单一常量；eps 由 OpKey / 层字段传入装配桥；层 eps 写进前向到达内核。
 
@@ -215,6 +219,8 @@
 - **accept#3（`&mut [E]` 写出）——无独立收益**：调用方（run_one / bridge）此刻也是新建 Vec，把内核签名改成写出缓冲只是把分配上移一层，分配总数不降，达不到 accept#2 的 ≥50%；且动参考内核签名会触及对拍夹具与数值语义面。
 - **本轮可独立 ship 的生产改动：0**。计数观测仅作归属域定性，非入库回归基线；待 Context 池设施 + 算子写出签名 + 入库 bench 基线三者齐备后，再按 D1 验收口径兑现。
 
+**#82 复核（2026-12-02）**：`Context`（`context.rs`）仍仅 `device/framework/adapter/capability` 四槽，无池 / 复用字段；`Storage` 设备分支仍 `Foreign { opaque: 0 }` 占位（`storage.rs:131/:201`）；native `sgemm_idx` 三索引逐跳 `alloc→upload→compute→download→free`（`driver.rs:1014-1049`）属 L5 过渡件，池化复用锁本批之后，不提前预埋。
+
 **风险（risk4）**：复用缓冲的别名 / 生命周期、跨跳形状失配、线程安全；复用实现一旦出错会直接污染对拍数值，必须基线锁死。
 
 ### 3.5 D4 热路径去重与缓冲复用
@@ -237,6 +243,8 @@
 **阻塞根因**：台账 accept 明确门槛——骨架期每 OpKey 候选稀少，重排无可测收益，不提前优化。bench lat/thr 归档已通（32 条）、计数基线已通，但热路径改动须先在计数 / bench 上取证收益；top-p 排序与策略排序属语义必需，不在去重范围内。
 
 **解锁前置**：① 候选规模上来后，计数 / bench 取证重排收益；② running 原地分区替代 drain 重建，先给分配计数对比；③ 基线接通前不报提速倍数。
+
+**#82 复核（2026-12-02）**：选核候选仍每 OpKey 1–2 个；`ordered` 的 `candidates.to_vec()` 是 Arc 引用计数浅克隆（非内核本体拷贝），为 `sort_by` 所需可变有序副本；`strategy_chain().to_vec()` 仅复制 1–3 个策略枚举。二者均为擦除注册表必要的所有权副本，候选规模未上来前无可测重排收益，维持 YAGNI 不提前优化。
 
 **验收口径**：选核有序候选按 OpKey 复用、不每次 run 重排；waiting / running 原地分区替代 drain 重建；两条改动均附计数或 bench 取证。
 
