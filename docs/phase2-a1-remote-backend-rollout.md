@@ -146,3 +146,5 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 
 - Win lib 计数 478 较 Linux 481 少 3，为 `not(unix)` cfg 平台差异（mmap 等主机件不参与），非回归；`storage.rs:279 path` unused 告警与 `lints.cargo` manifest 键为既有跨平台 / nightly 已知项，留 lint 批次统一处置。
 - 留续不变：各栈 L5 缓冲族 `alloc/free/upload/download` 与 `sgemm_idx` 未回填；Foreign `opaque:0` 未退出；MUSA hgemm 索引入参未接；均锁 D1 常驻复用批。
+
+**#84 零漂移复核（2026-12-02）**：`#83` 之后 `src/` 零提交（`1c515f1` 仅 baseline 文档）。三机副本与本机逐字节对齐：`driver.rs` MD5 `d59fed51…d8dd`、`test.rs` MD5 `cdd578cd…832c`，region41 / sha1 / Win 三机一致；行数 `driver` 3438 / `test` 375 / `Cargo.lock` 495 / `Cargo.toml` 94 不变，无依赖漂移，无需再同步。
