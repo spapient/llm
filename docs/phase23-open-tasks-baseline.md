@@ -18,6 +18,8 @@
 
 > 注：覆盖率 74.99% 行 / 74.75% 指令 / 77.88% 分支、audit 53 crate 无漏洞、machete 无未用依赖、orphans 无孤儿模块，为上一轮四轮审计口径，本轮未重跑。
 
+> **#84 五条例行复核（2026-12-02，只读，无生产改动）**：A9/#83 后重跑门禁——nextest 633 passed / 8 skipped / 0 failed、clippy 0 warning/error、fmt 干净、`--all-features` check 0 error、metal-mps driver 14 passed；measure NCLOC 25282 / 82。9 夹具 counting allocator（100 轮）复核与 §3.4 归属表一致、无漂移：`optimizer_step` 293/轮（D1 首要）、`format_roundtrip` 114/轮、`weight_shard` 9/轮、`dispatch_select` 10/轮（D4）、`sampler_sample` 4/轮（D4）、`paged_kv_cycle` 2.02/轮；`archive_parse` 1125/轮属文本解析、非张量物化。维持骨架期红线：A3/E1/D1/D4 前置未到，本轮可达生产改动 0；A1 accept#2 链路 Context→Dispatcher→Kernel→TensorView 对拍已闭环，accept#1 余队列句柄随 D2、accept#3 `Foreign opaque:0` 退出随 D1 常驻复用批。
+
 ## 2. 骨架期可达性终态
 
 四轮基建审计（依赖 / feature / 档案 / 测试纪律 / 阶段表 / 配置键 / 覆盖率 / allow / 用例契约 / dupes）均确认自洽，骨架期内已无独立可 ship 的生产改动：
