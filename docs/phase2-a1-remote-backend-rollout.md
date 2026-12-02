@@ -9,7 +9,7 @@
 | 机 / 栈 | 设备 | 工具链（本轮实测） | 旧快照 `cargo test --offline --lib device::driver` | 未验证 / 缺口 |
 | --- | --- | --- | --- | --- |
 | region41 · cuda | V100-SXM2-32GB，sm70，32GB，驱动 580.105.08 | `/usr/local/cuda`→cuda-12.6（cudart 12.6.77 / cuBLAS 12.6.4.1 / nvcc 12.6.85）；rustc/cargo 1.100.0 在 `~/.cargo/bin`；registry 离线缓存在位 | **7 passed**：probe 枚举 / real_handle / firmware / production assembly / `cuda_matmul_matches_reference` 对拍一致；桥现场编译（nvcc+cuBLAS 12.6）成功 | L5 缓冲族（alloc/free/upload/download）未落地；无 hgemm 用例；sm70 运行库必须 12.6（13.0 cuBLAS `13.1.1.3` `cublasCreate` 返回 status=8 NOT_SUPPORTED） |
-| sha1 · musa | MTT S4000 48GB，驱动 5.2.0-server，gmi 2.4.2 | MUSA toolkit 5.2.0 / mcc 5.2.0（`/usr/local/musa/bin`）；libmublas 1.13.0 + mublasLt / libmudnn 3.4.0.0 / libmccl 2.11.4；rust 1.100.0 | **4 passed**：`musa_map_is_config_driven` / `musa_production_assembly_wires_gpu_and_cpu` / `musa_matmul_matches_reference` 对拍一致 | 旧快照**缺** probe / real_handle / firmware / hgemm 测试项；L5 缓冲族未落地 |
+| sha1 · musa | MTT S4000 48GB，驱动 5.2.0-server，gmi 2.4.2 | MUSA toolkit 5.2.0 / mcc 5.2.0（`/usr/local/musa/bin`）；libmublas 1.13.0 + mublasLt / libmudnn 3.4.0.0 / libmccl 2.11.4；rust 1.100.0 | **8 passed**：probe 枚举 / real_handle / firmware / map / production assembly / `musa_matmul_matches_reference` 对拍一致 | L5 缓冲族未落地；hgemm 符号在位但 Rust 索引入参未接 |
 | Win · cuda | RTX A3000 12GB，sm86；i7-11700；驱动 621.14 | nvcc 13.3 V13.3.33；`lib\x64` cublas/cublasLt/cufft/curand/cusolver/cusparse/NPP/nvjpeg 在位，**缺 cudnn/nccl**；rustc/cargo 1.100.0-nightly | **7 passed**：probe 枚举 / real_handle / firmware / production assembly / `cuda_matmul_matches_reference` 对拍一致；13.3 在 sm86 正常 | L5 缓冲族未落地；旧快照 1 处既有 `unused variable: path` 告警（非 error） |
 | Win · opencl | Intel UHD750（NEO GPU）+ i7-11700 CPU×2；无 NVIDIA OpenCL | `OpenCL.dll` 在 System32 与 msys64 ucrt64；NEO ICD 在位；clblast/clblas 未装 | **8 passed**：枚举 / library loaded / probe / real_handle / firmware / production assembly / `opencl_matmul_matches_reference` 对拍一致 | L5 缓冲族未落地；仅 UHD750 + CPU 设备 |
 | Win · sycl | UHD750（Level-Zero + OpenCL 后端） | oneAPI 2026.0；oneMKL 库在位（mkl_blas95_lp64/ilp64、mkl_sycl_blas_dll.lib）；**oneDNN 缺**；`icx-cl`/`sycl-ls` **不在默认 PATH** | 未跑（环境未激活） | 须先 source oneAPI 环境脚本使编译器 / 枚举器可达；旧仓教训：mkl_sycl_blas 缺失回退 OpenCL 时不得仍挂 Sycl 标签记已验证 |
@@ -45,9 +45,9 @@
 
 ### 3.3 MUSA · sha1（S4000）
 - 编译前 `export PATH=/usr/local/musa/bin:$PATH`；桥档案 `musa.toml` 现有 sgemm + hgemm + host_unregister，推广补 `llm_alloc/free/upload/download`（`musaMalloc` / `musaMemcpy` H2D、D2H）。
-- 测试补齐：旧快照缺 probe / real_handle / firmware 与 hgemm 对拍用例，同步当前仓后按 cuda/metal 同构补 L3 探测族与 f16 用例。
+- 测试补齐：probe / real_handle / firmware L3 探测族已按 cuda/metal 同构落地（#80，sha1 真机通过）；hgemm 对拍用例待 Rust 索引入参接通后补。
 - libmudnn / libmccl 在位，本批不启用 DNN / 集合通信。
-- **当前仓复测（#75，副本 `/root/llm-sync-20261202`，旧 `/root/llm` 保留未删，备份包 `/root/llm-backup-20261202.tar.gz`）**：driver.rs 3450 行 / members / package `llm` 与本机一致；default 与 `--features musa` check 0 error（libloading 0.9.1 编入）；`cargo test --features musa --lib device::driver` **5 passed / 0 failed**（cpu + vendor close + 3 musa）；桥 `libmusa_bridge.so` 现场编译产出（mcc 5.2.0 / clang 14），`nm -D` 导出 `llm_dev_count/dev_name/dev_handle/cap_flags/sgemm/hgemm/host_unregister`；枚举 MTT S4000 48GB、驱动 5.2.0-server / gmi 2.4.2；`musa_matmul_matches_reference` 经桥 `llm_sgemm`→muBLAS 1.13.0 对拍一致。testkit e2e `--features llm/musa` 1 passed，gpu 阶段 `reason=None`（mthreads 精确键命中，非 skip），oracle 对账 all_matched。留续：MUSA 栈**缺** probe / real_handle / firmware L3 探测族测试（当前仓仅 3 项 musa 用例）；L5 缓冲族与 `sgemm_idx` 桥导出未回填；hgemm 符号在位但 Rust 索引入参未接；Foreign `opaque:0` 未退出。
+- **当前仓复测（#75，副本 `/root/llm-sync-20261202`，旧 `/root/llm` 保留未删，备份包 `/root/llm-backup-20261202.tar.gz`）**：driver.rs 3450 行 / members / package `llm` 与本机一致；default 与 `--features musa` check 0 error（libloading 0.9.1 编入）；`cargo test --features musa --lib device::driver` **5 passed / 0 failed**（cpu + vendor close + 3 musa）；桥 `libmusa_bridge.so` 现场编译产出（mcc 5.2.0 / clang 14），`nm -D` 导出 `llm_dev_count/dev_name/dev_handle/cap_flags/sgemm/hgemm/host_unregister`；枚举 MTT S4000 48GB、驱动 5.2.0-server / gmi 2.4.2；`musa_matmul_matches_reference` 经桥 `llm_sgemm`→muBLAS 1.13.0 对拍一致。testkit e2e `--features llm/musa` 1 passed，gpu 阶段 `reason=None`（mthreads 精确键命中，非 skip），oracle 对账 all_matched。留续：L5 缓冲族与 `sgemm_idx` 桥导出未回填；hgemm 符号在位但 Rust 索引入参未接；Foreign `opaque:0` 未退出。**#80 复测**：L3 探测族 `probe / real_handle / firmware` 已按 cuda/metal 同构补齐，sha1 真机 driver **8 passed / 0 failed**（含三件套真机 Some 执行：枚举 S4000、句柄非零、固件版本 MUSA / Healthy），e2e 1 passed 无回归。
 
 ### 3.4 OpenCL · Win（UHD750 NEO）
 - 桥档案 `opencl.toml` 现有 sgemm + hgemm；推广补缓冲族（`clCreateBuffer` / `clEnqueueWriteBuffer` / `clEnqueueReadBuffer`，事件同步口径对齐模板）。
@@ -112,12 +112,12 @@
 | 验收条 | sha1 · musa |
 | --- | --- |
 | ① 旧快照备份 + 当前仓同步 + 解析 0 error | ✓ 旧 `/root/llm` 保留，备份包 `/root/llm-backup-20261202.tar.gz` 在位；副本 `/root/llm-sync-20261202`；default / musa check 0 error |
-| ② L3 枚举 + L4 matmul 当前仓无回归 | ◑ driver 5 passed（cpu + vendor close + 3 musa），桥 `.so` 编译产出、7 符号在位，S4000 枚举 + muBLAS 对拍一致；**缺** probe / real_handle / firmware 探测族用例 |
+| ② L3 枚举 + L4 matmul 当前仓无回归 | ✓ driver 8 passed（cpu + vendor close + 6 musa，含 probe / real_handle / firmware 三件套），桥 `.so` 编译产出、7 符号在位，S4000 枚举 + muBLAS 对拍一致 |
 | ③ 桥档案缓冲族 `alloc/free/upload/download` + 回环 | ✗ 留续（现走主机指针 `llm_sgemm`） |
 | ④ e2e Context→Dispatcher→Kernel→TensorView 贯通 + oracle 对账 | ✓ testkit e2e 1 passed，gpu `reason=None` mthreads 精确键命中，all_matched |
 | ⑤ 占位 / NULL / Foreign `opaque:0` 退出生产路径 | ✗ 留续（锁 D1 常驻复用批同批落地） |
 
-> MUSA 桥 `llm_hgemm` 符号在位，但 Rust 侧 hgemm 索引入参未接（仍主机指针过渡，对齐 CUDA/Metal 现状）；L3 探测族补齐列为 MUSA 栈后续增量。
+> MUSA 桥 `llm_hgemm` 符号在位，但 Rust 侧 hgemm 索引入参未接（仍主机指针过渡，对齐 CUDA/Metal 现状）；L3 探测族 probe / real_handle / firmware 已于 #80 补齐。
 
 ### 7.3 Win 多栈达成明细（#76，副本 `llm-sync-20261202`，2026-12-02）
 
