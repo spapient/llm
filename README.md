@@ -24,7 +24,7 @@ device    设备标识（运行时实例：大类 CPU/GPU/NPU/APU/加速器 + �
 registry  设备单表登记（目录画像身份 kind+vendor+model + 软件栈 + 画像，反向关系派生 + 按键合并；序号不进目录键）
 framework 厂商框架适配与能力查询
 tensor    Storage + Shape + Stride + DType + Device 的不可变视图
-storage   底层内存块（Owned / Slice / Foreign）
+storage   底层内存块（Owned / Slice / Device）
 shape     形状 · 步长 · 行主/列主/分块布局
 dtype     精度与量化块尺寸
 scalar    标量能力分层 trait 栈（Numeric/Arithmetic/Comparable/Float）
@@ -122,7 +122,7 @@ archive   算子档案 TOML 表装配
 | `dtype::codec` | `src/dtype/codec.rs` | `QuantCodec` trait + 静态注册表：块内权重数 / 块字节数 / 单权重位宽 / 存储标量字节 / 块量化打包与去量化按 `DType` 查表；新增量化变体只补 codec 条目，不改上层 match 表；打包 / 解包均带块尺寸预检（越界返回不变量错误，不做静默切片）；Q8_0 / Q4_0 打包解包与往返误差测试落地，Q4_K / Q6_K 多级尺度解包落地，K-quant 迭代最优量化打包留 P2 |
 | `dtype::float` | `src/dtype/float.rs` | 窄化浮点 f16 / bf16 / FP8 E4M3 / E5M2 位模式 ↔ f32 编解码（次正规 / 零 / 无穷 / NaN / 溢出钳位，RNE 舍入；FP8 两种格式共用规格参数化骨架）；对拍比对器逐元素解码与量化 codec 的 f16 尺度存取共用 |
 | `shape` | `src/std/shape.rs` | `Shape`、`Strides`、`MemoryLayout`（RowMajor/ColMajor/Blocked） |
-| `storage` | `src/storage.rs` | `StorageKind`（Owned/Slice/Foreign）、`MemoryBlock`、对齐与边界校验 |
+| `storage` | `src/storage.rs` | `StorageKind`（Owned/Slice/Device{buffer_id}）、`MemoryBlock`、对齐与边界校验 |
 | `device` | `src/device/device.rs` | `DeviceKind`（Cpu/Gpu/Npu/Apu/Accelerator，封闭结构轴）/`Vendor`（开放字符串标签）/`DeviceId`/`IsaPreference`（指令集画像轴） |
 | `device::registry` | `src/device/registry.rs` | `DeviceConfig`（活动设备 + 框架绑定）/`DeviceEntry`/`DeviceArchive`：单表装配、身份键对账、反向关系派生查询、按身份键合并 |
 | `framework` | `src/device/framework.rs` | `Framework`（开放字符串栈名，档案登记）、`Capability`、`FrameworkAdapter` 契约、`FrameworkRegistry`；归属与能力画像由档案 `DeviceArchive` 派生，`FrameworkRegistry::from_archives` 同时回查设备档案与栈档案装配、`resolve(设备, 声明栈)` 优先命中声明框架再回退兜底，`ProfileConfig::active_adapter` 按 `[active]` 段解析活动适配；七主栈挂 feature 编译门控（cuda/metal/opencl/sycl/vulkan/rocm/musa），子能力位（cuda-cudnn/cuda-nccl/metal-mps/metal-mpsgraph）从属主栈，`backends-all` 聚合；CPU 参考路径常驻 |

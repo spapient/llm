@@ -236,6 +236,8 @@
 
 **#82 复核（2026-12-02）**：`Context`（`context.rs`）仍仅 `device/framework/adapter/capability` 四槽，无池 / 复用字段；`Storage` 设备分支仍 `Foreign { opaque: 0 }` 占位（`storage.rs:131/:201`）；native `sgemm_idx` 三索引逐跳 `alloc→upload→compute→download→free`（`driver.rs:1014-1049`）属 L5 过渡件，池化复用锁本批之后，不提前预埋。
 
+**#85 D1a 落地（2026-12-02，P2-1-A 中立标识簿籍，commit `29ec6ee`）**：`StorageKind::Foreign{opaque}` 替换为 `Device{buffer_id: BufferId}`（`BufferId=usize`，与 `NativeHandle.raw` 同口径；`storage.rs:122/:136`）；新增 `Storage::from_device`（align>0 + 非 CPU 校验，`:219`）与 `buffer_id()` 访问器（`:359`）；`host_bytes()` 对 Device 返 None；Drop 骨架 no-op、零值 `buffer_id` 不解引用；alloc 设备分支仍零值占位（`:208`）；4 桩测试覆盖簿籍 / 零值占位 / CPU 拒 / align 拒。门禁：fmt/clippy/test/bench 绿，nextest 637 passed/8 skipped/0 failed，all-features check 0 error，metal-mps driver 14 passed；NCLOC 25282→25337/82。**仍未兑现**：后端 `alloc/free/copy` 端口 trait 与桥 copy 符号位（留 D1b）；Context 池化、算子 `&mut [E]` 写出、counting 单跳降 ≥50% 三条 accept 仍阻塞 P2；native 产出仍 `from_host_f32/u16` 主机物化，未接 Device 缓冲常驻。
+
 **风险（risk4）**：复用缓冲的别名 / 生命周期、跨跳形状失配、线程安全；复用实现一旦出错会直接污染对拍数值，必须基线锁死。
 
 ### 3.5 D4 热路径去重与缓冲复用

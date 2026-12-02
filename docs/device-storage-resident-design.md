@@ -9,9 +9,9 @@
 - `Storage { kind: StorageKind, dtype, device, align, byte_len }`；`StorageKind` 三态：
   - `Owned { bytes: Vec<u8> }`：本进程持有主机字节向量；
   - `Slice { base: Arc<dyn MemoryBlock>, byte_offset, len }`：mmap / 外部块零拷贝切片；
-  - `Foreign { opaque: usize }`：设备侧不透明句柄占位，主机侧不解引用；当前 `alloc` 在非 CPU 设备上只建 `Foreign { opaque: 0 }`，**仅登记占用，无真实设备分配**。
-- `host_bytes()`：`Owned` / `Slice` 返回主机字节块，`Foreign` 返回 `None`；reference 主机内核读视图在此显式拒绝设备存储。
-- Drop 联动：非 CPU 且 `host_bytes()` 存在时，`Storage::drop` 调 `driver::host_unregister(ptr, len)`，把释放区间广播给所有已加载 native 桥，注销桥内持久 pin 注册表；CPU / Foreign 无 host 注册，直接返回。
+  - `Device { buffer_id: BufferId }`（`BufferId = usize`，与 `NativeHandle.raw` 同口径）：设备常驻缓冲标识簿籍，主机侧不解引用；`alloc` 在非 CPU 设备上以零值 `buffer_id: 0` 占位，**仅登记占用，无真实设备分配**（D1a 已落中立簿籍；后端 alloc/free 端口仍 P2 未接通）。
+- `host_bytes()`：`Owned` / `Slice` 返回主机字节块，`Device` 返回 `None`；reference 主机内核读视图在此显式拒绝设备存储。
+- Drop 联动：非 CPU 且 `host_bytes()` 存在时，`Storage::drop` 调 `driver::host_unregister(ptr, len)`，把释放区间广播给所有已加载 native 桥，注销桥内持久 pin 注册表；CPU / Device 无 host 注册，直接返回；设备 buffer 释放走后端端口，骨架态 no-op、零值不解引用。
 - 池簿籍属 **P2 预留**：`context.rs:3-4` 注释明令骨架期不在上下文预埋池 / 休眠设施，当前 `Context` 仅持 `device / framework / adapter` 三槽，无尺寸类空闲槽、字节记账或容量字段。下列 ADR-S-002 / S-003 描述的 `MemoryPool` 簿籍层为后端落地时的设计目标，非现状在位实现。
 - `FrameworkAdapter` 现有端口：`framework / supports / native_handle / capability`；**无 buffer 分配 / 拷贝 / 释放方法**。`NativeHandle { raw: usize }` 为上下文 / 队列不opaque句柄，零值占位。
 - 桥统一 C ABI 现有符号：`llm_dev_count / llm_dev_name / llm_dev_handle / llm_cap_flags / llm_sgemm / llm_hgemm / llm_softmax / llm_host_unregister`；无设备 buffer `alloc / free / copy` 符号。
@@ -130,7 +130,7 @@ graph TD
 
 | 阶段 | 内容 | 冻结边界 |
 | --- | --- | --- |
-| P2-1 标识与端口契约 | `StorageKind::Device` + `BufferId` 簿籍；后端 `alloc/free/copy` 端口 trait 方法与缺省 `None`；桥 C ABI 补 buffer 符号位；Drop 分流骨架 | 不接具体后端分配；`buffer_id` 零值占位；无生产调用方 |
+| P2-1 标识与端口契约 | `StorageKind::Device` + `BufferId` 簿籍；后端 `alloc/free/copy` 端口 trait 方法与缺省 `None`；桥 C ABI 补 buffer 符号位；Drop 分流骨架。**D1a 已落**：Device 变体 + BufferId + `from_device` + `buffer_id()` + Drop 骨架 no-op；**留 D1b**：后端端口 trait 与桥 copy 符号位 | 不接具体后端分配；`buffer_id` 零值占位；无生产调用方 |
 | P2-2 权重常驻 | `WeightBag` 加载 → H2D 一次 → `Device` buffer 驻留；模型卸载 Drop 释放；权重簿籍独立计数 | 激活池化尚未落地；单流同步 |
 | P2-3 激活池化 | `MemoryPool` 按 device 分簿籍；设备槽尺寸类复用；H2D / D2H 拷贝端口接通；前向结束回收 | 多流异步重叠仍留后续 |
 | P2-4 并发与回填 | 多流队列接通；池 `cap` 按探测显存 × 利用率回填；碎片策略（精确尺寸优先 → 最小可容纳回退新块，对齐 Burn chunk/slice） | 跨设备 D2D 视确有分布式需求再开 |
