@@ -8,3 +8,10 @@ max_shard_bytes = 0
 [runtime]
 # 主机驻留水位软上限（字节）；0 表示不启用水位回退淘汰，超限时按顺序回收已物化惰性条目。
 max_resident_bytes = 0
+
+[lazy]
+# 惰性本地后端偏好：`file`（seek+read，跨平台默认）/ `mmap`（整包只读映射，仅 unix）/ `auto`（按大小区间 + 平台自动）。
+backend = "file"
+# auto 模式下 mmap 适用的文件大小区间（字节）；0 表示该侧不限。非 unix 强制回退 file。
+mmap_min_bytes = 0
+mmap_max_bytes = 0

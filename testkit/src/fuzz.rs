@@ -333,7 +333,7 @@ impl FuzzTarget for DetectFormat {
     }
 
     fn feed(&self, data: &[u8]) -> Result<()> {
-        let _ = llm::format::detect(data);
+        let _ = llm::format::detect(data, None);
         Ok(())
     }
 }

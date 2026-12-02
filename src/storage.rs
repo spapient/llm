@@ -5,7 +5,7 @@
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(unix)]
 mod mmap_ffi {
@@ -26,6 +26,15 @@ mod mmap_ffi {
     pub(crate) const PROT_READ: i32 = 1;
     pub(crate) const MAP_PRIVATE: i32 = 2;
     pub(crate) const MAP_FAILED: *mut c_void = -1isize as *mut c_void;
+}
+
+/// Linux 文件描述符随机访问提示：普通 read 句柄（非 mmap）用 `posix_fadvise`，非 Linux 平台无等价物，跳过。
+#[cfg(target_os = "linux")]
+mod fadvise_ffi {
+    extern "C" {
+        pub fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    pub const POSIX_FADV_RANDOM: i32 = 5;
 }
 
 /// 可被切片共享的内存块抽象（mmap / 外部缓冲区 /  arena 均可实现）。
@@ -89,20 +98,30 @@ impl LazySource for LazyOwned {
 }
 
 /// 文件按需读入后端：物化时按区间 `seek` + `read_exact`，不全量映射或读入整份档案。
+/// 打开句柄在构造期取得并由互斥锁复用：多次区间物化不重复 `open`；并发物化同一条目时串行化在同一把句柄上。
 pub struct LazyFile {
-    path: std::path::PathBuf,
     len: usize,
+    file: Mutex<std::fs::File>,
 }
 
 impl LazyFile {
     /// 打开只读文件并登记总字节数；元数据读取失败归 [`FrameError::Format`]。
     pub fn open(path: &std::path::Path) -> Result<Self> {
-        let len = std::fs::metadata(path)
+        let file = std::fs::File::open(path)
+            .map_err(|err| FrameError::Format(format!("lazy file: open {path:?}: {err}")))?;
+        let len = file
+            .metadata()
             .map_err(|err| FrameError::Format(format!("lazy file: stat {path:?}: {err}")))?
             .len() as usize;
+        #[cfg(target_os = "linux")]
+        {
+            // 建议内核按随机访问预读；建议失败非致命，句柄已有效，继续按需读取。
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+            let _ = unsafe { fadvise_ffi::posix_fadvise(fd, 0, 0, fadvise_ffi::POSIX_FADV_RANDOM) };
+        }
         Ok(Self {
-            path: path.to_path_buf(),
             len,
+            file: Mutex::new(file),
         })
     }
 }
@@ -125,11 +144,14 @@ impl LazySource for LazyFile {
                 out.len()
             )));
         }
-        let mut file = std::fs::File::open(&self.path)
-            .map_err(|err| FrameError::Format(format!("lazy file: open {err}")))?;
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset as u64))
+        let mut guard = self
+            .file
+            .lock()
+            .map_err(|err| FrameError::Format(format!("lazy file: lock {err}")))?;
+        let file = &mut *guard;
+        std::io::Seek::seek(file, std::io::SeekFrom::Start(offset as u64))
             .map_err(|err| FrameError::Format(format!("lazy file: seek {err}")))?;
-        std::io::Read::read_exact(&mut file, out)
+        std::io::Read::read_exact(file, out)
             .map_err(|err| FrameError::Format(format!("lazy file: read {err}")))?;
         Ok(())
     }
@@ -218,6 +240,80 @@ impl Drop for MmapBlock {
     }
 }
 
+/// mmap 按需读入后端：整包只读私有映射挂在 [`LazySource`] 端口上；物化时按区间从映射段拷进缓冲。
+/// 与 [`MemoryBlock`] 即时零拷贝切片正交——本变体仍走 Lazy 物化缓存 / 淘汰 / 物化期复核口径，
+/// 仅数据来源由 `seek+read` 换成内核映射段；映射生命周期随 `Arc<MmapBlock>`，Drop 复用既有 `munmap`。
+#[cfg(unix)]
+pub struct LazyMmap {
+    block: Arc<MmapBlock>,
+}
+
+#[cfg(unix)]
+impl LazyMmap {
+    /// 打开文件并映射为只读私有段，包成按需读入后端；映射失败归 [`FrameError::OutOfMemory`]。
+    pub fn open(path: &std::path::Path) -> Result<Arc<dyn LazySource>> {
+        let block = MmapBlock::open(path)?;
+        Ok(Arc::new(Self { block }))
+    }
+}
+
+#[cfg(unix)]
+impl LazySource for LazyMmap {
+    fn len(&self) -> usize {
+        self.block.len()
+    }
+
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| FrameError::Format("lazy mmap: range overflow".into()))?;
+        if end > self.block.len() {
+            return Err(FrameError::Format("lazy mmap: range out of bounds".into()));
+        }
+        if out.len() != len {
+            return Err(FrameError::Format(format!(
+                "lazy mmap: capacity {} != {len}",
+                out.len()
+            )));
+        }
+        let chunk = self
+            .block
+            .bytes()
+            .get(offset..end)
+            .ok_or_else(|| FrameError::Format("lazy mmap: range out of bounds".into()))?;
+        out.copy_from_slice(chunk);
+        Ok(())
+    }
+}
+
+/// 惰性本地后端选型：文件 `seek+read`（跨平台）或整包只读 mmap（unix）。策略档案化映射此枚举，见加载回路选型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyBackend {
+    /// 每次物化按区间 `seek+read_exact`，句柄复用；无整包虚拟映射，兼容非 unix。
+    File,
+    /// 整包只读私有映射，物化时按区间从映射段拷贝；仅 unix，适用可信静态权重文件。
+    Mmap,
+}
+
+/// 按选型打开惰性本地后端；非 unix 选 [`LazyBackend::Mmap`] 显式报不支持。
+pub fn lazy_source(path: &std::path::Path, backend: LazyBackend) -> Result<Arc<dyn LazySource>> {
+    match backend {
+        LazyBackend::File => Ok(Arc::new(LazyFile::open(path)?)),
+        LazyBackend::Mmap => {
+            #[cfg(unix)]
+            {
+                LazyMmap::open(path)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(FrameError::InvalidState(
+                    "storage: mmap only available on unix".into(),
+                ))
+            }
+        }
+    }
+}
+
 /// 后端分配回写的不透明设备缓冲标识；零值为骨架占位，主机侧不解引用（ADR-S-001）。
 /// 与 [`crate::device::framework::NativeHandle`] 的 `raw` 同口径；真实索引由后端端口回写。
 pub type BufferId = usize;
@@ -292,6 +388,8 @@ pub enum StorageKind {
         source: Arc<dyn LazySource>,
         offset: usize,
         len: usize,
+        /// 装配期登记的条目块级校验和（FNV-1a32）；`None` 表示线格式未携带校验和，物化期跳过对账。
+        checksum: Option<u32>,
         cached: Arc<RwLock<LazyCache>>,
     },
 }
@@ -482,6 +580,7 @@ impl Storage {
         len: usize,
         dtype: DType,
         device: DeviceId,
+        checksum: Option<u32>,
     ) -> Result<Arc<Self>> {
         if offset
             .checked_add(len)
@@ -492,11 +591,18 @@ impl Storage {
                 "storage lazy range out of source bounds".into(),
             ));
         }
+        let elem = dtype.byte_len(1);
+        if elem == 0 || !len.is_multiple_of(elem) {
+            return Err(FrameError::Format(format!(
+                "storage lazy: segment {len}B not aligned to {dtype:?} element {elem}B"
+            )));
+        }
         Ok(Arc::new(Self {
             kind: StorageKind::Lazy {
                 source,
                 offset,
                 len,
+                checksum,
                 cached: Arc::new(RwLock::new(LazyCache::default())),
             },
             dtype,
@@ -609,6 +715,7 @@ impl Storage {
                 source,
                 offset,
                 len,
+                checksum,
                 cached,
             } => {
                 if let Some(bytes) = cached.read().unwrap().bytes.clone() {
@@ -626,6 +733,16 @@ impl Storage {
                     return Err(FrameError::Format(format!(
                         "storage lazy materialize: {msg}"
                     )));
+                }
+                // 块级校验和在装配期不读 chunk，推迟到物化取出字节后对账；不符与读失败同槽留档，evict 后可重载。
+                if let Some(expected) = checksum {
+                    if crate::std::wire::fnv1a32(&buf) != *expected {
+                        let msg = "lazy checksum mismatch".to_string();
+                        cached.write().unwrap().error = Some(msg.clone());
+                        return Err(FrameError::Format(format!(
+                            "storage lazy materialize: {msg}"
+                        )));
+                    }
                 }
                 let mut guard = cached.write().unwrap();
                 if guard.bytes.is_none() {
@@ -746,7 +863,7 @@ mod tests {
     crate::rstest!(lazy_storage_materializes_once_and_caches, [] {
         let source = Arc::new(LazyOwned::new(vec![1u8, 2, 3, 4, 5, 6]));
         let storage =
-            Storage::from_lazy(source, 2, 3, DType::U8, DeviceId::cpu()).expect("lazy");
+            Storage::from_lazy(source, 2, 3, DType::U8, DeviceId::cpu(), None).expect("lazy");
         assert_eq!(storage.byte_len(), 3);
         assert!(storage.host_bytes().is_none(), "未物化不可借裸切片");
         assert!(!storage.is_resident(), "未物化不计驻留");
@@ -767,7 +884,7 @@ mod tests {
     crate::rstest!(lazy_storage_rejects_out_of_source_range, [] {
         let source = Arc::new(LazyOwned::new(vec![1u8, 2, 3]));
         assert!(
-            Storage::from_lazy(source, 2, 3, DType::U8, DeviceId::cpu()).is_err()
+            Storage::from_lazy(source, 2, 3, DType::U8, DeviceId::cpu(), None).is_err()
         );
     });
 
@@ -778,6 +895,7 @@ mod tests {
             8,
             DType::U8,
             DeviceId::cpu(),
+            None,
         )
         .expect("lazy");
         assert!(storage.materialized().is_err());
@@ -786,10 +904,48 @@ mod tests {
         assert!(storage.host_bytes().is_none());
     });
 
+    crate::rstest!(lazy_storage_verifies_checksum_on_materialize, [] {
+        use crate::std::wire::fnv1a32;
+        let bytes = vec![1u8, 2, 3, 4];
+        let good = fnv1a32(&bytes);
+        let source = Arc::new(LazyOwned::new(bytes.clone()));
+        let ok = Storage::from_lazy(
+            source.clone(),
+            0,
+            4,
+            DType::U8,
+            DeviceId::cpu(),
+            Some(good),
+        )
+        .expect("lazy");
+        assert_eq!(&*ok.materialized().expect("materialize"), &[1, 2, 3, 4]);
+
+        // 登记校验和与物化字节不符：对账失败，错误与读失败同槽留档，未淘汰前二次仍报错。
+        let bad = Storage::from_lazy(
+            source,
+            0,
+            4,
+            DType::U8,
+            DeviceId::cpu(),
+            Some(good ^ 0xFFFF_FFFF),
+        )
+        .expect("lazy");
+        let err = bad.materialized().expect_err("checksum mismatch");
+        assert!(format!("{err}").contains("checksum mismatch"));
+        assert!(bad.materialized().is_err(), "校验失败留档，未淘汰前二次仍报错");
+    });
+
+    crate::rstest!(lazy_storage_rejects_non_element_aligned_segment, [] {
+        let source = Arc::new(LazyOwned::new(vec![0u8; 8]));
+        let err = Storage::from_lazy(source, 0, 3, DType::F32, DeviceId::cpu(), None)
+            .expect_err("unaligned segment");
+        assert!(format!("{err}").contains("aligned"));
+    });
+
     crate::rstest!(lazy_storage_evict_clears_cache_allows_reload, [] {
         let source = Arc::new(LazyOwned::new(vec![9u8, 8, 7, 6, 5, 4]));
         let storage =
-            Storage::from_lazy(source, 1, 3, DType::U8, DeviceId::cpu()).expect("lazy");
+            Storage::from_lazy(source, 1, 3, DType::U8, DeviceId::cpu(), None).expect("lazy");
 
         let handle = storage.materialized().expect("first");
         assert_eq!(&*handle, &[8, 7, 6]);
@@ -901,13 +1057,63 @@ mod tests {
         let source = LazyFile::open(&path).expect("open");
         assert_eq!(source.len(), 6);
         let storage =
-            Storage::from_lazy(Arc::new(source), 1, 3, DType::U8, DeviceId::cpu()).expect("lazy");
+            Storage::from_lazy(Arc::new(source), 1, 3, DType::U8, DeviceId::cpu(), None).expect("lazy");
         assert!(!storage.is_resident());
         let bytes = storage.materialized().expect("materialize");
         assert_eq!(&*bytes, &[20, 30, 40]);
 
         let absent = std::env::temp_dir().join("llm-storage-lazy-file-absent.bin");
         assert!(LazyFile::open(&absent).is_err());
+        let _ = std::fs::remove_file(&path);
+    });
+
+    crate::rstest!(lazy_file_reuses_handle_and_reseeks_across_intervals, [] {
+        let path = std::env::temp_dir().join("llm-storage-lazy-file-reuse.bin");
+        std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
+        let source = Arc::new(LazyFile::open(&path).expect("open"));
+        // 两段共享同一把复用句柄；第一段物化后句柄停在偏移 4，第二段回到偏移 0，验证每次读取重新定位而非沿用停留偏移。
+        let first =
+            Storage::from_lazy(source.clone(), 1, 3, DType::U8, DeviceId::cpu(), None).expect("lazy");
+        let second =
+            Storage::from_lazy(source.clone(), 0, 2, DType::U8, DeviceId::cpu(), None).expect("lazy");
+        assert_eq!(&*first.materialized().expect("first"), &[20, 30, 40]);
+        assert_eq!(&*second.materialized().expect("second"), &[10, 20]);
+        let _ = std::fs::remove_file(&path);
+    });
+
+    #[cfg(unix)]
+    crate::rstest!(lazy_mmap_reads_interval_and_rejects_bounds, [] {
+        let path = std::env::temp_dir().join("llm-storage-lazy-mmap.bin");
+        std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
+        let source = LazyMmap::open(&path).expect("open mmap lazy");
+        assert_eq!(source.len(), 6);
+        let mut out = [0u8; 3];
+        source.read_into(1, 3, &mut out).expect("read");
+        assert_eq!(out, [20, 30, 40]);
+        let mut bad = [0u8; 3];
+        assert!(source.read_into(5, 3, &mut bad).is_err());
+        let mut short = [0u8; 2];
+        assert!(source.read_into(0, 3, &mut short).is_err());
+        let _ = std::fs::remove_file(&path);
+    });
+
+    #[cfg(unix)]
+    crate::rstest!(lazy_mmap_is_send_sync, [] {
+        assert_send_sync::<LazyMmap>();
+    });
+
+    #[cfg(unix)]
+    crate::rstest!(lazy_source_factory_selects_file_and_mmap, [] {
+        let path = std::env::temp_dir().join("llm-storage-lazy-factory.bin");
+        std::fs::write(&path, [1u8, 2, 3, 4]).expect("write fixture");
+        let mmap = lazy_source(&path, LazyBackend::Mmap).expect("mmap backend");
+        let file = lazy_source(&path, LazyBackend::File).expect("file backend");
+        let mmap_storage =
+            Storage::from_lazy(mmap, 0, 4, DType::U8, DeviceId::cpu(), None).expect("lazy mmap");
+        let file_storage =
+            Storage::from_lazy(file, 0, 4, DType::U8, DeviceId::cpu(), None).expect("lazy file");
+        assert_eq!(&*mmap_storage.materialized().expect("mmap mat"), &[1, 2, 3, 4]);
+        assert_eq!(&*file_storage.materialized().expect("file mat"), &[1, 2, 3, 4]);
         let _ = std::fs::remove_file(&path);
     });
 }

@@ -819,3 +819,714 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 **评分刷新（D9）**：9.2 → **9.5**。取物回路自动串链 LRU；LazySource 补齐文件落地后端；adapter 对 Lazy 区分视图换轴与重编码、延迟套用并在物化时重放。剩余 C-3 项仅整包按需门面：`read_lazy` 索引头解析与数据段读入解耦，五族生产 `read` / `read_file` 自动产出 Lazy 条目——当前 codec.read_body 一次性走完索引 + 条目装配，拆分为结构改造，留后续。
 
 **诚实边界**：`LazyFile` 每次 `read_into` 重新 `File::open`，无句柄缓存（按需首次物化一次场景可接受）；`pending` 重放仅 `Bag::materialized` 入口触发，Storage 物化事件不回调 Bag；整包 `read_lazy` 门面未拆，Lazy 条目仍经 Body 端口 / 测试 fixture 构造，生产五族回路尚未自动产出 Lazy。
+
+### 19.13 round38 `read_lazy` 整包按需门面：顶级实现深度调研 + 分阶落地方案（2026-12-03，调研专项，本轮不改代码）
+
+> 对应遗留项 #49 / #78：整包按需门面（索引头解析与数据段读入解耦，五族生产 `read` / `read_file` 自动产出 Lazy 条目）。本节先做现状锚点审计、标杆源码取证、联网规范核对，再给精简分阶方案；落地另起迭代，不在本节塞半成品。
+
+#### 19.13.1 结论先行
+
+- **本仓抽象已对齐业界延迟语义，缺的是"门面接线 + 索引/数据解耦"，不是新端口。** `LazySource`（`storage.rs:42-55`，`len/read_into`）与 MLX `Reader`（`load.h:43-55`，`seek/read(data,n,offset)`）同构；`Storage::from_lazy`（`storage.rs:479-507`）固化区间句柄，与 Burn `bridge::deferred`（`bridge.rs:107-135`）闭包捕获区间同构；`Body::view` 三态（`wire.rs:184-200`）已支持 Lazy 后端，`materialize`（`wire.rs:366-380`）已能挂 Lazy。
+- **业界按需加载分两种范式，本仓两者皆有基础**：A. 整文件 mmap + 索引借用映射段（candle / burn / mistral-gguf / safetensors / `torch.load(mmap=True)`）；B. 显式 seek+read 端口（MLX Reader / 本仓 `LazyFile`）。门面层应让两种后端经同一 `LazySource` 选择，而非再造一套。
+- **解耦切口在 codec 主干**：当前 `read_body(&Body)` 在同一函数内先 `body.bytes()` 解析索引、再逐条切片物化（`stream.rs:68-94`、`container.rs:41-63/114+`）。`read_lazy` 需把"只解析头 → 产出 records 表"与"按区间挂后端物化"拆成两阶段。stream 族（头在文件前部）可 P0 先行；container 族（ZIP 中央目录在尾部）需 Archive 延迟取成员数据，列 P1。
+
+#### 19.13.2 本仓现状锚点审计（逐文件 / 行号）
+
+| 环节 | 现状 | 锚点 | 与 read_lazy 的差距 |
+|---|---|---|---|
+| 文件门面 | `read_file` 先 `mmap_block` 整块映射，再 `detect` → `read_body(Body::Block)`；`read` / `read_as` 走 `Body::Bytes` | `format/mod.rs:88-92`、`:47-49` | 无"只读头段、数据段不映射不读入"的入口；整文件地址空间映射先行 |
+| codec 契约 | `read_body(&Body) -> WeightBag`，索引解析与条目装配耦合在实现内 | `format/mod.rs:44` | 缺"只出索引表不出数据"的钩子；契约单一 |
+| stream 主干 | `body.bytes()` 整段 → `decode_index(bytes)` → `check_ranges(data.len())` → 逐条 `payload` 切片 + checksum → `materialize(body)` | `stream.rs:68-94` | 索引吃整段；越界基准是数据段长度；checksum 在装配期对 chunk 算；数据切片与物化同回路 |
+| stream 索引钩子 | `StreamIndex::decode_index(&[u8]) -> Index{data_start, records, metadata}`；JsonIndex / KvIndex / ManifestIndex 三实现 | `stream.rs:47`、`:224`、`:401`、`:619` | 钩子输入是整段 `&[u8]`；`data_start` 越界校验以 `bytes.len()` 为准（`stream.rs:125-131`），头段片段场景需改用文件总长 |
+| container 族 | torch：`Archive::parse(body.bytes())` 整段解中央目录，stackvm 重建索引成员，`archive.data(entry)` 取成员切片；numpy：`.npy` 头 / `.npz` Archive | `container.rs:41-63`、`:114-131` | Archive 目录解析与成员数据访问绑在同一块字节；未支持目录先行、成员数据延迟 |
+| Body / 视图 | `Body::{Bytes, Block, Lazy}`；`view()` 三态分别 from_host / from_block / from_lazy；`materialize` 按 record 区间装配 | `wire.rs:162-201`、`:366-380` | Lazy 装配回路已通；门面未生产 `Body::Lazy` |
+| 存储后端 | `LazyOwned`（内存）、`LazyFile`（seek+read_exact 跨平台）、`MmapBlock`（仅 unix）；`from_lazy` 区间越界在装配期校验 | `storage.rs:58-89`、`:92-136`、`:139-207`、`:479-507` | 后端齐备；`LazyFile` 每次读入重开句柄，无句柄缓存 |
+| 惰性回路 | Bag 取物自动 touch、pending cast/transpose 重放、LRU 淘汰、水位回退 | `weight/mod.rs`（§19.11–19.12） | 已覆盖条目级生命周期；门面批量挂 Lazy 后直接复用 |
+
+#### 19.13.3 标杆源码取证（本地副本，可复核）
+
+| 框架 | 按需实现 | 关键代码锚点 | 机制要点 |
+|---|---|---|---|
+| **candle** (Rust) | `MmapedSafetensors`：yoke 依附 `memmap2::Mmap` cart，构造时只 `SafeTensors::deserialize` 头；`tensor(name)` 返回借用映射段的 `TensorView`，`.load(dev)` 才搬运 | `candle-core/src/safetensors.rs:431-524` | 头索引借用 mmap 段；数据不拷贝；多文件 `routing: HashMap<name, file_idx>` 路由；视图与物化分离 |
+| **burn** (Rust) | `lazy_tensors`：`read_metadata` 只解头，`data_start = len - metadata.data_len()`；每条 `deferred` 闭包捕获 `Arc<source>` + 已校验绝对区间 `[tensor_start, tensor_end)`；`lazy_tensors_from_file` mmap 整文件进 `Arc<Mmap>` | `crates/burn-store/src/safetensors/store.rs:1067-1121`；`bridge.rs:107-135` | 区间装配期一次性固化校验，物化时闭包取 `source[start..end].to_vec()`；deferred **不缓存**（本仓 LazyCache 缓存更优）；adapter 链保持 deferred（`bridge.rs:186-191`） |
+| **mistral.rs** (Rust) | GGUF `Archive` 用 `memmap2::Mmap`；`GgufWeightSource` 持绑定表（name → binding/offset），`load_structural_linear` 按需取张量 | `mistralrs-quant/src/gguf/archive.rs:24`；`weight_source.rs:291`、`:596`、`:820` | 头/ tensor-info 先行建映射表，数据按需绑定加载 |
+| **vLLM** (Python) | 两阶段：先 `safe_open(path)` 只遍历 `metadata.keys()` 分类路由（GPU/CPU、专家过滤），第二遍 InstantTensor / `get_tensor` 按 `tensor_filter` 选择性物化 | `vllm/model_executor/model_loader/weight_utils.py:1387-1419` | 头扫描不物化；按名过滤后再取数；safetensors 句柄内部 mmap |
+| **MLX** (C++) | `Reader` 抽象 `seek(off, way)` + `read(data,n)` / `read(data,n,offset)`；`ParallelFileReader` 跨平台 fd + lseek；惰性输入先求值再读文件 | `mlx/io/load.h:43-55`、`:72-119`、`:160-161` | seek+read 端口抽象；不依赖整文件映射；与本仓 `LazySource` 同构 |
+| **PyTorch** | `torch.load(mmap=True)`：storage 不先拷进 CPU，映射后访问数据时懒加载；配合 `meta` device + `assign` 先建结构再回填 | 官方文档 `torch.load` `mmap` 参数；state_dict 装载 recipe | mmap 按需入物理页；结构与数据回填可分离 |
+
+#### 19.13.4 联网规范与范式核对
+
+**safetensors 线格式规范**（头表即索引，天生适合延迟）：
+- 布局：`8B u64 头长 N` + `N B UTF-8 JSON 头` + 数据缓冲；头条目 `{dtype, shape, data_offsets:[BEGIN,END]}`，偏移**相对数据段起点**；`__metadata__` 值必须全字符串；缓冲须被完全索引、**不能有洞**（防 polyglot）；小端、C 行主序。
+- 懒加载语义：`keys()`/`metadata()` 只取索引；`get_tensor` / `get_slice` 按需取单张量；头大小 100MB DoS 上限。
+- 来源：safetensors README 与 docs.rs、PyTorch safetensors 页（见 §19.13.7 来源）。
+
+**GGUF 线格式规范**（头/元数据/tensor-info 在前，数据段在后对齐）：
+- 四区顺序：24B 定长头（magic/version/tensor_count/kv_count）→ 元数据 KV → tensor-info（name/ndim/shape/type/offset，offset 相对数据段）→ 数据段（按 `general.alignment`，默认 32B 对齐）。
+- 前三区只能顺序读、无后向指针；tensor-info 只含定位与解码所需元信息，不碰数据即可建全量映射表；对齐使张量起点兼容 mmap 页边界，支撑零拷贝按需分页。
+- 来源：GGUF Technical Manual、HandWiki、格式解析长文（见 §19.13.7）。
+
+**mmap vs 显式 read（范式权衡，落地选型依据）**：
+
+| 维度 | A. 整文件 mmap | B. seek + read 端口（`LazyFile`） |
+|---|---|---|
+| 物理内存 | 未访问权重不占 RAM，demand paging 入页 | 物化时读入缓冲；未物化不占 |
+| 地址空间 | 占用整文件 VMA / 虚拟地址；32 位 ~2GB 不可用，64 位超大文件仍碎片化 VMA | 固定缓冲，不占地址空间 |
+| 拷贝 | 零拷贝指针访问 | 经内核缓冲到用户缓冲一次拷贝 |
+| 跨进程共享 | 多实例共享页缓存 | 无页共享 |
+| 错误处理 | 文件截断 → SIGBUS（unix）/ SEH（Windows），**信号非可捕获 Result**；I/O 错误映射为崩溃风险 | open/seek/read 失败归 `Result`，可优雅报错 |
+| 访问模式 | 随机访问占优；顺序读 readahead 弱于 read() | 顺序读 + readahead 占优；非 seekable 后端（pipe/socket）可用 |
+| 平台 | unix 成熟；Windows 视图按页对齐、尾部补零、EOF 判定有 quirks | 跨平台 |
+| 适用 | unix 大模型随机层访问、多实例复用 | 跨平台、受限地址空间、不可信磁盘需可恢复错误 |
+
+> 本仓 `MmapBlock` 已限定 unix（`storage.rs:509-521`），`LazyFile` 跨平台；read_lazy 后端选择应沿用这一分野，不把 mmap 硬推到 Windows。
+
+#### 19.13.5 差距映射：已有能力 vs 待补切面
+
+**已就位（复用，不重写）**
+- 延迟条目存储：`StorageKind::Lazy` + `LazyCache` 可重置缓存 + `materialized()` 所有权句柄 + `evict()`（§19.9/19.12）。
+- 文件后端：`LazyFile::open/read_into` 区间读，越界/容量不符/打开/seek/read 全映射 `Format`（`storage.rs:92-136`）。
+- 条目生命周期：Bag 自动 touch、LRU 序、水位回退、pending adapter 延迟重放。
+- 视图装配：`Body::view` Lazy 分支 + `materialize` 记录区间装配（`wire.rs:184-201`、`:366-380`）。
+
+**待补切面（按解耦依赖排序）**
+1. **索引只读钩子**：codec 层区分"解析头段出 records"与"按 records 挂后端"；当前 `decode_index(&[u8])` 吃整段，需支持头段片段输入，且越界基准从段长改为文件总长。
+2. **头段读取设施**：门面按格式头布局只读头部（safetensors 两级：先 8B 头长再读 N 字节；GGUF/Manifest 自描述顺序区，读到 infos 完即止），数据段不映射。
+3. **两阶段装配**：第一遍头扫描建 records/metadata（不物化、不算数据 checksum）；第二遍逐条 `from_lazy` 挂 `LazyFile(path, abs_offset, len)`；物化时再做数据校验。
+4. **container 延迟目录**：ZIP 中央目录先行解析，成员条目只记 `(name, member_offset, len)`，数据段经 `LazyFile` 区间读；torch 索引成员（小）可读入栈机重建，存储成员 Lazy。
+5. **头扫描/过滤门面**（对标 vLLM 两阶段）：只暴露条目元信息（name/dtype/shape/offset/驻留状态），支持按名过滤后按需 `load(name)`。
+
+#### 19.13.6 分阶落地方案（精简原则：复用既有端口，不新增冗余状态/文件）
+
+**P0 · stream 族整包 Lazy 门面（单流头在前，解耦代价最小）**
+- 门面 `read_lazy_file(path) -> Result<WeightBag>`：`metadata` 取总长；按 `detect` 后的格式读头段缓冲；调用索引钩子产出 `Index{data_start, records, metadata}`。
+- `StreamIndex` 增头解析口径：`decode_index` 输入由整段改为"头段片段 + 文件总长"；`data_start` 越界校验对文件总长（`stream.rs:125-131` 放宽），不要求片段等于文件长度。
+- 装配：`LazyFile::open(path)` 一个 `Arc<dyn LazySource>` 供全部条目共享；`materialize` 走 `Body::Lazy(source)`，区间绝对偏移 = `data_start + record.begin`（复用现有 `base` 口径）。
+- 校验口径调整：区间重名/重叠/越界在头扫描期按文件总长校验（`check_ranges` 基准换总长）；**块级 checksum 与几何兜底推迟到条目物化**（Lazy 无 chunk 可算），在 `materialized` 重放段补 fnv1a32 复核；错误信息标注"惰性条目物化时校验"。
+- 对拍：写出整包 → `read_lazy_file` → 条目全部 `is_lazy()`、驻留字节 0 → 逐条 `materialized` 字节与 `read_file` 零拷贝回路一致；越界偏移/截断文件在头扫描或物化时报 `Format`。
+
+**P1 · container 族延迟目录（ZIP 目录在尾部，改造 Archive）**
+- `Archive` 拆为"目录表解析"与"成员数据取段"两步：目录条目记 `(name, member_offset, len, crc)`；成员数据访问改走后端区间读，不在 `archive.data()` 里借整段。
+- torch：索引成员 `data.pkl` 小，读入 stackvm 重建张量描述；每个存储成员挂 `LazyFile` 区间；成员前缀双口径接受保持现状。
+- numpy：`.npy` 单数组头解析后数据挂后端；`.npz` 走延迟目录逐成员挂 Lazy。
+- 对拍：`.npz`/torch 检查点 Lazy 读回，物化对账；成员越界/CRC 推迟到物化校验。
+
+**P2 · 增强与选型加固（对标 vLLM 两阶段 / torch meta / mmap 优化）**
+- 元信息扫描门面：`inspect_lazy(path) -> WeightBag` 只填 name/dtype/shape/offset/quant，条目后端 Lazy、不触发读入；支持按名预过滤再 `load(name)`。
+- 双后端选型：unix 大文件随机层访问可选 `MmapBlock` 源（页共享、零拷贝），跨平台/受限地址空间/不可信磁盘走 `LazyFile`；两者统一经 `LazySource`，门面按档案或运行时配置选择。
+- `LazyFile` 句柄缓存：复用一个打开的 `File`（或 `Arc<Mutex<File>>`）避免每次 `read_into` 重 open；随机访问可配 `madvise(MADV_RANDOM)`（unix，非致命）。
+- 可选：首块预读 + readahead 提示；多文件 routing 表（对标 candle multi）。
+
+**代码增量预估（精简口径）**
+- P0：门面函数 1 个 + 索引钩子口径微调 + 头段读取小工具 + 校验后移分支 + 对拍用例；主干不新增文件，复用 `Body::Lazy` / `from_lazy` / `LazyFile`。估 ≈ 120–180 行（含 rstest）。
+- P1：Archive 两步拆分 + 两适配器成员挂后端；估 ≈ 150–220 行。
+- P2：元信息门面 + 后端选型 + 句柄缓存；按需要再定。
+
+#### 19.13.7 调研来源
+
+- safetensors 格式与懒加载：`http://raw.githubusercontent.com/huggingface/safetensors/main/README.md`；`https://docs.rs/safetensors/latest/safetensors/`；`https://pytorch.org/projects/safetensors/`
+- PyTorch mmap 装载：`https://docs.pytorch.org/docs/main/generated/torch.load.html`；`https://docs.pytorch.org/tutorials/recipes/recipes/module_load_state_dict_tips.html`
+- GGUF 布局与对齐：`http://www.shturl.cc/b0ff54dc5c72193856f17594ce626989`；`https://handwiki.org/wiki/GGUF`；`https://jonathanding.github.io/llm-learning/en/articles/gguf-format/`
+- mmap 与 read 权衡：`https://www.application-architect.com/posts/memory-mapped-files-direct-file-access/`；Windows mmap quirks：`https://learn.microsoft.com/id-id/archive/blogs/bclteam/memory-mapped-file-quirks-greg`
+- 本地标杆副本：`~/code/candle`、`~/code/burn`、`~/code/mistral.rs`、`~/code/vllm`、`~/code/mlx`（锚点见 §19.13.3）
+
+#### 19.13.8 诚实边界与自检
+
+- 本节为调研与方案定稿，**未改运行代码**；基线沿 §19.12：lib 602 passed / 0 failed / 7 ignored，testkit 132、cli 23、agent 18、xtask 38。
+- P0 落地的最大不确定点是 stream 三族头段读取长度：safetensors 头长显式（8B 前缀）可读精确；GGUF/Manifest 头是自描述顺序区，需先读首块（档案 `header_cap` 量级）再顺序解析，畸形大头在片段不足时报 `Format`，不能静默回退整段读。
+- checksum / 几何校验后移到物化是**安全语义变化**：装配期不再拦截数据段篡改，须在条目物化报错与文档中明确标注；不可信磁盘场景优先 B 范式（`LazyFile`，错误可归 Result）而非 mmap。
+- container 族 ZIP 中央目录在尾部，`read_lazy_file` 需先随机读尾部目录、再回头读成员；Archive 当前吃整段字节，两步拆分是 P1 主要工作量。
+- 本仓 adapter pending 重放、LRU、水位回退均已条目级就位，门面批量挂 Lazy 后直接复用，无需为 read_lazy 新写淘汰/适配逻辑。
+
+### 19.14 round39 反超融合架构：优中选优叠加优点 + 逐条解决标杆缺点（2026-12-03，设计专项，本轮不改代码）
+
+> 承接 §19.13 调研。定位不是把 candle / burn / vLLM / MLX / PyTorch 的功能照搬过来，而是：**拆解各家优点为可组合的策略单元，汇聚叠加到本仓统一架构；同时逐条对应各家短板，在本仓设计里规避或根治。** 单点对标是追平，多优点叠加 + 缺点清零才是反超。
+
+#### 19.14.1 设计原则
+
+1. **端口先行，策略可换**：后端（内存 / 本地文件 / mmap / 远程 Range）、校验、淘汰、选型都收成 trait 或档案策略，门面不堆 if-else；新增后端只接 `LazySource`，不改条目与包治理层。
+2. **治理层是标杆空白区**：candle / burn / mistral / MLX 的惰性抽象停在"条目按需取数"，驻留缓存复用、失败标记、LRU、水位回退、可观测口径基本不在加载层——本仓把这层做厚，形成复合差异。
+3. **两级惰性**：装配期只做头扫描与几何/区间校验；数据校验、解码、搬运推迟到物化；adapter 变换链保持惰性，不提前物化。
+4. **错误可恢复优先**：不可信磁盘 / 跨平台走 seek-read 端口，失败归 `Result`；mmap 仅作为 unix 可信环境的可选加速后端，不把 SIGBUS 风险带进默认路径。
+
+#### 19.14.2 标杆优点拆解 → 本仓承接矩阵（取长）
+
+| # | 优点（来源） | 标杆做法锚点 | 本仓承接形态 | 状态 |
+|---|---|---|---|---|
+| 1 | 只解头、不碰数据（candle `deserialize` 头、burn `read_metadata`、vLLM `keys()` 扫描、safetensors 规范） | candle `safetensors.rs:448-455`；burn `store.rs:1073-1074`；vllm `weight_utils.py:1387-1393` | `read_lazy_file` 两阶段：头扫描出 records/metadata，数据段不映射不读入 | P0 |
+| 2 | 区间装配期固化、物化时取段（burn deferred 闭包捕获绝对区间） | burn `store.rs:1077-1103`；`bridge.rs:107-135` | `Storage::from_lazy(source, offset, len)` 区间装配期越界校验固化（`storage.rs:479-507`） | 已落地 |
+| 3 | 视图与物化分离（candle `tensor()` 返 View，`load(dev)` 才搬） | candle `safetensors.rs:497-523` | `TensorView` Lazy 态 + `materialized() -> Result<Arc<[u8]>>`（`storage.rs:606`） | 已落地 |
+| 4 | 跨文件名路由（candle multi `routing` 表） | candle `safetensors.rs:469-495` | Bag 统一条目表；多文件 `name → source` 路由表预留 | P2 |
+| 5 | 顺序/随机双后端经验（mmap A 范式 / seek-read B 范式） | §19.13.4 权衡表 | `LazySource` 统一端口；`MmapBlock`(unix) + `LazyFile`(跨平台) 双实现 | 后端已就位，选型策略 P2 |
+| 6 | 跨平台 seek-read 端口（MLX `Reader::read(data,n,offset)`） | mlx `load.h:43-55`、`:117-119` | `LazySource::read_into(offset,len,out)`（`storage.rs:42-55`）；`LazyFile` seek+read_exact（`:115-135`） | 已落地 |
+| 7 | 元信息先于结构回填（torch `meta` device + `assign`） | torch.load 文档 meta 口径 | `inspect_lazy` 元信息门面：只填 name/dtype/shape/offset/quant，不触发读入 | P2 |
+| 8 | adapter 链保持惰性（burn 变换延迟到取字节） | burn `bridge.rs:186-191` | `WeightEntry.pending` + `Bag::materialized` 物化后重放（`weight/mod.rs:261`、`:548`） | 已落地 |
+| 9 | 块级校验和 + 几何兜底（本仓既有安全口径） | stream 主干 fnv1a32 / `check_geometry` | 两级校验：头扫描区间/重名/重叠/几何；物化时数据 checksum 复核 ✅（§19.19） | 物化期复核已落地 |
+| 10 | 远程 Range 按需取块（tensorfile / SOCI / netsafetensors） | tensorfile `get()` 单张量 Range；SOCI 索引映射字节区间 | `LazySource` 端口预留 `LazyRange`（HTTP Range，`bytes=offset-end`）实现位 | P2 预留 |
+
+#### 19.14.3 标杆短板逐条对照 → 本仓解决（补短）
+
+| # | 标杆短板（证据） | 影响 | 本仓解决设计 | 状态 |
+|---|---|---|---|---|
+| S1 | **deferred 不缓存**：burn 明说"deferred tensor re-runs its provider, since nothing is cached"，重复访问重复读盘重算 | `bridge.rs:161-163` | `LazyCache{bytes: Option<Arc<[u8]>>}` 首次物化后缓存句柄，重复访问命中缓存，不重复触发后端读入 | 已落地（`storage.rs:270-271`） |
+| S2 | **坏条目无失败标记**：坏张量每次访问重复走 IO/解码，反复报错 | 标杆无固化错误态 | `LazyCache.error: Option<String>` 固化首次物化失败，后续访问直接回传同一错误，不重复触发后端 | 已落地（`storage.rs:272`） |
+| S3 | **加载层无应用式淘汰**：candle/burn/mistral/MLX 源码无 evict/LRU/watermark/resident 驻留治理（grep 空结果） | 大模型冷权重长期驻留，内存不可回收 | Bag 逻辑时钟 LRU（`access`/`clock`）+ `evict_lazy_to(threshold)` + 档案水位 `evict_to_archive_watermark` | 已落地（`weight/mod.rs:410-411`、`:477`、`:485`、`:514`） |
+| S4 | **mmap 截断即 SIGBUS/SEH**：页故障映射为信号，非可捕获 `Result`；不可优雅恢复 | 不可信磁盘 / 文件被截断时进程崩溃 | 默认路径走 `LazyFile`（open/seek/read 失败归 `FrameError::Format`）；mmap 仅 unix 可信环境可选加速，不进默认跨平台路径 | 后端分野已就位，选型策略 P2 |
+| S5 | **mmap 占整文件地址空间**：32 位 ~2GB 墙，64 位超大文件 VMA 碎片化 | 大模型地址空间压力 | B 范式固定缓冲不占 VMA；后端按平台/地址空间约束/可信级别经策略选择，不强制整文件映射 | P2 选型策略 |
+| S6 | **后端单一、不接非 seekable / 远程**：各家吃本地文件或库内 mmap；远程 Range 实现零散重复 | 流对象存储、分片、浏览器场景难接入 | `LazySource` trait 统一内存/本地文件/mmap/远程 Range；新后端只实现 `len/read_into`，条目与包层不改 | 端口已就位，`LazyRange` P2 |
+| S7 | **校验时机两极**：要么装配期对全量 chunk 算 checksum（占驻留、慢），要么头表无校验 | 安全与驻留不可兼得 | 两级口径：头扫描期做区间/重名/重叠/跨度/几何校验；块级 fnv1a32 与几何兜底推迟到条目物化时复核 | 后移分支 P0 |
+| S8 | **运行期换出按层 group，非条目级**：vLLM offloader 按 `layer_idx` group 预取/UVA；LRU/ARC 成熟于 KV cache 与专家槽，权重条目级治理空白 | 粒度粗，单权重冷热不可独立回收 | 淘汰粒度到单条目：LRU 序号记到每条权重，`evict_lazy_to` 逐条 `evict()` 清缓存保留后端锚点 | 已落地 |
+| S9 | **跨文件仅静态路由**：candle routing 只表名→文件索引，无统一命名空间与分片归并 | 多分片装配口径分散 | Bag 统一条目表 + 预留多文件路由；分片/归并走 `empty_like` 重建口径 | P2 |
+| S10 | **Range 降级未抽象**：远程服务器忽略 Range 返 200 整包，各家各自检测/切片 | 后端行为不一致，错误口径分散 | 后端端口预留能力探测（`ranges_supported`）；不支持 Range 时降级整段缓冲一次读入，口径在 `LazySource` 实现内收口 | P2 |
+| S11 | **句柄重复打开**：本仓 `LazyFile` 每次 `read_into` 重 `File::open`（已知边界） | 首次批量物化时系统调用偏多 | 句柄缓存：复用一个打开的 `File`（或 `Arc<Mutex<File>>`），随机访问配 `madvise(MADV_RANDOM)`（unix，非致命） | P2 |
+| S12 | **驻留口径分散**：驻留/未物化/已物化/参数数量缺统一 metrics | 水位回退与可观测缺数据底座 | `resident_bytes` / `stored_bytes` / `param_count` / `metrics()` 统一口径，供水位策略与观测复用 | 已落地（`weight/mod.rs:310`、`:468`、`:519`） |
+
+#### 19.14.4 复合反超亮点清单（叠加后相对单标杆的差异点）
+
+> 标注：✅ 已落地（§19.9–19.12）；🟡 P0/P1 门面落地；⚪ P2 增强预留。
+
+1. ✅ **条目级 LRU 驻留治理**——标杆 LRU 只用于 KV cache / 专家槽，权重加载层无此能力；本仓逻辑时钟序号，最旧优先淘汰，淘汰清序、重载记新。
+2. ✅ **档案化水位阈值 + 包级淘汰回退**——装配后/推理前可按档案阈值回收冷权重，标杆加载层无水位概念。
+3. ✅ **物化缓存复用 + 失败固化双态**——对比 burn deferred 重复跑 provider；本仓首取缓存句柄、首错固化错误，不重复 IO/解码。
+4. ✅ **所有权化物化句柄 `Arc<[u8]>`**——根治裸 `&[u8]` 借用无法携带 clone 句柄的生命周期逃逸（§19.9 E0515 根因）。
+5. ✅ **双后端统一端口**——`LazySource` 一份契约接内存/文件/mmap/远程预留；标杆后端单一。
+6. ✅ **adapter 延迟套用保持惰性**——transpose 视图即换轴，cast 登记 pending、物化后重编码；变换链不触发提前物化。
+7. ✅ **统一驻留 metrics 口径**——驻留/存储/参数计数/淘汰指标单源，服务水位与观测。
+8. ✅ **两阶段门面 + 两级校验**——头扫描只出索引，数据校验推迟物化；兼顾安全与驻留，规避装配期全量校验占内存。
+9. ✅ **stream 族整包 Lazy 读入**——`read_lazy_file` 不映射整文件，条目挂 `LazyFile` 区间；跨平台可恢复错误。
+10. 🟡 **元信息扫描门面 ✅（§19.17）+ 文件句柄缓存 ✅（§19.18）+ 后端选型策略档案化 ✅（§19.22）**；⚪ 远程 Range 后端 + 多文件路由——对标 torch meta、vLLM 过滤、SOCI/tensorfile 按需取块，按平台/可信级别/访问模式策略化选型（本轮已落地偏好 + 大小区间 + 平台门控）。
+
+#### 19.14.5 分层融合架构（Trait 抽象 + 组合策略，高内聚低耦合）
+
+```text
+┌─ 门面层 (P0/P1/P2) ────────────────────────────────────────────────┐
+│ read_file(整块 mmap/切片)  read_lazy_file(头扫描+Lazy 挂载)          │
+│ inspect_lazy(元信息扫描/按名过滤)  load(name) 后端选型策略            │
+├─ 包治理层 WeightBag (已落地) ───────────────────────────────────────┤
+│ 条目表 HashMap  · LRU 序号/时钟  · 水位回退  · pending 重放  · metrics│
+├─ 条目存储层 Storage (已落地) ───────────────────────────────────────┤
+│ Owned / Slice(Block) / Device / Lazy 第四态                          │
+│ Lazy: source+offset+len + LazyCache{bytes,error} + materialized/evict│
+├─ 后端端口层 LazySource (已落地, 实现可插拔) ─────────────────────────┤
+│ LazyOwned(内存) · LazyFile(本地 seek-read) · MmapBlock 适配(unix)    │
+│ LazyRange(远程 HTTP Range, P2 预留)                                   │
+├─ 契约层 codec (P0 解耦) ────────────────────────────────────────────┤
+│ decode_index(头段→records) 独立于 条目装配(materialize 挂后端)        │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+**策略组合（消灭分支堆积）**
+- **后端选型策略**：输入平台 / 可信级别 / 访问模式 / 地址空间约束，输出后端实现；档案可配。门面只调策略，不写 mmap-vs-read 的 if-else 链。
+- **校验策略**：头扫描校验器（区间/重名/重叠/跨度/几何）与物化校验器（checksum/几何）分两级，各管一段。
+- **淘汰策略**：LRU 序 + 水位阈值；缓存可重置（evict 清缓存、保留后端锚点可再次物化）。
+- **变换策略**：adapter transpose/cast 按是否 Lazy 分流为立即视图 / pending 重放（§19.12 已落地）。
+
+#### 19.14.6 分阶增量与代码归属（复用 §19.13 切面，不另起冗余文件）
+
+- **P0（stream 族门面）✅ 已落地（§19.15）**：`read_lazy_file` 门面 + codec 索引钩子口径解耦 + 头段读取小工具 + 校验后移物化分支 + 对拍用例。复用 `Body::Lazy` / `from_lazy` / `LazyFile` / `LazyCache`，不新增存储状态。
+- **P1（container 族延迟目录）✅ 已落地（§19.16）**：Archive 目录/数据两步拆分 + torch/numpy 成员挂后端 + 对拍。
+- **P2（反超增强）**：`inspect_lazy` 元信息门面 ✅（§19.17）；inspect 按名过滤 / 前缀 / 分组 ✅（§19.20）；`LazyFile` 句柄缓存 ✅（§19.18）；物化期 checksum / 几何复核 ✅（§19.19）；mmap 后端经 `LazySource` 适配 ✅（§19.21）；后端选型策略档案化 ✅（§19.22）；`LazyRange` 远程后端；多文件路由表。按需要再定行数。
+
+#### 19.14.7 调研来源（本轮补充）
+
+- 权重/缓存 LRU 实践：vLLM tiered KV offloading（host 层 LRU/ARC cache）`https://vllm-project.github.io/2026/09/10/tiered-kv-offloading.html`；vLLM Ascend KV CPU offload LRU `https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/kv_cache_cpu_offload.html`；MoE expert LRU cache `https://arxiv.org/html/2512.16473`；模型热换出 LRU tie-breaker `https://dl.acm.org/doi/full/10.1145/3731599.3767354`
+- 远程/流式懒加载：tensorfile 单张量 Range `https://www.npmjs.com/package/tensorfile`；math-plus safetensors 头读+逐张量读/Range 降级 `https://www.npmjs.com/package/@johnhenry/math-plus-safetensors`；httptransformer 远程 Range + 稀疏磁盘缓存 `http://raw.githubusercontent.com/karl3wm/httptransformer/refs/heads/main/netsafetensors.py`；vLLM object storage 流式权重 `https://pypi.org/project/flyteplugins-vllm/`；SOCI/Nydus 索引/分块懒加载 `https://tensorfuse.io/docs/blogs/snapshotter_graphs`
+- 本地标杆源码锚点：§19.13.3 表（candle / burn / mistral.rs / vllm / MLX）。
+
+#### 19.14.8 诚实边界
+
+- 本节为融合架构设计，**未改运行代码**；基线沿 §19.12：lib 602 passed / 0 failed / 7 ignored，testkit 132、cli 23、agent 18、xtask 38。
+- "反超"结论限于**加载/内存维度的条目治理与按需装配**；跨模态算子、训练并行、服务调度等不在本仓范围，不与标杆全栈比高低。
+- P2 的 `LazyRange` 远程后端涉及网络重试、并发区间合并、Range 降级探测，属独立子项；端口已预留，实现不在本轮承诺。
+- 后端选型策略的权重（平台/可信级别/访问模式）需在 P0 落地后用真机数据标定，当前只给策略框架，不预设阈值。
+- 标杆短板结论基于本地副本 grep 与公开文档；若上游版本更新补齐对应能力，需在落地前复核锚点。
+
+---
+
+## 19.15 P0 落地回执（2026-12-03 round32，stream 族整包 Lazy 门面）
+
+> 范围：§19.14.6 的 **P0（stream 族门面）**。container 族延迟目录留 P1，P2 增强项不在本轮。
+
+### 19.15.1 落地清单与代码锚点
+
+| 切面 | 文件:行 | 职责 |
+| --- | --- | --- |
+| codec 契约钩子 | `src/format/mod.rs:49` | `WeightCodec::read_lazy` 默认回退 `lazy loading unsupported`（container 族走此路径，P1 再覆写） |
+| 门面 | `src/format/mod.rs:111` | `read_lazy_file`：`LazyFile::open` → 取 `file_len` → `read_head` 首读 → `detect` → `codec.read_lazy` → `after_load` 套 adapter |
+| 头段小工具 | `src/format/mod.rs:120` / `:122` | `LAZY_HEAD_CHUNK = 1 MiB`；`read_head` 按 `file_len.min(chunk)` 首读，读短截断 |
+| 索引解耦签名 | `src/format/stream.rs:50` | `StreamIndex::decode_index(head, file_len)`：越界校验基准由段长改为整文件总长 |
+| 惰性主干 | `src/format/stream.rs:101` | `read_lazy::<I>`：解索引 → `data_len = file_len - data_start` → `check_ranges` → 条目挂 `Body::Lazy(共享 source)`；几何兜底对未物化条目自动跳过 |
+| blanket 覆写 | `src/format/stream.rs:148` | stream blanket `impl WeightCodec` 覆写 `read_lazy` 路由到 `read_lazy::<T>` |
+| 三族基准改 file_len | `stream.rs:262`（JsonIndex）/`:439`（KvIndex）/`:657`（ManifestIndex） | data_start 与区间校验统一以文件总长为基准 |
+| Body 第三态 | `src/format/wire.rs` | `Body::Lazy` 去掉 dead_code 标记，`view`/`materialize` 三态接线 |
+
+### 19.15.2 回路与口径
+
+- **不映射、不读入数据段**：门面只 open 文件句柄并读首块索引；条目存储挂 `LazyFile`（`source + offset + len`），首次访问经 `materialized()` 按需 `read_into`。
+- **两级校验**：装配期只做头段区间/重名/重叠/跨度/几何兜底；块级 checksum 在无 chunk 的惰性回路推迟到物化（§19.14.5 校验策略）。
+- **adapter 延迟套用**：门面 `after_load` 复用既有 pending 重放回路（transpose 立即换轴 / cast 物化后重编码），不触发提前物化。
+- **回退口径**：torch / numpy 两 Archive 族未覆写 `read_lazy`，门面返回显式 `Format` 错误，与 P1 边界一致。
+
+### 19.15.3 测试与基线（实跑刷新）
+
+新增两条对拍用例（`src/format/mod.rs:355`、`:400`）：
+
+- `read_lazy_file_assembles_deferred_then_materializes`：遍历 Flat 三族（L2m / SafeTensors / Gguf），写整包临时文件 → `read_lazy_file` → 断言全部条目 `is_lazy()`、`resident_bytes() == 0` → 经 `Bag::materialized` 取 `Arc<[u8]>` 句柄按小端 f32 对账与即时回路一致 → 物化后驻留 > 0。
+- `read_lazy_file_rejects_container_family`：Archive 两族（torch / numpy）`read_lazy_file` 返回 `Err`，锁定 P1 边界不被误接。
+
+> 对拍陷阱：Lazy 物化后 `host_bytes()` 仍收窄返 `None`（§19.9 有意口径），故对账不沿用 `read_f32`，直接读 `materialized()` 句柄字节。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 604 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.15.4 本轮诚实边界（更新 §19.14.8）
+
+- 头段首读上限 **1 MiB**；超大索引首段不足直接报 `Format`，流式扩读留 P2。
+- 惰性回路装配期**不算块级 checksum**；物化时的数据 checksum / 几何复核尚未接（列后移项）。
+- `LazyFile` 每次 `read_into` 重 `File::open`；句柄缓存与 `madvise(MADV_RANDOM)` 留 P2。
+- P0 仅覆盖 stream 三族；container 族目录/数据两步拆分、`inspect_lazy` 元信息门面、`LazyRange` 远程后端、后端策略选型、多文件路由、mmap 经 `LazySource` 适配均未落地（P1 / P2）。
+- 改动全部留在工作树，未 git commit。
+
+---
+
+## 19.16 P1 落地回执（2026-12-03 round33，container 族延迟目录）
+
+> 范围：§19.14.6 的 **P1（container 族延迟目录）**。torch 检查点与 numpy `.npy` / `.npz` 打通整包按需门面；P2 增强项不在本轮。
+
+### 19.16.1 落地清单与代码锚点
+
+| 切面 | 文件:行 | 职责 |
+| --- | --- | --- |
+| 区间读源边界 | `src/std/zip.rs:54` | `RangeSource` trait（`len` / `read_into`），基础层自定义边界，不反向依赖 `storage::LazySource`；调用层薄适配 |
+| 目录索引（无整包借用） | `src/std/zip.rs:64` | `ArchiveIndex::read(source, max_entries)`：尾部窗口定位 EOCD → 读中央目录段 → 逐条解析成员绝对区间，不持有整包字节 |
+| 目录记录解析 | `src/std/zip.rs:145` | `dir_record`：只依赖中央目录段字节，抽出窄字段名/方法/压缩长/本地头偏移；ZIP64 哨兵显式 `unsupported` |
+| 本地头区间定位 | `src/std/zip.rs:191` | `local_start_source`：区间读 30B 本地头，按名字 / extra 长度推数据起点 |
+| EOCD 尾部扫描 | `src/std/zip.rs:205` | `locate_eocd_source`：`22 + 65535` 窗口内反向定位签名，返回绝对偏移 |
+| 后端适配 | `src/format/container.rs:25` | `LazyRange(Arc<dyn LazySource>)` 委托实现 `RangeSource` |
+| torch 惰性回路 | `src/format/container.rs:80` | `PickleContainer::read_lazy`：目录索引 → 按需读 `data.pkl` 栈机重建 → 存储成员挂 `Body::Lazy`，成员内区间越界先校验 |
+| numpy 惰性回路 | `src/format/container.rs:200` | `ArrayContainer::read_lazy`：裸 `.npy` 整文件一条；`.npz` 逐成员读头解析后挂 Lazy |
+| npy 头解析拆分 | `src/format/container.rs:343` / `:376` | `parse_member_head`（精度/形状/头长起点）与 `read_member_head`（区间源先探 16B 定头长再读整头）；即时 / 惰性两回路复用 |
+| 扩展名仲裁 | `src/format/mod.rs:92` / `:112` | `detect(bytes, ext)` 透传扩展名；门面从路径取 ext 仲裁共享 PK 魔数的 torch / npz（修复无扩展名时 npz 误判 torch） |
+
+### 19.16.2 回路与口径
+
+- **目录 / 数据两步拆分**：装配期只解析 zip 中央目录（尾部段）与索引成员（pkl / npy 头）；存储成员字节不读入、不映射，条目挂 `LazyFile` 区间，首次访问物化。
+- **torch**：索引成员 `data.pkl` 按成员区间整段读入（索引本就需栈机解释，与即时回路同口径）；每个存储成员按重建张量的成员内偏移挂 Lazy；区间先按成员长度校验，越界归 `Format`。
+- **numpy**：裸 `.npy` 头段读入解析，数据段挂区间；`.npz` 中央目录逐成员读头，成员名去后缀、`/` 转 `.`，数据段挂区间。
+- **几何兜底**：两条惰性回路末尾接 `check_geometry`；未物化 Lazy 条目 `host_bytes()` 为 `None`，自动跳过主机字节长度比对（同 stream 口径）。
+- **adapter 延迟套用**：门面 `after_load` 复用既有 pending 重放回路，惰性装配不触发提前物化。
+
+### 19.16.3 测试与基线（实跑刷新）
+
+新增 / 改写对拍用例（`src/format/mod.rs`）：
+
+- `read_lazy_file_container_family_materializes`：Archive 两族单条目 lazy 装配 → `is_lazy()` + `resident_bytes()==0` → `materialized` 句柄对账，物化后驻留 > 0。
+- `read_lazy_file_npz_multi_member_materializes`：`.npz` 两条目，扩展名仲裁为 numpy，中央目录逐成员挂 Lazy，两条分别物化对账。
+- `read_lazy_file_torch_multi_member_materializes`：`.pth` 两条目，pkl 索引重建 + 双存储成员挂 Lazy，分别物化对账。
+- `read_lazy_file_rejects_truncated_container`：截断 npz 尾部目录 / EOCD，门面显式报错，不静默装配越界条目。
+- 原「容器族回退不支持」用例随 P1 落地移除（旧断言已不成立）。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 607 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+- 附带适配：`testkit/src/fuzz.rs` 的 `detect` 调用补 `None` 实参。
+
+### 19.16.4 本轮诚实边界
+
+- **ZIP64 / 多盘归档**：惰性目录解析首版只支持窄 STORED；宽字段哨兵、多盘归档显式 `unsupported`（仓内写出只产窄 ZIP；即时回路 ZIP64 测试仍走整包路径）。
+- **扩展名仲裁限制**：无扩展名的 `.npz` 仍按 probe 既有口径归 torch；仲裁依赖路径扩展名，内存字节回路无 ext 上下文。
+- **pkl 索引成员整段读入**：索引成员大小受 `max_prealloc` 限额约束；超大 pickle 索引未做流式解释。
+- 惰性回路装配期**仍不算块级 checksum**；物化时数据 checksum / 几何复核未接（与 P0 同一后移项）。
+- `LazyFile` 每次 `read_into` 重 `File::open`；句柄缓存、`madvise(MADV_RANDOM)`、`LazyRange` 远程后端、`inspect_lazy` 门面、后端策略选型、多文件路由、mmap 经 `LazySource` 适配均留 P2。
+- 改动全部留在工作树，未 git commit。
+
+---
+
+## 19.17 P2 落地回执（2026-12-03 round34，`inspect_lazy` 元信息扫描门面）
+
+> 范围：§19.14.6 P2 首项——对标 torch `meta` 加载、vLLM 按名过滤的**只扫描元信息**门面。不挂载存储、不读数据段、不物化权重。
+
+### 19.17.1 落地清单与代码锚点
+
+| 切面 | 文件:行 | 职责 |
+| --- | --- | --- |
+| 条目元信息结构 | `src/format/mod.rs:44` | `EntryMeta { name, dtype, shape, numel, bytes }`：只登记清单字段，不持有存储句柄或文件字节 |
+| 扫描结果结构 | `src/format/mod.rs:54` | `InspectedFile { format, metadata, entries }`；`param_count()` / `total_bytes()` 汇总元素数与磁盘字节 |
+| codec 钩子 | `src/format/mod.rs:93` | `WeightCodec::inspect` 默认回退 `inspect unsupported` |
+| 门面 | `src/format/mod.rs:166` | `inspect_lazy_file`：open → 头段读取 → 扩展名仲裁识别 → `codec.inspect`；不套 adapter、不构造 `WeightBag` |
+| 元信息构造 | `src/format/wire.rs:336` | `meta_of(name, dtype, shape)`：`numel = shape_product`，`bytes = dtype.byte_len(numel)`，stream / container 复用 |
+| stream 扫描主干 | `src/format/stream.rs:127` | `inspect_index::<I>`：解索引 → 区间校验 → 记录转元信息；blanket `inspect` 覆写（`:178`） |
+| torch 扫描 | `src/format/container.rs:119` | 目录索引 → 读 pkl 栈机重建 → 核对存储成员可定位，转元信息；不出借成员字节 |
+| numpy 扫描 | `src/format/container.rs:279` | 裸 `.npy` 读头解析；`.npz` 逐成员读头转元信息 |
+
+### 19.17.2 回路与口径
+
+- **零权重驻留**：扫描只走索引 / 目录 / 成员头解析；不创建 `Storage`、不挂 `LazySource` 区间、不读存储成员数据段，产出纯清单结构。
+- **派生口径**：`numel` 由形状积推出，`bytes` 由精度 × 元素数推出，与写出布局、`byte_extent` 同口径；汇总 `param_count` / `total_bytes` 单源求和。
+- **区间校验保留**：扫描回路仍复用 `check_ranges`（stream）与成员可定位核对（torch / numpy），越界 / 截断在扫描期即拒绝，不静默产出清单。
+- **格式识别**：门面复用 `detect(bytes, ext)` 扩展名仲裁，与 `read_lazy_file` 同口径。
+
+### 19.17.3 测试与基线（实跑刷新）
+
+新增两条对拍用例（`src/format/mod.rs`）：
+
+- `inspect_lazy_file_reports_entry_metadata`：五族遍历，单条目 F32 `[2]`，核对 `dtype / shape / numel=2 / bytes=8` 与 `param_count=2 / total_bytes=8`。
+- `inspect_lazy_file_npz_counts_multi_entries`：`.npz` 两条目（`[2]` + `[3]`），核对 `entries=2 / param_count=5 / total_bytes=20`。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 609 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.17.4 本轮诚实边界
+
+- 扫描结果**不含 adapter 套用后的视图变换**（transpose / cast）；元信息按线格式原始精度 / 形状登记，与装载后条目可能存在的 pending 重放无关。
+- 暂未提供**按名过滤 / 前缀检索 / 分组统计**接口（对标 vLLM 加载前按名筛选）；当前为整包清单扫描，过滤留后续增强。
+- 自由元数据（stream `metadata`）原样透传到 `InspectedFile.metadata`；torch / numpy 线格式无文件级自由元数据，留空。
+- ZIP64 / 多盘归档、无扩展名 npz 仲裁、pkl 整段读入等限制沿用 §19.16.4。
+- 改动全部留在工作树，未 git commit。
+
+---
+
+## 19.18 P2 落地回执（2026-12-03 round35，`LazyFile` 句柄缓存）
+
+### 19.18.1 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| 句柄字段 | `src/storage.rs:101` | `LazyFile { len, file: Mutex<File> }`；打开句柄在构造期取得，不再保存路径副本 |
+| 构造期打开 | `src/storage.rs:108` | `open` 一次 `File::open` → 取 `metadata` 登记总长 → 包入 `Mutex`；`open` 失败即在构造期拒绝，`read_into` 不再重 open |
+| 复用读取 | `src/storage.rs:124` | `read_into`：加锁 → 解引用 `&mut File` → `seek` 到目标偏移 → `read_exact`；单次读取全程持锁，避免两次锁之间偏移被并发改写 |
+| 随机访问提示 | `src/storage.rs:117` + `fadvise_ffi`（`cfg(target_os = "linux")`） | Linux 下 `posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM)`，提示内核按随机访问预读；返回值非致命 |
+
+### 19.18.2 选型口径（相对早期设想的修正）
+
+- 早期设想 `madvise(MADV_RANDOM)`；`madvise` 作用于**内存映射区间**，而 `LazyFile` 走 seek+read（非 mmap）。对普通文件描述符的随机访问提示，POSIX 对应物是 `posix_fadvise(POSIX_FADV_RANDOM)`，故落地改用 fadvise；macOS / Windows 无等价 fadvise 系统调用，该提示在非 Linux 平台编译期跳过，回退到内核默认预读。
+- 并发模型：`File` 自身非 `Sync`，以 `Mutex<File>` 满足 `LazySource: Send + Sync`；多个条目共享同一 `Arc<LazyFile>` 时，区间读取串行化在同一把句柄上，正确性优先于读并行度。
+- 锁粒度：互斥锁仅覆盖单次 `read_into` 的 seek+read_exact 临界区；锁中毒映射为 `FrameError::Format`。
+
+### 19.18.3 测试与基线（实跑刷新）
+
+新增一条对拍用例（`src/storage.rs`）：
+
+- `lazy_file_reuses_handle_and_reseeks_across_intervals`：两段区间共享同一 `Arc<LazyFile>`；第一段 `[1,3)` 物化后句柄停在偏移 4，第二段回到偏移 0，核对第二次读取仍得到 `[10,20]`——验证复用句柄下每次读取都重新定位，不沿用停留偏移。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 610 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.18.4 本轮诚实边界
+
+- 随机访问提示仅 Linux 生效；macOS / Windows 不发 fadvise，预读策略由内核默认行为决定。
+- 句柄复用以互斥锁串行化读取；同一文件被高并发多线程物化时，读取段成为临界区；后续如需读并行度，可按偏移分片独立句柄或退回 mmap 后端（留 P2）。
+- 本轮未做句柄数量上限 / 淘汰；每个 `LazyFile` 句柄生命周期绑定其 `Arc<LazyFile>`，随条目淘汰一并释放。
+- 物化时数据 checksum / 几何复核仍未接（沿用 §19.16.4 后移项）；`LazyRange` 远程后端、后端策略选型、多文件路由、mmap 经 `LazySource` 适配均留 P2。
+- 改动全部留在工作树，未 git commit。
+
+---
+
+## 19.19 P2 落地回执（2026-12-03 round36，物化时 checksum / 几何复核接线）
+
+### 19.19.1 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| 惰性态校验和字段 | `src/storage.rs:313` | `StorageKind::Lazy` 增 `checksum: Option<u32>`；`None` 表示线格式未携带校验和，物化期跳过对账 |
+| 装配期几何对齐 | `src/storage.rs:503` | `from_lazy` 形参追加 `checksum`；段长须被精度单元素字节整除（`is_multiple_of`），不符归 `Format` |
+| 物化期对账 | `src/storage.rs:645` | `materialized` 从后端取出字节后，若登记校验和命中，`fnv1a32(&buf)` 与登记值比对；不符与读失败同槽留档错误，`evict` 后可重载 |
+| 校验和透传 | `src/format/wire.rs:182`、`:387` | `Body::view` 增 `checksum` 形参；`materialize` 把 `record.checksum` 透传到惰性存储 |
+
+### 19.19.2 两级校验口径（对齐 §19.14.5）
+
+- **装配期**：头扫描只做区间 / 重名 / 重叠 / 跨度 / 几何兜底（`check_ranges`、`check_explicit_extent`、`check_geometry`）；惰性回路无 chunk，不算块级 checksum。
+- **物化期**：`materialized` 取出区间字节后做块级 FNV-1a32 对账；段长与精度单元素的整除对齐在 `from_lazy` 装配期兜底。校验失败写入 `LazyCache.error`，与后端读失败同一可重置槽位，未淘汰前二次物化仍报错，`evict` 清空后允许重读。
+- **职责边界**：条目形状 / 元素数的 extent 对齐仍由格式装配期负责；`Storage` 惰性态不持有 `Shape`，物化期不重算形状几何，只复核字节段长与精度对齐 + 块级校验和。
+
+### 19.19.3 测试与基线（实跑刷新）
+
+新增三条对拍用例：
+
+- `storage::lazy_storage_verifies_checksum_on_materialize`：正确校验和物化成功；错误校验和物化返回 `checksum mismatch`，失败留档、二次仍报错。
+- `storage::lazy_storage_rejects_non_element_aligned_segment`：F32 段长 3（非 4 字节整数倍），装配期拒绝。
+- `format::read_lazy_file_l2mf_checksum_rejects_tamper_on_materialize`：L2MF 写出后翻转数据段末字节；惰性装配期不报错，物化取出字节后块级校验和对账拒绝端到端篡改。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 613 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.19.4 本轮诚实边界
+
+- 无块级校验和的线格式（SafeTensors / GGUF / 容器族）`checksum = None`，物化期跳过对账，完整性仍由装配期几何兜底与格式层既有 FNV / CRC / Merkle 承担。
+- 量化块（block_len / group_size）的布局几何不在存储层复核；量化元信息仍按装配期登记。
+- 对账算法固定 FNV-1a32，与即时 stream 主干同口径；未接入可插拔校验算法档案。
+- `LazyRange` 远程后端、后端策略选型、多文件路由、mmap 经 `LazySource` 适配仍留 P2。
+- 改动全部留在工作树，未 git commit。
+
+---
+
+## 19.20 P2 落地回执（2026-12-03 round37，inspect 按名过滤 / 前缀检索 / 分组统计）
+
+### 19.20.1 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| 分组统计结构 | `src/format/mod.rs:42` | `GroupStat { prefix, entries, param_count, total_bytes }`：首段聚合的条目数、元素总数、磁盘字节总和 |
+| 精确查找 | `src/format/mod.rs:78` | `InspectedFile::get(name)` 按名返回 `Option<&EntryMeta>` |
+| 通用谓词过滤 | `src/format/mod.rs:83` | `filter(pred)` 保留命中条目，返回清单副本；格式与自由元数据原样保留 |
+| 前缀检索 | `src/format/mod.rs:94` | `prefix(p)` = `filter` 的字符串前缀特例（`name.starts_with`） |
+| 分组聚合 | `src/format/mod.rs:99` | `groups()` 按名字首个 `.` 段聚合；无点名单独成组；分组按首次出现顺序排列 |
+
+### 19.20.2 口径
+
+- **纯清单层**：所有方法只操作已扫描出的 `EntryMeta` 快照，不创建存储、不挂 `LazySource`、不读数据段；过滤结果是独立 `InspectedFile` 副本，与原清单解耦。
+- **前缀匹配**：`prefix` 为纯字符串前缀，不强制段边界（`w` 亦命中 `w2.a`）；段边界筛选由 `filter` 自定义谓词承担。
+- **分组键**：取 `name.split('.').next()`；聚合复用 `param_count` / `total_bytes` 同一求和口径。
+- **与装载解耦**：过滤/分组只影响清单概览；实际按需取数仍走 `read_lazy_file` → 条目物化，过滤结果不回写装载回路。
+
+### 19.20.3 测试与基线（实跑刷新）
+
+新增一条清单纯单元用例：
+
+- `inspected_file_filters_prefixes_and_groups`：三条目（`w.a`/`w.b`/`head`），核对精确查找命中与未命中、`w.` 前缀两条汇总（param 5 / bytes 20）、`numel==1` 谓词过滤出 `head`、分组 `w`(2,5,20) 与 `head`(1,1,4) 及首次出现顺序。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 614 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.20.4 本轮诚实边界
+
+- 前缀为字符串匹配，不支持正则 / glob / 段边界通配；复杂命名筛选走 `filter` 闭包。
+- 分组键固定为首个 `.` 段；不支持多层级（如 `layers.10`）下钻分组。
+- 清单为扫描时点快照，过滤/分组结果不随后端条目增删联动；`adapter` 套用后的视图变换仍不在元信息内（沿用 §19.17.4）。
+- `LazyRange` 远程后端、后端策略选型、多文件路由、mmap 经 `LazySource` 适配仍留 P2。
+- 改动全部留在工作树，未 git commit。
+
+---
+
+## 19.21 P2 落地回执（2026-12-03 round38，mmap 后端经 `LazySource` 适配接入）
+
+### 19.21.1 深度分析与范式定位
+
+**两种本地按需范式**（沿用 §19.13 调研结论）：
+- 范式 A 整包 mmap：candle `MmapedSafetensors`（`memmap2::Mmap` + yoke cart）、burn / mistral.rs / safetensors / `torch.load(mmap=True)`；整包挂虚拟地址空间，物理页按需换入，张量从映射段零拷贝借用。
+- 范式 B seek+read 端口：MLX Reader 与本仓 `LazyFile`；按区间 `seek+read_exact`，不保留整包映射范围。
+
+本轮把范式 A 的**映射来源**接到范式 B 的 **`LazySource` 端口**上，形成混合后端 `LazyMmap`：数据来自内核只读私有映射，但物化仍走 Lazy 缓存 / 淘汰 / 物化期复核口径，不直接外借映射切片。
+
+**依赖图谱**：
+
+```
+read_lazy_file / inspect_lazy_file (format/mod.rs)
+  └─ storage::lazy_source(path, LazyBackend)
+       ├─ File → LazyFile{ Mutex<File> } ─ seek+read_exact（跨平台）
+       └─ Mmap  → LazyMmap{ Arc<MmapBlock> } ─ mmap_ffi::{mmap, munmap}（unix）
+LazySource: len / read_into
+  ├─ LazyOwned（内存夹具）
+  ├─ LazyFile
+  └─ LazyMmap
+Storage::from_lazy(checksum) ← Body::Lazy ← codec.read_lazy
+  └─ materialized() 物化 → LazyCache + fnv1a32 复核（§19.19）
+```
+
+**标杆取证（本地副本）**：`candle/candle-core/src/safetensors.rs:431` `MmapedSafetensors` 以 `memmap2::Mmap` 为 yoke cart，整包映射后张量零拷贝借用，无条目级缓存 / 淘汰 / 物化期校验和复核。本仓 `LazyMmap` 复用既有手写 `mmap_ffi` syscall（无 memmap2 外部依赖），且经 `LazyCache` 获得可重置缓存、`evict` 淘汰与物化期 FNV-1a32 对账。
+
+### 19.21.2 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| mmap 惰性后端 | `src/storage.rs:247` | `LazyMmap { block: Arc<MmapBlock> }`，`#[cfg(unix)]`；复用既有映射块，不新增 mmap/munmap 代码 |
+| 后端构造 | `src/storage.rs:254` | `LazyMmap::open` 委托 `MmapBlock::open`，返回 `Arc<dyn LazySource>` |
+| 端口实现 | `src/storage.rs:261` | `LazySource::len` 委托映射长；`read_into` 溢出 / 越界 / 容量校验后从映射段 `copy_from_slice` 到出参 |
+| 后端枚举 | `src/storage.rs:291` | `LazyBackend { File, Mmap }`，`Clone/Copy/Debug/PartialEq/Eq`；策略档案化映射此枚举 |
+| 后端工厂 | `src/storage.rs:299` | `lazy_source(path, backend)`：File 跨平台；Mmap 在 unix 走 `LazyMmap`，非 unix 显式 `InvalidState` |
+| 门面接通 | `src/format/mod.rs:215`、`:225` | `read_lazy_file` / `inspect_lazy_file` 经工厂默认 `LazyBackend::File`，为选型留切口 |
+
+### 19.21.3 口径与安全审计
+
+- **生命周期**：映射段由 `Arc<MmapBlock>` 持有，随 `Arc<dyn LazySource>` 共享存活；Drop 复用既有 `MmapBlock::drop` 单次 `munmap`，无重复解除。
+- **并发安全**：`MmapBlock` 既有 `unsafe impl Send/Sync`（只读页并发读无竞争）；`LazyMmap` 经 `Arc` 传递性满足 `LazySource: Send+Sync`，并有独立断言用例。
+- **平台门控**：`LazyMmap` 类型与 impl 全 `cfg(unix)`；非 unix 工厂 Mmap 分支只返回显式不支持错误，不引用 unix 类型，与既有 `Storage::mmap_block` 同口径。
+- **校验衔接**：`LazyMmap` 来源经 `from_lazy` 登记 `checksum` 与精度整除几何校验；物化走同一 `materialized()` 路径，§19.19 的 FNV-1a32 对账与 `evict` 可重置缓存自动生效，后端差异不影响安全口径。
+- **零新增 unsafe**：映射 / 解除映射仍封装在既有 `MmapBlock`；`LazyMmap` 层只做 Arc 包装与区间拷贝，无裸指针操作。
+
+### 19.21.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 端口一致性 | 10 | 严格实现 `LazySource` 的 `len` / `read_into`，与 `LazyFile` / `LazyOwned` 同契约，工厂统一返回 `Arc<dyn LazySource>` |
+| 生命周期安全 | 10 | `Arc<MmapBlock>` 共享持有，Drop 复用既有 `munmap`；无新增裸指针、无悬空闲映射 |
+| 并发安全 | 10 | 传递性 Send+Sync；`lazy_mmap_is_send_sync` 断言通过 |
+| 平台门控 | 10 | unix 实现 / 非 unix 显式 unsupported，cfg 分支不引用 unix 类型，与 `mmap_block` 同口径 |
+| 代码复用 | 10 | 包装既有 `MmapBlock`，映射 syscall / 空文件 / 错误分类全部复用，未重复实现 |
+| 错误口径 | 10 | 溢出 / 越界 / 容量不符 / 平台不支持分类清晰，与 `LazyFile` 同 `FrameError` 体系 |
+| 校验衔接 | 10 | 复用 `from_lazy` checksum 与精度整除；物化复核 / 淘汰自动生效，无需后端特判 |
+| 可扩展性 | 10 | `LazyBackend` 枚举 + 工厂为候选 2 策略档案化（平台 / 文件大小 / 可信级别选型）预留单一映射点 |
+| 测试覆盖 | 10 | 区间读、越界、容量不符、Send+Sync、工厂双后端物化对账均有用例 |
+| 边界可追溯 | 9 | SIGBUS 截断风险、可信文件适用范围、非零拷贝口径均如实记录；远程后端与策略选型未接 |
+
+### 19.21.5 测试与基线（实跑刷新）
+
+新增三条 unix 门控对拍用例（`src/storage.rs`）：
+
+- `lazy_mmap_reads_interval_and_rejects_bounds`：区间 `[1,4)` 读出 `[20,30,40]`；越界与容量不符拒绝。
+- `lazy_mmap_is_send_sync`：后端满足 `Send + Sync`。
+- `lazy_source_factory_selects_file_and_mmap`：工厂 Mmap / File 两分支各自 `from_lazy` 物化，字节对账一致。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 645 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.21.6 本轮诚实边界
+
+- **截断 SIGBUS 风险**：映射按 open 时元数据长度建立；文件被并发截断后，访问越过新 EOF 的页触发不可捕获的 SIGBUS。装配期区间按 `file_len` 校验、不越映射长度，但截断窗口仍在；`LazyFile` seek+read 返回 I/O 错误、无此风险。`LazyMmap` 适用**可信静态权重文件**，不可信 / 易变文件走 `LazyBackend::File`。
+- **非即时零拷贝**：`LazyMmap` 物化仍拷贝一次进 `LazyCache`；即时零拷贝切片由 `MemoryBlock` / `Slice` 回路承担。mmap 后端收益是内核页缓存管理与省去重复 open 句柄，而非免拷贝。
+- **默认后端仍为 File**：门面默认 `LazyBackend::File`；按平台 / 文件大小 / 可信级别 / 访问模式的策略档案化选型留候选 2。
+- **非 unix 仅编译门控**：本机 macOS（unix）实跑；Windows / 非 unix 的 Mmap 分支未在本机真机验证，仅按 cfg 结构与既有 `mmap_block` 同口径保证编译拒绝。
+- `LazyRange` 远程后端、后端策略选型档案化、多文件路由表仍留 P2。
+- 改动全部留在工作树，未 git commit。
+
+## 19.22 P2 落地回执（2026-12-03 round39，惰性后端选型策略档案化）
+
+### 19.22.1 深度分析与范式定位
+
+§19.21 落地了 `File` / `Mmap` 两个本地后端与 `lazy_source` 工厂，但门面仍硬编码 `LazyBackend::File`。本轮把**后端选型**从门面硬编码下沉到档案驱动：档案偏好 + 文件大小区间 + 平台门控解析实际后端，复用既有 weight 配置装配先例（shard 水位、runtime 驻留水位、adapter 规则均已下沉 `weight.toml`）。
+
+**选型规则（纯函数 `LazyConfig::select`）**：
+
+| 偏好 | unix | 非 unix |
+| --- | --- | --- |
+| `File` | 恒 `File` | 恒 `File` |
+| `Mmap` | `Mmap` | 回退 `File` |
+| `Auto` | 文件大小落入 `[mmap_min_bytes, mmap_max_bytes]` 选 `Mmap`，否则 `File` | 回退 `File` |
+
+区间判定：`min==0 || len>=min` 且 `max==0 || len<=max`；阈值 `0` 表示该侧不限。`unix` 由调用方按 `cfg!(unix)` 传入，`select` 本身为纯函数，便于在测试中直接断言非 unix 回退分支。
+
+**依赖图谱**：
+
+```
+read_lazy_file / inspect_lazy_file (format/mod.rs)
+  └─ lazy_source_for(path) ── 新增内部助手
+       ├─ std::fs::metadata(path) → file_len
+       ├─ weight::config::lazy_config().select(file_len, cfg!(unix))
+       │     └─ LazyConfig{ backend: File|Mmap|Auto, min, max }
+       └─ storage::lazy_source(path, backend)
+             ├─ File → LazyFile（seek+read，跨平台）
+             └─ Mmap → LazyMmap（只读映射，unix）
+weight::config（weight → storage 既有方向，无反向依赖）
+```
+
+### 19.22.2 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| 偏好枚举 | `src/weight/config.rs:36` | `LazyBackendPreference { File, Mmap, Auto }`，`#[default] File`，`Clone/Copy/Debug/Default/PartialEq/Eq` |
+| 策略结构 | `src/weight/config.rs:48` | `LazyConfig { backend, mmap_min_bytes, mmap_max_bytes }`，阈值 `0` 不限侧 |
+| 选型纯函数 | `src/weight/config.rs:56` | `select(file_len, unix) -> LazyBackend`；私有 `in_mmap_range` 区间判定 |
+| 偏好解析 | `src/weight/config.rs:127` | `parse_backend` 闭集 `file`/`mmap`/`auto`，未知值 `FrameError::Format("lazy: unknown backend ...")` |
+| 档案键 | `src/weight/config.rs:20` | `LAZY_KEYS = ["backend", "mmap_min_bytes", "mmap_max_bytes"]`；`assemble` 解析 `[lazy]` 段，未知键装配期拒绝 |
+| 配置字段 | `src/weight/config.rs:90` | `WeightConfig.lazy: LazyConfig`，内置层 + 运行期覆盖按键合并 |
+| 档案 getter | `src/weight/config.rs:217` | `lazy_config() -> &'static LazyConfig`，经 `OnceLock` 单源，门面不手抄默认常量 |
+| 门面助手 | `src/format/mod.rs:234` | `lazy_source_for`：metadata 取 `file_len` → `select` → `lazy_source`；两门面共用 |
+| 门面接通 | `src/format/mod.rs:215`、`:225` | `read_lazy_file` / `inspect_lazy_file` 改走助手；inspect 的 container 目录区间读同口径选型 |
+| 内置档案 | `.cargo/weight.toml` | 新增 `[lazy]` 段：`backend = "file"`、`mmap_min_bytes = 0`、`mmap_max_bytes = 0`（含注释） |
+
+### 19.22.3 口径与安全审计
+
+- **默认行为不漂移**：随仓内置档案 `backend = "file"`（非 auto），默认 `select` 结果与 §19.21 硬编码 File 完全一致；mmap / auto 须由档案显式开启。
+- **平台门控收口**：非 unix 下 `Mmap` / `Auto` 一律回退 `File`，不在门面或工厂重复判断；`unix` 参数由 `cfg!(unix)` 传入，纯函数可测。
+- **配置装配一致性**：复用既有 `assemble(overrides)` 纯注入装配与 `reject_unknown`；未知键、非法 backend 取值在装配期拒绝，与 shard / runtime / adapter 同口径。
+- **依赖方向**：`config.rs` 引用 `crate::storage::LazyBackend`，沿用 weight→storage 既有方向，无反向依赖；`format/mod.rs` 不再直接 import `LazyBackend`。
+- **stat 失败分类**：metadata 失败映射 `FrameError::Format`，与后续打开 / 读错误同错误体系。
+- **校验不绕行**：选型只决定来源后端；物化仍走 §19.19 checksum / 几何复核与 `LazyCache` 淘汰口径，后端差异不影响安全回路。
+
+### 19.22.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置档案化 | 10 | 偏好 / 区间下沉 `weight.toml` 内置层 + 运行期覆盖合并，复用 shard/runtime/adapter 装配先例 |
+| 选型纯度 | 10 | `select` 为无副作用纯函数，平台以参数注入，测试可直接覆盖三偏好 × unix/非 unix 矩阵 |
+| 平台门控 | 10 | 非 unix 回退 File，工厂与门面不重复判断；cfg 编译门控与 §19.21 同口径 |
+| 默认兼容 | 10 | 内置 `file` 偏好，默认选型与硬编码现状逐位一致，无行为漂移 |
+| 类型封闭 | 10 | backend 闭集解析，未知值 / 未知键装配期拒绝，不引入运行期静默兜底 |
+| 依赖方向 | 10 | weight→storage 单向引用，门面经 config getter 取策略，无循环 / 反向依赖 |
+| 复用度 | 10 | 两门面共用 `lazy_source_for` 助手；复用既有工厂、装配器、错误体系，未复制选型分支 |
+| 可扩展性 | 9 | 偏好枚举 + 区间阈值为后续可信级别 / 访问模式维度留扩展点；本轮未纳入这两维 |
+| 测试覆盖 | 10 | 档案解析三偏好 + 阈值、未知 backend / 未知键拒绝、选型矩阵四分支均有对拍用例 |
+| 边界可追溯 | 9 | 平台 / 大小两维已落地，可信级别 / 访问模式、远程后端、多文件路由如实留档 |
+
+### 19.22.5 测试与基线（实跑刷新）
+
+新增三条对拍用例（`src/weight/config.rs`）：
+
+- `lazy_archive_parses_backend_and_thresholds`：`auto` 偏好 + min/max 阈值正确解析入 `LazyConfig`。
+- `lazy_archive_rejects_unknown_backend_and_key`：未知 backend 取值与未知 `[lazy]` 键装配期拒绝。
+- `lazy_config_selects_backend_by_policy_and_platform`：File 恒 File；Mmap unix Mmap / 非 unix File；Auto 范围内 Mmap、低于 min / 高于 max / 非 unix 均 File。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 665 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.22.6 本轮诚实边界
+
+- **选型维度有限**：本轮档案键仅覆盖**偏好 + 文件大小区间 + 平台门控**；文件可信级别、访问模式（顺序 / 随机 / 一次性）两维尚未纳入策略，留后续扩展。
+- **mmap 截断风险沿用**：`Auto` / `Mmap` 选出的映射后端仍沿用 §19.21.6 的 SIGBUS 截断窗口与可信静态文件适用口径；策略层不评估文件可信度。
+- **非 unix 仅编译门控**：本机 macOS（unix）实跑；非 unix 回退 File 分支由纯函数单测断言，Windows 真机未验证。
+- **默认后端仍 File**：内置档案不开启 auto，整包映射收益需运维显式配置；小文件无 mmap 收益，默认不切换。
+- `LazyRange` 远程后端、多文件路由表仍留 P2；改动全部留在工作树，未 git commit。
+

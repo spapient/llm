@@ -9,15 +9,32 @@
 //! 核心只懂容器几何（条目名 / 区间 / 装配），成员如何描述张量由两个适配器各自承担。
 
 use super::wire::bad;
+use super::InspectedFile;
 use crate::dtype::DType;
 use crate::format::wire::{
-    byte_extent, check_rank, le_u16, le_u32, materialize, payload, plan, Body, DTypeTable, Record,
+    byte_extent, check_rank, le_u16, le_u32, materialize, meta_of, payload, plan, Body, DTypeTable,
+    Record,
 };
 use crate::format::{limits, spec, WeightCodec};
 use crate::std::error::Result;
 use crate::std::json::{parse, Json};
-use crate::std::zip::{build_stored, Archive};
+use crate::std::zip::{build_stored, Archive, ArchiveIndex, RangeSource};
+use crate::storage::LazySource;
 use crate::weight::{FormatKind, WeightBag};
+use std::sync::Arc;
+
+/// 上层按需后端 → zip 区间读源适配：基础层 `RangeSource` 不反向依赖 storage，签名同构委托。
+struct LazyRange(Arc<dyn LazySource>);
+
+impl RangeSource for LazyRange {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+        self.0.read_into(offset, len, out)
+    }
+}
 
 /// 按成员表装配 ZIP STORED 归档：名字与多段有序字节一一对应，分段落盘直接追加进 `out`。
 fn store_members(out: &mut Vec<u8>, members: Vec<(String, Vec<&[u8]>)>) {
@@ -60,6 +77,74 @@ impl WeightCodec for PickleContainer {
             materialize(&mut bag, record, body, entry.start())?;
         }
         Ok(bag)
+    }
+
+    fn read_lazy(
+        &self,
+        source: Arc<dyn LazySource>,
+        _head: &[u8],
+        _file_len: usize,
+    ) -> Result<WeightBag> {
+        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let declared = spec(FormatKind::Torch);
+        let index_name = declared.index_member.as_str();
+        let index_entry = arch.entry_where(index_name, |e| e.name().ends_with(index_name))?;
+        let mut pkl = vec![0u8; index_entry.len()];
+        source.read_into(index_entry.start(), index_entry.len(), &mut pkl)?;
+        let tensors = stackvm::rebuild(&pkl)?;
+        if tensors.is_empty() {
+            return Err(bad!("torch: no rebuilt tensor"));
+        }
+        let mut bag = WeightBag::new(FormatKind::Torch);
+        let body = Body::Lazy(source);
+        for tensor in tensors {
+            // 不同写出方对存储成员是否带归档根前缀不一致，两种都接受。
+            let member = format!("{}{}", declared.member_prefix, tensor.storage_key);
+            let rooted = format!("/{member}");
+            let entry = arch.entry_where(&member, |e| e.name() == member || e.name() == rooted)?;
+            let record = Record::at(tensor.name, tensor.dtype, tensor.shape, tensor.offset)?;
+            let [_, end] = record.range;
+            if end > entry.len() {
+                return Err(bad!(
+                    "torch: storage range out of member '{}'",
+                    entry.name()
+                ));
+            }
+            materialize(&mut bag, record, &body, entry.start())?;
+        }
+        crate::weight::ledger::check_geometry(&bag)?;
+        Ok(bag)
+    }
+
+    fn inspect(
+        &self,
+        source: Arc<dyn LazySource>,
+        _head: &[u8],
+        _file_len: usize,
+    ) -> Result<InspectedFile> {
+        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let declared = spec(FormatKind::Torch);
+        let index_name = declared.index_member.as_str();
+        let index_entry = arch.entry_where(index_name, |e| e.name().ends_with(index_name))?;
+        let mut pkl = vec![0u8; index_entry.len()];
+        source.read_into(index_entry.start(), index_entry.len(), &mut pkl)?;
+        let tensors = stackvm::rebuild(&pkl)?;
+        if tensors.is_empty() {
+            return Err(bad!("torch: no rebuilt tensor"));
+        }
+        let mut entries = Vec::with_capacity(tensors.len());
+        for tensor in tensors {
+            // 扫描阶段仍核对存储成员可定位，但不出借其字节、不挂载存储。
+            let member = format!("{}{}", declared.member_prefix, tensor.storage_key);
+            let rooted = format!("/{member}");
+            arch.entry_where(&member, |e| e.name() == member || e.name() == rooted)?;
+            entries.push(meta_of(tensor.name, tensor.dtype, tensor.shape)?);
+        }
+        Ok(InspectedFile {
+            format: FormatKind::Torch,
+            metadata: Vec::new(),
+            entries,
+        })
     }
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
@@ -143,6 +228,93 @@ impl WeightCodec for ArrayContainer {
             return Err(bad!("numpy: npz has no .npy member"));
         }
         Ok(bag)
+    }
+
+    fn read_lazy(
+        &self,
+        source: Arc<dyn LazySource>,
+        head: &[u8],
+        _file_len: usize,
+    ) -> Result<WeightBag> {
+        let mut bag = WeightBag::new(FormatKind::Numpy);
+        let body = Body::Lazy(source.clone());
+        // 裸 `.npy`：整文件即一条成员；`.npz` 走中央目录成员表。
+        if head.starts_with(array_magic()) {
+            let member_len = source.len();
+            let (dtype, shape, header_end) = read_member_head(&*source, 0, member_len)?;
+            let record = Record::at("array", dtype, shape, header_end)?;
+            if record.range[1] > member_len {
+                return Err(bad!("npy: data exceeds file"));
+            }
+            materialize(&mut bag, record, &body, 0)?;
+            crate::weight::ledger::check_geometry(&bag)?;
+            return Ok(bag);
+        }
+        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let suffix = &spec(FormatKind::Numpy).member_suffix;
+        let mut members = 0usize;
+        for entry in arch.entries() {
+            let Some(stem) = entry.name().strip_suffix(suffix) else {
+                continue;
+            };
+            members += 1;
+            if members > limits().max_prealloc {
+                return Err(bad!("numpy: npz member count"));
+            }
+            let (dtype, shape, header_end) =
+                read_member_head(&*source, entry.start(), entry.len())?;
+            let record = Record::at(stem.replace('/', "."), dtype, shape, header_end)?;
+            if record.range[1] > entry.len() {
+                return Err(bad!("numpy: member data exceeds entry '{}'", entry.name()));
+            }
+            materialize(&mut bag, record, &body, entry.start())?;
+        }
+        if members == 0 {
+            return Err(bad!("numpy: npz has no .npy member"));
+        }
+        crate::weight::ledger::check_geometry(&bag)?;
+        Ok(bag)
+    }
+
+    fn inspect(
+        &self,
+        source: Arc<dyn LazySource>,
+        head: &[u8],
+        _file_len: usize,
+    ) -> Result<InspectedFile> {
+        if head.starts_with(array_magic()) {
+            let member_len = source.len();
+            let (dtype, shape, _) = read_member_head(&*source, 0, member_len)?;
+            let entries = vec![meta_of("array".into(), dtype, shape)?];
+            return Ok(InspectedFile {
+                format: FormatKind::Numpy,
+                metadata: Vec::new(),
+                entries,
+            });
+        }
+        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let suffix = &spec(FormatKind::Numpy).member_suffix;
+        let mut entries = Vec::new();
+        let mut members = 0usize;
+        for entry in arch.entries() {
+            let Some(stem) = entry.name().strip_suffix(suffix) else {
+                continue;
+            };
+            members += 1;
+            if members > limits().max_prealloc {
+                return Err(bad!("numpy: npz member count"));
+            }
+            let (dtype, shape, _) = read_member_head(&*source, entry.start(), entry.len())?;
+            entries.push(meta_of(stem.replace('/', "."), dtype, shape)?);
+        }
+        if members == 0 {
+            return Err(bad!("numpy: npz has no .npy member"));
+        }
+        Ok(InspectedFile {
+            format: FormatKind::Numpy,
+            metadata: Vec::new(),
+            entries,
+        })
     }
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
@@ -229,6 +401,20 @@ fn member_header(dtype: DType, shape: &[usize], data_len: usize) -> Result<Vec<u
 /// 解析单个 `.npy` 成员：`[magic][major u8][minor u8][头长 u16|u32][头字典][原始数据]`。
 /// 版本、字段、元素类型与数据段长度全部校验；返回未命名记录与成员字节借用。
 fn parse_member(bytes: &[u8]) -> Result<Record> {
+    let (dtype, shape, header_end) = parse_member_head(bytes)?;
+    let record = Record::at("", dtype, shape, header_end)?;
+    if bytes.get(record.range[0]..record.range[1]).is_none() {
+        return Err(bad!(
+            "npy: data length {} != {}",
+            bytes.len() - header_end,
+            record.range[1] - header_end
+        ));
+    }
+    Ok(record)
+}
+
+/// 只解析成员头：精度、形状与数据段起点（`header_end`）；不校验数据段长度，长度校验由调用回路按载体口径完成。
+fn parse_member_head(bytes: &[u8]) -> Result<(DType, Vec<usize>, usize)> {
     let head = bytes
         .get(0..8)
         .ok_or_else(|| bad!("npy: magic truncated"))?;
@@ -257,15 +443,44 @@ fn parse_member(bytes: &[u8]) -> Result<Record> {
     .map_err(|_| bad!("npy: header not utf-8"))?;
 
     let (dtype, shape) = header_fields(header)?;
-    let record = Record::at("", dtype, shape, header_end)?;
-    if bytes.get(record.range[0]..record.range[1]).is_none() {
-        return Err(bad!(
-            "npy: data length {} != {}",
-            bytes.len() - header_end,
-            record.range[1] - header_end
-        ));
+    Ok((dtype, shape, header_end))
+}
+
+/// 从区间源读入一条 npy 成员头：先探 16 字节定头长，再读整头到缓冲解析；返回精度、形状、成员内数据起点。
+fn read_member_head(
+    source: &dyn LazySource,
+    base: usize,
+    member_len: usize,
+) -> Result<(DType, Vec<usize>, usize)> {
+    let probe_len = 16.min(member_len);
+    let mut probe = vec![0u8; probe_len];
+    source.read_into(base, probe_len, &mut probe)?;
+    let head = probe
+        .get(0..8)
+        .ok_or_else(|| bad!("npy: magic truncated"))?;
+    if !head.starts_with(array_magic()) {
+        return Err(bad!("npy: magic mismatch"));
     }
-    Ok(record)
+    let (header_start, header_len) = match head[6] {
+        1 => (10usize, usize::from(le_u16(&probe, 8, "npy u16")?)),
+        2 | 3 => (
+            12usize,
+            usize::try_from(le_u32(&probe, 8, "npy u32")?)
+                .map_err(|_| bad!("npy: header length"))?,
+        ),
+        major => {
+            return Err(bad!("unsupported: npy version {major}"));
+        }
+    };
+    let header_end = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| bad!("npy: header overflow"))?;
+    if header_end > member_len {
+        return Err(bad!("npy: header exceeds member"));
+    }
+    let mut header_buf = vec![0u8; header_end];
+    source.read_into(base, header_end, &mut header_buf)?;
+    parse_member_head(&header_buf)
 }
 
 /// npy 头字典 → JSON：Python 字面量（单引号 / 元组 / 尾逗号 / True / False）规范化后 复用仓内 JSON 解析器，不再自写字段扫描与引号配对。

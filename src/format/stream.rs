@@ -14,17 +14,20 @@
 //! | [`ManifestIndex`] | 文件级 Manifest JSON + 条目表（校验和、量化块字段） | L2MF（自有） | 按清单对齐、校验和 |
 
 use super::wire::bad;
+use super::InspectedFile;
 use crate::dtype::DType;
 use crate::format::wire::{
     align_up, bounded_count, check_explicit_extent, check_ranges, check_rank, dims, fnv1a32,
-    json_str_map, json_usizes, materialize, payload, plan, prefixed_text, quant_or_zero,
+    json_str_map, json_usizes, materialize, meta_of, payload, plan, prefixed_text, quant_or_zero,
     str_map_from_json, Body, Cursor, DTypeTable, Endian, Layout, Planned, Record, Writer,
 };
 use crate::format::WeightCodec;
 use crate::format::{limits, spec};
 use crate::std::error::{FrameError, Result};
 use crate::std::json::{encode, parse, Json};
+use crate::storage::LazySource;
 use crate::weight::{FormatKind, QuantMeta, WeightBag};
+use std::sync::Arc;
 
 pub(crate) use json::JsonIndex;
 pub(crate) use kv::KvIndex;
@@ -44,7 +47,8 @@ pub(super) trait StreamIndex: Send + Sync {
     const KIND: FormatKind;
 
     /// 解析头与索引：校验魔数 / 版本 / 上限，给出数据段起点、记录表与元数据。
-    fn decode_index(bytes: &[u8]) -> Result<Index>;
+    /// `head` 为文件首段缓冲（不含数据段），`file_len` 为整文件总长，越界校验以总长为准。
+    fn decode_index(head: &[u8], file_len: usize) -> Result<Index>;
 
     /// 编码头与索引（不含数据段）；`records[].range` 已由布局算出，元数据取自 `bag`。
     fn encode_index(records: &[Record], bag: &WeightBag) -> Result<Vec<u8>>;
@@ -68,7 +72,7 @@ pub(super) trait StreamIndex: Send + Sync {
 fn read<I: StreamIndex>(body: &Body<'_>) -> Result<WeightBag> {
     let what = I::KIND.short_name();
     let bytes = body.bytes()?;
-    let index = I::decode_index(bytes)?;
+    let index = I::decode_index(bytes, bytes.len())?;
     let data = bytes
         .get(index.data_start..)
         .ok_or_else(|| bad!("{what}: data segment overruns body"))?;
@@ -93,6 +97,52 @@ fn read<I: StreamIndex>(body: &Body<'_>) -> Result<WeightBag> {
     Ok(bag)
 }
 
+/// 惰性读入主干：头段解索引 → 区间按文件总长校验 → 条目挂共享按需后端，不读入数据段。
+/// 块级校验和在无 chunk 的惰性回路推迟到物化；几何兜底对未物化条目自动跳过。
+fn read_lazy<I: StreamIndex>(
+    source: Arc<dyn LazySource>,
+    head: &[u8],
+    file_len: usize,
+) -> Result<WeightBag> {
+    let what = I::KIND.short_name();
+    let index = I::decode_index(head, file_len)?;
+    let data_len = file_len
+        .checked_sub(index.data_start)
+        .ok_or_else(|| bad!("{what}: data segment precedes index"))?;
+    check_ranges(what, &index.records, data_len)?;
+
+    let mut bag = WeightBag::new(I::KIND);
+    for (key, value) in index.metadata {
+        bag.set_metadata(key, value);
+    }
+    let body = Body::Lazy(source);
+    for record in index.records {
+        materialize(&mut bag, record, &body, index.data_start)?;
+    }
+    crate::weight::ledger::check_geometry(&bag)?;
+    Ok(bag)
+}
+
+/// 元信息扫描主干：解索引 → 区间校验 → 条目元信息；不装配存储、不读数据段。
+fn inspect_index<I: StreamIndex>(head: &[u8], file_len: usize) -> Result<InspectedFile> {
+    let what = I::KIND.short_name();
+    let index = I::decode_index(head, file_len)?;
+    let data_len = file_len
+        .checked_sub(index.data_start)
+        .ok_or_else(|| bad!("{what}: data segment precedes index"))?;
+    check_ranges(what, &index.records, data_len)?;
+    let entries = index
+        .records
+        .iter()
+        .map(|r| meta_of(r.name.clone(), r.dtype, r.shape.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(InspectedFile {
+        format: I::KIND,
+        metadata: index.metadata,
+        entries,
+    })
+}
+
 /// 写出主干：规划 → 布局 → 记录 → 索引 → 对齐 → 载荷。数据段起点按档案自身起点计算， 因此先在独立缓冲装配整份档案，再追加进 `out`（写出契约为追加语义）。
 fn write<I: StreamIndex>(bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
     let planned = plan(bag)?;
@@ -114,6 +164,24 @@ impl<T: StreamIndex> WeightCodec for T {
 
     fn read_body(&self, body: &Body<'_>) -> Result<WeightBag> {
         read::<T>(body)
+    }
+
+    fn read_lazy(
+        &self,
+        source: Arc<dyn LazySource>,
+        head: &[u8],
+        file_len: usize,
+    ) -> Result<WeightBag> {
+        read_lazy::<T>(source, head, file_len)
+    }
+
+    fn inspect(
+        &self,
+        _source: Arc<dyn LazySource>,
+        head: &[u8],
+        file_len: usize,
+    ) -> Result<InspectedFile> {
+        inspect_index::<T>(head, file_len)
     }
 
     fn write(&self, bag: &WeightBag, out: &mut Vec<u8>) -> Result<()> {
@@ -221,8 +289,8 @@ mod json {
     impl StreamIndex for JsonIndex {
         const KIND: FormatKind = FormatKind::SafeTensors;
 
-        fn decode_index(bytes: &[u8]) -> Result<Index> {
-            let (header, data_start) = header(bytes)?;
+        fn decode_index(head: &[u8], _file_len: usize) -> Result<Index> {
+            let (header, data_start) = header(head)?;
             let header_map = header
                 .as_obj()
                 .ok_or_else(|| bad!("safetensors: header must be object"))?;
@@ -398,12 +466,12 @@ mod kv {
     impl StreamIndex for KvIndex {
         const KIND: FormatKind = FormatKind::Gguf;
 
-        fn decode_index(bytes: &[u8]) -> Result<Index> {
-            if !bytes.starts_with(&spec().magic) {
+        fn decode_index(head: &[u8], file_len: usize) -> Result<Index> {
+            if !head.starts_with(&spec().magic) {
                 return Err(bad!("gguf: bad magic"));
             }
-            let mut cur = Cursor::le(bytes, "gguf");
-            cur.set_endian(sniff_endian(bytes)?);
+            let mut cur = Cursor::le(head, "gguf");
+            cur.set_endian(sniff_endian(head)?);
             cur.seek(8)?;
 
             let tensor_count = bounded_count(cur.usize()?, "gguf tensor")?;
@@ -434,7 +502,7 @@ mod kv {
                 })
                 .filter(|&n| n > 0)
                 .unwrap_or(declared.alignment);
-            let data_start = super::data_start(&cur, bytes.len(), alignment, "gguf")?;
+            let data_start = super::data_start(&cur, file_len, alignment, "gguf")?;
 
             let mut metadata = vec![("gguf.version".to_string(), declared.version.to_string())];
             metadata.extend(
@@ -616,9 +684,9 @@ mod manifest {
     impl StreamIndex for ManifestIndex {
         const KIND: FormatKind = FormatKind::L2m;
 
-        fn decode_index(bytes: &[u8]) -> Result<Index> {
-            let (manifest, after_manifest, version) = header(bytes)?;
-            let mut cur = Cursor::le(bytes, "l2mf");
+        fn decode_index(head: &[u8], file_len: usize) -> Result<Index> {
+            let (manifest, after_manifest, version) = header(head)?;
+            let mut cur = Cursor::le(head, "l2mf");
             cur.seek(after_manifest)?;
             let tensor_count = bounded_count(cur.usize()?, "l2mf tensor")?;
             let mut records = Vec::with_capacity(tensor_count);
@@ -648,7 +716,7 @@ mod manifest {
                 });
             }
 
-            let data_start = super::data_start(&cur, bytes.len(), manifest.alignment(), "l2mf")?;
+            let data_start = super::data_start(&cur, file_len, manifest.alignment(), "l2mf")?;
             let mut metadata = vec![("l2mf.version".to_string(), version.to_string())];
             metadata.extend(str_map_from_json(manifest.0.get("metadata")));
             Ok(Index {
@@ -1013,7 +1081,7 @@ mod tests {
         write::<ManifestIndex>(&manifest_bag(), &mut bytes).expect("write");
         // 版本字段在魔数之后 4B；改为未登记的未来版本，读侧 fail-closed。
         bytes[4..8].copy_from_slice(&99u32.to_le_bytes());
-        assert!(ManifestIndex::decode_index(&bytes).is_err());
+        assert!(ManifestIndex::decode_index(&bytes, bytes.len()).is_err());
     });
 
     crate::rstest!(l2mf_respects_manifest_alignment, [] {
@@ -1021,7 +1089,7 @@ mod tests {
         bag.set_metadata("alignment", "64");
         let mut bytes = Vec::new();
         write::<ManifestIndex>(&bag, &mut bytes).expect("write");
-        let index = ManifestIndex::decode_index(&bytes).expect("index");
+        let index = ManifestIndex::decode_index(&bytes, bytes.len()).expect("index");
         assert_eq!(index.data_start % 64, 0);
         assert_eq!(index.records[1].range[0] % 64, 0, "条目间同样对齐");
         assert_eq!(read_bytes::<ManifestIndex>(&bytes).expect("read").entry_count(), 2);
@@ -1036,7 +1104,7 @@ mod tests {
         let swapped = text.replace(manifest::checksum_algo(), "fnv1a64");
         assert_ne!(swapped, text, "清单含校验和算法字段");
         bytes[start..start + len].copy_from_slice(swapped.as_bytes());
-        assert!(ManifestIndex::decode_index(&bytes).is_err());
+        assert!(ManifestIndex::decode_index(&bytes, bytes.len()).is_err());
     });
 
     crate::rstest!(l2mf_rejects_tensor_count_over_prealloc, [] {
@@ -1046,6 +1114,6 @@ mod tests {
         let count_at = manifest::MANIFEST_LEN_AT + 8 + len;
         let over = crate::format::limits().max_prealloc as u64 + 1;
         bytes[count_at..count_at + 8].copy_from_slice(&over.to_le_bytes());
-        assert!(ManifestIndex::decode_index(&bytes).is_err(), "张量数越限应拒绝");
+        assert!(ManifestIndex::decode_index(&bytes, bytes.len()).is_err(), "张量数越限应拒绝");
     });
 }

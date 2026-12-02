@@ -191,6 +191,7 @@ mod tests {
             len,
             DType::F32,
             crate::device::DeviceId::cpu(),
+            None,
         )
         .expect("lazy");
         let view = TensorView::contiguous(storage, crate::shape::Shape::new(shape)).expect("view");

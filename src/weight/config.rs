@@ -12,11 +12,12 @@ use std::sync::OnceLock;
 /// 随仓档案编译期嵌入：运行期档案缺失时的内置层。
 const SHIPPED: &str = include_str!("../../.cargo/weight.toml");
 
-const ROOT_KEYS: &[&str] = &["meta", "shard", "adapter", "runtime"];
+const ROOT_KEYS: &[&str] = &["meta", "shard", "adapter", "runtime", "lazy"];
 const SHARD_KEYS: &[&str] = &["max_shard_bytes"];
 const ADAPTER_KEYS: &[&str] = &["rules"];
 const RULE_KEYS: &[&str] = &["target", "op", "axis_a", "axis_b", "dtype"];
 const RUNTIME_KEYS: &[&str] = &["max_resident_bytes"];
+const LAZY_KEYS: &[&str] = &["backend", "mmap_min_bytes", "mmap_max_bytes"];
 
 /// 分片策略：单片驻留字节上限；`0` 表示不按字节切分。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,11 +31,63 @@ pub struct RuntimeConfig {
     pub max_resident_bytes: usize,
 }
 
+/// 惰性后端偏好：显式指定文件 / mmap，或按大小与平台自动解析。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LazyBackendPreference {
+    /// 固定 `seek+read` 文件后端（跨平台，默认）。
+    #[default]
+    File,
+    /// 固定整包只读 mmap 后端；非 unix 回退文件后端。
+    Mmap,
+    /// 自动：unix 且文件大小落在 mmap 区间内选 mmap，否则文件后端。
+    Auto,
+}
+
+/// 惰性本地后端策略：偏好 + mmap 适用大小区间；阈值 `0` 对应该侧不限。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LazyConfig {
+    pub backend: LazyBackendPreference,
+    pub mmap_min_bytes: usize,
+    pub mmap_max_bytes: usize,
+}
+
+impl LazyConfig {
+    /// 按档案偏好、文件大小与平台门控解析实际后端。`unix` 由调用方按编译目标传入，便于纯函数测试。
+    pub fn select(&self, file_len: usize, unix: bool) -> crate::storage::LazyBackend {
+        use crate::storage::LazyBackend;
+        match self.backend {
+            LazyBackendPreference::File => LazyBackend::File,
+            LazyBackendPreference::Mmap => {
+                if unix {
+                    LazyBackend::Mmap
+                } else {
+                    LazyBackend::File
+                }
+            }
+            LazyBackendPreference::Auto => {
+                if unix && self.in_mmap_range(file_len) {
+                    LazyBackend::Mmap
+                } else {
+                    LazyBackend::File
+                }
+            }
+        }
+    }
+
+    /// 文件大小是否落在 mmap 适用区间；`0` 阈值表示该侧不限。
+    fn in_mmap_range(&self, len: usize) -> bool {
+        (self.mmap_min_bytes == 0 || len >= self.mmap_min_bytes)
+            && (self.mmap_max_bytes == 0 || len <= self.mmap_max_bytes)
+    }
+}
+
 /// 装配好的权重策略档案。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WeightConfig {
     pub shard: ShardConfig,
     pub runtime: RuntimeConfig,
+    /// 惰性本地后端策略：文件 / mmap / 自动选型。
+    pub lazy: LazyConfig,
     /// 档案登记的适配器规则表，按顺序首中生效；随仓默认为空。
     pub adapter: Vec<AdapterRule>,
 }
@@ -70,6 +123,18 @@ fn parse_rule(table: &Table) -> Result<AdapterRule> {
     AdapterRule::exact(&target, adapter_op)
 }
 
+/// 解析惰性后端偏好字符串：闭集 `file` / `mmap` / `auto`；未知值装载期拒绝。
+fn parse_backend(s: &str) -> Result<LazyBackendPreference> {
+    match s {
+        "file" => Ok(LazyBackendPreference::File),
+        "mmap" => Ok(LazyBackendPreference::Mmap),
+        "auto" => Ok(LazyBackendPreference::Auto),
+        other => Err(FrameError::Format(format!(
+            "lazy: unknown backend '{other}'"
+        ))),
+    }
+}
+
 /// 装配内置层 + 覆盖层；覆盖层为空即随仓行为。
 fn assemble(overrides: &str) -> Result<WeightConfig> {
     let shipped = toml::parse(SHIPPED)?;
@@ -92,6 +157,25 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         .or_else(|| extract(runtime_base, "max_resident_bytes"))
         .unwrap_or(0);
 
+    let lazy_base = extract::<&Table>(&shipped, "lazy").unwrap_or(&empty);
+    let lazy_over = extract::<&Table>(&over, "lazy").unwrap_or(&empty);
+    reject_unknown(lazy_over, LAZY_KEYS, "weight lazy")?;
+    let backend_text = extract::<String>(lazy_over, "backend")
+        .or_else(|| extract::<String>(lazy_base, "backend"))
+        .unwrap_or_else(|| "file".to_string());
+    let backend = parse_backend(&backend_text)?;
+    let mmap_min_bytes = extract(lazy_over, "mmap_min_bytes")
+        .or_else(|| extract(lazy_base, "mmap_min_bytes"))
+        .unwrap_or(0);
+    let mmap_max_bytes = extract(lazy_over, "mmap_max_bytes")
+        .or_else(|| extract(lazy_base, "mmap_max_bytes"))
+        .unwrap_or(0);
+    let lazy = LazyConfig {
+        backend,
+        mmap_min_bytes,
+        mmap_max_bytes,
+    };
+
     let adapter_over = extract::<&Table>(&over, "adapter").unwrap_or(&empty);
     reject_unknown(adapter_over, ADAPTER_KEYS, "weight adapter")?;
     let mut adapter = Vec::new();
@@ -102,6 +186,7 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
     Ok(WeightConfig {
         shard: ShardConfig { max_shard_bytes },
         runtime: RuntimeConfig { max_resident_bytes },
+        lazy,
         adapter,
     })
 }
@@ -125,6 +210,12 @@ pub fn shard_max_shard_bytes() -> usize {
 #[must_use]
 pub fn runtime_max_resident_bytes() -> usize {
     archive().runtime.max_resident_bytes
+}
+
+/// 惰性本地后端策略（档案装配结果）；门面据此选文件 / mmap 后端。
+#[must_use]
+pub fn lazy_config() -> &'static LazyConfig {
+    &archive().lazy
 }
 
 /// 档案登记的适配器规则表（按顺序首中生效）；随仓默认为空。
@@ -216,6 +307,49 @@ dtype = "i32"
             runtime_max_resident_bytes(),
             archive().runtime.max_resident_bytes
         );
+    });
+
+    crate::rstest!(lazy_archive_parses_backend_and_thresholds, [] {
+        let cfg = assemble(
+            "[lazy]\nbackend = \"auto\"\nmmap_min_bytes = 1024\nmmap_max_bytes = 4096\n",
+        )
+        .expect("lazy archive");
+        assert_eq!(cfg.lazy.backend, LazyBackendPreference::Auto);
+        assert_eq!(cfg.lazy.mmap_min_bytes, 1024);
+        assert_eq!(cfg.lazy.mmap_max_bytes, 4096);
+    });
+
+    crate::rstest!(lazy_archive_rejects_unknown_backend_and_key, [] {
+        assert!(assemble("[lazy]\nbackend = \"cuda\"\n").is_err());
+        assert!(assemble("[lazy]\nbogus = 1\n").is_err());
+    });
+
+    crate::rstest!(lazy_config_selects_backend_by_policy_and_platform, [] {
+        use crate::storage::LazyBackend;
+
+        let fixed_file = LazyConfig {
+            backend: LazyBackendPreference::File,
+            ..Default::default()
+        };
+        assert_eq!(fixed_file.select(0, true), LazyBackend::File);
+        assert_eq!(fixed_file.select(0, false), LazyBackend::File);
+
+        let fixed_mmap = LazyConfig {
+            backend: LazyBackendPreference::Mmap,
+            ..Default::default()
+        };
+        assert_eq!(fixed_mmap.select(0, true), LazyBackend::Mmap);
+        assert_eq!(fixed_mmap.select(0, false), LazyBackend::File);
+
+        let auto = LazyConfig {
+            backend: LazyBackendPreference::Auto,
+            mmap_min_bytes: 100,
+            mmap_max_bytes: 200,
+        };
+        assert_eq!(auto.select(150, true), LazyBackend::Mmap);
+        assert_eq!(auto.select(50, true), LazyBackend::File);
+        assert_eq!(auto.select(250, true), LazyBackend::File);
+        assert_eq!(auto.select(150, false), LazyBackend::File);
     });
 
     crate::rstest!(archive_rules_assemble_into_applied_config, [] {

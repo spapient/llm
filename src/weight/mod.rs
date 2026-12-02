@@ -770,6 +770,7 @@ mod tests {
             8,
             DType::F32,
             crate::device::DeviceId::cpu(),
+            None,
         )
         .expect("lazy");
         let lazy_view = TensorView::contiguous(
@@ -808,6 +809,7 @@ mod tests {
                 8,
                 DType::U8,
                 crate::device::DeviceId::cpu(),
+                None,
             )
             .expect("lazy");
             let view =
@@ -853,6 +855,7 @@ mod tests {
                 8,
                 DType::U8,
                 crate::device::DeviceId::cpu(),
+                None,
             )
             .expect("lazy");
             let view =
@@ -896,6 +899,7 @@ mod tests {
                 8,
                 DType::U8,
                 crate::device::DeviceId::cpu(),
+                None,
             )
             .expect("lazy");
             let view =

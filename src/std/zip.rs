@@ -41,6 +41,183 @@ impl ArchiveEntry {
     pub(crate) fn start(&self) -> usize {
         self.start
     }
+
+    /// 成员载荷字节长度（STORED 压缩长 == 原长）。
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// 区间读入源：目录解析按偏移 / 长度供给一次读入，不要求整包驻留。与上层 [`crate::storage::LazySource`]
+/// 同构，基础层自定义边界避免反向依赖；适配由调用层完成。
+pub(crate) trait RangeSource {
+    /// 源承载的总字节数。
+    fn len(&self) -> usize;
+    /// 把 `[offset, offset + len)` 段拷进 `out`；`out` 长度须等于 `len`。
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
+}
+
+/// 只持有成员目录（名字 / 方法 / 绝对区间）的档案索引，不借用整包字节；供惰性装载回路从
+/// [`RangeSource`] 区间解析中央目录，存储成员字节不在装配期读入。
+#[derive(Debug, Default)]
+pub(crate) struct ArchiveIndex {
+    entries: Vec<ArchiveEntry>,
+}
+
+impl ArchiveIndex {
+    /// 从区间源解析中央目录：尾部窗口定位 EOCD → 读中央目录段 → 逐条解析成员区间。
+    /// 条目数谎报超规模先拒绝；ZIP64 宽字段 / 多盘归档首版显式不支持（仓内写出只产窄 STORED）。
+    pub(crate) fn read(source: &dyn RangeSource, max_entries: usize) -> Result<Self> {
+        let file_len = source.len();
+        let eocd = locate_eocd_source(source, file_len)?;
+        let mut eocd_buf = [0u8; 22];
+        source.read_into(eocd, 22, &mut eocd_buf)?;
+        reject_multi_disk(
+            le_u16(&eocd_buf, 4, "zip u16")?,
+            le_u16(&eocd_buf, 6, "zip u16")?,
+        )?;
+        let total = usize::from(le_u16(&eocd_buf, 10, "zip u16")?);
+        let cd_offset = le_u32(&eocd_buf, 16, "zip u32")?;
+        let cd_size = usize::from(le_u16(&eocd_buf, 12, "zip u16")?);
+        if cd_offset == WIDE_SENTINEL || total == usize::from(u16::MAX) {
+            return Err(bad!("unsupported: zip64 archive lazy index"));
+        }
+        let cd_offset = narrow(u64::from(cd_offset))?;
+        if total > file_len / 47 {
+            return Err(bad!("zip: entry count exceeds body"));
+        }
+        let mut central = vec![0u8; cd_size];
+        source.read_into(cd_offset, cd_size, &mut central)?;
+
+        let mut entries = Vec::with_capacity(total.min(max_entries));
+        let mut central_at = 0usize;
+        for _ in 0..total {
+            let (entry, next_central) = dir_record(&central, central_at, file_len)?;
+            let data_start = local_start_source(source, entry.local_offset)?;
+            let entry = ArchiveEntry {
+                name: entry.name,
+                method: entry.method,
+                start: data_start,
+                len: entry.csize,
+            };
+            if entry.method != STORED {
+                return Err(bad!(
+                    "unsupported: zip: compressed entry '{}' (method {})",
+                    entry.name,
+                    entry.method
+                ));
+            }
+            entries.push(entry);
+            central_at = next_central;
+        }
+        Ok(Self { entries })
+    }
+
+    /// 条目目录，按中央目录书写顺序。
+    #[must_use]
+    pub(crate) fn entries(&self) -> &[ArchiveEntry] {
+        &self.entries
+    }
+
+    /// 按谓词取首个命中条目；需要成员绝对起点挂载惰性区间时用。
+    pub(crate) fn entry_where(
+        &self,
+        what: &str,
+        matches: impl Fn(&ArchiveEntry) -> bool,
+    ) -> Result<&ArchiveEntry> {
+        self.entries
+            .iter()
+            .find(|e| matches(e))
+            .ok_or_else(|| FrameError::NotFound(format!("zip: entry {what}")))
+    }
+}
+
+/// 中央目录记录的未落地字段：名字、方法、压缩长、本地头偏移、落段游标。
+struct DirRecord {
+    name: String,
+    method: u16,
+    csize: usize,
+    local_offset: usize,
+}
+
+/// 解析一条中央目录记录（只依赖中央目录段字节）；ZIP64 宽字段哨兵首版显式不支持。
+fn dir_record(central: &[u8], at: usize, file_len: usize) -> Result<(DirRecord, usize)> {
+    let fixed = central
+        .get(at..at + 46)
+        .ok_or_else(|| bad!("zip: central record truncated"))?;
+    if le_u32(fixed, 0, "zip u32")? != CD_SIG {
+        return Err(bad!("zip: central signature mismatch"));
+    }
+    let method = le_u16(fixed, 10, "zip u16")?;
+    let name_len = usize::from(le_u16(fixed, 28, "zip u16")?);
+    let extra_len = usize::from(le_u16(fixed, 30, "zip u16")?);
+    let comment_len = usize::from(le_u16(fixed, 32, "zip u16")?);
+    let csize = le_u32(fixed, 20, "zip u32")?;
+    let local = le_u32(fixed, 42, "zip u32")?;
+    let disk = le_u16(fixed, 34, "zip u16")?;
+    reject_multi_disk(disk, disk)?;
+    if csize == WIDE_SENTINEL || local == WIDE_SENTINEL {
+        return Err(bad!("unsupported: zip64 archive lazy index"));
+    }
+    let name_start = at + 46;
+    let name = String::from_utf8(
+        central
+            .get(name_start..name_start + name_len)
+            .ok_or_else(|| bad!("zip: name truncated"))?
+            .to_vec(),
+    )
+    .map_err(|_| bad!("zip: name not utf-8"))?;
+    let local = narrow(u64::from(local))?;
+    let csize = narrow(u64::from(csize))?;
+    let next = at
+        .checked_add(46 + name_len + extra_len + comment_len)
+        .ok_or_else(|| bad!("zip: cd offset overflow"))?;
+    if local.checked_add(csize).is_none_or(|stop| stop > file_len) {
+        return Err(bad!("zip: range '{}' out of bounds", name));
+    }
+    Ok((
+        DirRecord {
+            name,
+            method,
+            csize,
+            local_offset: local,
+        },
+        next,
+    ))
+}
+
+/// 本地头起点：区间读 30 字节固定段，签名对得上则按名字 / extra 长度推数据起点。
+fn local_start_source(source: &dyn RangeSource, local: usize) -> Result<usize> {
+    let mut head = [0u8; 30];
+    source.read_into(local, 30, &mut head)?;
+    if le_u32(&head, 0, "zip u32")? != LOCAL_SIG {
+        return Err(bad!("zip: local signature mismatch"));
+    }
+    let name_len = usize::from(le_u16(&head, 26, "zip u16")?);
+    let extra_len = usize::from(le_u16(&head, 28, "zip u16")?);
+    local
+        .checked_add(30 + name_len + extra_len)
+        .ok_or_else(|| bad!("zip: local offset overflow"))
+}
+
+/// 尾部窗口反向定位 EOCD：窗口长 `22 + 65535`，返回 EOCD 绝对偏移。
+fn locate_eocd_source(source: &dyn RangeSource, file_len: usize) -> Result<usize> {
+    let window_len = (22 + 65535).min(file_len);
+    let window_start = file_len - window_len;
+    let mut window = vec![0u8; window_len];
+    source.read_into(window_start, window_len, &mut window)?;
+    let mut at = window_len.saturating_sub(4);
+    loop {
+        if le_u32(&window, at, "zip u32")? == EOCD_SIG {
+            return Ok(window_start + at);
+        }
+        if at == 0 {
+            break;
+        }
+        at -= 1;
+    }
+    Err(bad!("zip: EOCD missing"))
 }
 
 /// 已解析的 ZIP 目录，持有来源字节借用。

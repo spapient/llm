@@ -163,8 +163,6 @@ pub(crate) enum Body<'a> {
     Bytes(&'a [u8]),
     Block(Arc<dyn MemoryBlock>),
     /// 按需读入后端：索引 / 头解析不适用本变体（无连续全段视图），仅服务条目装配。
-    /// 端口变体：条目装配回路已接通，整包按需门面（索引与数据读入解耦）属后续专项。
-    #[allow(dead_code)]
     Lazy(Arc<dyn LazySource>),
 }
 
@@ -180,12 +178,21 @@ impl Body<'_> {
         }
     }
 
-    /// 按绝对区间装配连续视图；越界与非连续由存储层兜底拒绝。
-    fn view(&self, dtype: DType, shape: &[usize], at: usize, len: usize) -> Result<TensorView> {
+    /// 按绝对区间装配连续视图；越界与非连续由存储层兜底拒绝。`checksum` 仅惰性后端用于物化期对账。
+    fn view(
+        &self,
+        dtype: DType,
+        shape: &[usize],
+        at: usize,
+        len: usize,
+        checksum: Option<u32>,
+    ) -> Result<TensorView> {
         let device = crate::device::DeviceId::cpu();
         let storage = match self {
             Self::Block(block) => Storage::from_block(block.clone(), at, len, dtype, device)?,
-            Self::Lazy(source) => Storage::from_lazy(source.clone(), at, len, dtype, device)?,
+            Self::Lazy(source) => {
+                Storage::from_lazy(source.clone(), at, len, dtype, device, checksum)?
+            }
             Self::Bytes(bytes) => {
                 let end = at
                     .checked_add(len)
@@ -334,6 +341,19 @@ pub(crate) fn byte_extent(dtype: DType, shape: &[usize]) -> Result<usize> {
     Ok(dtype.byte_len(shape_product(shape)?))
 }
 
+/// 由名字 / 精度 / 形状构造条目元信息：元素数与磁盘字节由形状积 × 精度推出，不触碰存储。
+pub(crate) fn meta_of(name: String, dtype: DType, shape: Vec<usize>) -> Result<super::EntryMeta> {
+    let numel = shape_product(&shape)?;
+    let bytes = dtype.byte_len(numel);
+    Ok(super::EntryMeta {
+        name,
+        dtype,
+        shape,
+        numel,
+        bytes,
+    })
+}
+
 /// 显式偏移记录的跨度核对：区间长度必须等于精度 × 形状推出的磁盘字节数，且起点不大于终点。
 ///
 /// 头表只登记偏移的线格式（如 safetensors `data_offsets`）上游可谎报宽度；此处把声明区间
@@ -373,7 +393,13 @@ pub(crate) fn materialize(
     let at = base
         .checked_add(begin)
         .ok_or_else(|| bad!("format: range overflow"))?;
-    let view = body.view(record.dtype, &record.shape, at, end - begin)?;
+    let view = body.view(
+        record.dtype,
+        &record.shape,
+        at,
+        end - begin,
+        record.checksum,
+    )?;
     let mut entry = WeightEntry::new(view);
     entry.quant = record.quant;
     bag.insert(record.name, entry)
