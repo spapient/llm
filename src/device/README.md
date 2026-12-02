@@ -33,7 +33,7 @@
 | `registry.rs` | 512 | 档案条目结构、解析、校验、派生反查、栈优先级序、键白名单分组，已落地（含测试） | `src/device/registry.rs:1-512` |
 | `hardware.rs` | 58 | 探测端口 `DeviceProbe` + CPU 参考实现 `CpuProbe`（含测试） | `src/device/hardware.rs:1-58` |
 | `driver.rs` | 61 | 驱动端口 `NativeDriver` + CPU 参考实现 `CpuDriver`（含测试） | `src/device/driver.rs:1-61` |
-| `firmware.rs` | 99 | 上报端口 `FirmwareReport` + CPU 参考实现 `CpuFirmware` + `Health/FirmwareInfo`（含测试） | `src/device/firmware.rs:1-99` |
+| `firmware.rs` | 96 | 上报端口 `FirmwareReport` + CPU 参考实现 `CpuFirmware` + `Health/FirmwareInfo`（含测试） | `src/device/firmware.rs:1-96` |
 
 【事实】三模块已落地端口契约与主机 CPU 参考实现；真实 OS 枚举、FFI 上下文与实测能力仍属 P2 占位（见 §1.4、§11）。
 

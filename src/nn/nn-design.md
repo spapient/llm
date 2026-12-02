@@ -219,7 +219,7 @@
 
 依赖方向保持：`config → prof / dtype / std / tensor`；`nn` 依赖 `prof`、`pipeline` 契约接口；
 `pipeline` 不回引 `nn`；层实现不持有后端句柄，设备 / 能力经 `Context` 读取
-【现状口径 `src/context.rs:140-158`】。
+【现状口径 `src/context.rs:48-66`】。
 
 ### 5.2 四轴正交（对标 device 三轴口径）
 
@@ -626,7 +626,7 @@ eps = 1e-5
    对拍（对标算子对拍口径【`src/reference.rs:73-99`】）。
 4. **属性类型安全**：`AttrMap` 访问器类型不符返回 `None`【`src/prof/operator.rs:146-183`】；
    层属性下沉 `OpDef.attrs` 时按族约定取类型，取不到回带配置错误而非静默用默认值。
-5. **测试分层**：主仓 `rstest!` 登记单测（既有层用例【`src/nn/layers.rs:817-1053`】）；新层应补：
+5. **测试分层**：主仓 `rstest!` 登记单测（既有层用例【`src/nn/layers.rs:663-885`】）；新层应补：
    档案解析用例、蓝图装配用例、参数树递归用例、前向对拍用例。测试框架只准用自研 `rstest!`，
    不引入裸 `#[test]`。
 6. **导出对账**：prelude 导出清单与实现层族一一对账，消除 D7 漂移；注册表族名作为唯一事实源。
@@ -755,9 +755,9 @@ eps = 1e-5
 | 主题 | 锚点 |
 | --- | --- |
 | 层契约 / 泛型轨预留 / 工厂 / 注册表 | `src/nn/layer.rs:25-108` |
-| 层族标识 `LayerKind`（内置九族 + `Custom`） | `src/nn/kind.rs:8-55` |
+| 层族标识 `LayerKind`（内置九族 + `Custom`） | `src/nn/kind.rs:8-32` |
 | 蓝图规格 `ParamSpec / OpStep / LayerSpec` + `validate` | `src/nn/spec.rs:12-117` |
-| 九族内置层 + 单元工厂 + `builtin_registry` | `src/nn/layers.rs:26-1053` |
+| 九族内置层 + 单元工厂 + `builtin_registry` | `src/nn/layers.rs:26-885` |
 | 层前向便捷路径 | `src/pipeline.rs:52-61` |
 | 参数树基类 / 递归收集 / 泛型前向 | `src/prof/module.rs:13-86` |
 | 参数存储 `ParamStore`（参数唯一所有者，下标式存取） | `src/prof/store.rs:14-71` |
@@ -768,7 +768,7 @@ eps = 1e-5
 | 注册表双轨 / 选核 / 错误归因 | `src/registry.rs:36-160,197-336` |
 | 设备档案条目 / 校验 / 合并 / 键白名单 | `src/device/registry.rs:41-254,296-315` |
 | 适配契约 / 注册表 / 编译门控 | `src/device/framework.rs:112-121,224-242,268-362` |
-| 执行上下文 / 能力查询 / 内存池 | `src/context.rs:13-158` |
+| 执行上下文 / 能力查询（内存池属 P2 预留） | `src/context.rs:13-67` |
 | 配置 trait / 算子档案配置 | `src/profile.rs:41-43`；`src/profile.rs:13-325` |
 | 档案属性解析 / 版本校验 | `src/profile.rs:1062`；`src/meta.rs:18` |
 | 名表宏 / 标量宏文化 | `src/std/name.rs:17-36`；`src/std/scalar.rs:127` |
