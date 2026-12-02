@@ -791,3 +791,31 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 
 
 
+
+### 19.12 round37 惰性收尾：取物自动串链 + 文件按需后端 + adapter 延迟套用（2026-12-03）
+
+**三项 C-3 收口**：承接 §19.11 遗留的 ② touch 串链、LazySource 落地后端、③ adapter 延迟套用，本轮一次性落地；全程不新增冗余文件 / 状态位，复用既有 Bag 条目与 LazySource 端口。
+
+**① 取物自动串链（`src/weight/mod.rs`）**：
+- `WeightBag::materialized(&mut self, name) -> Result<Arc<[u8]>>`：条目物化成功后自动 `touch(name)`，回路经 Bag 取字节即完成 LRU 访问序刷新，不再要求调用方显式 `touch`。
+
+**② 文件按需后端（`src/storage.rs`）**：
+- `LazyFile { path: PathBuf, len: usize }` 实现 `LazySource`：`open` 经 `metadata` 取总长；`read_into` 每次 `File::open` → `SeekFrom::Start(offset)` 定位 → `read_exact` 读入；打开 / 定位 / 越界 / 容量不符统一映射 `FrameError::Format`。跨平台，不依赖 `unix` mmap。
+
+**③ adapter 延迟套用（`src/weight/adapter.rs` + `src/weight/mod.rs`）**：
+- 口径：transpose 对 Lazy 立即套（纯视图换轴，不碰字节）；cast 不在装配期物化重编码，登记 `pending`，物化命中后重放。
+- `WeightEntry` 增 `pending: Option<AdapterOp>`（`AdapterOp` 为 Copy，可整槽复制取出）。
+- `AdapterOp::apply` 提升为 `pub(crate)`，装配与物化后重放复用同一视图变换；`AdapterConfig::apply` 命中规则后，`Cast` 且 `storage().is_lazy()` 时延迟登记 pending，否则立即套用。
+- `WeightBag::materialized` 重放：先取 pending 再取物化句柄；`Cast` 先把句柄字节 `to_vec()` 落成 host 缓冲新视图（Lazy 物化后 `host_bytes()` 仍收窄为 None，cast 读不到锁槽字节，必须先落 host），再 `op.apply` 清 pending；transpose 直接复用视图、不转 host。
+
+**对拍证据**：
+- `materialized_auto_touches_lru_order`：三条 Lazy 直接物化（不经 Bag、不记访问序），经 `Bag::materialized("b")` 取物后 b 自动刷新为最新；阈值 8 回收 a、c 保 b，与手动 touch 等价。
+- `lazy_file_reads_interval_and_rejects_missing`：写入临时文件，区间读入字节一致；越界偏移 / 缺失文件返回 Format 错误。
+- `adapter_cast_defers_on_lazy_then_replays_on_materialize`：Lazy + Cast 装配后仍 Lazy、dtype 不变、pending Some；`materialized` 重放后 dtype 落定、pending None。
+- `adapter_transpose_applies_to_lazy_immediately`：transpose 对 Lazy 立即换轴 `[2,3]`，全程不物化。
+
+**基线刷新**：`cargo test --workspace` 全绿——lib **602 passed / 0 failed / 7 ignored**、testkit 132、cli 23、agent 18、xtask 38；`check` / `clippy --workspace --all-features`（零告警）/ `fmt --check` 干净。本轮净增约 150 行（含 4 个对拍用例）。
+
+**评分刷新（D9）**：9.2 → **9.5**。取物回路自动串链 LRU；LazySource 补齐文件落地后端；adapter 对 Lazy 区分视图换轴与重编码、延迟套用并在物化时重放。剩余 C-3 项仅整包按需门面：`read_lazy` 索引头解析与数据段读入解耦，五族生产 `read` / `read_file` 自动产出 Lazy 条目——当前 codec.read_body 一次性走完索引 + 条目装配，拆分为结构改造，留后续。
+
+**诚实边界**：`LazyFile` 每次 `read_into` 重新 `File::open`，无句柄缓存（按需首次物化一次场景可接受）；`pending` 重放仅 `Bag::materialized` 入口触发，Storage 物化事件不回调 Bag；整包 `read_lazy` 门面未拆，Lazy 条目仍经 Body 端口 / 测试 fixture 构造，生产五族回路尚未自动产出 Lazy。
