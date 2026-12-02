@@ -273,4 +273,25 @@ mod tests {
         };
         assert!(policy.validate().is_err());
     });
+
+    crate::rstest!(validate_tile_n_and_k_overflow_rejected, [] {
+        // 溢出判定逐轴独立：tile_n / tile_k 取 MAX 同样拒绝，合法非零分块通过。
+        let n = KernelPolicy {
+            tile_n: usize::MAX,
+            ..Default::default()
+        };
+        assert!(n.validate().is_err());
+        let k = KernelPolicy {
+            tile_k: usize::MAX,
+            ..Default::default()
+        };
+        assert!(k.validate().is_err());
+        let ok = KernelPolicy {
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 16,
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+    });
 }

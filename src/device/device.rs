@@ -217,4 +217,44 @@ mod tests {
         assert_eq!(device.index, 2);
         assert_eq!(device.to_string(), "gpu:future_chip:2");
     });
+
+    crate::rstest!(device_parse_rejects_malformed_index, [] {
+        // 索引非数字、空串均回 None，不静默落到 0。
+        assert!(DeviceId::parse("gpu:nvidia:abc").is_none());
+        assert!(DeviceId::parse("cpu:intel:").is_none());
+        assert!(DeviceId::parse("gpu:nvidia:").is_none());
+    });
+
+    crate::rstest!(device_parse_rejects_wrong_segment_count, [] {
+        // 单段非 cpu、四段、空串均不构成合法设备标识。
+        assert!(DeviceId::parse("gpu").is_none());
+        assert!(DeviceId::parse("gpu:nvidia:0:extra").is_none());
+        assert!(DeviceId::parse("").is_none());
+    });
+
+    crate::rstest!(require_cpu_accepts_cpu_rejects_accelerator, [] {
+        assert!(DeviceId::cpu().require_cpu().is_ok());
+        let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        assert!(gpu.require_cpu().is_err());
+        let npu = DeviceId::npu(Vendor::new("cambricon"), 0);
+        assert!(npu.require_cpu().is_err());
+    });
+
+    crate::rstest!(device_id_constructors_and_display_roundtrip, [] {
+        let vendor = Vendor::new("mthreads");
+        let gpu = DeviceId::gpu(vendor.clone(), 2);
+        let npu = DeviceId::npu(vendor.clone(), 0);
+        let apu = DeviceId::apu(vendor.clone(), 1);
+        let acc = DeviceId::accelerator(vendor.clone(), 3);
+
+        assert_eq!(gpu.kind, DeviceKind::Gpu);
+        assert_eq!(npu.kind, DeviceKind::Npu);
+        assert_eq!(apu.kind, DeviceKind::Apu);
+        assert_eq!(acc.kind, DeviceKind::Accelerator);
+
+        assert_eq!(gpu.to_string(), "gpu:mthreads:2");
+        assert_eq!(npu.to_string(), "npu:mthreads:0");
+        assert_eq!(apu.to_string(), "apu:mthreads:1");
+        assert_eq!(acc.to_string(), "accelerator:mthreads:3");
+    });
 }

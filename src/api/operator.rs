@@ -84,3 +84,94 @@ impl<K: Operator + ?Sized> ExecutableKernel for K {
         Operator::forward(self, ctx, inputs)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtype::DType;
+    use crate::prof::operator::{OpDef, OpKind};
+    use crate::shape::MemoryLayout;
+    use crate::strategy::KernelStrategy;
+    use std::sync::Arc;
+
+    fn stub_def() -> OpDef {
+        OpDef::new(OpKind::Custom("stub_op".into()), "stub_op")
+    }
+
+    fn stub_key(def: &OpDef) -> OpKey {
+        OpKey {
+            kind: def.kind.clone(),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        }
+    }
+
+    /// 最小算子桩：只实现端口必需的 def / forward，默认钩子走 trait 缺省。
+    struct StubOp {
+        def: OpDef,
+    }
+
+    impl Operator for StubOp {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+
+        fn forward(&self, _ctx: &dyn ExecutionContext, _inputs: Inputs) -> Result<Outputs> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// 最小内核桩：只覆写选核键，策略档位与代价取缺省基线。
+    struct StubKernel {
+        def: OpDef,
+        key: OpKey,
+    }
+
+    impl Operator for StubKernel {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+
+        fn forward(&self, _ctx: &dyn ExecutionContext, _inputs: Inputs) -> Result<Outputs> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl Kernel for StubKernel {
+        fn key(&self) -> OpKey {
+            self.key.clone()
+        }
+    }
+
+    crate::rstest!(operator_default_kind_and_name_follow_def, [] {
+        let op = StubOp { def: stub_def() };
+        // 未覆写 kind / op_name 时，默认取值回挂定义上的族与唯一名。
+        assert_eq!(op.kind(), op.def.kind);
+        assert_eq!(op.op_name(), op.def.name);
+    });
+
+    crate::rstest!(kernel_default_strategy_and_cost, [] {
+        let def = stub_def();
+        let kernel = StubKernel {
+            key: stub_key(&def),
+            def,
+        };
+        // 未覆写策略档位与代价时，缺省为参考档、相对代价 0。
+        assert_eq!(kernel.strategy(), KernelStrategy::Reference);
+        assert_eq!(kernel.autotune_cost(&[]), 0.0);
+    });
+
+    crate::rstest!(executable_kernel_bridge_forwards_forward, [] {
+        let def = stub_def();
+        let kernel = Arc::new(StubKernel {
+            key: stub_key(&def),
+            def,
+        });
+        // 泛型桥把内核句柄上转为可执行内核端口，forward 直接转发算子契约。
+        let bridge: Arc<dyn ExecutableKernel> = kernel;
+        let ctx = crate::test::fixture_cpu_ctx();
+        let outs = bridge.forward(&ctx, &[]).expect("bridge forwards forward");
+        assert!(outs.is_empty());
+    });
+}

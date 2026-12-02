@@ -797,4 +797,86 @@ mod tests {
             .expect("capability-matched candidate selected");
         assert!(outs.is_empty());
     });
+
+    crate::rstest!(select_kind_prefers_exact_key_over_fallback, [] {
+        let mut dispatcher = Dispatcher::new();
+        let kind = OpKind::Custom("chain_add".into());
+        let exact_key = OpKey {
+            kind: kind.clone(),
+            device: DeviceId::cpu(),
+            dtype: DType::F32,
+            layout: MemoryLayout::RowMajor,
+        };
+        let exact = Arc::new(StubKernel {
+            def: OpDef::new(kind.clone(), "exact_add"),
+            key: exact_key.clone(),
+            fail: false,
+        });
+        let fallback = Arc::new(StubKernel {
+            def: OpDef::new(kind.clone(), "fallback_add"),
+            key: exact_key,
+            fail: false,
+        });
+        dispatcher.register(exact.clone());
+        dispatcher.register_fallback(kind.clone(), fallback);
+
+        // 精确键候选存在时优先于族回退，不退化到兜底内核。
+        let selected = dispatcher
+            .select(
+                kind,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &[],
+            )
+            .expect("exact key selected");
+        assert_eq!(selected.op_name(), "exact_add");
+    });
+
+    crate::rstest!(select_kind_without_registered_kernel_rejected, [] {
+        let dispatcher = Dispatcher::new();
+        let result = dispatcher.select(
+            OpKind::Silu,
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[],
+        );
+        assert!(result.is_err(), "no exact candidate and no fallback must reject");
+    });
+
+    crate::rstest!(select_name_follows_config_fallback_chain, [] {
+        let mut dispatcher = Dispatcher::new();
+        // a 无直接候选，经配置回退链降到 b；b 绑定桩内核并命中。
+        dispatcher.register_config(stub_config("a", vec!["b".into()], true));
+        dispatcher.register_config(stub_config("b", Vec::new(), true));
+        dispatcher.bind_named("b".into(), stub_kernel("b", false));
+
+        let selected = dispatcher
+            .select_name(
+                "a",
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &[],
+            )
+            .expect("fallback chain resolves to b");
+        assert_eq!(selected.op_name(), "b");
+    });
+
+    crate::rstest!(fallback_chain_cycle_does_not_loop, [] {
+        let mut dispatcher = Dispatcher::new();
+        // a → b → a 成环；visited 集合阻止无限递归，回落派发错误而非栈溢出。
+        dispatcher.register_config(stub_config("a", vec!["b".into()], true));
+        dispatcher.register_config(stub_config("b", vec!["a".into()], true));
+
+        let result = dispatcher.select_name(
+            "a",
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[],
+        );
+        assert!(result.is_err(), "cyclic fallback chain must terminate with error");
+    });
 }

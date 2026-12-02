@@ -107,4 +107,21 @@ mod tests {
         let erased: &dyn ExecutionContext = &ctx;
         assert_eq!(erased.capability(), ctx.capability());
     });
+
+    crate::rstest!(context_new_without_adapter_leaves_capability_none, [] {
+        // 无注册表上下文：设备 / 框架透传，适配留空，能力查询回 None。
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        assert_eq!(ctx.device(), DeviceId::cpu());
+        assert_eq!(ctx.framework(), Framework::native());
+        assert!(ctx.adapter().is_none());
+        assert!(ctx.capability().is_none());
+    });
+
+    crate::rstest!(context_erased_device_matches_direct_access, [] {
+        // 擦除接缝的设备标识与直连一致：能力对称已由前例覆盖，这里闭合 device 透传。
+        let ctx = Context::with_adapter(DeviceId::cpu(), Framework::native(), None);
+        let erased: &dyn ExecutionContext = &ctx;
+        assert_eq!(erased.device(), ctx.device());
+        assert!(ctx.adapter().is_none());
+    });
 }
