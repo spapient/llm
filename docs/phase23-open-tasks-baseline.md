@@ -137,6 +137,19 @@
 
 **#82 复核（2026-12-02，A9 零拷贝 / 测试夹具上提后，阻塞仍成立）**：全仓 census 复现——`impl Backend` 唯一为测试桩 `CpuBackend`（`tensor.rs:291`，`#[cfg(test)] mod generic_stub`）；`impl KernelOp` 唯一 `StubOp`（`:320`）；`impl Forward` 唯一 `StubModule`（`:336`）；`LayerCore` 零实现，禁令 `layer.rs:64-65` 保持。`ExecutionContext`（`contract.rs:27-35`）仍仅 `device()`/`capability()`，无 downcast 到 `&B`。A9 只动 native 引擎输入借用与测试夹具，未新增任何生产 `Backend`/关联张量，桥两端仍无可装配对象。
 
+**施工分解（G1–G6，解锁后按序落地；当前均未动工）**
+
+| 步 | 产物 | 当前在位 / 缺口 | 依赖 |
+| --- | --- | --- | --- |
+| G1 设备缓冲常驻化 | native `Ctx` 设备句柄经 `Storage::Foreign{opaque}` 落库，接真实索引；设备路径不再每跳 `from_host_*` 主机物化 | 缺口：`storage.rs:201` 仍 `Foreign{opaque:0}` 占位；native 产出仍 `from_host_f32/u16`（`driver.rs:1195/:1253/:1628/:1633/:2519/:2524`）；须随 D1 缓冲族同批，避免悬垂 Foreign | D1 |
+| G2 首生产 `Backend` | native `Ctx` 包成 `impl Backend { type Buffer; type Tensor<E> }`；`Tensor<E>: BackendTensorLike` 持设备句柄 + 视图 | 缺口：生产 `impl Backend` 仍仅测试桩 `CpuBackend`（`tensor.rs:291`）；关联张量无生产落点 | G1 |
+| G3 下沉成套 + 断言 | `TensorView → B::Tensor<E>` 构造入口，挂秩 / dtype 断言（复用 `TypedTensor::new` :213-219 校验口径） | 缺口：`BackendTensorLike` 仅上抬 `view/into_view`（`:154-160`），无下沉端口；`BackendTensor::new` 按分层不挂断言 | G2 |
+| G4 后端单态桥 | `BridgeOp<B,E,O: KernelOp<B,E>>` 持 `Arc<B>`+`Arc<O>`+`OpKey`，`impl Operator`：views→下沉→单态 `forward`→上抬 `into_view` | 缺口：无 `KernelOp→Operator` 适配器；范式可参照生产参考轨桥 `HostKernel<H>`（`reference.rs:1558-1607`） | G2、G3 |
+| G5 层单态桥（后置） | `BridgeLayer<B,E,L: LayerCore<B,E>>` `impl Layer` | 缺口：`LayerCore` 零实现，禁令 `layer.rs:64-65` 保持；待层单态内核出现、禁令解除后再接，本批不预埋 | G4 + 层内核 |
+| G6 Composition Root 登记 | 桥实例按 `OpKey` 入 `KernelRegistry`；调用面不再手写视图转换 | 缺口：装配入表桥接层未写；入口 `pipeline.rs:assemble_dispatcher` | G4（G5 视层轨） |
+
+**架构边界（§7.3 定论）**：v1 生产后端实现擦除 `contract::Kernel` 进注册表（`VendorKernel` 即此轨）；`KernelOp<B,E>`/`LayerCore<B,E>` 单态轨与擦除轨正交并存，作为未来训练图编译期锚点。故 G4/G5 桥在 v1 生产链无既有调用方，落地前提是 G1–G3 给出真实后端对象，而非提前写桥脚手架。
+
 **风险（risk4）**：dyn 不能直接吃泛型（对象安全）；擦除后精度回退；断言漏检会让形状 / dtype 错配溜进执行。
 
 ### 3.3 E1 归一化 eps 下沉去硬编码
@@ -277,7 +290,7 @@ D4 热路径去重复用 ─────┘
 | 条目 | 骨架期可达生产改动 | 解锁外部条件 | 前置依赖 | gate |
 | --- | --- | --- | --- | --- |
 | A1 | 0（主机参考链路 e2e 已闭环；真机句柄 / 占位清零阻塞） | 真机 / 参考栈 FFI 句柄生命周期落地 | — | fmt/clippy/test |
-| A3 | 0（两端签名就位，桥未写；#77/#78 复核生产仍无 `impl Backend` 关联张量，native 走擦除 `Kernel` 轨） | 设备缓冲落地批次产出首个生产 `Backend::Tensor<E>` 对象 | A1 | fmt/clippy/test |
+| A3 | 0（两端签名就位，桥未写；#82 复核生产仍无 `impl Backend` 关联张量，native 走擦除 `Kernel` 轨；G1–G6 分解见 §3.2） | 设备缓冲常驻化（Foreign 句柄落库）+ 首个生产 `Backend::Tensor<E>` 对象 | A1 + D1（缓冲族） | fmt/clippy/test |
 | E1 | 0（`from_f64` 可绕 precision cast，但反向依赖 / 净增行 / 归属未定，通道未通） | 擦除态属性通道 | A3 | fmt/clippy/test |
 | D1 | 0（无池接线、无原地写出签名） | 缓冲池 + `&mut [E]` + 计数基线 | A 链贯通 | fmt/clippy/test/bench |
 | D4 | 0（候选稀少，重排无可测收益） | 计数 / bench 基线取证收益 | A 链贯通 | fmt/clippy/test/bench |
