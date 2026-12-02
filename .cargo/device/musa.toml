@@ -182,17 +182,3 @@ compiler = "mcc"
 flags = ["-shared", "-fPIC", "-O2", "-x", "musa"]
 libs = ["mublas", "musart"]
 output = "libmusa_bridge.so"
-
-# ── 驱动 / 探测端口档案（本端 owns，DriverArchive::load 自动聚合）──────────
-
-# 绑定族 libloading：与 opencl/sycl/vulkan/rocm 同构，运行期装载。系统运行库 libmusart.so.5
-# 由自编译桥 .so 链接期挂接；此处 library 仅作档案声明与平台分表，native 桥产物另走 [build]。
-[driver]
-name = "musa"
-binding = "libloading"
-library = { linux = "libmusart.so.5" }
-probe = "musa-enum"
-driver = "musa-context"
-handle = "opaque"
-sync = true
-version = "MUSA"

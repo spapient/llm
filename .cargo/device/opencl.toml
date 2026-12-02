@@ -1,7 +1,7 @@
 # OpenCL 后端桥 —— 原生 OpenCL C API → 统一 C ABI 契约，配置驱动、多平台复用。
 #
 # 两部分能力共用本文件：
-#   1) L3 探测 / 驱动 / 固件：Rust 侧 libloading 直接 dlopen [driver].library 声明的
+#   1) L3 探测 / 驱动 / 固件：Rust 侧 libloading 直接 dlopen driver.toml 档案声明的
 #      系统 OpenCL ICD（无编译桥，全平台可用，含 macOS OpenCL 1.2）。
 #   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
 #      运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name /
@@ -938,20 +938,3 @@ compiler = "clang++"
 flags = ["-shared", "-fPIC", "-O2", "-std=c++11"]
 libs = []
 output = "libopencl_bridge.dylib"
-
-# ── 驱动 / 探测端口档案（L3，libloading 直读系统 ICD）─────────────────────
-
-# 库名按平台分表；探测一次枚举全设备（含 Intel 核显），句柄即命令队列。
-# 本文件的 [driver] 由 DriverArchive::load 聚合进驱动档案。
-
-[driver]
-name = "opencl"
-binding = "libloading"
-library = { linux = "libOpenCL.so.1", windows = "OpenCL.dll", macos = "/System/Library/Frameworks/OpenCL.framework/OpenCL", android = "libOpenCL.so.1" }
-probe = "enumerate"
-probe_symbols = { ids = "clGetDeviceIDs", info = "clGetDeviceInfo" }
-driver = "opencl-queue"
-driver_symbols = { platform = "clGetPlatformIDs", context = "clCreateContext", queue = "clCreateCommandQueue" }
-handle = "queue"
-sync = true
-version = "OpenCL"

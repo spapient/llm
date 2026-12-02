@@ -104,14 +104,3 @@ compiler = "nvcc"
 flags = ["-shared", "-Xcompiler", "-fPIC", "-O2", "-x", "cu"]
 libs = ["cublas", "cudart", "cuda"]
 output = "libcuda_bridge.so"
-
-# ── 驱动 / 探测端口档案（原 driver.toml [[drivers]]，本端 owns）──────────
-
-[driver]
-name = "cuda"
-binding = "cudarc"
-probe = "cuda-enum"
-driver = "cuda-context"
-handle = "opaque"
-sync = true
-version = "CUDA"

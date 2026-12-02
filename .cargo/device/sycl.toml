@@ -136,15 +136,3 @@ env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\
 flags = ["/fsycl", "/EHsc", "/LD", "/O2"]
 libs = ["mkl_sycl_blas_dll.lib", "mkl_sycl_dll.lib", "mkl_core_dll.lib", "mkl_tbb_thread_dll.lib", "tbb.lib", "sycl.lib"]
 output = "sycl_bridge.dll"
-
-# ── 驱动 / 探测端口档案（原 driver.toml [[drivers]]，本端 owns）──────────
-
-[driver]
-name = "sycl"
-binding = "libloading"
-library = { linux = "libsycl.so" }
-probe = "none"
-driver = "none"
-handle = "opaque"
-sync = true
-version = "SYCL"

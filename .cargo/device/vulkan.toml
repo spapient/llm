@@ -2,7 +2,7 @@
 #
 # 两部分能力共用本文件：
 #   1) L3 探测 / 驱动：Rust 侧 libloading 直读系统 Vulkan loader（instance→物理设备→
-#      属性枚举），配方见下方 [driver] 段，全平台可用。
+#      属性枚举），库名 / 符号见 driver.toml 档案，全平台可用。
 #   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
 #      运行期 dlopen 按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_dev_handle /
 #      llm_cap_flags / llm_sgemm）。标准 Vulkan 生态无厂商 BLAS C ABI，GEMM 为手写
@@ -482,17 +482,3 @@ libs = ["vulkan"]
 output = "libvulkan_bridge.so"
 
 # 无 [build.macos]：本机无 MoltenVK / Vulkan 头，平台段缺失 → bridge None → 测试 skip。
-
-# ── 驱动 / 探测端口档案（L3，libloading 直读系统 loader）─────────────────────
-
-[driver]
-name = "vulkan"
-binding = "libloading"
-library = { linux = "libvulkan.so.1", windows = "vulkan-1.dll", macos = "libvulkan.1.dylib", android = "libvulkan.so.1" }
-probe = "enumerate"
-probe_symbols = { ids = "vkEnumeratePhysicalDevices", props = "vkGetPhysicalDeviceProperties" }
-driver = "vulkan-chain"
-driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue", destroy = "vkDestroyInstance" }
-handle = "queue"
-sync = true
-version = "Vulkan"

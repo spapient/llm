@@ -1,13 +1,128 @@
-# 驱动 / 探测端口档案（标准 TOML，toml crate 解析）。与 `.cargo/device/framework.toml`
-# 按 `name` 对应：framework.toml 回答“这条栈编不编、绑什么依赖、处于什么接通阶段”。
+# 驱动 / 探测端口档案（标准 TOML，toml crate 解析）。与 `framework.toml` 按 `name` 对应：
+# framework.toml 回答“这条栈编不编、绑什么依赖、处于什么接通阶段”；本档案回答“探测原语、
+# 驱动原语、库名 / 符号表、句柄类别、同步性、版本、厂商标签、L4 算子前缀”。
 #
-# 六端各自的驱动 / 探测 / 库名 / 符号档案已拆到同目录 `<name>.toml` 的 `[driver]` 表
-# （metal / cuda / opencl / rocm / vulkan / sycl 各自 owns），由 `DriverArchive::load`
-# 按文件名排序自动聚合；本文件只保留元信息，作为聚合的锚点与自定义覆盖的 base。
+# 各栈桥源码（ObjC++ / C++ / CUDA C）与 `[build.<platform>]` 编译配方仍在同目录
+# `<name>.toml`；本档案只登记与 Rust 装配层接通的驱动事实，不持有桥实现。
 #
 # 设计原则：只声明“事实 + 原语选择”，不写控制流。控制流模板（原语）在代码里实现一次，
 # 配置按栈选择原语并填库名 / 符号名，由装配层生成 FFI glue；主框架只认 trait，不认栈名。
-# 字段含义见各后端 `<name>.toml` 的 `[driver]` 注释。
+#
+# 条目字段：
+# - `name` 开放栈名，与 framework 档案 `name` 对应；
+# - `binding` 绑定族：cudarc（高层 Rust 绑定）/ objc2-metal（系统 framework 直绑）/ libloading（运行期 dlopen）；
+# - `library` 库路径，三形态：缺失（高层绑定）/ 平台分表 `{ platform = "path" }` / 厂商分支数组 `[{ vendor, path }]`；
+# - `probe` 探测原语名；`probe_symbols` 探测阶段按名 dlsym 的符号表（键开放，随原语不同）；
+# - `driver` 驱动原语名；`driver_symbols` 驱动阶段符号表；
+# - `handle` 句柄类别：opaque / queue / pointer / integer；
+# - `sync` 是否同步执行；
+# - `version` 固件上报的驱动版本串；缺失回退代码内默认；
+# - `vendor` 固定探测厂商标签（apple / nvidia / mthreads …）；libloading 族厂商由设备名运行期归名，留空；
+# - `kernel_prefix` L4 厂商内核算子名前缀（如 `cuda-`）；无预置内核的栈留空。
 
 [meta]
 schema_version = 1
+
+# ── Metal（Apple MPS，系统 framework 直绑）─────────────────────────────────
+[[drivers]]
+name = "metal"
+binding = "objc2-metal"
+library = { macos = "/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders" }
+probe = "metal-devices"
+driver = "metal-queue"
+handle = "queue"
+sync = true
+version = "Metal"
+vendor = "apple"
+kernel_prefix = "metal-"
+
+# ── CUDA（cudarc 高层绑定，运行期装载 cuda.toml 内嵌桥）────────────────────
+[[drivers]]
+name = "cuda"
+binding = "cudarc"
+probe = "cuda-enum"
+driver = "cuda-context"
+handle = "opaque"
+sync = true
+version = "CUDA"
+vendor = "nvidia"
+kernel_prefix = "cuda-"
+
+# ── MUSA（muBLAS，libloading 运行期装载）──────────────────────────────────
+[[drivers]]
+name = "musa"
+binding = "libloading"
+library = { linux = "libmusart.so.5" }
+probe = "musa-enum"
+driver = "musa-context"
+handle = "opaque"
+sync = true
+version = "MUSA"
+vendor = "mthreads"
+kernel_prefix = "musa-"
+
+# ── OpenCL（系统 ICD，libloading 直读）─────────────────────────────────────
+[[drivers]]
+name = "opencl"
+binding = "libloading"
+library = { linux = "libOpenCL.so.1", windows = "OpenCL.dll", macos = "/System/Library/Frameworks/OpenCL.framework/OpenCL", android = "libOpenCL.so.1" }
+probe = "enumerate"
+probe_symbols = { ids = "clGetDeviceIDs", info = "clGetDeviceInfo" }
+driver = "opencl-queue"
+driver_symbols = { platform = "clGetPlatformIDs", context = "clCreateContext", queue = "clCreateCommandQueue" }
+handle = "queue"
+sync = true
+version = "OpenCL"
+kernel_prefix = "opencl-"
+
+# ── ROCm（AMD / 海光 DCU 双厂商库分支，libloading）─────────────────────────
+[[drivers]]
+name = "rocm"
+binding = "libloading"
+library = [
+    { vendor = "amd",   path = "libamdhip64.so" },
+    { vendor = "hygon", path = "libhygonhip64.so" },
+]
+probe = "indexed"
+probe_symbols = { count = "hipGetDeviceCount", name = "hipDeviceGetName" }
+driver = "init-context"
+driver_symbols = { init = "hipInit", open = "hipCtxCreate" }
+handle = "opaque"
+sync = true
+version = "ROCm"
+vendor = "amd"
+
+# ── Vulkan（系统 loader，libloading）───────────────────────────────────────
+[[drivers]]
+name = "vulkan"
+binding = "libloading"
+library = { linux = "libvulkan.so.1", windows = "vulkan-1.dll", macos = "libvulkan.1.dylib", android = "libvulkan.so.1" }
+probe = "enumerate"
+probe_symbols = { ids = "vkEnumeratePhysicalDevices", props = "vkGetPhysicalDeviceProperties" }
+driver = "vulkan-chain"
+driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", queue = "vkGetDeviceQueue", destroy = "vkDestroyInstance" }
+handle = "queue"
+sync = true
+version = "Vulkan"
+kernel_prefix = "vulkan-"
+# vendorID → 规范标签（PCI 厂商登记表事实）；未命中回退 unknown。
+vendor_ids = [
+    { id = 4318, vendor = "nvidia" },
+    { id = 32902, vendor = "intel" },
+    { id = 4098, vendor = "amd" },
+    { id = 5045, vendor = "arm" },
+    { id = 5046, vendor = "arm" },
+    { id = 4203, vendor = "apple" },
+]
+
+# ── SYCL（oneMKL 桥，libloading；无图形着色器）─────────────────────────────
+[[drivers]]
+name = "sycl"
+binding = "libloading"
+library = { linux = "libsycl.so" }
+probe = "none"
+driver = "none"
+handle = "opaque"
+sync = true
+version = "SYCL"
+kernel_prefix = "sycl-"

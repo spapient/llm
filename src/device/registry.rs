@@ -732,6 +732,12 @@ pub struct DriverEntry {
     pub sync: bool,
     /// 固件上报的驱动版本串（Metal / CUDA / MUSA / ROCm / SYCL …）；缺失回退代码内默认。
     pub version: Option<String>,
+    /// 固定探测厂商标签（apple / nvidia / mthreads …）；libloading 族厂商由设备名运行期归名，留空。
+    pub vendor: Option<String>,
+    /// L4 厂商内核算子名前缀（如 `cuda-`）；无预置内核的栈留空。
+    pub kernel_prefix: Option<String>,
+    /// 厂商 ID → 标签表（Vulkan vendorID 等）；查表事实上提档案，Rust 只留一次直取规则。
+    pub vendor_ids: Vec<(u32, String)>,
 }
 
 /// 驱动档案：一条栈一条登记条目。
@@ -868,6 +874,9 @@ fn parse_driver(table: &Table) -> Result<DriverEntry> {
     let handle = toml::enum_opt(table, "handle", &name, HandleKind::from_name)?.unwrap_or_default();
     let sync = extract::<bool>(table, "sync").unwrap_or(false);
     let version = extract::<String>(table, "version");
+    let vendor = extract::<String>(table, "vendor");
+    let kernel_prefix = extract::<String>(table, "kernel_prefix");
+    let vendor_ids = parse_vendor_ids(table);
     Ok(DriverEntry {
         name,
         binding,
@@ -879,7 +888,22 @@ fn parse_driver(table: &Table) -> Result<DriverEntry> {
         handle,
         sync,
         version,
+        vendor,
+        kernel_prefix,
+        vendor_ids,
     })
+}
+
+/// 厂商 ID → 标签表数组：`[{ id, vendor }]`；条目缺字段跳过，缺省为空。
+fn parse_vendor_ids(table: &Table) -> Vec<(u32, String)> {
+    crate::std::toml::table_array(table, "vendor_ids")
+        .iter()
+        .filter_map(|t| {
+            let id = extract::<u32>(t, "id")?;
+            let vendor = extract::<String>(t, "vendor")?;
+            Some((id, vendor))
+        })
+        .collect()
 }
 
 /// 库名三形态归一：缺失（高层绑定）/ 厂商分支数组 / 平台分表。
@@ -1278,6 +1302,9 @@ const DRIVER_ENTRY_KEYS: &[&str] = &[
     "handle",
     "sync",
     "version",
+    "vendor",
+    "kernel_prefix",
+    "vendor_ids",
 ];
 /// 固件档案根表允许的段。
 const FIRMWARE_ARCHIVE_KEYS: &[&str] = &["meta", "firmwares"];
@@ -1631,6 +1658,37 @@ mod tests {
             let entry = drivers.get(name).expect(name);
             assert_eq!(entry.version.as_deref(), Some(want), "{name} version");
         }
+        // 固定厂商标签与 L4 算子前缀上提为档案配置；libloading 族厂商由设备名运行期归名。
+        let expect_vendor = [("metal", Some("apple")), ("cuda", Some("nvidia")), ("musa", Some("mthreads"))];
+        for (name, want) in expect_vendor {
+            let entry = drivers.get(name).expect(name);
+            assert_eq!(entry.vendor.as_deref(), want, "{name} vendor");
+        }
+        let expect_prefix = [
+            ("metal", "metal-"),
+            ("cuda", "cuda-"),
+            ("musa", "musa-"),
+            ("opencl", "opencl-"),
+            ("vulkan", "vulkan-"),
+            ("sycl", "sycl-"),
+        ];
+        for (name, want) in expect_prefix {
+            let entry = drivers.get(name).expect(name);
+            assert_eq!(entry.kernel_prefix.as_deref(), Some(want), "{name} kernel_prefix");
+        }
+        let rocm = drivers.get("rocm").expect("rocm driver");
+        assert_eq!(rocm.vendor.as_deref(), Some("amd"), "rocm fixed vendor label");
+        assert!(rocm.kernel_prefix.is_none(), "rocm no vendor kernel prefix");
+        let vulkan = drivers.get("vulkan").expect("vulkan driver");
+        let vendor_of: std::collections::HashMap<u32, &str> = vulkan
+            .vendor_ids
+            .iter()
+            .map(|(id, vendor)| (*id, vendor.as_str()))
+            .collect();
+        assert_eq!(vendor_of.get(&4318), Some(&"nvidia"));
+        assert_eq!(vendor_of.get(&32902), Some(&"intel"));
+        assert_eq!(vendor_of.get(&4098), Some(&"amd"));
+        assert_eq!(vendor_of.get(&4203), Some(&"apple"));
     });
 
     crate::rstest!(firmware_archive_loads_with_capability_map, [] {

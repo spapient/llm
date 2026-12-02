@@ -319,15 +319,3 @@ env = ""
 flags = ["-fobjc-arc", "-std=c++17", "-shared", "-fPIC", "-O2", "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalPerformanceShaders"]
 libs = []
 output = "libmetal_bridge.dylib"
-
-# ── 驱动 / 探测端口档案（原 driver.toml [[drivers]]，本端 owns）──────────
-
-[driver]
-name = "metal"
-binding = "objc2-metal"
-library = { macos = "/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders" }
-probe = "metal-devices"
-driver = "metal-queue"
-handle = "queue"
-sync = true
-version = "Metal"
