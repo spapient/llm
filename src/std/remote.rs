@@ -29,6 +29,13 @@ pub trait RemoteTransport: Send + Sync {
     ///
     /// 越界、溢出或容量不符返回 [`FrameError::Format`]；网络 / 协议失败由实现给类别。
     fn read_range(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
+
+    /// 淘汰 `[offset, offset + len)` 缓存段；返回淘汰前该段是否命中缓存。
+    ///
+    /// 仅缓存装饰器覆写此换出回路；直连端口无缓存可淘汰，默认返回 [`Ok(false)`]。
+    fn evict(&self, _offset: usize, _len: usize) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 校验读取区间：输出容量相符、起点+长度未溢出、未越过载体总长；返回半开终点 `end`。

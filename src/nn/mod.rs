@@ -9,6 +9,7 @@
 //! 参数存储复用 `prof::ParamStore`，nn 不自造参数容器。
 
 pub mod assembly;
+pub mod nn;
 pub mod kind;
 pub mod layer;
 pub mod layers;
@@ -17,11 +18,11 @@ pub mod spec;
 mod store;
 
 pub use assembly::{assemble, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit};
+pub use nn::{
+    Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual, RmsNorm, Sequential, Softmax,
+};
 pub use kind::LayerKind;
 pub use layer::{Layer, LayerCore, LayerFactory, LayerRegistry};
-pub use layers::{
-    subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, MimoState, Residual, RmsNorm,
-    Sequential, Softmax,
-};
+pub use layers::{subset_state, MimoState};
 pub use registry::builtin_registry;
 pub use spec::{LayerSpec, OpStep, ParamSpec};

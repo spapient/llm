@@ -5,9 +5,12 @@
 
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
+use crate::nn::nn::{
+    Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual, RmsNorm, Sequential, Softmax,
+};
 use crate::nn::layers::{
-    Embedding, GatedMlp, Gelu, LayerNorm, Linear, MambaBlock, MambaBlockConfig, MambaLayer,
-    MambaMixer, MimoBlock, MimoMixer, Residual, RmsNorm, Sequential, Softmax, MIMO_BLOCK_SEGS,
+    MambaBlock, MambaBlockConfig, MambaLayer, MambaMixer, MimoBlock, MimoMixer,
+    MIMO_BLOCK_SEGS,
 };
 use crate::nn::spec::LayerSpec;
 use crate::prof::parameter::{Parameter, ParameterSet};

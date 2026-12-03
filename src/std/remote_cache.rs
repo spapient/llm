@@ -100,6 +100,29 @@ impl SpanSet {
         }
         out
     }
+
+    /// 从有效集中剔除 `[start, end)`：覆盖段分裂为左右残段；空区间 no-op。
+    pub fn remove(&mut self, start: usize, end: usize) -> Result<()> {
+        Self::checked(start, end)?;
+        if start == end {
+            return Ok(());
+        }
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.spans.len());
+        for &(a, b) in &self.spans {
+            if b <= start || a >= end {
+                out.push((a, b));
+                continue;
+            }
+            if a < start {
+                out.push((a, start));
+            }
+            if end < b {
+                out.push((end, b));
+            }
+        }
+        self.spans = out;
+        Ok(())
+    }
 }
 
 // ===== disk =====
@@ -201,10 +224,27 @@ impl DiskCache {
         self.persist_span()
     }
 
+    /// 淘汰 `[offset, offset + len)`：先从有效集登记失效并重写 sidecar，再回收物理块；
+    /// 返回淘汰前该段是否整段已落盘有效。物理回收口径见 [`Self::punch_hole`]。
+    pub fn evict(&mut self, offset: usize, len: usize) -> Result<bool> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| FrameError::Format("remote cache: range overflow".into()))?;
+        if end > self.total {
+            return Err(FrameError::Format(
+                "remote cache: range out of bounds".into(),
+            ));
+        }
+        let covered = self.span.is_covered(offset, end)?;
+        self.span.remove(offset, end)?;
+        self.persist_span()?;
+        self.punch_hole(offset, len)?;
+        Ok(covered)
+    }
+
     /// 回收 `[offset, offset + len)` 的物理磁盘块（Linux punch hole）；非 Linux 或未开
-    /// `remote-hole` feature 退化为 no-op。洞回收只释放块，不改动 sidecar 有效区间；
-    /// 淘汰路径须先登记区间失效再调用本方法。
-    #[allow(dead_code)] // 预留缓存淘汰 / 换出切口；调用方随 LRU 淘汰器后续接线。
+    /// `remote-hole` feature 退化为 no-op。只释放块，不改动 sidecar 有效区间；
+    /// 区间失效登记由 [`Self::evict`] 先行完成。
     pub fn punch_hole(&mut self, offset: usize, len: usize) -> Result<()> {
         #[cfg(all(target_os = "linux", feature = "remote-hole"))]
         {
@@ -486,6 +526,34 @@ impl super::RemoteTransport for CachedRemote {
         out.copy_from_slice(&cache.bytes[offset..end]);
         Ok(())
     }
+
+    fn evict(&self, offset: usize, len: usize) -> Result<bool> {
+        if len == 0 {
+            return Ok(false);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| FrameError::Format("remote cache: range overflow".into()))?;
+        if end > self.total {
+            return Err(FrameError::Format(
+                "remote cache: range out of bounds".into(),
+            ));
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+        let covered = cache.span.is_covered(offset, end)?;
+        cache.span.remove(offset, end)?;
+        cache.bytes[offset..end].fill(0);
+
+        if let Ok(mut guard) = self.disk.lock() {
+            if let Some(disk) = guard.as_mut() {
+                disk.evict(offset, len)?;
+            }
+        }
+        Ok(covered)
+    }
 }
 
 impl CachedRemote {
@@ -617,6 +685,16 @@ mod tests {
             spans.insert(3, 3).expect("empty noop");
             assert!(spans.spans().is_empty());
         });
+
+        crate::rstest!(span_remove_splits_covered_segment, [] {
+            let mut spans = SpanSet::new();
+            spans.insert(0, 8).expect("span");
+            spans.remove(3, 5).expect("remove middle");
+            assert_eq!(spans.spans(), &[(0, 3), (5, 8)]);
+            spans.remove(0, 8).expect("remove all");
+            assert!(spans.spans().is_empty());
+            spans.remove(2, 2).expect("empty remove noop");
+        });
     }
     mod disk_tests {
         use super::super::*;
@@ -659,6 +737,21 @@ mod tests {
             cache.write(2, &[7, 8, 9]).expect("write");
             // 非 Linux / 未开 remote-hole 退化为 no-op；Linux 真回收路径不改动本口径。
             cache.punch_hole(2, 3).expect("hole");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+
+        crate::rstest!(disk_cache_evict_deregisters_span_and_drops_hit, [] {
+            let dir = cache_path("evict");
+            let mut cache = DiskCache::open(&dir, "obj", 10).expect("open");
+            cache.write(2, &[7, 8, 9]).expect("write");
+            assert!(cache.evict(2, 3).expect("evict"));
+
+            let mut miss = [0u8; 3];
+            assert!(!cache.read(2, 3, &mut miss).expect("miss after evict"));
+
+            // sidecar 已重写：重开后该段仍视为未覆盖，须回源。
+            let mut reopened = DiskCache::open(&dir, "obj", 10).expect("reopen");
+            assert!(!reopened.read(2, 3, &mut miss).expect("reopen miss"));
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
@@ -825,6 +918,28 @@ mod tests {
             assert_eq!(again, [3; 4]);
             assert_eq!(source2.calls(), 0);
             let _ = std::fs::remove_dir_all(&dir);
+        });
+
+        crate::rstest!(cache_evict_drops_memory_hit_and_refetches, [] {
+            let policy = CachePolicy {
+                chunk_bytes: 0,
+                merge_gap: 0,
+                disk_dir: None,
+            };
+            let counter = Arc::new(CounterRemote {
+                bytes: vec![5u8; 16],
+                calls: Mutex::new(0),
+            });
+            let cached = CachedRemote::wrap(counter.clone(), policy, "obj").expect("cached");
+
+            let mut out = [0u8; 4];
+            cached.read_range(2, 4, &mut out).expect("first");
+            assert_eq!(counter.calls(), 1);
+
+            assert!(cached.evict(2, 4).expect("evict"));
+            cached.read_range(2, 4, &mut out).expect("refetch");
+            assert_eq!(out, [5; 4]);
+            assert_eq!(counter.calls(), 2);
         });
     }
     mod shard_tests {
