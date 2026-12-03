@@ -4112,3 +4112,37 @@ SNN 仅后置边缘后端算子槽。
 - 注意力权重未存前向快照，反向重放；批量/状态/路由分数的 saved 槽扩展仍为独立缺口（§28.6）。
 - 落地顺序：P0 注意力（本轮）→ P1 MoE/层间编排/统一状态 → P2 delta 线性/层内双路；SNN/EP/
   融合内核后置。
+
+## 19.60 P1 RouteTopK 路由参考轨前向 oracle + 掩码 adjoint 对拍（2026-12-04 round75）
+
+### 19.60.1 落地内容
+
+- **host `route_topk`**：`logits [N,E]` + `k`（第二个 i32 输入槽，与 ids 先例同通道）；每行沿
+  专家维数值稳定 softmax，按原始 logits 分数稳定序（并列索引小）选 top-k，未选专家权重置零。
+  行内 softmax 归一与 top-k 选择抽 `route_row` helper，前向/反向复用，不重复实现。
+- **host `route_topk_grad`**：重放行 softmax 与掩码；softmax 残差 `dw = w⊙(gout − Σ w⊙gout)`，
+  未选位权重为 0、梯度自然为 0；返回 `dlogits [N,E]`。路由线性层与专家 FFN 梯度归上层
+  `Matmul`，本算子只回 `dlogits` 一槽；`k` 不可微。
+- **参考内核 `RefRouteTopK` + `RouteTopKAdjoint`**：三方法范式；F32/F64 下钻，其余
+  `UnsupportedDtype`；adjoint 经 `saved_two` 解包 `[logits, k]`。
+- **接线**：factory 键 `ref-route-topk`；registry native fallback 计数 40 / 33 / 30 / 3；
+  选核覆盖清单 `implemented` 收 RouteTopK、`unimplemented` 移除。
+- **对拍用例**：`reference_route_topk_masks_unselected_experts`（N=2,E=3,k=2，未选位严格置零、
+  选中位 softmax 权重解析断言）；`route_topk_adjoint_masks_unselected_grad`（未选位梯度置零、
+  选中位残差分量对账、全有限）。
+
+### 19.60.2 回归回执
+
+- `cargo clean` 后：lib default 1108 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1108 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；agent 18 / 0；
+  xtask 40 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error，仅既有 `src/std/i18n.rs` 一条 `explicit_auto_deref` warning（非本轮引入）；
+  `cargo fmt --all --check` clean。
+
+### 19.60.3 边界与后置
+
+- 首版 softmax 后掩码（不在选中集合内重归一）；top-k 偏置/负载均衡损失、专家输出加权合并算子、
+  EP all-to-all/allgather 对偶后置（随通信后端与 MoE 层装配）。
+- `k` 经 i32 输入槽传入；算子超参 attrs 通道仍未进参考轨，后续随 OpDef attrs 装配统一。
+- 下一切口：RoPE（Pairwise/Halved）正交逆旋转 + 角度状态三输入 adjoint；其后 SsmScan/MimoScan
+  递归反向；层间混合编排与统一状态回环避让 nn 在途改动后接入。

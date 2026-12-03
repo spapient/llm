@@ -1822,15 +1822,15 @@ mod tests {
         // + 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
         // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）
         // + 1 个 OpenCL sgemm_xe 精确键（opencl）+ 1 个 Vulkan compute shader 精确键（vulkan）。
-        assert_eq!(kernels.kernels.len(), 39);
+        assert_eq!(kernels.kernels.len(), 40);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
-        assert_eq!(native.len(), 32);
+        assert_eq!(native.len(), 33);
         for entry in &native {
             assert_eq!(entry.strategy, KernelStrategy::Reference);
             assert!(frameworks.get(&entry.backend).is_some());
         }
         let native_fallback: Vec<_> = native.iter().filter(|e| e.fallback).collect();
-        assert_eq!(native_fallback.len(), 29);
+        assert_eq!(native_fallback.len(), 30);
         let native_exact: Vec<_> = native.iter().filter(|e| !e.fallback).collect();
         assert_eq!(native_exact.len(), 3);
         let find = |name: &str| native_exact.iter().find(|e| e.name == name).expect("exact kernel");

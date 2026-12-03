@@ -1496,6 +1496,99 @@ pub(crate) mod host {
         Ok((dq, dk, dv))
     }
 
+    /// 单行 top-k 路由：返回 `(softmax 权重, 选中掩码)`；并列按索引小者优先。
+    fn route_row<E: HostScalar>(row: &[E], k: usize) -> (Vec<E>, Vec<bool>) {
+        let e = row.len();
+        let zero = E::zero();
+        let mut max = row[0];
+        for &v in &row[1..] {
+            if v > max {
+                max = v;
+            }
+        }
+        let mut sum = zero;
+        let mut w = vec![zero; e];
+        for (j, &v) in row.iter().enumerate() {
+            let ex = (v - max).exp();
+            w[j] = ex;
+            sum = sum + ex;
+        }
+        for wj in &mut w {
+            *wj = *wj / sum;
+        }
+        let mut order: Vec<usize> = (0..e).collect();
+        order.sort_by(|&a, &b| match row[b].partial_cmp(&row[a]) {
+            Some(std::cmp::Ordering::Equal) | None => a.cmp(&b),
+            Some(other) => other,
+        });
+        let mut mask = vec![false; e];
+        for &j in order.iter().take(k) {
+            mask[j] = true;
+        }
+        (w, mask)
+    }
+
+    /// top-k 路由参考前向：`logits [N,E]`，`k` 为每行选中专家数。
+    ///
+    /// 每行沿专家维数值稳定 softmax，保留分数最高的 `k` 个专家权重，其余置零。路由只做
+    /// 选择与归一；专家 FFN 与路由线性层梯度归上层 `Matmul`，本算子只回 `dlogits`。
+    pub(crate) fn route_topk<E: HostScalar>(
+        logits: &Slice<E>,
+        k: usize,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        if logits.dims.len() != 2 {
+            return Err(mismatch(&[2], &logits.dims));
+        }
+        let (n, e) = (logits.dims[0], logits.dims[1]);
+        if k == 0 || k > e {
+            return Err(FrameError::InvalidState(format!(
+                "route_topk: k={k} out of 1..={e}"
+            )));
+        }
+        let zero = E::zero();
+        let mut weights = vec![zero; n * e];
+        for t in 0..n {
+            let base = t * e;
+            let (w, mask) = route_row(&logits.elems[base..base + e], k);
+            for j in 0..e {
+                weights[base + j] = if mask[j] { w[j] } else { zero };
+            }
+        }
+        Ok((logits.dims.clone(), weights))
+    }
+
+    /// 路由反向：重放行 softmax 与 top-k 掩码；softmax 残差 `dw = w⊙(gout − Σ w⊙gout)`，
+    /// 未选位权重为 0、梯度自然为 0；返回 `dlogits [N,E]`。
+    pub(crate) fn route_topk_grad<E: HostScalar>(
+        logits: &Slice<E>,
+        k: usize,
+        gout: &Slice<E>,
+    ) -> Result<Vec<E>> {
+        let (n, e) = (logits.dims[0], logits.dims[1]);
+        if gout.dims != logits.dims {
+            return Err(mismatch(&logits.dims, &gout.dims));
+        }
+        let zero = E::zero();
+        let mut dlogits = vec![zero; n * e];
+        for t in 0..n {
+            let base = t * e;
+            let (mut w, mask) = route_row(&logits.elems[base..base + e], k);
+            for j in 0..e {
+                if !mask[j] {
+                    w[j] = zero;
+                }
+            }
+            let mut row_sum = zero;
+            for j in 0..e {
+                row_sum = row_sum + w[j] * gout.elems[base + j];
+            }
+            for j in 0..e {
+                dlogits[base + j] = w[j] * (gout.elems[base + j] - row_sum);
+            }
+        }
+        Ok(dlogits)
+    }
+
     /// GELU（erf 精确口径）：`0.5 · x · (1 + erf(x / √2))`。
     pub(crate) fn gelu<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
         let half = E::from_f64(0.5);
@@ -2149,9 +2242,9 @@ mod kernels {
         gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm,
         layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj,
         mimo_rank_proj_grad, mimo_scan, read_ids, read_view, recip_grad, reduce_to, rms_norm,
-        rms_norm_grad, rope, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad,
-        softplus, softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, trap_mix, unary,
-        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        rms_norm_grad, rope, route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad,
+        softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice, sqrt_grad,
+        ssm_scan, trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3399,6 +3492,70 @@ mod kernels {
         Ok(vec![dq_v, dk_v, dv_v])
     }
 
+    pub(crate) struct RefRouteTopK;
+
+    impl ReferenceKernel for RefRouteTopK {
+        fn kind(&self) -> OpKind {
+            OpKind::RouteTopK
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [logits, k_view] = inputs else {
+                return Err(arity("route_topk", 2, inputs.len()));
+            };
+            let k = read_ids(k_view)?
+                .first()
+                .copied()
+                .ok_or_else(|| arity("route_topk k", 1, 0))?;
+            let lg = read_view::<E>(logits)?;
+            let (dims, out) = route_topk(&lg, k)?;
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(RouteTopKAdjoint))
+        }
+    }
+
+    /// 路由反向：saved `[logits, k]`；`k` 不可微，仅回 `dlogits` 一槽。
+    pub(crate) struct RouteTopKAdjoint;
+
+    impl Adjoint for RouteTopKAdjoint {
+        fn name(&self) -> &str {
+            "route_topk"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("route_topk adjoint", grad_out)?;
+            let (logits, k_view) = saved_two("route_topk adjoint saved", saved)?;
+            let k = read_ids(k_view)?
+                .first()
+                .copied()
+                .ok_or_else(|| arity("route_topk k", 1, 0))?;
+            let grad = match gout.dtype() {
+                DType::F32 => route_topk_grad_typed::<f32>(gout, logits, k)?,
+                DType::F64 => route_topk_grad_typed::<f64>(gout, logits, k)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(vec![grad])
+        }
+    }
+
+    fn route_topk_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        logits: &TensorView,
+        k: usize,
+    ) -> Result<TensorView> {
+        let g = read_view::<E>(gout)?;
+        let lg = read_view::<E>(logits)?;
+        let out = route_topk_grad(&lg, k, &g)?;
+        write_view(&lg.dims, &out, gout.device())
+    }
+
     pub(crate) struct RefGelu;
 
     impl ReferenceKernel for RefGelu {
@@ -3817,8 +3974,8 @@ mod bridge {
         RefAdd, RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate,
         RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate,
         RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved,
-        RefRopePairwise, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt,
-        RefSsmScan, RefSub, RefTrapMix, ReferenceKernel,
+        RefRopePairwise, RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus,
+        RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, ReferenceKernel,
     };
     use crate::api::ExecutionContext;
     use crate::api::{Kernel, OpKey, Operator};
@@ -3937,6 +4094,7 @@ mod bridge {
             ("ref-layer-norm", RefLayerNorm),
             ("ref-softmax", RefSoftmax),
             ("ref-attention", RefAttention),
+            ("ref-route-topk", RefRouteTopK),
             ("ref-gelu", RefGelu),
             ("ref-embedding", RefEmbedding),
             ("ref-conv1d-causal", RefConv1dCausal),
@@ -4303,9 +4461,10 @@ mod tests {
         MulAdjoint, RecipAdjoint, RefAdd, RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding,
         RefFp8Matmul, RefGate, RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum,
         RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
-        RefRopeHalved, RefRopePairwise, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus,
-        RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint, SigmoidAdjoint,
-        SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
+        RefRopeHalved, RefRopePairwise, RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax,
+        RefSoftplus, RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint,
+        RouteTopKAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint,
+        SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -4417,6 +4576,7 @@ mod tests {
             OpKind::LayerNorm,
             OpKind::Softmax,
             OpKind::Attention,
+            OpKind::RouteTopK,
             OpKind::Gelu,
             OpKind::Embedding,
             OpKind::RoPE,
@@ -4442,7 +4602,6 @@ mod tests {
         }
 
         let unimplemented = [
-            OpKind::RouteTopK,
             OpKind::Quantize,
             OpKind::Dequantize,
             OpKind::AllReduce,
@@ -4854,6 +5013,23 @@ mod tests {
         // t=1：softmax([0, 1/√2])，a0≈0.33024, a1≈0.66976。
         assert!((values[2] - 2.3396).abs() < 1e-3);
         assert!((values[3] - 3.3395).abs() < 1e-3);
+    });
+
+    crate::rstest!(reference_route_topk_masks_unselected_experts, [] {
+        // N=2, E=3, k=2。行0 logits [1,2,0.5] 选 idx1/idx0；行1 [0,-1,3] 选 idx2/idx0。
+        let logits = view_f32(&[2, 3], &[1.0, 2.0, 0.5, 0.0, -1.0, 3.0]);
+        let k = view_i32(&[1], &[2]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefRouteTopK
+            .run_typed::<f32>(&[logits, k], &ctx)
+            .expect("route_topk runs");
+        let w = read_f32(&out[0]);
+        // 未选专家权重置零。
+        assert_eq!(w[2], 0.0);
+        assert_eq!(w[4], 0.0);
+        // 选中位为行内 softmax 权重。
+        assert!((w[1] - 0.6285).abs() < 1e-3);
+        assert!((w[5] - 0.9362).abs() < 1e-3);
     });
 
     crate::rstest!(reference_gelu_matches_erf_formula, [] {
@@ -5906,6 +6082,26 @@ mod tests {
             assert_eq!(g.len(), 4);
             assert!(g.iter().all(|x| x.is_finite()));
         }
+    });
+
+    crate::rstest!(route_topk_adjoint_masks_unselected_grad, [] {
+        // N=2, E=3, k=2；行0 gout 全 1，行1 gout 全 0。
+        let logits = view_f32(&[2, 3], &[1.0, 2.0, 0.5, 0.0, -1.0, 3.0]);
+        let k = view_i32(&[1], &[2]);
+        let gout = view_f32(&[2, 3], &[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        let grads = RouteTopKAdjoint
+            .apply(&[gout], &[logits, k])
+            .expect("route_topk adjoint applies");
+        assert_eq!(grads.len(), 1);
+        let d = read_f32(&grads[0]);
+        assert_eq!(d.len(), 6);
+        // 未选专家梯度置零。
+        assert_eq!(d[2], 0.0);
+        assert_eq!(d[4], 0.0);
+        // 选中位 softmax 残差：w0≈0.2312, w1≈0.6285, 掩码行和≈0.8598，残差=w·w2。
+        assert!((d[0] - 0.0324).abs() < 2e-2);
+        assert!((d[1] - 0.0881).abs() < 2e-2);
+        assert!(d.iter().all(|x| x.is_finite()));
     });
 
     crate::rstest!(rms_norm_adjoint_weight_grad, [] {
