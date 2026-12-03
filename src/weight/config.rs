@@ -311,95 +311,22 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         .or_else(|| extract(runtime_base, "max_resident_bytes"))
         .unwrap_or(0);
 
-    let lazy_base = extract::<&Table>(&shipped, "lazy").unwrap_or(&empty);
-    let lazy_over = extract::<&Table>(&over, "lazy").unwrap_or(&empty);
-    reject_unknown(lazy_over, LAZY_KEYS, "weight lazy")?;
-    let backend_text = extract::<String>(lazy_over, "backend")
-        .or_else(|| extract::<String>(lazy_base, "backend"))
-        .unwrap_or_else(|| "file".to_string());
-    let backend = parse_backend(&backend_text)?;
-    let mmap_min_bytes = extract(lazy_over, "mmap_min_bytes")
-        .or_else(|| extract(lazy_base, "mmap_min_bytes"))
-        .unwrap_or(0);
-    let mmap_max_bytes = extract(lazy_over, "mmap_max_bytes")
-        .or_else(|| extract(lazy_base, "mmap_max_bytes"))
-        .unwrap_or(0);
-    let lazy = LazyConfig {
-        backend,
-        mmap_min_bytes,
-        mmap_max_bytes,
-    };
-
-    let remote_base = extract::<&Table>(&shipped, "remote").unwrap_or(&empty);
-    let remote_over = extract::<&Table>(&over, "remote").unwrap_or(&empty);
-    reject_unknown(remote_over, REMOTE_KEYS, "weight remote")?;
-    let max_retries = extract::<u32>(remote_over, "max_retries")
-        .or_else(|| extract::<u32>(remote_base, "max_retries"))
-        .unwrap_or(2);
-    let timeout_ms = extract::<u64>(remote_over, "timeout_ms")
-        .or_else(|| extract::<u64>(remote_base, "timeout_ms"))
-        .unwrap_or(10_000);
-    let pool_max_idle = extract::<u64>(remote_over, "pool_max_idle")
-        .or_else(|| extract::<u64>(remote_base, "pool_max_idle"))
-        .unwrap_or(4) as usize;
-    let chunk_bytes = extract::<u64>(remote_over, "chunk_bytes")
-        .or_else(|| extract::<u64>(remote_base, "chunk_bytes"))
-        .unwrap_or(256 * 1024) as usize;
-    let merge_gap = extract::<u64>(remote_over, "merge_gap")
-        .or_else(|| extract::<u64>(remote_base, "merge_gap"))
-        .unwrap_or(64 * 1024) as usize;
-    let disk_dir = extract::<String>(remote_over, "disk_dir")
-        .or_else(|| extract::<String>(remote_base, "disk_dir"));
-    let proxy = parse_proxy(remote_over, remote_base)?;
-    let remote = crate::std::remote::RemoteConfig {
-        max_retries,
-        timeout_ms,
-        pool_max_idle,
-        chunk_bytes,
-        merge_gap,
-        proxy,
-        disk_dir,
-    };
-
-    let adapter_base = extract::<&Table>(&shipped, "adapter").unwrap_or(&empty);
-    let adapter_over = extract::<&Table>(&over, "adapter").unwrap_or(&empty);
-    reject_unknown(adapter_over, ADAPTER_KEYS, "weight adapter")?;
-    // 规则表为整表覆盖口径：运行期提供非空 `rules` 即替换随仓基线，缺省回退内置层。
-    let adapter_source = if table_array(adapter_over, "rules").is_empty() {
-        adapter_base
-    } else {
-        adapter_over
-    };
-    let mut adapter = Vec::new();
-    for rule in table_array(adapter_source, "rules") {
-        adapter.push(parse_rule(rule)?);
-    }
-
-    let naming_base = extract::<&Table>(&shipped, "naming").unwrap_or(&empty);
-    let naming_over = extract::<&Table>(&over, "naming").unwrap_or(&empty);
-    reject_unknown(naming_over, NAMING_KEYS, "weight naming")?;
-    // 命名规则同整表覆盖口径：运行期任一列非空即替换随仓基线，缺省回退内置层。
-    let naming_source = if table_array(naming_over, "allow").is_empty()
-        && table_array(naming_over, "deny").is_empty()
-        && table_array(naming_over, "remap").is_empty()
-    {
-        naming_base
-    } else {
-        naming_over
-    };
-    let allow = table_array(naming_source, "allow")
-        .into_iter()
-        .map(parse_filter)
-        .collect::<Result<Vec<_>>>()?;
-    let deny = table_array(naming_source, "deny")
-        .into_iter()
-        .map(parse_filter)
-        .collect::<Result<Vec<_>>>()?;
-    let remap = table_array(naming_source, "remap")
-        .into_iter()
-        .map(parse_remap)
-        .collect::<Result<Vec<_>>>()?;
-    let naming = NamingConfig::new(FilterConfig::new(allow, deny), remap);
+    let lazy = parse_lazy(
+        extract::<&Table>(&shipped, "lazy").unwrap_or(&empty),
+        extract::<&Table>(&over, "lazy").unwrap_or(&empty),
+    )?;
+    let remote = parse_remote(
+        extract::<&Table>(&shipped, "remote").unwrap_or(&empty),
+        extract::<&Table>(&over, "remote").unwrap_or(&empty),
+    )?;
+    let adapter = parse_adapter(
+        extract::<&Table>(&shipped, "adapter").unwrap_or(&empty),
+        extract::<&Table>(&over, "adapter").unwrap_or(&empty),
+    )?;
+    let naming = parse_naming(
+        extract::<&Table>(&shipped, "naming").unwrap_or(&empty),
+        extract::<&Table>(&over, "naming").unwrap_or(&empty),
+    )?;
 
     Ok(WeightConfig {
         shard: ShardConfig { max_shard_bytes },
@@ -411,12 +338,102 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
     })
 }
 
+fn parse_lazy(base: &Table, over: &Table) -> Result<LazyConfig> {
+    reject_unknown(over, LAZY_KEYS, "weight lazy")?;
+    let backend_text = extract::<String>(over, "backend")
+        .or_else(|| extract::<String>(base, "backend"))
+        .unwrap_or_else(|| "file".to_string());
+    let backend = parse_backend(&backend_text)?;
+    let mmap_min_bytes = extract(over, "mmap_min_bytes")
+        .or_else(|| extract(base, "mmap_min_bytes"))
+        .unwrap_or(0);
+    let mmap_max_bytes = extract(over, "mmap_max_bytes")
+        .or_else(|| extract(base, "mmap_max_bytes"))
+        .unwrap_or(0);
+    Ok(LazyConfig {
+        backend,
+        mmap_min_bytes,
+        mmap_max_bytes,
+    })
+}
+
+fn parse_remote(base: &Table, over: &Table) -> Result<crate::std::remote::RemoteConfig> {
+    reject_unknown(over, REMOTE_KEYS, "weight remote")?;
+    let max_retries = extract::<u32>(over, "max_retries")
+        .or_else(|| extract::<u32>(base, "max_retries"))
+        .unwrap_or(2);
+    let timeout_ms = extract::<u64>(over, "timeout_ms")
+        .or_else(|| extract::<u64>(base, "timeout_ms"))
+        .unwrap_or(10_000);
+    let pool_max_idle = extract::<u64>(over, "pool_max_idle")
+        .or_else(|| extract::<u64>(base, "pool_max_idle"))
+        .unwrap_or(4) as usize;
+    let chunk_bytes = extract::<u64>(over, "chunk_bytes")
+        .or_else(|| extract::<u64>(base, "chunk_bytes"))
+        .unwrap_or(256 * 1024) as usize;
+    let merge_gap = extract::<u64>(over, "merge_gap")
+        .or_else(|| extract::<u64>(base, "merge_gap"))
+        .unwrap_or(64 * 1024) as usize;
+    let disk_dir =
+        extract::<String>(over, "disk_dir").or_else(|| extract::<String>(base, "disk_dir"));
+    let proxy = parse_proxy(over, base)?;
+    Ok(crate::std::remote::RemoteConfig {
+        max_retries,
+        timeout_ms,
+        pool_max_idle,
+        chunk_bytes,
+        merge_gap,
+        proxy,
+        disk_dir,
+    })
+}
+
+fn parse_adapter(base: &Table, over: &Table) -> Result<Vec<AdapterRule>> {
+    reject_unknown(over, ADAPTER_KEYS, "weight adapter")?;
+    // 规则表为整表覆盖口径：运行期提供非空 `rules` 即替换随仓基线，缺省回退内置层。
+    let source = if table_array(over, "rules").is_empty() {
+        base
+    } else {
+        over
+    };
+    table_array(source, "rules")
+        .iter()
+        .map(|rule| parse_rule(rule))
+        .collect()
+}
+
+fn parse_naming(base: &Table, over: &Table) -> Result<NamingConfig> {
+    reject_unknown(over, NAMING_KEYS, "weight naming")?;
+    // 命名规则同整表覆盖口径：运行期任一列非空即替换随仓基线，缺省回退内置层。
+    let source = if table_array(over, "allow").is_empty()
+        && table_array(over, "deny").is_empty()
+        && table_array(over, "remap").is_empty()
+    {
+        base
+    } else {
+        over
+    };
+    let allow = table_array(source, "allow")
+        .into_iter()
+        .map(parse_filter)
+        .collect::<Result<Vec<_>>>()?;
+    let deny = table_array(source, "deny")
+        .into_iter()
+        .map(parse_filter)
+        .collect::<Result<Vec<_>>>()?;
+    let remap = table_array(source, "remap")
+        .into_iter()
+        .map(parse_remap)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(NamingConfig::new(FilterConfig::new(allow, deny), remap))
+}
+
 fn archive() -> &'static WeightConfig {
     static CFG: OnceLock<WeightConfig> = OnceLock::new();
     CFG.get_or_init(|| {
         let overrides =
             std::fs::read_to_string(&crate::meta::archive_paths().weight).unwrap_or_default();
-        assemble(&overrides).expect("weight 档案装配")
+        assemble(&overrides).unwrap_or_default()
     })
 }
 

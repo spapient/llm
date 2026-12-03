@@ -113,47 +113,53 @@ pub fn verify(bag: &WeightBag, ledger: &Json) -> Result<()> {
     }
 
     for item in tensors {
-        let name = item
-            .get("name")
-            .and_then(Json::as_str)
-            .ok_or_else(|| FrameError::Format("ledger: tensor name missing".into()))?;
-        let entry = bag
-            .get(name)
-            .ok_or_else(|| FrameError::Format(format!("ledger: unknown tensor '{name}'")))?;
-        let view = &entry.tensor;
+        verify_tensor(bag, item)?;
+    }
+    Ok(())
+}
 
-        let dtype = item
-            .get("dtype")
-            .and_then(Json::as_str)
-            .ok_or_else(|| FrameError::Format(format!("ledger: dtype missing for '{name}'")))?;
-        if dtype != view.dtype().as_str() {
-            return Err(FrameError::Format(format!("ledger: dtype drift '{name}'")));
-        }
-        let shape: Vec<usize> = item
-            .get("shape")
-            .and_then(Json::as_arr)
-            .ok_or_else(|| FrameError::Format(format!("ledger: shape missing for '{name}'")))?
-            .iter()
-            .map(Json::as_usize)
-            .collect::<Option<_>>()
-            .ok_or_else(|| FrameError::Format(format!("ledger: shape not ints '{name}'")))?;
-        if shape != view.shape().dims() {
-            return Err(FrameError::Format(format!("ledger: shape drift '{name}'")));
-        }
-        if ledger_num(item, "numel")? != view.numel_checked()? {
-            return Err(FrameError::Format(format!("ledger: numel drift '{name}'")));
-        }
-        if ledger_num(item, "bytes")? != entry_bytes(entry) {
-            return Err(FrameError::Format(format!("ledger: bytes drift '{name}'")));
-        }
-        if let Some(quant) = &entry.quant {
-            let block_len = item.get("block_len").and_then(Json::as_usize);
-            let block_bytes = item.get("block_bytes").and_then(Json::as_usize);
-            if block_len != Some(quant.block_len) || block_bytes != Some(quant.block_bytes) {
-                return Err(FrameError::Format(format!(
-                    "ledger: quant layout drift '{name}'"
-                )));
-            }
+/// 对账单条台账张量：精度 / 形状 / 元素数 / 驻留字节 / 量化布局与包内条目相符。
+fn verify_tensor(bag: &WeightBag, item: &Json) -> Result<()> {
+    let name = item
+        .get("name")
+        .and_then(Json::as_str)
+        .ok_or_else(|| FrameError::Format("ledger: tensor name missing".into()))?;
+    let entry = bag
+        .get(name)
+        .ok_or_else(|| FrameError::Format(format!("ledger: unknown tensor '{name}'")))?;
+    let view = &entry.tensor;
+
+    let dtype = item
+        .get("dtype")
+        .and_then(Json::as_str)
+        .ok_or_else(|| FrameError::Format(format!("ledger: dtype missing for '{name}'")))?;
+    if dtype != view.dtype().as_str() {
+        return Err(FrameError::Format(format!("ledger: dtype drift '{name}'")));
+    }
+    let shape: Vec<usize> = item
+        .get("shape")
+        .and_then(Json::as_arr)
+        .ok_or_else(|| FrameError::Format(format!("ledger: shape missing for '{name}'")))?
+        .iter()
+        .map(Json::as_usize)
+        .collect::<Option<_>>()
+        .ok_or_else(|| FrameError::Format(format!("ledger: shape not ints '{name}'")))?;
+    if shape != view.shape().dims() {
+        return Err(FrameError::Format(format!("ledger: shape drift '{name}'")));
+    }
+    if ledger_num(item, "numel")? != view.numel_checked()? {
+        return Err(FrameError::Format(format!("ledger: numel drift '{name}'")));
+    }
+    if ledger_num(item, "bytes")? != entry_bytes(entry) {
+        return Err(FrameError::Format(format!("ledger: bytes drift '{name}'")));
+    }
+    if let Some(quant) = &entry.quant {
+        let block_len = item.get("block_len").and_then(Json::as_usize);
+        let block_bytes = item.get("block_bytes").and_then(Json::as_usize);
+        if block_len != Some(quant.block_len) || block_bytes != Some(quant.block_bytes) {
+            return Err(FrameError::Format(format!(
+                "ledger: quant layout drift '{name}'"
+            )));
         }
     }
     Ok(())

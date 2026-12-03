@@ -546,23 +546,21 @@ impl WeightBag {
     /// 物化指定条目并取所有权句柄；命中后自动刷新该条目的 LRU 访问序，回路经 Bag 取字节
     /// 即完成访问串链，无需手动 [`touch`](Self::touch)。
     pub fn materialized(&mut self, name: &str) -> Result<Arc<[u8]>> {
-        let pending = match self.tensors.get(name) {
-            Some(entry) => entry.pending,
-            None => {
-                return Err(FrameError::InvalidState(format!(
-                    "weight: unknown entry '{name}'"
-                )))
-            }
-        };
+        let pending =
+            self.tensors.get(name).map(|e| e.pending).ok_or_else(|| {
+                FrameError::InvalidState(format!("weight: unknown entry '{name}'"))
+            })?;
         let bytes = self
             .tensors
             .get(name)
-            .expect("entry")
+            .ok_or_else(|| FrameError::InvalidState(format!("weight: unknown entry '{name}'")))?
             .tensor
             .storage()
             .materialized()?;
         if let Some(op) = pending {
-            let entry = self.tensors.get_mut(name).expect("entry");
+            let entry = self.tensors.get_mut(name).ok_or_else(|| {
+                FrameError::InvalidState(format!("weight: unknown entry '{name}'"))
+            })?;
             // cast 重编码需主机可读缓冲：物化句柄字节先落 host，再套待决算子；transpose 直接复用视图。
             if matches!(op, adapter::AdapterOp::Cast { .. }) {
                 let host = crate::storage::Storage::from_host(
