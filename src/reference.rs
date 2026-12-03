@@ -2229,6 +2229,119 @@ pub(crate) mod host {
             },
         ))
     }
+
+    /// RoPE 反向五槽梯度：`[dq, dk, dstate, dproj, ddt]`，与入边同序。
+    pub(crate) type RopeGrads<E> = (Vec<E>, Vec<E>, Vec<E>, Vec<E>, Vec<E>);
+
+    /// RoPE 反向：逆旋转 `R(−θ)=R(θ)ᵀ` 回 `dq/dk`；角度链回 `dstate/dproj/ddt`。
+    ///
+    /// 逆旋转配对同前向布局，未旋转维梯度直通。`angle = state + tanh(proj)·dt·π`：
+    /// `dstate = dangle`；`dproj = dangle·(1−tanh²)·dt·π`；`ddt[n] = Σ_s dangle·tanh(proj)·π`。
+    #[allow(clippy::too_many_arguments)] // 五槽前向 + 三槽上游梯度 + 布局标志按算子契约固定拆槽。
+    pub(crate) fn rope_grad<E: HostScalar>(
+        q: &Slice<E>,
+        k: &Slice<E>,
+        state: &Slice<E>,
+        proj: &Slice<E>,
+        dt: &Slice<E>,
+        gq: &Slice<E>,
+        gk: &Slice<E>,
+        gang: &Slice<E>,
+        pairwise: bool,
+    ) -> Result<RopeGrads<E>> {
+        if q.dims.len() != 3 || k.dims != q.dims {
+            return Err(mismatch(&[3], &q.dims));
+        }
+        let (r, n, d) = (q.dims[0], q.dims[1], q.dims[2]);
+        if d % 2 != 0 {
+            return Err(FrameError::InvalidState(
+                "rope: headdim must be even".into(),
+            ));
+        }
+        if state.dims.len() != 2 || proj.dims != state.dims {
+            return Err(mismatch(&[2], &state.dims));
+        }
+        let s = state.dims[1];
+        if state.dims[0] != n || dt.dims != vec![n] {
+            return Err(mismatch(&[n], &dt.dims));
+        }
+        if gq.dims != q.dims || gk.dims != k.dims || gang.dims != state.dims {
+            return Err(mismatch(&q.dims, &gq.dims));
+        }
+        let pi = E::from_f64(std::f64::consts::PI);
+        let one = E::one();
+        let zero = E::zero();
+
+        let mut cos = vec![vec![zero; s]; n];
+        let mut sin = vec![vec![zero; s]; n];
+        for nn in 0..n {
+            for ss in 0..s {
+                let ap = proj.elems[nn * s + ss].tanh();
+                let ang = state.elems[nn * s + ss] + ap * dt.elems[nn] * pi;
+                cos[nn][ss] = ang.cos();
+                sin[nn][ss] = ang.sin();
+            }
+        }
+
+        let half = d / 2;
+        let inv_rotate = |g: &Slice<E>| -> Vec<E> {
+            let mut dx = vec![zero; r * n * d];
+            for rr in 0..r {
+                for nn in 0..n {
+                    if pairwise {
+                        for dd in 0..d {
+                            let flat = (rr * n + nn) * d + dd;
+                            if dd < 2 * s {
+                                let j = dd / 2;
+                                let c = cos[nn][j];
+                                let sg = sin[nn][j];
+                                let g0 = g.elems[(rr * n + nn) * d + 2 * j];
+                                let g1 = g.elems[(rr * n + nn) * d + 2 * j + 1];
+                                dx[flat] = if dd % 2 == 0 {
+                                    c * g0 + sg * g1
+                                } else {
+                                    zero - sg * g0 + c * g1
+                                };
+                            } else {
+                                dx[flat] = g.elems[flat];
+                            }
+                        }
+                    } else {
+                        for j in 0..half {
+                            let c = if j < s { cos[nn][j] } else { one };
+                            let sg = if j < s { sin[nn][j] } else { zero };
+                            let g0 = g.elems[(rr * n + nn) * d + j];
+                            let g1 = g.elems[(rr * n + nn) * d + half + j];
+                            dx[(rr * n + nn) * d + j] = c * g0 + sg * g1;
+                            dx[(rr * n + nn) * d + half + j] = zero - sg * g0 + c * g1;
+                        }
+                    }
+                }
+            }
+            dx
+        };
+
+        let dq = inv_rotate(gq);
+        let dk = inv_rotate(gk);
+
+        let mut dstate = vec![zero; n * s];
+        let mut dproj = vec![zero; n * s];
+        let mut ddt = vec![zero; n];
+        for nn in 0..n {
+            let mut dt_acc = zero;
+            for ss in 0..s {
+                let idx = nn * s + ss;
+                let ga = gang.elems[idx];
+                let t = proj.elems[idx].tanh();
+                let sech2 = one - t * t;
+                dstate[idx] = ga;
+                dproj[idx] = ga * sech2 * dt.elems[nn] * pi;
+                dt_acc = dt_acc + ga * t * pi;
+            }
+            ddt[nn] = dt_acc;
+        }
+        Ok((dq, dk, dstate, dproj, ddt))
+    }
 }
 
 mod kernels {
@@ -2242,9 +2355,9 @@ mod kernels {
         gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm,
         layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj,
         mimo_rank_proj_grad, mimo_scan, read_ids, read_view, recip_grad, reduce_to, rms_norm,
-        rms_norm_grad, rope, route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad,
-        softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice, sqrt_grad,
-        ssm_scan, trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        rms_norm_grad, rope, rope_grad, route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu,
+        silu_grad, softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice,
+        sqrt_grad, ssm_scan, trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3786,6 +3899,10 @@ mod kernels {
             let av = write_view(&angle_new.dims, &angle_new.elems, ctx.device())?;
             Ok(vec![qv, kv, av])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(RopeAdjoint { pairwise: true }))
+        }
     }
 
     /// RoPE 成对旋转参考内核（halved 半段配对，MIMO 口径）：槽序与输出同 [`RefRopePairwise`]。
@@ -3816,6 +3933,71 @@ mod kernels {
             let av = write_view(&angle_new.dims, &angle_new.elems, ctx.device())?;
             Ok(vec![qv, kv, av])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(RopeAdjoint { pairwise: false }))
+        }
+    }
+
+    /// RoPE 反向：saved `[q, k, angle_state, angle_proj, dt]`；梯度 `[gq, gk, gang]`；
+    /// 返回同序 `[dq, dk, dstate, dproj, ddt]`。`pairwise` 对齐前向布局。
+    pub(crate) struct RopeAdjoint {
+        pub(crate) pairwise: bool,
+    }
+
+    impl Adjoint for RopeAdjoint {
+        fn name(&self) -> &str {
+            "rope"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let [gq, gk, gang] = grad_out else {
+                return Err(arity("rope adjoint grad", 3, grad_out.len()));
+            };
+            let [q, k, state, proj, dt] = saved else {
+                return Err(arity("rope adjoint saved", 5, saved.len()));
+            };
+            let grads = match gq.dtype() {
+                DType::F32 => {
+                    rope_grad_typed::<f32>(q, k, state, proj, dt, gq, gk, gang, self.pairwise)?
+                }
+                DType::F64 => {
+                    rope_grad_typed::<f64>(q, k, state, proj, dt, gq, gk, gang, self.pairwise)?
+                }
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(grads)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // 五槽 saved + 三槽上游梯度 + 布局标志沿 host 契约透传。
+    fn rope_grad_typed<E: HostScalar>(
+        q: &TensorView,
+        k: &TensorView,
+        state: &TensorView,
+        proj: &TensorView,
+        dt: &TensorView,
+        gq: &TensorView,
+        gk: &TensorView,
+        gang: &TensorView,
+        pairwise: bool,
+    ) -> Result<Vec<TensorView>> {
+        let qs = read_view::<E>(q)?;
+        let ks = read_view::<E>(k)?;
+        let sts = read_view::<E>(state)?;
+        let pjs = read_view::<E>(proj)?;
+        let dts = read_view::<E>(dt)?;
+        let gqs = read_view::<E>(gq)?;
+        let gks = read_view::<E>(gk)?;
+        let gas = read_view::<E>(gang)?;
+        let (dq, dk, dstate, dproj, ddt) =
+            rope_grad(&qs, &ks, &sts, &pjs, &dts, &gqs, &gks, &gas, pairwise)?;
+        let dqv = write_view(&qs.dims, &dq, gq.device())?;
+        let dkv = write_view(&ks.dims, &dk, gk.device())?;
+        let dsv = write_view(&sts.dims, &dstate, gang.device())?;
+        let dpv = write_view(&pjs.dims, &dproj, gang.device())?;
+        let dtv = write_view(&dts.dims, &ddt, gang.device())?;
+        Ok(vec![dqv, dkv, dsv, dpv, dtv])
     }
 
     /// 段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 `[lo, hi)` 连续副本。
@@ -4463,8 +4645,8 @@ mod tests {
         RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
         RefRopeHalved, RefRopePairwise, RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax,
         RefSoftplus, RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint,
-        RouteTopKAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint,
-        SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
+        RopeAdjoint, RouteTopKAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint,
+        SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -5472,6 +5654,69 @@ mod tests {
             assert!((a - b).abs() < 1e-5);
         }
         assert!((angle_new[0] - ang).abs() < 1e-5);
+    });
+
+    crate::rstest!(rope_pairwise_adjoint_inverse_rotates_and_angle_chain, [] {
+        // angle=π/2（proj=0, dt=1），cos=0/sin=1；pairwise 逆旋转 dx0=g1, dx1=−g0。
+        let q = view_f32(&[1, 1, 4], &[1.0, 0.0, 1.0, 0.0]);
+        let k = view_f32(&[1, 1, 4], &[1.0, 0.0, 1.0, 0.0]);
+        let ang = std::f32::consts::FRAC_PI_2;
+        let state = view_f32(&[1, 2], &[ang, ang]);
+        let proj = view_f32(&[1, 2], &[0.0, 0.0]);
+        let dt = view_f32(&[1], &[1.0]);
+        let gq = view_f32(&[1, 1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let gk = view_f32(&[1, 1, 4], &[1.0, 0.0, 0.0, 1.0]);
+        let gang = view_f32(&[1, 2], &[3.0, 4.0]);
+        let grads = RopeAdjoint { pairwise: true }
+            .apply(&[gq, gk, gang], &[q, k, state, proj, dt])
+            .expect("rope pairwise adjoint applies");
+        assert_eq!(grads.len(), 5);
+        let dq = read_f32(&grads[0]);
+        let dk = read_f32(&grads[1]);
+        let dstate = read_f32(&grads[2]);
+        let dproj = read_f32(&grads[3]);
+        let ddt = read_f32(&grads[4]);
+        assert_close(&dq, &[2.0, -1.0, 4.0, -3.0], 1e-5);
+        assert_close(&dk, &[0.0, -1.0, 1.0, 0.0], 1e-5);
+        // 角度链：dstate=gang；proj=0 时 dproj=gang·dt·π；ddt 经 tanh(0)=0 为 0。
+        assert_close(&dstate, &[3.0, 4.0], 1e-5);
+        let pi = std::f32::consts::PI;
+        assert_close(&dproj, &[3.0 * pi, 4.0 * pi], 1e-5);
+        assert_close(&ddt, &[0.0], 1e-5);
+    });
+
+    crate::rstest!(rope_halved_adjoint_passthrough_and_angle_chain, [] {
+        // D=4, S=1, half=2；j=0 旋转，j=1 直通。ang=ang0+tanh(0.5)·2π。
+        let q = view_f32(&[1, 1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let k = view_f32(&[1, 1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let ang0 = std::f32::consts::FRAC_PI_2;
+        let state = view_f32(&[1, 1], &[ang0]);
+        let proj = view_f32(&[1, 1], &[0.5]);
+        let dt = view_f32(&[1], &[2.0]);
+        let gq = view_f32(&[1, 1, 4], &[1.0, 0.0, 0.0, 0.0]);
+        let gk = view_f32(&[1, 1, 4], &[0.0, 1.0, 0.0, 0.0]);
+        let gang = view_f32(&[1, 1], &[1.0]);
+        let grads = RopeAdjoint { pairwise: false }
+            .apply(&[gq, gk, gang], &[q, k, state, proj, dt])
+            .expect("rope halved adjoint applies");
+        assert_eq!(grads.len(), 5);
+        let ang = ang0 + (0.5_f32).tanh() * 2.0 * std::f32::consts::PI;
+        let (c, s) = (ang.cos(), ang.sin());
+        let dq = read_f32(&grads[0]);
+        // 逆旋转 j=0：dq0=c, dq2=−s；j=1 直通：dq1=0, dq3=0。
+        assert_close(&dq, &[c, 0.0, -s, 0.0], 1e-5);
+        let dk = read_f32(&grads[1]);
+        // gk=[0,1,0,0]：j=0 配对两维均 0；j=1 直通 dk1=1。
+        assert_close(&dk, &[0.0, 1.0, 0.0, 0.0], 1e-5);
+        let dstate = read_f32(&grads[2]);
+        let dproj = read_f32(&grads[3]);
+        let ddt = read_f32(&grads[4]);
+        let t = (0.5_f32).tanh();
+        let sech2 = 1.0 - t * t;
+        let pi = std::f32::consts::PI;
+        assert_close(&dstate, &[1.0], 1e-5);
+        assert_close(&dproj, &[sech2 * 2.0 * pi], 1e-5);
+        assert_close(&ddt, &[t * pi], 1e-5);
     });
 
     crate::rstest!(reference_split_slices_segment_along_axis_contiguously, [] {

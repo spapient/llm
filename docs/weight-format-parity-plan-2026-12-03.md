@@ -4146,3 +4146,41 @@ SNN 仅后置边缘后端算子槽。
 - `k` 经 i32 输入槽传入；算子超参 attrs 通道仍未进参考轨，后续随 OpDef attrs 装配统一。
 - 下一切口：RoPE（Pairwise/Halved）正交逆旋转 + 角度状态三输入 adjoint；其后 SsmScan/MimoScan
   递归反向；层间混合编排与统一状态回环避让 nn 在途改动后接入。
+
+## 19.61 P1 RoPE 参考轨逆旋转 + 角度链 adjoint 对拍（2026-12-04 round76）
+
+### 19.61.1 落地内容
+
+- **host `rope_grad`**：几何校验沿用前向 `rope`（q/k `[R,N,D]`、state/proj `[N,S]`、dt `[N]`、
+  D 偶数、`2S≤D`）。旋转矩阵 `R(θ)=[[c,−s],[s,c]]` 正交，逆旋转 `R(−θ)=R(θ)ᵀ=[[c,s],[−s,c]]`：
+  配对分量 `dx0=c·g0+s·g1`、`dx1=−s·g0+c·g1`；两套布局复用同一闭包，未旋转维梯度直通。
+  角度链 `angle = state + tanh(proj)·dt·π`：`dstate=gang`；`dproj=gang·(1−tanh²)·dt·π`；
+  `ddt[n]=Σ_s gang·tanh(proj)·π`。五槽梯度收束为类型别名 `RopeGrads<E>`。
+- **参考内核 adjoint 接线**：`RefRopePairwise`/`RefRopeHalved` 各自挂
+  `RopeAdjoint { pairwise }`；`Adjoint::apply` 解包梯度三槽 `[gq,gk,gang]`、saved 五槽
+  `[q,k,state,proj,dt]`，按 `gq.dtype()` 下钻 F32/F64，其余 `UnsupportedDtype`；
+  `rope_grad_typed` 物化读取后调 host 规则，按入边同序回写 `[dq,dk,dstate,dproj,ddt]`。
+- **复用与边界**：cos/sin 角度由 state/proj/dt 重算（不依赖前向输出），与 attention 重放权重同口径；
+  conjugate 前向固定 false，逆旋转按非共轭实现，K 侧共轭待属性通道透传。
+- **对拍用例**：`rope_pairwise_adjoint_inverse_rotates_and_angle_chain`（π/2 交错配对逆旋转
+  分量 + dstate/dproj/ddt 角度链解析断言，tanh(0)=0 时 ddt=0）；
+  `rope_halved_adjoint_passthrough_and_angle_chain`（半段配对旋转维 + 恒等维直通 +
+  sech²/ t 角度链分量对账）。
+- **登记**：RoPE 前向 oracle 早已在内核登记，本轮仅补 adjoint，不新增内核条目，
+  registry 计数维持 40 / 33 / 30 / 3。
+
+### 19.61.2 回归回执
+
+- `cargo clean` 后：lib default 1110 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1110 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；agent 18 / 0；
+  xtask 40 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error / 0 warning（超参函数按仓内惯例加 `#[allow(clippy::too_many_arguments)]`，
+  五元组返回收束为 `RopeGrads<E>` 别名）；`cargo fmt --all --check` clean。
+
+### 19.61.3 边界与后置
+
+- 首版覆盖 f32/f64 host 逆旋转与角度链；fp8/量化视图窄化精度在边界显式拒绝，不静默降级。
+- conjugate（K 侧负正弦）口径待 OpDef attrs / 属性通道透传后接线；角度状态归上层序列层，
+  本算子只回五槽梯度。
+- 下一切口：SsmScan/MimoScan 递归反向（反向时间递推 + 状态轨迹重放，P2）；其后层间混合编排
+  与统一状态回环避让 nn 在途改动后接入；SNN / EP / 融合内核后置。
