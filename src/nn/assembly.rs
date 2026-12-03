@@ -1414,4 +1414,286 @@ mod tests {
         let block = roots.pop().expect("root");
         assert_eq!(block.kind(), LayerKind::MimoBlock);
     });
+
+    crate::rstest!(archive_mamba_mixer_geometry_from_toml, [] {
+        // SISO Mamba mixer 几何（head/dim/state/kernel/rank）与卷积核 / 静态 A / D / dt_bias
+        // 参数规格全部由蓝图档案声明；装配期按几何对账各槽形状。
+        let text = r#"
+        [[layer]]
+        kind = "mamba_mixer"
+        name = "mixer"
+
+        [layer.attrs]
+        head = 2
+        dim = 2
+        state = 3
+        kernel = 2
+        rank = 1
+
+        [[layer.params]]
+        name = "conv_w"
+        dims = [4, 4, 2]
+
+        [[layer.params]]
+        name = "conv_b"
+        dims = [4]
+
+        [[layer.params]]
+        name = "a"
+        dims = [2, 3]
+
+        [[layer.params]]
+        name = "d"
+        dims = [2, 2]
+
+        [[layer.params]]
+        name = "dt_bias"
+        dims = [2, 2]
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let entries = crate::std::toml::table_array(&table, "layer");
+        let entry = entries.first().expect("one layer");
+        let spec = LayerSpec::from_table(entry).expect("spec parses");
+        spec.validate().expect("spec valid");
+        assert_eq!(spec.attrs.i64("head"), Some(2));
+        assert_eq!(spec.attrs.i64("kernel"), Some(2));
+
+        let bag = bag_from_spec(&spec);
+        let mut registry = builtin_registry();
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let mut roots = assemble_archive(&mut registry, &archive, &bag)
+            .expect("siso mixer assembles from archive");
+        let mixer = roots.pop().expect("root");
+        assert_eq!(mixer.kind(), LayerKind::MambaMixer);
+    });
+
+    crate::rstest!(archive_mamba_block_segments_from_toml, [] {
+        // SISO Mamba block 五段投影段表以 shape 数组 `[lo, hi)` 直接由蓝图档案声明；
+        // 装配期对账段宽 = head·dim、hi > lo。子层 in_proj → mixer → out_proj 嵌套装配。
+        let text = r#"
+        [[layer]]
+        kind = "mamba_block"
+        name = "block"
+
+        [layer.attrs]
+        head = 2
+        dim = 2
+        residual = true
+        seg_z = [0, 4]
+        seg_x = [4, 8]
+        seg_dt = [8, 12]
+        seg_b = [12, 16]
+        seg_c = [16, 20]
+
+        [[layer.children]]
+        kind = "linear"
+        name = "in_proj"
+
+        [[layer.children.params]]
+        name = "weight"
+        dims = [2, 20]
+
+        [[layer.children]]
+        kind = "mamba_mixer"
+        name = "mixer"
+
+        [layer.children.attrs]
+        head = 2
+        dim = 2
+        state = 3
+        kernel = 2
+        rank = 1
+
+        [[layer.children.params]]
+        name = "conv_w"
+        dims = [4, 4, 2]
+
+        [[layer.children.params]]
+        name = "a"
+        dims = [2, 3]
+
+        [[layer.children.params]]
+        name = "d"
+        dims = [2, 2]
+
+        [[layer.children.params]]
+        name = "dt_bias"
+        dims = [2, 2]
+
+        [[layer.children]]
+        kind = "linear"
+        name = "out_proj"
+
+        [[layer.children.params]]
+        name = "weight"
+        dims = [4, 2]
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let entries = crate::std::toml::table_array(&table, "layer");
+        let entry = entries.first().expect("one layer");
+        let spec = LayerSpec::from_table(entry).expect("spec parses");
+        spec.validate().expect("spec valid");
+
+        let expected: [(&str, usize, usize); 5] = [
+            ("z", 0, 4),
+            ("x", 4, 8),
+            ("dt", 8, 12),
+            ("b", 12, 16),
+            ("c", 16, 20),
+        ];
+        for (name, lo, hi) in expected {
+            let seg = spec.attrs.shape(&format!("seg_{name}")).expect("seg shape");
+            assert_eq!(seg, &[lo, hi]);
+        }
+
+        let bag = bag_from_spec(&spec);
+        let mut registry = builtin_registry();
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let mut roots = assemble_archive(&mut registry, &archive, &bag)
+            .expect("siso block assembles from declared segment table");
+        let block = roots.pop().expect("root");
+        assert_eq!(block.kind(), LayerKind::MambaBlock);
+    });
+
+    crate::rstest!(archive_mamba_layer_children_from_toml, [] {
+        // MambaLayer 容器四子层 `norm1 → block → norm2 → mlp` 全部由蓝图档案声明；
+        // block 内含五段 SISO mixer 树，mlp 内含 gate/up/down 门控子层，递归填袋装配闭环。
+        let text = r#"
+        [[layer]]
+        kind = "mamba_layer"
+        name = "layer"
+
+        [[layer.children]]
+        kind = "rms_norm"
+        name = "norm1"
+
+        [[layer.children.params]]
+        name = "weight"
+        dims = [2]
+
+        [[layer.children]]
+        kind = "mamba_block"
+        name = "block"
+
+        [layer.children.attrs]
+        head = 2
+        dim = 2
+        residual = true
+        seg_z = [0, 4]
+        seg_x = [4, 8]
+        seg_dt = [8, 12]
+        seg_b = [12, 16]
+        seg_c = [16, 20]
+
+        [[layer.children.children]]
+        kind = "linear"
+        name = "in_proj"
+
+        [[layer.children.children.params]]
+        name = "weight"
+        dims = [2, 20]
+
+        [[layer.children.children]]
+        kind = "mamba_mixer"
+        name = "mixer"
+
+        [layer.children.children.attrs]
+        head = 2
+        dim = 2
+        state = 3
+        kernel = 2
+        rank = 1
+
+        [[layer.children.children.params]]
+        name = "conv_w"
+        dims = [4, 4, 2]
+
+        [[layer.children.children.params]]
+        name = "a"
+        dims = [2, 3]
+
+        [[layer.children.children.params]]
+        name = "d"
+        dims = [2, 2]
+
+        [[layer.children.children.params]]
+        name = "dt_bias"
+        dims = [2, 2]
+
+        [[layer.children.children]]
+        kind = "linear"
+        name = "out_proj"
+
+        [[layer.children.children.params]]
+        name = "weight"
+        dims = [4, 2]
+
+        [[layer.children]]
+        kind = "rms_norm"
+        name = "norm2"
+
+        [[layer.children.params]]
+        name = "weight"
+        dims = [2]
+
+        [[layer.children]]
+        kind = "gated_mlp"
+        name = "mlp"
+
+        [[layer.children.children]]
+        kind = "linear"
+        name = "gate"
+
+        [[layer.children.children.params]]
+        name = "weight"
+        dims = [2, 4]
+
+        [[layer.children.children]]
+        kind = "linear"
+        name = "up"
+
+        [[layer.children.children.params]]
+        name = "weight"
+        dims = [2, 4]
+
+        [[layer.children.children]]
+        kind = "linear"
+        name = "down"
+
+        [[layer.children.children.params]]
+        name = "weight"
+        dims = [4, 2]
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let entries = crate::std::toml::table_array(&table, "layer");
+        let entry = entries.first().expect("one layer");
+        let spec = LayerSpec::from_table(entry).expect("spec parses");
+        spec.validate().expect("spec valid");
+
+        let names: Vec<&str> = spec.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["norm1", "block", "norm2", "mlp"]);
+        let block = &spec.children[1];
+        let block_children: Vec<&str> = block.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(block_children, ["in_proj", "mixer", "out_proj"]);
+        let mlp = &spec.children[3];
+        let mlp_children: Vec<&str> = mlp.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(mlp_children, ["gate", "up", "down"]);
+
+        let bag = bag_from_spec(&spec);
+        let mut registry = builtin_registry();
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let mut roots = assemble_archive(&mut registry, &archive, &bag)
+            .expect("mamba layer assembles from archive");
+        let layer = roots.pop().expect("root");
+        assert_eq!(layer.kind(), LayerKind::MambaLayer);
+    });
 }
