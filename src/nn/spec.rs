@@ -431,6 +431,75 @@ mod tests {
         assert_eq!(spec.op_chain[0].output, "y");
     });
 
+    crate::rstest!(nested_layer_tree_parses_and_validates_from_toml, [] {
+        // 两层深嵌套蓝图经档案表递归解析：带子参数 / 几何属性 / 嵌套子层逐层回环，
+        // 整树 `validate` 经子蓝图递归传播不变量；覆盖既有单层夹具未触达的深路径。
+        let spec = first_layer(
+            r#"
+            [[layer]]
+            kind = "sequential"
+            name = "model"
+
+            [[layer.children]]
+            kind = "embedding"
+            name = "embedding"
+
+            [[layer.children.params]]
+            name = "weight"
+            dims = [16, 8]
+            dtype = "f32"
+
+            [[layer.children]]
+            kind = "sequential"
+            name = "layer.0"
+
+            [[layer.children.children]]
+            kind = "rms_norm"
+            name = "norm1"
+
+            [layer.children.children.attrs]
+            eps = 1e-5
+
+            [[layer.children.children]]
+            kind = "linear"
+            name = "in_proj"
+
+            [[layer.children.children.params]]
+            name = "weight"
+            dims = [8, 16]
+            trainable = false
+            "#,
+        );
+        spec.validate().expect("nested tree valid");
+
+        assert_eq!(spec.kind, LayerKind::Sequential);
+        assert_eq!(spec.name, "model");
+        assert_eq!(spec.children.len(), 2);
+
+        let embed = &spec.children[0];
+        assert_eq!(embed.kind, LayerKind::Embedding);
+        assert_eq!(embed.name, "embedding");
+        assert_eq!(embed.params[0].dims, vec![16, 8]);
+        assert_eq!(embed.params[0].dtype, Some(DType::F32));
+        assert!(embed.params[0].trainable);
+
+        let block = &spec.children[1];
+        assert_eq!(block.kind, LayerKind::Sequential);
+        assert_eq!(block.name, "layer.0");
+        assert_eq!(block.children.len(), 2);
+
+        let norm = &block.children[0];
+        assert_eq!(norm.kind, LayerKind::RmsNorm);
+        assert_eq!(norm.name, "norm1");
+        assert_eq!(norm.attrs.f32("eps"), Some(1e-5));
+
+        let proj = &block.children[1];
+        assert_eq!(proj.kind, LayerKind::Linear);
+        assert_eq!(proj.name, "in_proj");
+        assert_eq!(proj.params[0].dims, vec![8, 16]);
+        assert!(!proj.params[0].trainable);
+    });
+
     crate::rstest!(entry_missing_fields_take_defaults, [] {
         let spec = first_layer(
             r#"

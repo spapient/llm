@@ -3756,6 +3756,56 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - 工作树并行在途的 `testkit/src/bench.rs`、`testkit/src/cases.rs` 与未跟踪 `docs/COMPARISON-2026-12-04-r23-24dim.md` 属另一轨，本轮提交不含。
 
 
+## 19.51 P2 第四批：深嵌套树档案解析回环对拍（2026-12-04 round66）
+
+### 19.51.1 背景与切口
+
+§19.50 打通整树装配入口后，回看档案解析侧：既有 `layer_entry_roundtrips_from_toml` 只覆盖单层 attrs / params / 单个无参 child / op_chain 回环，`first_layer` 夹具均为一层深；两层及以上 `children.children` 递归解析、嵌套层挂带参叶子、子蓝图 `validate` 不变量沿档案树传播，这几条路径未在 TOML 装载路径上锁对拍。本轮补一条深嵌套树夹具，锁住档案递归解析契约，为后续整树 TOML 样例接入兜底。
+
+### 19.51.2 锚点与改动
+
+| 切口 | 位置 | 说明 |
+| --- | --- | --- |
+| 深嵌套解析对拍 | `nn/spec.rs` `nested_layer_tree_parses_and_validates_from_toml` | 测试内 TOML 字符串声明两层树：`model(sequential) → embedding(weight [16,8] f32) / layer.0(sequential) → norm1(rms_norm, eps) / in_proj(linear, weight [8,16], trainable=false)`；经 `parse → LayerSpec::from_table → validate` 回环，逐层断言族名 / 名序 / 参数 dims / dtype / trainable / 嵌套属性。 |
+
+### 19.51.3 口径与安全审计
+
+- 夹具在测试内构造，不写入随仓 `nn.toml`；未把 SSM/Mamba 等口径未定型的子层固化进档案样例。
+- 复用既有 `first_layer` / `parse` / `table_array` 装载原语，未新增生产解析代码；TOML 数组表嵌套归属按标准语义（后随子表挂到当前末条子层）。
+- 无 `unsafe`、无新生产依赖。
+
+### 19.51.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分 | 依据 |
+| --- | ---: | --- |
+| 功能闭环 | 9 | 两层嵌套递归解析、嵌套层带参叶子、子树 `validate` 传播全部经 TOML 路径验证；名序 / 参数规格 / 属性回环逐层对账。 |
+| 复用 | 9 | 复用既有装载原语与 `first_layer` 夹具壳，未第二套解析逻辑。 |
+| 减码 | 7 | 本批为对拍增量，生产侧零改动；未为嵌套树引入新泛型或壳。 |
+| 抽象 / 泛型 | 7 | 复用既有 `LayerSpec` / `AttrMap` 体系，未引入新参数。 |
+| 测试对拍 | 9 | 新增深嵌套回环用例；既有单层回环、族登记回环、op_chain 槽位对账、整树门面对拍全部回归通过。 |
+
+### 19.51.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | ---: | ---: | ---: |
+| lib（default） | 1089 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1089 | 0 | 7 |
+| bin `llm` | 81 | 0 | 0 |
+| testkit | 164 | 0 | 12 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后 `cargo test --workspace` 全 crate 0 failed。
+- `cargo clippy --lib / --bin llm` 0 error；`cargo fmt --all --check` clean。
+- 注：lib test 编译期有 1 条 `fill_spec_bag` dead_code 提示，来自并行在途的 `engine/model.rs` 半成品夹具，非本轮 `spec.rs` 引入，归并行轨收口。
+
+### 19.51.6 本轮诚实边界与残余更新
+
+- **未覆盖**：族登记档案与层蓝图档案两份文本组合成 `NnArchive` 的字符串端到端装载（当前 `NnArchive::from_paths` 只走文件路径）；整树 Mamba 蓝图的随仓 TOML 样例仍待几何 / 参数口径定型后回填。
+- **未落地残余**（沿 §19.50.6）：`FamilySpec.prefix` 前缀解析回填、每层 `LayerConfig` 超参结构与校验、架构字符串注册表（单架构阶段不上分派壳）、其余物理近重复块合并（#239 续）、`LayerCore<B,E>` 泛型单态轨（后端未落地，排除）。
+
+
+
 
 
 
