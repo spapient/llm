@@ -186,6 +186,53 @@ pub fn load_shipped_layer_specs() -> Result<Vec<LayerSpec>> {
     load_layer_specs(&path)
 }
 
+/// 层族登记条目：族标识 / 启用开关 / 参数树前缀 / 默认属性。新增同类架构在此追加登记，
+/// 不为每族写 Rust 配置结构体；工厂闭包仍经注册表登记。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FamilySpec {
+    pub kind: LayerKind,
+    pub enabled: bool,
+    pub prefix: Option<String>,
+    pub attrs: AttrMap,
+}
+
+const FAMILY_KEYS: &[&str] = &["kind", "enabled", "prefix", "attrs"];
+
+impl FamilySpec {
+    /// 从档案 `[[family]]` 条目装配；`enabled` 缺省 `true`，`prefix` 可选。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        reject_unknown(table, FAMILY_KEYS, "family")?;
+        let kind = required_str(table, "kind", "family")?;
+        let enabled = extract_or(table, "enabled", true);
+        let prefix = extract::<String>(table, "prefix");
+        let attrs = AttrMap::from_toml(extract::<&Table>(table, "attrs"));
+        Ok(Self {
+            kind: LayerKind::from_name(&kind),
+            enabled,
+            prefix,
+            attrs,
+        })
+    }
+}
+
+/// 从族登记档案装载全部 `[[family]]` 条目；档案缺失回退空清单。
+pub fn load_module_families(path: &str) -> Result<Vec<FamilySpec>> {
+    let table = load_table(path)?;
+    table_array(&table, "family")
+        .iter()
+        .map(|t| FamilySpec::from_table(t))
+        .collect()
+}
+
+/// 经档案布局锚点装载随仓族登记档案；无条目时返回空清单。
+pub fn load_shipped_module_families() -> Result<Vec<FamilySpec>> {
+    let path = crate::meta::archive_paths()
+        .module
+        .to_string_lossy()
+        .into_owned();
+    load_module_families(&path)
+}
+
 /// 层条目允许键；拼写漂移在解析期经 [`reject_unknown`] 暴露。
 const LAYER_KEYS: &[&str] = &[
     "kind", "name", "inputs", "outputs", "attrs", "params", "children", "op_chain",
@@ -365,6 +412,69 @@ mod tests {
     crate::rstest!(shipped_archive_loads_without_error, [] {
         let specs = load_shipped_layer_specs().expect("shipped archive loads");
         let _ = specs;
+    });
+
+    fn first_family(text: &str) -> FamilySpec {
+        let table = parse(text).expect("toml parses");
+        let entries = table_array(&table, "family");
+        let entry = entries.first().expect("one family entry");
+        FamilySpec::from_table(entry).expect("entry parses")
+    }
+
+    crate::rstest!(family_entry_roundtrips_from_toml, [] {
+        let family = first_family(
+            r#"
+            [[family]]
+            kind = "rms_norm"
+            enabled = true
+            prefix = "norm"
+
+            [family.attrs]
+            eps = 1e-5
+            "#,
+        );
+        assert_eq!(family.kind, LayerKind::RmsNorm);
+        assert!(family.enabled);
+        assert_eq!(family.prefix, Some("norm".to_string()));
+        assert_eq!(family.attrs.f32("eps"), Some(1e-5));
+    });
+
+    crate::rstest!(family_entry_takes_defaults, [] {
+        let family = first_family(
+            r#"
+            [[family]]
+            kind = "gelu"
+            "#,
+        );
+        assert_eq!(family.kind, LayerKind::Gelu);
+        assert!(family.enabled);
+        assert_eq!(family.prefix, None);
+        assert!(family.attrs.is_empty());
+    });
+
+    crate::rstest!(unknown_family_key_rejected, [] {
+        let table = parse(
+            r#"
+            [[family]]
+            kind = "linear"
+            bogus = 1
+            "#,
+        )
+        .expect("toml parses");
+        let entries = table_array(&table, "family");
+        let entry = &entries[0];
+        assert!(FamilySpec::from_table(entry).is_err());
+    });
+
+    crate::rstest!(missing_family_archive_yields_empty, [] {
+        let families = load_module_families("/nonexistent/llm/module-missing.toml")
+            .expect("missing archive falls back to empty");
+        assert!(families.is_empty());
+    });
+
+    crate::rstest!(shipped_module_archive_loads_without_error, [] {
+        let families = load_shipped_module_families().expect("shipped module archive loads");
+        let _ = families;
     });
 
     crate::rstest!(valid_spec_passes_invariants, [] {
