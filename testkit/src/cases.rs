@@ -59,10 +59,20 @@ use std::collections::HashMap;
 use std::hint::black_box;
 
 use crate::gate::CaseSpec;
+use llm::context::Context;
+use llm::device::framework::Framework;
+use llm::device::DeviceId;
 use llm::dtype::DType;
 use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use llm::engine::sampler::{Sampler, SamplingConfig, TopPSampler};
+use llm::prof::operator::OpKind;
+use llm::prof::parameter::{Parameter, ParameterSet};
+use llm::reference::register_reference;
+use llm::registry::Dispatcher;
+use llm::shape::MemoryLayout;
 use llm::std::rng::Rng;
+use llm::tensor::TensorView;
+use llm::train::{Optimizer, Sgd, SgdConfig};
 
 /// 单轮输入字节规模（4 KiB）：保证 release 下单轮耗时可测，又不撑大采样预算。
 const BENCH_BYTES: usize = 4096;
@@ -481,6 +491,92 @@ impl Boundary for PagedKvCycle {
     }
 }
 
+/// 优化器单步：参数集经参考注册表派发 SGD 更新；CPU 参考档，不触设备厂商内核。
+pub struct OptimizerStep {
+    params: ParameterSet,
+    opt: Sgd,
+    ctx: Context,
+    registry: Dispatcher,
+}
+
+impl OptimizerStep {
+    pub fn new() -> Self {
+        let mut registry = Dispatcher::new();
+        register_reference(&mut registry, DeviceId::cpu());
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+
+        let param = Parameter::trainable("w", crate::unit::f32_view(&[2], &[1.0, 2.0]));
+        let mut params = ParameterSet::new(vec![param]);
+        if let Some(entry) = params.get_mut("w") {
+            entry.set_grad(Some(crate::unit::f32_view(&[2], &[0.5, 1.0])));
+        }
+
+        let opt = Sgd::new(SgdConfig {
+            lr: 0.1,
+            ..Default::default()
+        });
+        Self {
+            params,
+            opt,
+            ctx,
+            registry,
+        }
+    }
+}
+
+impl Boundary for OptimizerStep {
+    const LABEL: &'static str = "optimizer_step";
+    const AREA: &'static str = "train";
+
+    fn step(&mut self, _iter: u64) {
+        let result = self.opt.step(&mut self.params, &self.ctx, &self.registry);
+        black_box(result.is_ok());
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
+/// 按族选核：参考注册表上按算子族 / 设备 / 精度 / 布局解析内核候选；CPU 参考路径。
+pub struct DispatchSelect {
+    registry: Dispatcher,
+    inputs: Vec<TensorView>,
+}
+
+impl DispatchSelect {
+    pub fn new() -> Self {
+        let mut registry = Dispatcher::new();
+        register_reference(&mut registry, DeviceId::cpu());
+        let a = crate::unit::f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let b = crate::unit::f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+        Self {
+            registry,
+            inputs: vec![a, b],
+        }
+    }
+}
+
+impl Boundary for DispatchSelect {
+    const LABEL: &'static str = "dispatch_select";
+    const AREA: &'static str = "dispatch";
+
+    fn step(&mut self, _iter: u64) {
+        let selected = self.registry.select(
+            OpKind::Matmul,
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &self.inputs,
+        );
+        black_box(selected.is_ok());
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
 /// 档案驱动注册表：按执行体名构造边界夹具为对象安全的 [`BoundaryOp`]。
 ///
 /// 档案 `executor` 名在此 match 一次；未落地 / 未知名返回 `None`，由调用方区分
@@ -495,6 +591,8 @@ pub fn boundary(name: &str, _spec: Option<&CaseSpec>) -> Option<Box<dyn Boundary
         "format_roundtrip" => Box::new(FormatRoundtrip::new()),
         "sampler_sample" => Box::new(SamplerSample::new()),
         "paged_kv_cycle" => Box::new(PagedKvCycle::new()),
+        "optimizer_step" => Box::new(OptimizerStep::new()),
+        "dispatch_select" => Box::new(DispatchSelect::new()),
         _ => return None,
     };
     Some(case)
@@ -503,13 +601,20 @@ pub fn boundary(name: &str, _spec: Option<&CaseSpec>) -> Option<Box<dyn Boundary
 #[cfg(test)]
 mod tests {
     use super::boundary;
+    use super::Boundary;
     use crate::gate::{CaseArchive, Layer};
+    use llm::device::DeviceId;
+    use llm::dtype::DType;
+    use llm::prof::operator::OpKind;
+    use llm::reference::register_reference;
+    use llm::registry::Dispatcher;
     use llm::rstest;
+    use llm::shape::MemoryLayout;
 
     /// 尚未落地的基准执行体：依赖内核注册表 / 执行上下文装配链，待接线后补夹具。
     /// 白名单外出现未注册名即视为拼写漂移或漏注册，测试失败，不静默空跑。
-    const BENCH_GAPS: &[&str] = &["dispatch_select", "optimizer_step"];
-    const IAI_GAPS: &[&str] = &["dispatch_select"];
+    const BENCH_GAPS: &[&str] = &[];
+    const IAI_GAPS: &[&str] = &[];
 
     /// 返回档案该层是否声明用例，以及注册表未命中的执行体名。
     fn missing(layer: Layer) -> (bool, Vec<String>) {
@@ -543,5 +648,25 @@ mod tests {
                 "unregistered iai executor {exec:?}: register it or fix the archive typo"
             );
         }
+    });
+
+    rstest!(dispatch_select_resolves_reference_matmul, [] {
+        let mut registry = Dispatcher::new();
+        register_reference(&mut registry, DeviceId::cpu());
+        let a = crate::unit::f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let b = crate::unit::f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+        let selected = registry.select(
+            OpKind::Matmul,
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[a, b],
+        );
+        assert!(selected.is_ok(), "reference matmul kernel should resolve");
+    });
+
+    rstest!(optimizer_step_reference_runs_one_step, [] {
+        let mut case = super::OptimizerStep::new();
+        case.step(0);
     });
 }
