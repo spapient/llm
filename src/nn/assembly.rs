@@ -512,11 +512,7 @@ fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
     for split in proj_splits(arch) {
         attrs.set(
             format!("seg_{}", split.name),
-            AttrValue::I64(split.lo as i64),
-        );
-        attrs.set(
-            format!("seg_{}_hi", split.name),
-            AttrValue::I64(split.hi as i64),
+            AttrValue::Shape(vec![split.lo, split.hi]),
         );
     }
 
@@ -1401,16 +1397,12 @@ mod tests {
 
         let splits = proj_splits(&arch);
         for split in &splits {
-            let lo = spec
+            let span = spec
                 .attrs
-                .i64(&format!("seg_{}", split.name))
-                .expect("seg lo attr");
-            let hi = spec
-                .attrs
-                .i64(&format!("seg_{}_hi", split.name))
-                .expect("seg hi attr");
-            assert_eq!(lo as usize, split.lo);
-            assert_eq!(hi as usize, split.hi);
+                .shape(&format!("seg_{}", split.name))
+                .expect("seg shape attr");
+            assert_eq!(span[0], split.lo);
+            assert_eq!(span[1], split.hi);
         }
     });
 
@@ -1495,22 +1487,14 @@ mod tests {
 
         [layer.attrs]
         residual = true
-        seg_z = 0
-        seg_z_hi = 2
-        seg_x = 2
-        seg_x_hi = 4
-        seg_B = 4
-        seg_B_hi = 8
-        seg_C = 8
-        seg_C_hi = 12
-        seg_dd_dt = 12
-        seg_dd_dt_hi = 14
-        seg_dd_A = 14
-        seg_dd_A_hi = 16
-        seg_trap = 16
-        seg_trap_hi = 18
-        seg_angles = 18
-        seg_angles_hi = 19
+        seg_z = [0, 2]
+        seg_x = [2, 4]
+        seg_B = [4, 8]
+        seg_C = [8, 12]
+        seg_dd_dt = [12, 14]
+        seg_dd_A = [14, 16]
+        seg_trap = [16, 18]
+        seg_angles = [18, 19]
 
         [[layer.children]]
         kind = "linear"
@@ -1592,8 +1576,12 @@ mod tests {
             ("angles", 18, 19),
         ];
         for (name, lo, hi) in expected {
-            assert_eq!(spec.attrs.i64(&format!("seg_{name}")), Some(lo as i64));
-            assert_eq!(spec.attrs.i64(&format!("seg_{name}_hi")), Some(hi as i64));
+            let span = spec
+                .attrs
+                .shape(&format!("seg_{name}"))
+                .expect("seg shape attr");
+            assert_eq!(span[0], lo);
+            assert_eq!(span[1], hi);
         }
 
         let bag = bag_from_spec(&spec);

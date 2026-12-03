@@ -620,6 +620,9 @@ impl Layer for MambaBlock {
 
 container_store!(MambaBlock, [in_proj, mixer, out_proj]);
 
+/// SISO `in_proj` 五段段名序，对齐 [`MambaBlock`] 前向切片：`[x, dt, b, c, z]`。
+pub(crate) const SISO_BLOCK_SEGS: [&str; 5] = ["x", "dt", "b", "c", "z"];
+
 // ── Mamba-3 MIMO block 容器（八段列切） ──────────────────────────────────
 
 /// MIMO `in_proj` 八段段名序，对齐上游 `proj_splits`：
@@ -1426,9 +1429,10 @@ mod tests {
             let lo = cursor;
             cursor += w;
             let hi = cursor;
-            spec.attrs.set(format!("seg_{name}"), AttrValue::I64(lo as i64));
-            spec.attrs
-                .set(format!("seg_{name}_hi"), AttrValue::I64(hi as i64));
+            spec.attrs.set(
+                format!("seg_{name}"),
+                AttrValue::Shape(vec![lo, hi]),
+            );
         }
         let children = vec![
             Box::new(StubLayer::new("in_proj")) as Box<dyn Layer>,

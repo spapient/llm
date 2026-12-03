@@ -11,7 +11,9 @@ use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::spec::LayerSpec;
 use crate::nn::ssm::{
     MambaBlock, MambaBlockConfig, MambaLayer, MambaMixer, MimoBlock, MimoMixer, MIMO_BLOCK_SEGS,
+    SISO_BLOCK_SEGS,
 };
+use crate::prof::operator::AttrMap;
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
 use std::sync::Arc;
@@ -70,6 +72,17 @@ fn take_child(children: &mut Vec<Box<dyn Layer>>, label: &str) -> Result<Box<dyn
 /// 读几何 attrs 为 `usize`；缺省回退 `default`。
 fn attr_usize(spec: &LayerSpec, key: &str, default: usize) -> usize {
     spec.attrs.i64(key).unwrap_or(default as i64) as usize
+}
+
+/// 读段表左闭右开区间属性 `seg_{key} = [lo, hi)`；缺键或非双元素 shape 拒绝。
+fn seg_interval(attrs: &AttrMap, key: &str, owner: &str) -> Result<(usize, usize)> {
+    let span = attrs
+        .shape(key)
+        .ok_or_else(|| FrameError::InvalidState(format!("{owner}: attr `{key}` missing")))?;
+    if span.len() != 2 {
+        return Err(FrameError::shape_mismatch(&[2], &[span.len()]));
+    }
+    Ok((span[0], span[1]))
 }
 
 /// 内置层族注册表：九族工厂常驻；新层族写一条构造闭包经 [`LayerRegistry::register`]
@@ -207,22 +220,10 @@ pub fn builtin_registry() -> LayerRegistry {
             let head = attr_usize(spec, "head", 1);
             let dim = attr_usize(spec, "dim", 1);
             let residual = spec.attrs.bool("residual").unwrap_or(true);
-            let seg = |key: &str| -> Result<(usize, usize)> {
-                let s = spec.attrs.shape(key).ok_or_else(|| {
-                    FrameError::InvalidState(format!("mamba_block: attr `{key}` missing"))
-                })?;
-                if s.len() != 2 {
-                    return Err(FrameError::shape_mismatch(&[2], &[s.len()]));
-                }
-                Ok((s[0], s[1]))
-            };
-            let segs = [
-                seg("seg_x")?,
-                seg("seg_dt")?,
-                seg("seg_b")?,
-                seg("seg_c")?,
-                seg("seg_z")?,
-            ];
+            let mut segs = [(0usize, 0usize); SISO_BLOCK_SEGS.len()];
+            for (slot, name) in SISO_BLOCK_SEGS.iter().enumerate() {
+                segs[slot] = seg_interval(&spec.attrs, &format!("seg_{name}"), "mamba_block")?;
+            }
             let config = MambaBlockConfig {
                 head,
                 dim,
@@ -241,13 +242,11 @@ pub fn builtin_registry() -> LayerRegistry {
             let residual = spec.attrs.bool("residual").unwrap_or(true);
             let mut segs = Vec::with_capacity(MIMO_BLOCK_SEGS.len());
             for name in MIMO_BLOCK_SEGS {
-                let lo = spec.attrs.i64(&format!("seg_{name}")).ok_or_else(|| {
-                    FrameError::InvalidState(format!("mimo_block: attr `seg_{name}` missing"))
-                })? as usize;
-                let hi = spec.attrs.i64(&format!("seg_{name}_hi")).ok_or_else(|| {
-                    FrameError::InvalidState(format!("mimo_block: attr `seg_{name}_hi` missing"))
-                })? as usize;
-                segs.push((lo, hi));
+                segs.push(seg_interval(
+                    &spec.attrs,
+                    &format!("seg_{name}"),
+                    "mimo_block",
+                )?);
             }
             MimoBlock::new(
                 &spec.name,
