@@ -2,8 +2,8 @@
 
 > 状态：动工前拆解，**未写生产码**。本文只做字段级改动点、接缝与待裁决盘点，供 S3a 定稿后落码。
 > 落地注记（2026-12-04，本机 Metal 模板）：未走 `VendorDriver` 注入槽，分配/上下行经内核 `Ctx/bridge` 收口为 `DevBuf` 句柄（定稿 A）；`alloc/free/upload/download` 槽在 `Bridge` 解析，native  VendorKernel 读取，libloading 族仍 `None` 降级。句柄显式 `release`、幂等置 `-1`，首版不挂 `Drop`（裁决 6.4）。`Storage::alloc` 设备分支未接通，设备缓冲由内核侧产出（定稿 A）。
-> 回填进展（2026-12-04）：native 四族 metal/cuda/musa/sycl 缓冲族 `alloc/free/upload/download/destroy` 五符号已在各自 `.cargo/device/<stack>.toml` 内嵌源码齐备；Rust 侧 `Bridge` 五槽通用 dlsym 承接、`DevBuf` 既有消费，零 Rust 改动。`driver.rs` 顶层文本级契约回归用例 `native_bridge_buffer_symbols_present` 免编译免真机锁定四族回填不回退（default features 下可跑）。opencl/vulkan/rocm libloading 族 Ctx 只持设备快照不持库，缓冲/算子槽 `None` 降级（裁决 6.3）。桥 C++ 编译与真机数值对拍留 region41(CUDA)/sha1(MUSA)/Win(SYCL) 远端批次，本机无 nvcc/mcc/icpx 不自检。
-> 索引链路续注（2026-12-04）：`llm_sgemm_idx`（设备缓冲索引 GEMM，数据已在设备侧、桥内不再上传输入，结果留 c 缓冲由 Rust download）metal、cuda、sycl 已接通并真机对拍；musa 桥档案 `llm_sgemm_idx` 与回环/索引用例已同构回填，Rust 侧 check/clippy 绿，真机 muBLAS 索引链路对拍留 sha1（MTT S4000 MUSA5.2.0）批次。cuda 经 Win A3000(sm86) nvcc13.3、sycl 经 Win UHD750 oneAPI 2026.0 现场编译，各自 `*_sgemm_idx_matches_reference` 真机对拍一致，导出表核实 `llm_sgemm_idx` 在位。`softmax` 仅 metal 经 MPS 预置接通：cuBLAS/oneMKL/muBLAS 均不覆盖 softmax（softmax 属 cuDNN `cudnnSoftmaxForward` 或手写 kernel），Win 机缺 cuDNN、仓内红线不手写 CUDA/SYCL/MUSA kernel，故 cuda/musa/sycl softmax 走 native reference 兜底，不预埋桥符号。
+> 回填进展（2026-12-04）：native 族 metal/cuda/musa/sycl/vulkan 缓冲族 `alloc/free/upload/download/destroy` 五符号已在各自 `.cargo/device/<stack>.toml` 内嵌源码齐备；Rust 侧 `Bridge` 五槽通用 dlsym 承接、`DevBuf` 既有消费，零 Rust 改动。`driver.rs` 顶层文本级契约回归用例 `native_bridge_buffer_symbols_present` 免编译免真机锁定五族回填不回退（default features 下可跑）。opencl/rocm libloading 族 Ctx 只持设备快照不持库，缓冲/算子槽 `None` 降级（裁决 6.3）；vulkan 为混合栈——L3 libloading 只枚快照，L4 另有 native 内嵌桥经 `native::ctx("vulkan")` 持 bridge，缓冲族落在该 native 桥。桥 C++ 编译与真机数值对拍留 region41(CUDA)/sha1(MUSA)/Win(SYCL/Vulkan) 远端批次，本机无 nvcc/mcc/icpx/Vulkan 头不自检。
+> 索引链路续注（2026-12-04）：`llm_sgemm_idx`（设备缓冲索引 GEMM，数据已在设备侧、桥内不再上传输入，结果留 c 缓冲由 Rust download）metal、cuda、sycl、vulkan 已接通并真机对拍；musa 桥档案 `llm_sgemm_idx` 与回环/索引用例已同构回填，Rust 侧 check/clippy 绿，真机 muBLAS 索引链路对拍留 sha1（MTT S4000 MUSA5.2.0）批次。cuda 经 Win A3000(sm86) nvcc13.3、sycl 经 Win UHD750 oneAPI 2026.0、vulkan 经 Win UHD750 MSVC 14.51 + VulkanSDK 1.4.363.1 现场编译，各自 `*_sgemm_idx_matches_reference` 真机对拍一致，导出表核实 `llm_sgemm_idx` 在位。`softmax` 仅 metal 经 MPS 预置接通：cuBLAS/oneMKL/muBLAS/Vulkan compute 均不覆盖 softmax（softmax 属 cuDNN `cudnnSoftmaxForward` 或手写 kernel），Win 机缺 cuDNN、仓内红线不手写 CUDA/SYCL/MUSA/Vulkan kernel，故 cuda/musa/sycl/vulkan softmax 走 native reference 兜底，不预埋桥符号。
 > 关联：`phase2-a1-s1s3-ffi-contract.md`（FFI 契约定稿）、`phase2-a1-x2-metal-gap.md`（G1–G9 缺口）。
 > 基线：NCLOC 24993 / 82，633 passed / 8 skipped / 0 failed。
 
@@ -24,7 +24,7 @@
 | musa | `native_l3!` 宏 `driver.rs:1692` | `native::Ctx{bridge}` | 经 `&Ctx` 闭包取桥 |
 | opencl | 独立 `ports` `driver.rs:1997` | `OpenclCtx{devices}`，符号在静态 `LIB` | 闭包拿不到库；族级暂 `None` 或注入无参 fn |
 | rocm | 独立 `ports` `driver.rs:2414` | libloading 族 | 同上 |
-| vulkan | 独立 `ports` `driver.rs:2628` | libloading 族 | 同上 |
+| vulkan | 独立 `ports` `driver.rs:2628` | 混合栈：L3 libloading 枚快照；L4 native 内嵌桥经 `native::ctx("vulkan")` 持 bridge | L4 经 `&Ctx` 闭包取桥；L3 快照族槽 `None` |
 | sycl | 独立 `ports` `driver.rs:2881` | libloading 族 | 同上 |
 
 ### 2.1 注入链改动点（native 族先行）

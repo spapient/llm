@@ -63,6 +63,7 @@
 ### 3.6 Vulkan · Win
 - 无 VulkanSDK，首版仅核验 loader 双设备枚举；L4 `vkSgemm` 对拍与缓冲族待 SDK 到位后排期。
 - **当前仓复测（#76）**：系统 loader `vulkan-1.dll` 在 System32 在位；桥 `vulkan_bridge.dll` 依赖 `vulkan-1.dll` + KERNEL32，编译产出、导出 dev 族 + `llm_sgemm`；`bridge_gpu()` 接通 `intel:0`（UHD750），matmul 四形状（2×2、3×5×7、127×129×33、128×64×64）`vkSgemm` 对拍 reference 一致，driver 5 passed / 0 failed。桥 source 自包含内嵌着色器，未依赖外部 SDK 编译产物。留续：L5 缓冲族；A3000 侧 Vulkan 设备选用未专项核验。
+- **缓冲族 + 索引链路闭环（#77）**：Vulkan 桥补登记表 `LlmEntry{Buf, bytes, alive}`（host visible coherent，map/unmap 直通，索引复用空槽）与五符号 `llm_alloc/free/upload/download/destroy`；`llm_sgemm_idx(m,n,k,a_idx,b_idx,c_idx)` 按三枚登记缓冲动态写 descriptor set 后复用 `commit_gemm` 分片提交，结果留 c 缓冲由 Rust download 回主机。缓冲按字节创建 / map / descriptor 绑定 / 分片提交抽为静态辅助（`buf_create_bytes` / `buf_map` / `bind_descriptors` / `commit_gemm`），主机路径 `llm_sgemm` 同复用，消除内联重复。Win 实测 `driver::vulkan` 7 passed / 0 failed：probe / map / matmul / hgemm / production / `buffer_roundtrip` / `sgemm_idx_matches_reference`；新缓存 `9305c0fc204504fe` 导出表核实 `llm_alloc/free/upload/download/destroy/sgemm_idx` 全部在位。边界：桥内无 softmax（标准 Vulkan 生态无厂商 BLAS/DNN C ABI，红线不手写 softmax kernel），走 reference 兜底；A3000 侧 Vulkan 设备选用未专项核验；本机 macOS 无 MoltenVK / Vulkan 头，桥 C++ 仅 Win 远端验证。
 
 ## 4. 仓同步方案与备份边界
 
@@ -141,7 +142,7 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 | sha1 · musa（S4000） | 0 error | ✓ 8 passed / 0 failed | 481 passed / 6 ignored / 0 failed | ✓ 1 passed |
 | Win · cuda（A3000 sm86，nvcc 13.3） | 0 error（仅既有 `path` cfg 告警） | ✓ 8 passed / 0 failed | 478 passed / 6 ignored / 0 failed | ✓ 1 passed |
 | Win · opencl（UHD750 NEO） | — | ✓ 10 passed / 0 failed（含 hgemm） | — | 沿用 #76 intel 命中 |
-| Win · vulkan（UHD750） | — | ✓ 5 passed / 0 failed | — | 沿用 #76 |
+| Win · vulkan（UHD750） | — | ✓ 7 passed / 0 failed（含 roundtrip + sgemm_idx） | — | #77 缓冲族 + 索引链路闭环 |
 | Win · sycl | — | 未跑（运行期库路径缺口，条件接通口径不变） | — | — |
 
 - Win lib 计数 478 较 Linux 481 少 3，为 `not(unix)` cfg 平台差异（mmap 等主机件不参与），非回归；`storage.rs:279 path` unused 告警与 `lints.cargo` manifest 键为既有跨平台 / nightly 已知项，留 lint 批次统一处置。
