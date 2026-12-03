@@ -210,6 +210,36 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, fl
         });
 }
 
+// 设备索引版 GEMM：a/b/c 为登记表索引；数据已在设备缓冲内，桥内不再上传输入，
+// 结果留在 c 缓冲由 Rust download 回主机。列主序对换口径同 llm_sgemm。
+LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
+                             long long a_idx, long long b_idx, long long c_idx) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    mublasHandle_t h = blas();
+    if (!h) return -1;
+    const float* da = nullptr;
+    const float* db = nullptr;
+    float* dc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(buf_mtx);
+        if (a_idx < 0 || b_idx < 0 || c_idx < 0) return -1;
+        size_t ai = (size_t)a_idx, bi = (size_t)b_idx, ci = (size_t)c_idx;
+        if (ai >= buf_reg.size() || bi >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+        if (!buf_reg[ai].ptr || !buf_reg[bi].ptr || !buf_reg[ci].ptr) return -1;
+        if (buf_reg[ai].len < (size_t)m * k * 4 || buf_reg[bi].len < (size_t)k * n * 4 ||
+            buf_reg[ci].len < (size_t)m * n * 4) return -1;
+        da = reinterpret_cast<const float*>(buf_reg[ai].ptr);
+        db = reinterpret_cast<const float*>(buf_reg[bi].ptr);
+        dc = reinterpret_cast<float*>(buf_reg[ci].ptr);
+    }
+    static std::mutex mtx_idx;
+    std::lock_guard<std::mutex> lock(mtx_idx);
+    float alpha = 1.0f, beta = 0.0f;
+    mublasStatus st = mublasSgemm(h, MUBLAS_OP_N, MUBLAS_OP_N,
+                                   n, m, k, &alpha, db, n, da, k, &beta, dc, n);
+    return st == MUBLAS_STATUS_SUCCESS ? 0 : (int)st;
+}
+
 // fp16：binary16 位模式直通 mublasHgemm（S4000 FP16/BF16 张量理论峰值 100 TFLOPS，官方规格）。
 LLM_EXPORT int llm_hgemm(int m, int n, int k,
                          const uint16_t* a, const uint16_t* b, uint16_t* c) {
