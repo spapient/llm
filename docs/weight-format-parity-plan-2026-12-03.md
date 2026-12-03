@@ -2911,4 +2911,81 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **控制流 / 循环节点未接入装配**：图 IR 仍无 Select / 循环节点，`If` / `Goto` 由装配层手工绑定。
 - 改动全部留在工作树，未 git commit。
 
+---
+
+## §19.39 常数载入寄存器：`LoadConst` 指令与常量叶节点绑定
+
+### 19.39.1 背景与对标
+
+承接 §19.38.6 标注的边界：上一轮常量表只把 `constants` 整体拷进 `Executable`，VM 没有把常量槽载入寄存器的路径，表内张量是悬空数据；图节点也没有引用常量的表达。本轮补齐这条断口，使权重 / 偏置类常量能随 lowering 进入帧寄存器参与计算。
+
+范式对标 Relax VM：常量池条目经 `LoadConst` 指令载入目标寄存器，常量不占内核表、不触发选核；图 IR 用一个绑定常量表条目的叶节点表达常量值，后继节点入边引用该节点输出槽。本轮沿用既有节点—边—寄存器模型，不新增参数节点类型：`Node` 增加 `constant: Option<String>` 绑定槽，`add_constant_node` 一步完成登记入表 + 建叶节点；lowering 把节点分三类——外部输入占位（初始帧喂入）、常量叶节点（`LoadConst` 载入）、计算节点（`Call` 派发）。
+
+### 19.39.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/graph.rs` | `Node.constant` L49 | 节点增加常量条目名绑定槽；`Debug` 输出绑定名；`add_node` 初始化为 `None`。 |
+| `src/graph.rs` | `add_constant_node` L156 | 登记常量入表并建叶节点：输出形状取常量视图几何，`constant` 绑定条目名，无入边、无内核。 |
+| `src/graph.rs` | 装配桥跳过常量 L118 | `attach_from_selector` 与输入占位一并跳过常量叶节点，不向常量触发选核。 |
+| `src/graph.rs` | lowering 常量分支 L221；`LoadConst` 发射 L227 | 拓扑序遇常量节点：预检条目在表，分配输出寄存器，发射 `VMInstruction::LoadConst { constant, output }`；不入内核表、不要求句柄。 |
+| `src/graph.rs` | `VMInstruction::LoadConst` L792；VM 执行分支 L887 | 新增 opcode；执行时从 `Executable.constants` 取条目克隆入帧寄存器，条目缺失显式 `InvalidState`。 |
+| `src/graph.rs` | 模块注释 L4/L8 | opcode 清单补 `LoadConst`，lowering 口径补常量叶节点载入。 |
+
+设计要点：
+- **三类节点分流、无按族分支**：输入占位 / 常量 / 计算各走一条发射路径，判定基于节点绑定槽而非算子族匹配；新增后端不改动 lowering 分流。
+- **零拷贝共享**：`LoadConst` 把常量表条目 `clone` 入帧（`TensorView` 自身为句柄克隆，不复制存储字节）；常量不进内核表，`ptr_eq` 去重只作用于计算节点句柄。
+- **装配期不物化张量**：常量视图随图登记，VM 运行期按条目名取入帧；选核路径与常量路径互斥。
+
+### 19.39.3 口径与安全审计
+
+- 常量绑定名在 lowering 期预检存在于常量表，缺失即 `InvalidState`（`lower: constant '<name>' not in table`），不在指令流里留悬空条目引用。
+- VM 执行 `LoadConst` 时条目再次按名取表，缺失报 `InvalidState`（`missing constant '<name>'`）；不读到 `None` 静默继续。
+- 常量叶节点不挂载内核、不进入选核；`attach_from_selector` 跳过 `constant.is_some()` 的节点，避免把 `Custom("constant")` 伪算子送进注册表。
+- 依赖方向：`graph` 仅依赖 `api / device / dtype / prof / shape / std / tensor`，未反向引用 `nn / train / serve / comm`。
+- 无 `unsafe`；帧寄存器沿用既有 `ensure_slot` 槽位扩展。
+
+### 19.39.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 三类节点分流内聚在 lowering 单循环；常量经独立 opcode 与计算 `Call` 解耦；装配桥、lowering、VM 三层都只认节点绑定槽，无族 match。 |
+| 配置化 | 8 | 常量以名条目入表、按名绑定；本轮未新增常量档位 / 常量表序列化配置；寄存器策略仍为固定单调分配。 |
+| 功能闭环 | 9 | 常量权重随图登记 → `LoadConst` 入帧 → 参与参考内核前向 → VM 回挂输出，端到端数值对拍通过；多常量复用、常量形状对账、常量折叠未覆盖。 |
+| 性能 | 9 | 常量句柄克隆入帧、不复制存储字节；常量不入内核表、不占选核；尚未做常量去重共享或寄存器复用。 |
+| 可验证对拍 | 10 | 常量参与 Add 的图经参考注册表选核 → lowering → VM 实跑，与 `registry.run` 参考路径 `assert_close(1e-5)`；断言指令流含 `LoadConst`、内核表长度 1；缺失条目 VM 报错。 |
+| 安全边界 | 10 | lowering 预检 + VM 取表双重缺失报错；常量不触选核；无 `unsafe`；帧槽位越界由 `ensure_slot` 兜底。 |
+| 精简度 | 9 | 全部落入既有 `src/graph.rs`：一个节点绑定槽 + 一个构造入口 + 一条 opcode + 一个 VM 分支；未新增文件。 |
+| 测试覆盖 | 8 | 常量参与二元计算端到端 + 运行期缺失条目报错两条路径；多常量链、常量作为 Matmul 权重、常量形状与声明对账、lowering 期缺失条目未独立构造用例。 |
+| 文档同步 | 9 | 模块注释与本回执锚点一致；仓内无独立 graph README 单页。 |
+| 分层依赖 | 10 | 未形成上层反向引用；常量路径只依赖下层端口、几何契约与张量句柄。 |
+
+### 19.39.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍（`src/graph.rs`）：
+- `lower_loads_constant_into_frame_and_runs`：输入占位 `x[2]` + 常量节点 `w=[3.0,4.0]` + `Add`；装配桥挂参考 Add 内核（常量节点跳过选核）；lowering 后断言内核表长度 1、指令流含 `LoadConst`；VM 仅喂 `x=[1.0,2.0]` 实跑，输出与 `registry.run(Add, [x, w])` 参考路径 `assert_close(1e-5)`。
+- `vm_load_constant_missing_entry_rejected`：手工装配 `LoadConst { "ghost" }`，常量表为空，VM 运行返回错误。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1050 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）0 failed（`--skip comm::`，43 个 comm 用例过滤）；其余 workspace crate 0 failed。graph 模块 33 例全绿。
+- `cargo clippy --lib`（default）0 error / 0 warning；`rustfmt --check src/graph.rs` clean。
+- **remote feature 口径如实标注**：`--features remote-tls,remote-hole` 下，`src/comm/frame.rs`、`src/serve/protocol.rs`、`src/dtype/codec.rs` 为并行会话未提交在制品，存在未解析导入 / 函数（`crate::std::storage`、`read_u32/read_u64`）与一个未用导入 warning，阻断该口径 clippy 与编译；本轮 graph 零独立错误，该口径需 comm/serve 在制品修复后复跑。
+- **并行在制品口径**：`src/comm/*`、`src/serve/*` 属另一并行会话改动，本轮未越界触碰；全量并发 `cargo test --lib` 仍受 comm loopback 用例状态影响，上表为排除 comm 后的绿快照。
+
+### 19.39.6 本轮诚实边界
+
+- **常量形状未对账**：常量叶节点输出形状取视图几何写入 `def.outputs`，形状推导段对常量叶节点未与常量表二次对账；形状不符要到运行期内核前向才暴露。
+- **常量表按名引用**：`LoadConst` 以条目名为键，未做条目索引编号；重名覆盖沿用既有 `HashMap` 语义，未做唯一性校验。
+- **常量不参与 CSE / 折叠**：等价常量节点未做合并，图内无常量折叠 Pass；同一常量多处引用各建叶节点、各发射一条 `LoadConst`。
+- **寄存器无生命周期复用**：常量载入寄存器与计算结果寄存器同样单调分配，未做作用域回收或复用压缩。
+- **控制流 / 循环节点未接入**：图 IR 仍无 Select / 循环节点，`If` / `Goto` 由装配层手工绑定；常量在分支内的作用域规则未建模。
+- 改动全部留在工作树，未 git commit。
+
+
 

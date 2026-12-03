@@ -5,7 +5,7 @@
 
 use super::wire::{bad, DTypeTable, Layout};
 use crate::std::error::Result;
-use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
+use crate::std::toml::{self, extract, extract_array, extract_or, table_array, Table, Value};
 use crate::weight::{CodecCategory, FormatKind, REGISTRY};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -114,7 +114,7 @@ fn kind_of(name: &str) -> Result<FormatKind> {
 fn spec_of(kind: FormatKind, entry: &Table) -> Result<Spec> {
     toml::reject_unknown(entry, SPEC_KEYS, "format spec")?;
     let label = kind.short_name();
-    let category = extract::<String>(entry, "category").unwrap_or_default();
+    let category = extract_or(entry, "category", String::new());
     let declared = match category.as_str() {
         "" => kind.category(),
         "flat" => CodecCategory::Flat,
@@ -126,7 +126,7 @@ fn spec_of(kind: FormatKind, entry: &Table) -> Result<Spec> {
             "format archive: {label} category '{category}' mismatches codec"
         ));
     }
-    let alignment = extract::<usize>(entry, "alignment").unwrap_or(0);
+    let alignment = extract_or(entry, "alignment", 0);
     if entry.contains_key("alignment") && alignment == 0 {
         return Err(bad!("format archive: {label} alignment must be positive"));
     }
@@ -139,20 +139,17 @@ fn spec_of(kind: FormatKind, entry: &Table) -> Result<Spec> {
         None => DTypeTable::default(),
     };
     Ok(Spec {
-        magic: magic_bytes(
-            &extract::<String>(entry, "magic").unwrap_or_default(),
-            label,
-        )?,
-        version: extract(entry, "version").unwrap_or(0),
+        magic: magic_bytes(&extract_or(entry, "magic", String::new()), label)?,
+        version: extract_or(entry, "version", 0),
         legacy_versions: extract_array::<u32>(entry, "legacy_versions"),
-        header_cap: extract(entry, "header_cap").unwrap_or(0),
+        header_cap: extract_or(entry, "header_cap", 0),
         alignment,
-        entries_aligned: extract(entry, "entries_aligned").unwrap_or(false),
+        entries_aligned: extract_or(entry, "entries_aligned", false),
         checksum,
         alignment_key: extract(entry, "alignment_key"),
-        index_member: extract(entry, "index_member").unwrap_or_default(),
-        member_prefix: extract(entry, "member_prefix").unwrap_or_default(),
-        member_suffix: extract(entry, "member_suffix").unwrap_or_default(),
+        index_member: extract_or(entry, "index_member", String::new()),
+        member_prefix: extract_or(entry, "member_prefix", String::new()),
+        member_suffix: extract_or(entry, "member_suffix", String::new()),
         dtypes,
     })
 }
@@ -166,13 +163,13 @@ pub(super) fn assemble(overrides: &str) -> Result<Archive> {
 
     let empty = Table::new();
     let limits = merge(
-        extract::<&Table>(&shipped, "limits").unwrap_or(&empty),
-        extract::<&Table>(&over, "limits").unwrap_or(&empty),
+        extract_or(&shipped, "limits", &empty),
+        extract_or(&over, "limits", &empty),
     );
     toml::reject_unknown(&limits, LIMIT_KEYS, "format limits")?;
     let limits = Limits {
-        max_prealloc: extract(&limits, "max_prealloc").unwrap_or(0),
-        max_rank: extract(&limits, "max_rank").unwrap_or(0),
+        max_prealloc: extract_or(&limits, "max_prealloc", 0),
+        max_rank: extract_or(&limits, "max_rank", 0),
     };
 
     let patches = table_array(&over, "formats");

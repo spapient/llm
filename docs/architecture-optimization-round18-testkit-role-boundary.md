@@ -1937,8 +1937,25 @@ out[n,h]      = Σ_r out_r[r,n,h] · outproj[r,n,h]    # mimo_o 秩压缩；无 
 **③ 闸门与边界（观测时点）**
 - streamio 两夹具 `prefixed_frame_roundtrip_over_loopback`、`prefixed_frame_rejects_truncated_length` 单独通过；comm 子树排除 local 后 **25 passed / 0 failed**（rpc/connection/envelope/http/streamio/factory/frame），comm 文件 clippy **0 warning**、fmt 干净。
 - 全量 lib 排除唯一卡死夹具后 **1090 passed / 0 failed / 7 ignored**，本轮去重未引入其他回归。
-- 在途边界（非本轮 streamio 范围，待对应模块收口后复跑四闸门）：`local.rs` 被并发改动 +200/-20，夹具 `local_collective_repeats_across_two_rounds_without_residue` 第二轮 all_reduce rendezvous 死等（单独跑亦被 SIGKILL）；并发在途期间 `local.rs` 还出现编译半成品痕迹（`GroupState` 缺 `reduce_cv/gather_cv` 字段、`rendezvous` 实参与闭包签名错位、impl 头被改坏，E0609/E0277/E0061），一度阻塞 opencl 测试编译；`graph.rs` 并发在途出现 `E0599`（`contains` / `LoadConst` 变体未对齐）。两者均属并发未收口模块，本轮不改其生产逻辑。
-- 闸门观测时点：默认 lib 排除唯一卡死夹具后 **1090 passed / 0 failed / 7 ignored**，comm 子树 **25 passed / 0 failed**（排除 local）；opencl 因上述 `local.rs` 在途半成品当前未能取得全量计数，待该模块收口后复跑。
+- 当时在途边界（本轮 streamio 范围之外）：`local.rs` 并发改动期出现第二轮 all_reduce rendezvous 死等与编译半成品痕迹（E0609/E0277/E0061），`graph.rs` 一度出现 `E0599`；收口后复跑均已转绿（见 §28.37 闸门基线）。
+
+### 28.37 comm 线帧解码复用 `std::wire::Cursor` 去重
+
+承接 §28.36 流读写去重，进一步消除信封与张量帧各自手写的小端游标算术；线布局、公开契约、错误类型（`FrameError::Format`）不变。
+
+**① 重复取证**
+- `envelope.rs` 与 `frame.rs` 各有一份私有 `read_u32` / `read_u64`：`checked_add` 越界判据 + `get` 切片 + `try_into().unwrap()` 解码，逻辑逐行同构，仅错误文案不同。
+- 仓内既有 `crate::std::wire::Cursor::le(bytes, what)` 已提供 `u32()/u64()/usize()/usize32()/take(n)/pos()`，越界统一归 `Format` 并带 `what` 标签；`format/stream.rs` 等线格式已复用，comm 两层此前未接入。
+
+**② 落地**
+- `envelope.rs::decode`：单游标顺序读取 `magic·version·id·src·dst·kind·payload_len`，载荷由 `take(payload_len)` 切片，消费位置取 `cur.pos()`；删除私有 `read_u32/read_u64`。魔数 / 版本 / 未知 kind / 载荷截断的显式校验与错误文案保持不变。
+- `frame.rs::decode`：游标读 `dtype_tag·rank·dims[rank]·payload_len`，维度经 `usize32()` 解码，载荷 `take`；删除私有 `read_u32/read_u64`。dtype 码位表与 `from_view/to_view` 不变。
+- `http.rs` 为文本行解析（`\r\n` 分行 + 头字段），不使用定宽 LE 游标，未改动；encode 侧 `to_le_bytes` 写出本轮保留，未强行换 `Writer`。
+
+**③ 计数与闸门（实测）**
+- operators **36**、registry **38 / 31 / 28 / 3** 不变；未引新依赖、无公开契约变更。
+- comm 子树 **25 passed / 0 failed**（rpc/connection/envelope/http/streamio/factory/frame；local 夹具随在途收口后一并转绿）。
+- 全量 lib **1093 passed / 0 failed / 7 ignored**；opencl 特性 **1111 passed / 0 failed / 7 ignored**；clippy **0 warning**，`cargo fmt --check` 干净。
 
 
 
