@@ -5,7 +5,7 @@
 //! 通信族见 [`crate::api::protocol`]。
 
 use crate::api::contract::{Inputs, Outputs, Port, Result};
-use crate::device::framework::Capability;
+use crate::capability::Capability;
 use crate::dtype::DType;
 use crate::identity::DeviceId;
 use crate::prof::operator::{Adjoint, OpDef, OpKind};

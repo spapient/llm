@@ -14,16 +14,6 @@ use crate::device::framework::NativeHandle;
     feature = "sycl",
     feature = "musa"
 ))]
-use crate::device::framework::{owned, Capability, Ownership, Ports};
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
 use crate::device::hardware::{DetectedDevice, DeviceProbe};
 #[cfg(any(
     feature = "metal",
@@ -48,6 +38,19 @@ use crate::device::{FirmwareInfo, FirmwareReport, Health};
 use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::storage::BufferId;
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "opencl",
+    feature = "rocm",
+    feature = "vulkan",
+    feature = "sycl",
+    feature = "musa"
+))]
+use crate::{
+    capability::Capability,
+    device::framework::{owned, Ownership, Ports},
+};
 #[cfg(any(
     feature = "metal",
     feature = "cuda",
@@ -787,7 +790,7 @@ mod native {
 
         /// 能力实测：`cap_flags` → fp16/bf16，余量回退档案；metal/cuda/musa/sycl 共用。
         pub fn measure(&self, fallback: &Capability) -> Capability {
-            use crate::device::framework::CapabilityFlag;
+            use crate::capability::CapabilityFlag;
             let mut cap = *fallback;
             let flags = self.caps_of(0);
             if flags & CAP_FP16 != 0 {
@@ -2072,7 +2075,7 @@ mod metal {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::device::framework::{Capability, CapabilityFlag};
+        use crate::capability::{Capability, CapabilityFlag};
         use crate::device::Health;
         use crate::identity::{DeviceKind, Vendor};
 
@@ -2154,7 +2157,7 @@ mod cuda {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::device::framework::CapabilityFlag;
+        use crate::capability::CapabilityFlag;
         use crate::device::KernelArchive;
         use crate::prof::operator::OpKind;
         use crate::reference::host::{self, read_view};

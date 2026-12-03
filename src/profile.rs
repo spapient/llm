@@ -27,7 +27,7 @@ use crate::std::error::{FrameError, Result};
 use crate::std::toml::{self, extract, extract_array, extract_or, table_array, Table};
 use crate::strategy::{KernelEligibility, KernelPolicy, KernelStrategy};
 
-use crate::device::framework::CapabilityFlag;
+use crate::capability::CapabilityFlag;
 use crate::dtype::DType;
 use crate::identity::{DeviceId, IsaPreference};
 use crate::prof::operator::{AttrMap, OpKind};
@@ -1645,9 +1645,9 @@ mod tests {
             capability: vec![CapabilityFlag::TensorCore],
             ..Default::default()
         };
-        let with_tc = crate::device::framework::Capability::default()
+        let with_tc = crate::capability::Capability::default()
             .with(CapabilityFlag::TensorCore);
-        let bare = crate::device::framework::Capability::default();
+        let bare = crate::capability::Capability::default();
         assert!(e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&with_tc)));
         assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], Some(&bare)));
         assert!(!e.matches(DType::F32, MemoryLayout::RowMajor, &[], None));

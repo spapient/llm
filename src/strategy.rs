@@ -4,7 +4,7 @@
 //! 过滤候选，替代散落的单点条件。策略链与资格集合来自 [`crate::profile::OperatorConfig`]，
 //! 择优纯函数由 [`crate::registry`] 调用。
 
-use crate::device::framework::{Capability, CapabilityFlag};
+use crate::capability::{Capability, CapabilityFlag};
 use crate::dtype::DType;
 use crate::identity::IsaPreference;
 use crate::shape::MemoryLayout;
@@ -147,7 +147,7 @@ impl KernelPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::framework::{Capability, CapabilityFlag};
+    use crate::capability::{Capability, CapabilityFlag};
     use crate::dtype::DType;
     use crate::shape::MemoryLayout;
 

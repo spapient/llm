@@ -44,6 +44,7 @@
 
 pub mod alloc;
 pub mod api;
+pub mod capability;
 pub mod compress;
 pub mod context;
 pub mod data;

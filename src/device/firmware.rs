@@ -4,7 +4,7 @@
 //! 实测能力，测不到的条目回退档案值，不新增画像轴。真实版本读取与能力探测属 P2；骨架期
 //! 只提供端口契约与主机 CPU 参考实现。
 
-use crate::device::framework::Capability;
+use crate::capability::Capability;
 use crate::identity::DeviceId;
 use crate::std::error::Result;
 
@@ -82,7 +82,7 @@ mod tests {
         assert!(info.driver_version.is_none());
         assert!(info.firmware_version.is_none());
 
-        let fallback = Capability::default().with(crate::device::framework::CapabilityFlag::Fp16);
+        let fallback = Capability::default().with(crate::capability::CapabilityFlag::Fp16);
         assert_eq!(report.measure_capability(&id, &fallback), fallback);
 
         let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);

@@ -4,7 +4,8 @@
 //! 带反向文档的死代码；真实后端接入时经 `FrameworkAdapter` 端口扩展，不在此堆字段。
 
 use crate::api::ExecutionContext;
-use crate::device::framework::{Capability, FrameworkAdapter};
+use crate::capability::Capability;
+use crate::device::framework::FrameworkAdapter;
 use crate::identity::{DeviceId, Framework};
 use std::sync::Arc;
 

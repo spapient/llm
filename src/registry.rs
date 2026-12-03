@@ -2,7 +2,7 @@
 //! 候选资格过滤、策略链位次与 autotune 代价排序，执行路径失败依次顺延（redispatch）。
 
 use crate::api::{ExecutionContext, Kernel, KernelRunner, KernelSelector, OpKey};
-use crate::device::framework::Capability;
+use crate::capability::Capability;
 use crate::dtype::DType;
 use crate::identity::DeviceId;
 use crate::prof::operator::{OpKind, OpLabel};
@@ -516,7 +516,8 @@ mod tests {
     use super::*;
     use crate::api::ExecutionContext;
     use crate::api::Operator;
-    use crate::device::framework::{Capability, CapabilityFlag, FrameworkAdapter, NativeHandle};
+    use crate::capability::{Capability, CapabilityFlag};
+    use crate::device::framework::{FrameworkAdapter, NativeHandle};
     use crate::identity::Framework;
     use crate::prof::operator::OpDef;
 

@@ -16,7 +16,7 @@ fn layer_of(module: &str) -> i32 {
     match module {
         "api" | "std" | "tensor" | "dtype" | "shape" | "alloc" | "compress" | "data" | "meta"
         | "prof" | "tile" | "storage" | "registry" | "graph" | "context" | "strategy"
-        | "profile" | "identity" => 0,
+        | "profile" | "identity" | "capability" => 0,
         "nn" | "weight" | "format" | "reference" | "train" => 1,
         "device" | "engine" | "pipeline" => 2,
         "cli" => 3,

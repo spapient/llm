@@ -13,7 +13,7 @@
 //! 不在条目里重复存字段。登记表只承载装配期元数据；真实句柄、运行时能力画像与内核注册
 //! 属后续阶段。
 
-use crate::device::framework::CapabilityFlag;
+use crate::capability::CapabilityFlag;
 use crate::dtype::DType;
 use crate::identity::{DeviceId, DeviceKind, Framework, IsaPreference};
 use crate::prof::operator::OpKind;
@@ -41,7 +41,7 @@ impl Default for DeviceConfig {
 /// 设备登记条目：身份 + 软件栈 + 型号目录画像。
 ///
 /// 运行时实测能力（fp16/bf16 标志、tensor core、线程与共享内存）由适配器上报到
-/// [`crate::device::framework::Capability`]；本表只承载目录静态画像与选核偏好，两层不混层。
+/// [`crate::capability::Capability`]；本表只承载目录静态画像与选核偏好，两层不混层。
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct DeviceEntry {
     /// 硬件大类。
