@@ -127,7 +127,7 @@ impl LayerSpec {
     }
 
     /// 装配期不变量对账：名非空且同级唯一、IO 弧数 ≥ 1、`eps > 0`、子蓝图递归通过、
-    /// 算子链槽位名非空。
+    /// 算子链槽位名非空且定义-使用连通。
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() {
             return Err(FrameError::InvalidState("layer name empty".into()));
@@ -153,6 +153,21 @@ impl LayerSpec {
         for param in &self.params {
             param.validate()?;
         }
+        self.validate_op_chain()?;
+        for child in &self.children {
+            child.validate()?;
+        }
+        Ok(())
+    }
+
+    /// 算子链层内槽位定义-使用对账：输入槽须为层输入 `x`、本层参数或此前步已定义的输出；
+    /// 输出槽不得重名、不得覆盖层输入；按声明序入集，后向引用未定义槽在引用步即被拒绝。
+    fn validate_op_chain(&self) -> Result<()> {
+        let mut defined: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        defined.insert("x");
+        for param in &self.params {
+            defined.insert(param.name.as_str());
+        }
         for step in &self.op_chain {
             if step.output.trim().is_empty() {
                 return Err(FrameError::InvalidState("op step output empty".into()));
@@ -160,9 +175,25 @@ impl LayerSpec {
             if step.inputs.iter().any(|i| i.trim().is_empty()) {
                 return Err(FrameError::InvalidState("op step input empty".into()));
             }
-        }
-        for child in &self.children {
-            child.validate()?;
+            for input in &step.inputs {
+                if !defined.contains(input.as_str()) {
+                    return Err(FrameError::InvalidState(format!(
+                        "op step `{}` references undefined slot `{input}`",
+                        step.output
+                    )));
+                }
+            }
+            if step.output == "x" {
+                return Err(FrameError::InvalidState(
+                    "op step output shadows layer input `x`".into(),
+                ));
+            }
+            if !defined.insert(step.output.as_str()) {
+                return Err(FrameError::InvalidState(format!(
+                    "op step output `{}` redefines existing slot",
+                    step.output
+                )));
+            }
         }
         Ok(())
     }
@@ -729,5 +760,60 @@ mod tests {
             families: vec![],
         };
         assert!(archive.validate().is_err());
+    });
+
+    fn chain_step(op: OpKind, inputs: &[&str], output: &str) -> OpStep {
+        OpStep {
+            op,
+            inputs: inputs.iter().map(|s| s.to_string()).collect(),
+            output: output.to_string(),
+        }
+    }
+
+    fn chain_spec(steps: Vec<OpStep>) -> LayerSpec {
+        let mut spec = baseline();
+        spec.op_chain = steps;
+        spec
+    }
+
+    crate::rstest!(op_chain_accepts_linear_dependency, [] {
+        let spec = chain_spec(vec![
+            chain_step(OpKind::Add, &["x"], "a"),
+            chain_step(OpKind::Add, &["a"], "b"),
+        ]);
+        assert!(spec.validate().is_ok());
+    });
+
+    crate::rstest!(op_chain_rejects_undefined_input_slot, [] {
+        let spec = chain_spec(vec![chain_step(OpKind::Add, &["ghost"], "a")]);
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(op_chain_rejects_duplicate_output_slot, [] {
+        let spec = chain_spec(vec![
+            chain_step(OpKind::Add, &["x"], "a"),
+            chain_step(OpKind::Add, &["x"], "a"),
+        ]);
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(op_chain_rejects_output_shadowing_layer_input, [] {
+        let spec = chain_spec(vec![chain_step(OpKind::Add, &["x"], "x")]);
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(op_chain_rejects_forward_reference, [] {
+        // 第二步输出 `b` 在第一步时尚未定义，前向引用在引用步即被拒绝。
+        let spec = chain_spec(vec![
+            chain_step(OpKind::Add, &["b"], "a"),
+            chain_step(OpKind::Add, &["x"], "b"),
+        ]);
+        assert!(spec.validate().is_err());
+    });
+
+    crate::rstest!(op_chain_allows_param_slot_as_input, [] {
+        // 参数名进入已定义槽位集：步可直接读本层参数。
+        let spec = chain_spec(vec![chain_step(OpKind::Add, &["x", "w"], "y")]);
+        assert!(spec.validate().is_ok());
     });
 }
