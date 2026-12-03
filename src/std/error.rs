@@ -87,20 +87,25 @@ impl fmt::Display for FrameError {
                 write!(
                     f,
                     "{}",
-                    render(lang, "error.shape_mismatch", &[
-                        ("expected", &expected),
-                        ("actual", &actual)
-                    ])
+                    render(
+                        lang,
+                        "error.shape_mismatch",
+                        &[("expected", &expected), ("actual", &actual)]
+                    )
                 )
             }
             FrameError::Dispatch { op, device, reason } => write!(
                 f,
                 "{}",
-                render(lang, "error.dispatch", &[
-                    ("op", op.as_str()),
-                    ("device", device.as_str()),
-                    ("reason", reason.as_str())
-                ])
+                render(
+                    lang,
+                    "error.dispatch",
+                    &[
+                        ("op", op.as_str()),
+                        ("device", device.as_str()),
+                        ("reason", reason.as_str())
+                    ]
+                )
             ),
             FrameError::UnsupportedDtype(d) => write!(
                 f,
@@ -126,10 +131,11 @@ impl fmt::Display for FrameError {
                 write!(
                     f,
                     "{}",
-                    render(lang, "error.out_of_memory", &[
-                        ("requested", &requested),
-                        ("available", &available)
-                    ])
+                    render(
+                        lang,
+                        "error.out_of_memory",
+                        &[("requested", &requested), ("available", &available)]
+                    )
                 )
             }
             FrameError::NotFound(k) => write!(
