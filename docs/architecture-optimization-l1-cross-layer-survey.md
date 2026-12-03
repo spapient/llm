@@ -172,3 +172,118 @@
 13 边分三簇：**A 簇 9 边**（标识值类型归属错位，下沉 `identity`）、**A' 1 边**（`Framework` 标签，第二批）、
 **B 簇 2 边**（`run_one` 层级错置，下沉 `api/dispatch`）、**C 簇 1 边**（`Capability` 端口画像，另案）。
 本轮未改生产代码；下一落地轮先做面小、依赖清晰的 B 簇（#118），再做批量搬迁 A 簇（#119）。
+
+---
+
+## 10. C 簇复测（#121，L1 收尾轮 P0 只读测绘）
+
+A' 簇 #120 落地后 r7 仅剩采集器口径内 1 边 `api → device`。本节复测 C 簇 `Capability` 画像族，
+核对端口族全貌与值类型中立度，给出可证伪下沉方案。本轮不改生产代码。
+
+### 10.1 定义点与依赖核查（`src/device/framework.rs`）
+
+| 块 | 行号 | 依赖 | 归属判定 |
+| --- | --- | --- | --- |
+| `CapabilityFlag` 枚举 | :33–39 | 仅变体、`Copy/Hash` derive | L0 中立值类型 |
+| `name_enum!(CapabilityFlag …)` | :41–47 | `std/name.rs` 宏，展开 `as_str/from_name/Display` | L0 中立 |
+| `Capability` struct | :52–57 | `flags: u8 / shared_mem_bytes: usize / max_threads: u32`，裸数值 | L0 中立值类型 |
+| `Capability::{supports,with}` | :59–70 | `CapabilityFlag` + 位运算，`const fn` | L0 中立 |
+| `CapabilityFlag::mask` | :72–77 | 自变体序即位号 | L0 中立 |
+| `From<&DeviceEntry> for Capability` | :79–97 | `DeviceEntry`、`DType`、`entry.dtypes/accelerator` | **留 L2 档案装配** |
+
+值类型块（:33–77）不引用 `DeviceEntry/DType/Platform/Arc/HashMap`；唯一装配耦合集中在 `From<&DeviceEntry>`
+派生（:79–97）。下沉时该 `From` 留在 `device/framework.rs`，作 L2→L0 的合法反向实现。
+
+### 10.2 端口族全貌核查（`src/api/operator.rs`）
+
+api 端口族 `ExecutionContext(:16) / Operator(:36) / Kernel(:60) / ExecutableKernel(:76) / OpKey` 中，
+`Capability` 仅出现在 `ExecutionContext::capability() -> Option<Capability>`（:21）一处；
+`Operator/Kernel/OpKey/ExecutableKernel` 均不依赖画像类型。下沉后该端口签名改指 L0 画像类型，
+不波及其余端口族。
+
+### 10.3 消费点清单（按层归属）
+
+**L0 反向引用 L2（归属错位，下沉后改 L0→L0）**
+
+| 文件 | 行号 | 引用形式 |
+| --- | --- | --- |
+| `src/api/operator.rs` | :8 use；:21 `fn capability() -> Option<Capability>` | 端口返回 |
+| `src/strategy.rs` | :7 use `{Capability, CapabilityFlag}`；:42 `requires: Vec<CapabilityFlag>`；:52/:63 `matches/explain(capability: Option<&Capability>)` | 资格谓词 |
+| `src/registry.rs` | :5 use `Capability`；:27 `NameQuery.capability: Option<&Capability>`；:355 查询参数；:567/:580 测试桩 | 选核查询态 |
+| `src/profile.rs` | :30 use `CapabilityFlag`；:423 `requires: Vec<CapabilityFlag>`；:1103 `from_name` 名表 | 算子档案约束 |
+| `src/context.rs` | :7 use `{Capability, FrameworkAdapter}`；:62 `capability() -> Option<Capability>`；:75 端口实现 | 上下文装配 |
+
+**L2 正向持有（合法；下沉后改指 L0 画像，方向 L2→L0）**
+
+- `src/device/framework.rs`：:121 `FrameworkAdapter::capability`；:234 `measure_capability`；:369/:370 默认实现；
+  :382 `Ownership`；:432/:462；测试段 :740–839。
+- `src/device/registry.rs`：:16 use；:969 `flags: Vec<CapabilityFlag>`；:1133 名表；:1796–1815 测试。
+- `src/device/firmware.rs`：:7 use；:45/:63 端口；:67/:85/:93 默认与测试。
+- `src/device/driver.rs`：:17 use；:316/:377/:411 函数指针签名；:347/:349/:353/:583/:789–797/:1035；
+  :2075/:2092/:2128/:2157/:2208/:2227/:2236/:2467/:2810/:3692/:3739 测试段。
+
+`testkit/` 与 `src/lib.rs` prelude 均未引用 `Capability/CapabilityFlag`。
+
+### 10.4 宿主裁决
+
+- **不入 `identity.rs`**：`identity.rs:1–2` 模块头自陈“只描述‘在哪’”（种类/厂商/索引/栈标签）；
+  `Capability` 描述“能做什么”（精度/加速单元/实测数值），语义边界不同，并入会违反已声明内聚。
+- **新建 L0 `src/capability.rs`**：画像族（`CapabilityFlag` + `Capability`）独立成模块，模块头声明
+  “选核资格谓词依赖的中立值类型；档案派生 `From<&DeviceEntry>` 留设备层”。与 `identity` 并列，
+  同属设备侧中立描述但分持身份与画像两个概念轴。
+- 层表：`xtask/src/audit.rs` `layer_of` 按 D119 先例登记 `capability`→0。
+
+### 10.5 可证伪假设 H-C（落地轮 #122 执行）
+
+- **假设**：画像值类型块（framework.rs:33–77）零装配耦合，迁至 `capability.rs` 后不产生新反向边；
+  `From<&DeviceEntry>` 留 device 作 L2→L0 实现；L0 五处消费点改指 L0 画像，真实反向边归位。
+- **预测**：采集器口径内 `cross 1→0`；`ΔL ≤ 0`（搬迁等量抵消，净减来自旧 re-export 清理）；环 0；
+  用例数不减；`D/R/Q` 持平。
+- **证伪条件**：
+  1. `capability.rs` 反向引用 `device`（`DeviceEntry`/档案结构/装配 trait）；
+  2. 编译出现循环依赖；
+  3. `From<&DeviceEntry>` 派生逻辑被迫随迁，或档案派生测试丢失；
+  4. 下沉后 L2 trait 签名无法改指 L0 画像类型。
+
+### 10.6 采集器口径注记（L2 残余，本轮不改，F11）
+
+`module_of`（audit.rs:65–79）对直挂 `src/` 的单文件未去 `.rs` 后缀，首段为文件名而非模块名，
+`layer_of` 匹配失配判 `-1`；反向条件 `report.layer >= 0` 不成立。故 `strategy/registry/profile/context`
+四个根单文件对 `device` 的生产段 use 当前未计入 `cross`，只有子目录模块 `api/operator.rs`（module=`api`,
+layer 0）被报为 `api → device`。真实依赖方向上 C 簇是 5 条 L0→L2 边，采集器口径内仅暴露 1 条。
+该后缀去后缀修复列入 L2 采集器收紧项，本轮冻结口径不改。
+
+### 10.7 对照基线（r7，`docs/audit/2026-12-04-r7.json`）
+
+| 维度 | 值 | audit 字段 |
+| --- | --- | --- |
+| L | 35497 行 / 153 文件 | `L.code` / `L.files` |
+| D | 2061 簇 / 44 重复行 / 0.0012 | `D.clusters` / `D.duplicated_lines` / `D.duplication_pct` |
+| R | 594 / 1060 = 0.5604 | `R.shared_pub_lines` / `R.total_impl_lines` / `R.ratio` |
+| A | cycles 0 / cross 1 / pub 1060 | `A.cycles` / `A.cross_layer_refs` / `A.pub_items` |
+| Q | unwrap 60 / panic 7 / unsafe 70 / Error 1 | `Q.prod_unwrap_expect` / `Q.prod_panic` / `Q.prod_unsafe` / `Q.error_enum_count` |
+
+门禁（r7）：lib 1116 passed/7 ignored/0 failed；testkit 172/22/0；cli 81/0；agent 18/0；xtask 44/0；
+clippy 0 warning；fmt 净。
+
+### 10.8 红队三问（#121 评估轮）
+
+1. **画像类型是否真无装配耦合？** 反驳证据：已逐行核 :33–77，字段为裸数值，方法仅位运算与自标志；
+   `DType/DeviceEntry` 仅出现在 :79–97 的 `From` 块。落地轮编译期再验 `capability.rs` 无 `crate::device::` use。
+2. **端口签名是否必须改经中立画像类型？** 反驳证据：api 族仅 `ExecutionContext::capability()` 一处回 `Capability`；
+   其余端口不依赖；改指 L0 画像不改变方法签名形态（仍 `Option<Capability>`），只换定义位置，契约对拍风险低。
+3. **独立模块是否造成抽象膨胀（失败模式 1）？** 反驳证据：不新增 trait/泛型，仅搬迁两个既有值类型；
+   消费点 ≥2（L0 五处 + L2 四文件），非 F8 零消费者抽象；`R` 口径预计持平不虚增。
+
+### 10.9 失败模式自检（§9）
+
+| 项 | 结果 |
+| --- | --- |
+| 1 抽象膨胀：trait 数↑ R 不↑ | 不新增 trait；值类型搬迁，R 预计持平 |
+| 2 假复用：消费点 =1 | 生产消费点 L0 5 + L2 4，≥2 |
+| 3 宏折叠 | 无宏折叠；`name_enum!` 为既有唯一事实源 |
+| 4 双份事实 | 下沉后 `device` 旧 re-export 同提交删除，定义唯一在 capability |
+| 5 顺手扩张 | 落地轮按 §5 隔离清单；`FrameworkAdapter/Platform/Registry/NativeHandle` 等装配契约留 L2 |
+| 6 指标漂移 | 沿用 r7 冻结口径；层表登记属采集器维护，不改 M1–M5 定义 |
+| 7 能力缩水 | `From` 派生及其档案测试留 device 段，能力条目与用例不减（C1） |
+
