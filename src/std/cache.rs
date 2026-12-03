@@ -3,7 +3,7 @@
 //! 与 [`crate::std::remote`] 传输簇同属远程域；本文件只做缓存 / 分片装饰，回源仍委托
 //! `RemoteTransport` 端口。纯 std 叶子，不回引存储 / 上层。
 
-use super::RemoteTransport;
+use super::{locked, RemoteTransport};
 use crate::std::error::{FrameError, Result};
 use std::collections::HashMap;
 use std::fs::File;
@@ -401,10 +401,7 @@ impl CachedRemote {
         let mut scratch = vec![0u8; len];
         self.source.read_range(start, len, &mut scratch)?;
 
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+        let mut cache = locked(self.cache.lock(), "remote cache")?;
         cache.bytes[start..end].copy_from_slice(&scratch);
         cache.span.insert(start, end)?;
 
@@ -421,10 +418,7 @@ impl CachedRemote {
     fn fetch_deduped(&self, start: usize, end: usize) -> Result<()> {
         let key = (start, end);
         let (flight, initiator) = {
-            let mut table = self
-                .inflight
-                .lock()
-                .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+            let mut table = locked(self.inflight.lock(), "remote cache")?;
             match table.get(&key) {
                 Some(flight) => (flight.clone(), false),
                 None => {
@@ -436,20 +430,11 @@ impl CachedRemote {
         };
 
         if !initiator {
-            let mut ready = flight
-                .ready
-                .lock()
-                .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+            let mut ready = locked(flight.ready.lock(), "remote cache")?;
             while !*ready {
-                ready = flight
-                    .done
-                    .wait(ready)
-                    .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+                ready = locked(flight.done.wait(ready), "remote cache")?;
             }
-            let covered = self
-                .cache
-                .lock()
-                .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?
+            let covered = locked(self.cache.lock(), "remote cache")?
                 .span
                 .is_covered(start, end)?;
             return if covered {
@@ -461,10 +446,7 @@ impl CachedRemote {
 
         let result = self.fetch(start, end);
         {
-            let mut ready = flight
-                .ready
-                .lock()
-                .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+            let mut ready = locked(flight.ready.lock(), "remote cache")?;
             *ready = true;
         }
         flight.done.notify_all();
@@ -487,10 +469,7 @@ impl super::RemoteTransport for CachedRemote {
 
         // 计算内存缺段 → 先尝试磁盘回填 → 剩余段扩窗合并回源。
         let missing = {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+            let cache = locked(self.cache.lock(), "remote cache")?;
             cache.span.missing(offset, end)
         };
         let mut still_missing: Vec<(usize, usize)> = Vec::new();
@@ -499,10 +478,7 @@ impl super::RemoteTransport for CachedRemote {
             let mut buf = vec![0u8; len];
             let from_disk = self.read_from_disk(s, len, &mut buf).unwrap_or(false);
             if from_disk {
-                let mut cache = self
-                    .cache
-                    .lock()
-                    .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+                let mut cache = locked(self.cache.lock(), "remote cache")?;
                 cache.bytes[s..e].copy_from_slice(&buf);
                 cache.span.insert(s, e)?;
             } else {
@@ -519,10 +495,7 @@ impl super::RemoteTransport for CachedRemote {
             }
         }
 
-        let cache = self
-            .cache
-            .lock()
-            .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+        let cache = locked(self.cache.lock(), "remote cache")?;
         out.copy_from_slice(&cache.bytes[offset..end]);
         Ok(())
     }
@@ -539,10 +512,7 @@ impl super::RemoteTransport for CachedRemote {
                 "remote cache: range out of bounds".into(),
             ));
         }
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|e| FrameError::Format(format!("remote cache: lock {e}")))?;
+        let mut cache = locked(self.cache.lock(), "remote cache")?;
         let covered = cache.span.is_covered(offset, end)?;
         cache.span.remove(offset, end)?;
         cache.bytes[offset..end].fill(0);

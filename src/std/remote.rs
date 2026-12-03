@@ -12,7 +12,7 @@ use crate::std::error::{FrameError, Result};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 use std::time::Duration;
 
 #[path = "cache.rs"]
@@ -60,6 +60,15 @@ pub(crate) fn check_range(
         return Err(FrameError::Format(format!("{label}: range out of bounds")));
     }
     Ok(end)
+}
+
+/// 解包互斥锁守卫：poison 映射为 `{label}: lock {e}` 格式错误；守卫生命周期原样透传。
+/// `Condvar::wait` 复用守卫的返回值同口径可传入。
+pub(crate) fn locked<'a, T>(
+    result: LockResult<MutexGuard<'a, T>>,
+    label: &str,
+) -> Result<MutexGuard<'a, T>> {
+    result.map_err(|err| FrameError::Format(format!("{label}: lock {err}")))
 }
 
 /// 内存回退端口：服务器不支持 Range（探测返回 200）时，探测响应体整包缓存于此，按区间切片，
@@ -237,10 +246,7 @@ impl HttpRemote {
                 let total = probe.total.ok_or_else(|| {
                     FrameError::Format("remote: 206 without content-range".into())
                 })?;
-                *this
-                    .total
-                    .lock()
-                    .map_err(|e| FrameError::Format(format!("remote: lock {e}")))? = Some(total);
+                *locked(this.total.lock(), "remote")? = Some(total);
                 Ok(Arc::new(this))
             }
             200 => Ok(Arc::new(RemoteOwned::new(probe.body))),
@@ -399,9 +405,7 @@ fn head_content_length(head: &[u8]) -> Option<usize> {
 
 impl RemoteTransport for HttpRemote {
     fn content_len(&self) -> Result<usize> {
-        self.total
-            .lock()
-            .map_err(|e| FrameError::Format(format!("remote: lock {e}")))?
+        locked(self.total.lock(), "remote")?
             .ok_or_else(|| FrameError::Format("remote: length not probed".into()))
     }
 
