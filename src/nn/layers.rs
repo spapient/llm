@@ -1659,6 +1659,23 @@ fn require_param(params: &ParameterSet, name: &str) -> Result<Parameter> {
     params.get(name).cloned().ok_or_else(|| missing_param(name))
 }
 
+/// 擦除装箱：工厂闭包结尾统一调用，免去逐处 `Box::new(l) as Box<dyn Layer>`。
+fn boxed<L: Layer + 'static>(layer: L) -> Box<dyn Layer> {
+    Box::new(layer)
+}
+
+/// 弹出容器子层；`label` 为族:槽位名，缺失按原文案报错。
+fn take_child(children: &mut Vec<Box<dyn Layer>>, label: &str) -> Result<Box<dyn Layer>> {
+    children
+        .pop()
+        .ok_or_else(|| FrameError::InvalidState(format!("{label} child missing")))
+}
+
+/// 读几何 attrs 为 `usize`；缺省回退 `default`。
+fn attr_usize(spec: &LayerSpec, key: &str, default: usize) -> usize {
+    spec.attrs.i64(key).unwrap_or(default as i64) as usize
+}
+
 /// 内置层族注册表：九族工厂常驻；新层族写一条构造闭包经 [`LayerRegistry::register`]
 /// 加入，不改本函数以外的派发代码。
 pub fn builtin_registry() -> LayerRegistry {
@@ -1669,14 +1686,14 @@ pub fn builtin_registry() -> LayerRegistry {
         Box::new(|spec, params, _| {
             let weight = require_param(params, "weight")?;
             let bias = params.get("bias").cloned();
-            Linear::new(&spec.name, weight, bias).map(|l| Box::new(l) as Box<dyn Layer>)
+            Linear::new(&spec.name, weight, bias).map(boxed)
         }),
     ));
     registry.register(factory(
         LayerKind::Embedding,
         Box::new(|spec, params, _| {
             let weight = require_param(params, "weight")?;
-            Embedding::new(&spec.name, weight).map(|l| Box::new(l) as Box<dyn Layer>)
+            Embedding::new(&spec.name, weight).map(boxed)
         }),
     ));
     registry.register(factory(
@@ -1684,7 +1701,7 @@ pub fn builtin_registry() -> LayerRegistry {
         Box::new(|spec, params, _| {
             let weight = require_param(params, "weight")?;
             let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
-            Ok(Box::new(RmsNorm::new(&spec.name, weight, eps)))
+            Ok(boxed(RmsNorm::new(&spec.name, weight, eps)))
         }),
     ));
     registry.register(factory(
@@ -1692,30 +1709,24 @@ pub fn builtin_registry() -> LayerRegistry {
         Box::new(|spec, params, _| {
             let weight = require_param(params, "weight")?;
             let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
-            Ok(Box::new(LayerNorm::new(&spec.name, weight, eps)))
+            Ok(boxed(LayerNorm::new(&spec.name, weight, eps)))
         }),
     ));
     registry.register(factory(
         LayerKind::Softmax,
-        Box::new(|spec, _params, _| Ok(Box::new(Softmax::new(&spec.name)))),
+        Box::new(|spec, _params, _| Ok(boxed(Softmax::new(&spec.name)))),
     ));
     registry.register(factory(
         LayerKind::Gelu,
-        Box::new(|spec, _params, _| Ok(Box::new(Gelu::new(&spec.name)))),
+        Box::new(|spec, _params, _| Ok(boxed(Gelu::new(&spec.name)))),
     ));
     registry.register(factory(
         LayerKind::GatedMlp,
         Box::new(|spec, _params, mut children| {
-            let down = children
-                .pop()
-                .ok_or_else(|| FrameError::InvalidState("gated_mlp: down child missing".into()))?;
-            let up = children
-                .pop()
-                .ok_or_else(|| FrameError::InvalidState("gated_mlp: up child missing".into()))?;
-            let gate = children
-                .pop()
-                .ok_or_else(|| FrameError::InvalidState("gated_mlp: gate child missing".into()))?;
-            Ok(Box::new(GatedMlp::new(&spec.name, gate, up, down)))
+            let down = take_child(&mut children, "gated_mlp: down")?;
+            let up = take_child(&mut children, "gated_mlp: up")?;
+            let gate = take_child(&mut children, "gated_mlp: gate")?;
+            Ok(boxed(GatedMlp::new(&spec.name, gate, up, down)))
         }),
     ));
     registry.register(factory(
@@ -1725,16 +1736,14 @@ pub fn builtin_registry() -> LayerRegistry {
             for child in children {
                 seq.push(child);
             }
-            Ok(Box::new(seq))
+            Ok(boxed(seq))
         }),
     ));
     registry.register(factory(
         LayerKind::Residual,
         Box::new(|spec, _params, mut children| {
-            let inner = children
-                .pop()
-                .ok_or_else(|| FrameError::InvalidState("residual: inner child missing".into()))?;
-            Ok(Box::new(Residual::new(&spec.name, inner)))
+            let inner = take_child(&mut children, "residual: inner")?;
+            Ok(boxed(Residual::new(&spec.name, inner)))
         }),
     ));
     registry.register(factory(
@@ -1745,15 +1754,15 @@ pub fn builtin_registry() -> LayerRegistry {
             let a = require_param(params, "a")?;
             let d = require_param(params, "d")?;
             let dt_bias = require_param(params, "dt_bias")?;
-            let head = spec.attrs.i64("head").unwrap_or(1) as usize;
-            let dim = spec.attrs.i64("dim").unwrap_or(1) as usize;
-            let state = spec.attrs.i64("state").unwrap_or(1) as usize;
-            let kernel = spec.attrs.i64("kernel").unwrap_or(2) as usize;
-            let rank = spec.attrs.i64("rank").unwrap_or(1) as usize;
+            let head = attr_usize(spec, "head", 1);
+            let dim = attr_usize(spec, "dim", 1);
+            let state = attr_usize(spec, "state", 1);
+            let kernel = attr_usize(spec, "kernel", 2);
+            let rank = attr_usize(spec, "rank", 1);
             MambaMixer::new(
                 &spec.name, conv_w, conv_b, a, d, dt_bias, head, dim, state, kernel, rank,
             )
-            .map(|l| Box::new(l) as Box<dyn Layer>)
+            .map(boxed)
         }),
     ));
     registry.register(factory(
@@ -1768,11 +1777,11 @@ pub fn builtin_registry() -> LayerRegistry {
             let mimo_o = require_param(params, "mimo_o")?;
             let b_norm = require_param(params, "B_norm.weight")?;
             let c_norm = require_param(params, "C_norm.weight")?;
-            let head = spec.attrs.i64("head").unwrap_or(1) as usize;
-            let rank = spec.attrs.i64("rank").unwrap_or(1) as usize;
-            let state = spec.attrs.i64("state").unwrap_or(1) as usize;
-            let headdim = spec.attrs.i64("headdim").unwrap_or(1) as usize;
-            let rope_angles = spec.attrs.i64("rope_angles").unwrap_or(0) as usize;
+            let head = attr_usize(spec, "head", 1);
+            let rank = attr_usize(spec, "rank", 1);
+            let state = attr_usize(spec, "state", 1);
+            let headdim = attr_usize(spec, "headdim", 1);
+            let rope_angles = attr_usize(spec, "rope_angles", 0);
             MimoMixer::new(
                 &spec.name,
                 dt_bias,
@@ -1790,23 +1799,17 @@ pub fn builtin_registry() -> LayerRegistry {
                 headdim,
                 rope_angles,
             )
-            .map(|l| Box::new(l) as Box<dyn Layer>)
+            .map(boxed)
         }),
     ));
     registry.register(factory(
         LayerKind::MambaBlock,
         Box::new(|spec, _params, mut children| {
-            let out_proj = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mamba_block: out_proj child missing".into())
-            })?;
-            let mixer = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mamba_block: mixer child missing".into())
-            })?;
-            let in_proj = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mamba_block: in_proj child missing".into())
-            })?;
-            let head = spec.attrs.i64("head").unwrap_or(1) as usize;
-            let dim = spec.attrs.i64("dim").unwrap_or(1) as usize;
+            let out_proj = take_child(&mut children, "mamba_block: out_proj")?;
+            let mixer = take_child(&mut children, "mamba_block: mixer")?;
+            let in_proj = take_child(&mut children, "mamba_block: in_proj")?;
+            let head = attr_usize(spec, "head", 1);
+            let dim = attr_usize(spec, "dim", 1);
             let residual = spec.attrs.bool("residual").unwrap_or(true);
             let seg = |key: &str| -> Result<(usize, usize)> {
                 let s = spec.attrs.shape(key).ok_or_else(|| {
@@ -1830,22 +1833,15 @@ pub fn builtin_registry() -> LayerRegistry {
                 segs,
                 residual,
             };
-            MambaBlock::new(&spec.name, in_proj, mixer, out_proj, config)
-                .map(|l| Box::new(l) as Box<dyn Layer>)
+            MambaBlock::new(&spec.name, in_proj, mixer, out_proj, config).map(boxed)
         }),
     ));
     registry.register(factory(
         LayerKind::MimoBlock,
         Box::new(|spec, _params, mut children| {
-            let out_proj = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mimo_block: out_proj child missing".into())
-            })?;
-            let mixer = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mimo_block: mixer child missing".into())
-            })?;
-            let in_proj = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mimo_block: in_proj child missing".into())
-            })?;
+            let out_proj = take_child(&mut children, "mimo_block: out_proj")?;
+            let mixer = take_child(&mut children, "mimo_block: mixer")?;
+            let in_proj = take_child(&mut children, "mimo_block: in_proj")?;
             let residual = spec.attrs.bool("residual").unwrap_or(true);
             let mut segs = Vec::with_capacity(MIMO_BLOCK_SEGS.len());
             for name in MIMO_BLOCK_SEGS {
@@ -1866,25 +1862,17 @@ pub fn builtin_registry() -> LayerRegistry {
                 residual,
                 spec.attrs.clone(),
             )
-            .map(|l| Box::new(l) as Box<dyn Layer>)
+            .map(boxed)
         }),
     ));
     registry.register(factory(
         LayerKind::MambaLayer,
         Box::new(|spec, _params, mut children| {
-            let mlp = children
-                .pop()
-                .ok_or_else(|| FrameError::InvalidState("mamba_layer: mlp child missing".into()))?;
-            let norm2 = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mamba_layer: norm2 child missing".into())
-            })?;
-            let block = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mamba_layer: block child missing".into())
-            })?;
-            let norm1 = children.pop().ok_or_else(|| {
-                FrameError::InvalidState("mamba_layer: norm1 child missing".into())
-            })?;
-            Ok(Box::new(MambaLayer::new(&spec.name, norm1, block, norm2, mlp)) as Box<dyn Layer>)
+            let mlp = take_child(&mut children, "mamba_layer: mlp")?;
+            let norm2 = take_child(&mut children, "mamba_layer: norm2")?;
+            let block = take_child(&mut children, "mamba_layer: block")?;
+            let norm1 = take_child(&mut children, "mamba_layer: norm1")?;
+            Ok(boxed(MambaLayer::new(&spec.name, norm1, block, norm2, mlp)))
         }),
     ));
 
