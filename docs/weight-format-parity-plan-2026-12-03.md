@@ -4184,3 +4184,39 @@ SNN 仅后置边缘后端算子槽。
   本算子只回五槽梯度。
 - 下一切口：SsmScan/MimoScan 递归反向（反向时间递推 + 状态轨迹重放，P2）；其后层间混合编排
   与统一状态回环避让 nn 在途改动后接入；SNN / EP / 融合内核后置。
+
+## 19.62 P2-A SsmScan adjoint scan 反向时间递推对拍（2026-12-04 round77）
+
+### 19.62.1 落地内容
+
+- **host `ssm_scan_grad`**：对齐前向 `ssm_scan` 几何（x/delta `[L,H,D]` 或 `[L,D]`，
+  a `[H,N]`，d `[H,D]`，b/c 秩维 2/3/4 维退化）。前向重放保存每步
+  `decay / b_sum / c_sum / s_old / s_new` 轨迹（recomputation 口径，不落设备中间量）；
+  状态梯度沿时间（及 dim 通道）逆序线性递归 `gstate = c_sum·gout + decay·gstate_next`。
+- **六槽复合偏导**：`db = gs·dt·x`（秩和沿各秩均分）；`dc = gout·s_new`；
+  `dx = gs·dt·b_sum + d·gout`（状态通道 + 跳连）；`ddelta` 复合 b 通道 `gs·b_sum·x`
+  与 decay 通道 `gs·decay·a·s_old`；`da = gs·decay·dt·s_old`；`dd = Σ_t gout·x`。
+  六元组返回收束为别名 `SsmGrads<E>`。
+- **参考内核 adjoint 接线**：`RefSsmScan` 挂 `SsmScanAdjoint`；saved 六槽
+  `[x, delta, a, b, c, d]`、梯度一槽 `gout`，按 `gout.dtype()` 下钻 F32/F64，其余
+  `UnsupportedDtype`；`ssm_scan_grad_typed` 物化读取后回写六槽，形状沿用各入边视图。
+- **对拍用例**：`ssm_scan_adjoint_backpropagates_state_skip_and_gate_slots`
+  （L=2、单头单维单状态单秩，gout=[0,1]；衰减 α=e^{−0.5} 回传 t=0，逐槽对账
+  dx/ddelta/da/db/dc/dd 解析分量，含跳连 dd 与旧状态为 0 时 decay 通道消去口径）。
+- **登记**：SsmScan 前向 oracle 早已在内核登记，本轮仅补 adjoint，不新增条目，
+  registry 计数维持 40 / 33 / 30 / 3。
+
+### 19.62.2 回归回执
+
+- `cargo clean` 后：lib default 1111 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1111 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；agent 18 / 0；
+  xtask 40 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error / 0 warning（超参 `#[allow(clippy::too_many_arguments)]`，六元组别名
+  `SsmGrads<E>` 收束）；`cargo fmt --all --check` clean。
+
+### 19.62.3 边界与后置
+
+- 首版覆盖 f32/f64 host adjoint scan；fp8/量化窄化精度在边界显式拒绝。初始零状态不可微，
+  不回传初态梯度；rank 秩和梯度按各秩均分（与前向聚合对称）。
+- MimoScan 梯形三项十一槽双输出反向依赖本 scan 口径，排递归族末位；层间混合编排与统一状态
+  回环避让 nn 在途改动后接入；SNN / EP / 融合内核后置。

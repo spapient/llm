@@ -1996,6 +1996,156 @@ pub(crate) mod host {
         Ok((out_dims, out))
     }
 
+    /// SsmScan 反向一步轨迹：前向重放保存衰减 / 秩和 / 进出状态，供逆序递推重放。
+    struct ScanStep<E> {
+        t: usize,
+        hh: usize,
+        dd: usize,
+        xi: E,
+        dti: E,
+        gain: E,
+        b_sum: Vec<E>,
+        c_sum: Vec<E>,
+        decay: Vec<E>,
+        s_old: Vec<E>,
+        s_new: Vec<E>,
+    }
+
+    /// SsmScan 反向：adjoint scan 状态梯度沿时间（及 dim 通道）逆序线性递归。
+    ///
+    /// 重放前向保存每步 `decay/b_sum/c_sum/s_old/s_new`（recomputation 口径，不落 HBM）；
+    /// `gstate[h,n] = c_sum·gout + decay·gstate_next`。回写六槽 `[dx, ddelta, da, db, dc, dd]`，
+    /// SsmScan 反向六槽梯度：`[dx, ddelta, da, db, dc, dd]`，与入边同序。
+    pub(crate) type SsmGrads<E> = (Vec<E>, Vec<E>, Vec<E>, Vec<E>, Vec<E>, Vec<E>);
+
+    /// 与入边同序；rank 秩和梯度沿各秩均分。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ssm_scan_grad<E: HostScalar>(
+        x: &Slice<E>,
+        delta: &Slice<E>,
+        a: &Slice<E>,
+        b: &Slice<E>,
+        c: &Slice<E>,
+        d: &Slice<E>,
+        gout: &Slice<E>,
+    ) -> Result<SsmGrads<E>> {
+        let seq = x.dims[0];
+        let (head, dim) = match x.dims.len() {
+            2 => (1, x.dims[1]),
+            3 => (x.dims[1], x.dims[2]),
+            other => return Err(mismatch(&[2, 3], &[other])),
+        };
+        if delta.dims != x.dims || gout.dims != x.dims {
+            return Err(mismatch(&x.dims, &delta.dims));
+        }
+        if a.dims.len() != 2 || d.dims.len() != 2 {
+            return Err(mismatch(&[2, 2], &[a.dims.len(), d.dims.len()]));
+        }
+        let nstate = a.dims[1];
+        if a.dims[0] != head {
+            return Err(mismatch(&[head, nstate], &a.dims));
+        }
+        if d.dims[0] != head || d.dims[1] != dim {
+            return Err(mismatch(&[head, dim], &d.dims));
+        }
+        let rank = match b.dims.len() {
+            2 => 1,
+            3 => b.dims[2],
+            4 => b.dims[2],
+            other => return Err(mismatch(&[2, 3, 4], &[other])),
+        };
+        if c.dims != b.dims {
+            return Err(mismatch(&b.dims, &c.dims));
+        }
+
+        let zero = E::zero();
+        let mut dx = vec![zero; x.elems.len()];
+        let mut ddelta = vec![zero; delta.elems.len()];
+        let mut da = vec![zero; a.elems.len()];
+        let mut db = vec![zero; b.elems.len()];
+        let mut dc = vec![zero; c.elems.len()];
+        let mut dd = vec![zero; d.elems.len()];
+
+        // 前向重放：状态轨迹落本地步条目，不回写设备存储。
+        let mut state = vec![zero; head * nstate];
+        let mut steps: Vec<ScanStep<E>> = Vec::new();
+        for t in 0..seq {
+            for hh in 0..head {
+                for dd in 0..dim {
+                    let flat = (t * head + hh) * dim + dd;
+                    let xi = x.elems[flat];
+                    let dti = delta.elems[flat];
+                    let gain = d.elems[hh * dim + dd];
+                    let mut b_sum = vec![zero; nstate];
+                    let mut c_sum = vec![zero; nstate];
+                    let mut decay = vec![zero; nstate];
+                    let mut s_old = vec![zero; nstate];
+                    let mut s_new = vec![zero; nstate];
+                    for nn in 0..nstate {
+                        let mut bs = zero;
+                        let mut cs = zero;
+                        for r in 0..rank {
+                            let bidx = ((t * head + hh) * rank + r) * nstate + nn;
+                            bs = bs + b.elems[bidx];
+                            cs = cs + c.elems[bidx];
+                        }
+                        b_sum[nn] = bs;
+                        c_sum[nn] = cs;
+                        decay[nn] = (dti * a.elems[hh * nstate + nn]).exp();
+                        s_old[nn] = state[hh * nstate + nn];
+                        s_new[nn] = decay[nn] * s_old[nn] + dti * bs * xi;
+                        state[hh * nstate + nn] = s_new[nn];
+                    }
+                    steps.push(ScanStep {
+                        t,
+                        hh,
+                        dd,
+                        xi,
+                        dti,
+                        gain,
+                        b_sum,
+                        c_sum,
+                        decay,
+                        s_old,
+                        s_new,
+                    });
+                }
+            }
+        }
+
+        // 反向逆序：状态梯度 direct(c_sum·gout) + decay 回传下一（时间 / 通道）步。
+        let mut gstate = vec![zero; head * nstate];
+        for step in steps.iter().rev() {
+            let flat = (step.t * head + step.hh) * dim + step.dd;
+            let gout_v = gout.elems[flat];
+            for nn in 0..nstate {
+                let idx = step.hh * nstate + nn;
+                gstate[idx] = gstate[idx] + step.c_sum[nn] * gout_v;
+            }
+            for nn in 0..nstate {
+                let idx = step.hh * nstate + nn;
+                let gs = gstate[idx];
+                let bs = step.b_sum[nn];
+                let decay = step.decay[nn];
+                let s_old = step.s_old[nn];
+                let av = a.elems[idx];
+                for r in 0..rank {
+                    let bidx = ((step.t * head + step.hh) * rank + r) * nstate + nn;
+                    db[bidx] = db[bidx] + gs * step.dti * step.xi;
+                    dc[bidx] = dc[bidx] + gout_v * step.s_new[nn];
+                }
+                dx[flat] = dx[flat] + gs * step.dti * bs;
+                ddelta[flat] = ddelta[flat] + gs * bs * step.xi;
+                da[idx] = da[idx] + gs * decay * step.dti * s_old;
+                ddelta[flat] = ddelta[flat] + gs * decay * av * s_old;
+                dd[step.hh * dim + step.dd] = dd[step.hh * dim + step.dd] + gout_v * step.xi;
+                dx[flat] = dx[flat] + step.gain * gout_v;
+                gstate[idx] = decay * gs;
+            }
+        }
+        Ok((dx, ddelta, da, db, dc, dd))
+    }
+
     /// 一组参考输出缓冲：形状 + 物化元素（状态 / 输出各一份）。
     pub(crate) type ScanBuffers<E> = (Vec<usize>, Vec<E>);
 
@@ -2357,7 +2507,8 @@ mod kernels {
         mimo_rank_proj_grad, mimo_scan, read_ids, read_view, recip_grad, reduce_to, rms_norm,
         rms_norm_grad, rope, rope_grad, route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu,
         silu_grad, softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice,
-        sqrt_grad, ssm_scan, trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix, unary, write_view, HostScalar, Slice,
+        DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3831,6 +3982,61 @@ mod kernels {
             let (dims, out) = ssm_scan(&x, &delta, &a, &b, &c, &d)?;
             Ok(vec![write_view(&dims, &out, ctx.device())?])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(SsmScanAdjoint))
+        }
+    }
+
+    /// SsmScan 反向：saved 六槽 `[x, delta, a, b, c, d]`；梯度 `[gout]`；
+    /// 返回同序 `[dx, ddelta, da, db, dc, dd]`。
+    pub(crate) struct SsmScanAdjoint;
+
+    impl Adjoint for SsmScanAdjoint {
+        fn name(&self) -> &str {
+            "ssm_scan"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let [gout] = grad_out else {
+                return Err(arity("ssm_scan adjoint grad", 1, grad_out.len()));
+            };
+            let [x, delta, a, b, c, d] = saved else {
+                return Err(arity("ssm_scan adjoint saved", 6, saved.len()));
+            };
+            let grads = match gout.dtype() {
+                DType::F32 => ssm_scan_grad_typed::<f32>(x, delta, a, b, c, d, gout)?,
+                DType::F64 => ssm_scan_grad_typed::<f64>(x, delta, a, b, c, d, gout)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(grads)
+        }
+    }
+
+    fn ssm_scan_grad_typed<E: HostScalar>(
+        x: &TensorView,
+        delta: &TensorView,
+        a: &TensorView,
+        b: &TensorView,
+        c: &TensorView,
+        d: &TensorView,
+        gout: &TensorView,
+    ) -> Result<Vec<TensorView>> {
+        let xs = read_view::<E>(x)?;
+        let ds = read_view::<E>(delta)?;
+        let as_ = read_view::<E>(a)?;
+        let bs = read_view::<E>(b)?;
+        let cs = read_view::<E>(c)?;
+        let dvs = read_view::<E>(d)?;
+        let gs = read_view::<E>(gout)?;
+        let (dx, ddelta, da, db, dc, dd) = ssm_scan_grad(&xs, &ds, &as_, &bs, &cs, &dvs, &gs)?;
+        let dxv = write_view(&xs.dims, &dx, x.device())?;
+        let ddeltav = write_view(&ds.dims, &ddelta, delta.device())?;
+        let dav = write_view(&as_.dims, &da, a.device())?;
+        let dbv = write_view(&bs.dims, &db, b.device())?;
+        let dcv = write_view(&cs.dims, &dc, c.device())?;
+        let dskipv = write_view(&dvs.dims, &dd, d.device())?;
+        Ok(vec![dxv, ddeltav, dav, dbv, dcv, dskipv])
     }
 
     /// Mamba-3 MIMO 梯形三项扫描参考内核：十一槽 `[state, x, xproj, b, b_prev, x_prev,
@@ -4646,7 +4852,7 @@ mod tests {
         RefRopeHalved, RefRopePairwise, RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax,
         RefSoftplus, RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint,
         RopeAdjoint, RouteTopKAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint,
-        SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
+        SplitAdjoint, SqrtAdjoint, SsmScanAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -5302,6 +5508,45 @@ mod tests {
         assert_eq!(out[0].shape().dims(), &[2, 1, 1]);
         assert!((values[0] - 1.0).abs() < 1e-6);
         assert!((values[1] - 1.606_530_7).abs() < 1e-5);
+    });
+
+    crate::rstest!(ssm_scan_adjoint_backpropagates_state_skip_and_gate_slots, [] {
+        // L=2, head=dim=nstate=rank=1；a=-1, delta=0.5, b=c=1, d=0；gout=[0,1]。
+        // α=e^{-0.5}；s0=0.5，s1=α·0.5+0.5=0.8032653。状态梯度仅 t=1 直接激活，
+        // 经衰减 α 回传 t=0；跳连 dd=Σ gout·x。解析对账六槽分量。
+        let x = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let delta = view_f32(&[2, 1, 1], &[0.5, 0.5]);
+        let a = view_f32(&[1, 1], &[-1.0]);
+        let b = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let c = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let d = view_f32(&[1, 1], &[0.0]);
+        let gout = view_f32(&[2, 1, 1], &[0.0, 1.0]);
+        let grads = SsmScanAdjoint
+            .apply(&[gout], &[x, delta, a, b, c, d])
+            .expect("ssm_scan adjoint applies");
+        assert_eq!(grads.len(), 6);
+        let alpha = (-0.5_f32).exp();
+        let dx = read_f32(&grads[0]);
+        let ddelta = read_f32(&grads[1]);
+        let da = read_f32(&grads[2]);
+        let db = read_f32(&grads[3]);
+        let dc = read_f32(&grads[4]);
+        let dd = read_f32(&grads[5]);
+        // 状态通道：dx[1]=gs·dt·b=0.5；dx[0]=α·0.5。
+        assert_close(&dx, &[0.5 * alpha, 0.5], 1e-4);
+        // dt：b 通道 + decay 通道复合；t=0 旧状态为 0，decay 通道消去。
+        assert_close(&ddelta, &[alpha, 1.0 - 0.5 * alpha], 1e-4);
+        // da = gs·decay·dt·s_old；t=0 s_old=0 无贡献。
+        assert_close(&da, &[0.25 * alpha], 1e-4);
+        assert_close(&db, &[0.5 * alpha, 0.5], 1e-4);
+        // dc = gout·s_new；t=0 上游梯度为 0。
+        assert_close(&dc, &[0.0, 0.803_265_3], 1e-4);
+        // 跳连：dd = Σ gout·x = 1·1。
+        assert_close(&dd, &[1.0], 1e-4);
+        for slot in &grads {
+            let g = read_f32(slot);
+            assert!(g.iter().all(|v| v.is_finite()));
+        }
     });
 
     crate::rstest!(reference_mimo_scan_trapezoidal_three_terms_with_skip, [] {
