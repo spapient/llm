@@ -8,8 +8,8 @@
 //! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组与状态持久化留后续。
 
 use crate::api::{ExecutionContext, KernelRunner};
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::{GradEntry, ParameterSet};
 use crate::shape::Shape;

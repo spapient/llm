@@ -38,7 +38,7 @@ archive   算子档案 TOML 表装配
 | 业界来源 | 关键设计结论 | 骨架落点 |
 |---|---|---|
 | Burn | `Backend` 关联类型契约；张量→Bridge→Dispatch→Backend；Autodiff/Fusion 是可组合的后端装饰器；Module/Config 派生式组织 | `framework::FrameworkAdapter`、`dispatch::Dispatcher`、`train::autodiff`、`module::Module`、`config::Config` |
-| candle | 张量 = 设备 + dtype + layout(shape/stride) + storage；零拷贝视图；CPU/CUDA/Metal 后端枚举；权重多格式加载 | `tensor::TensorView`、`storage::Storage`、`device::DeviceId`、`weight::WeightBag` |
+| candle | 张量 = 设备 + dtype + layout(shape/stride) + storage；零拷贝视图；CPU/CUDA/Metal 后端枚举；权重多格式加载 | `tensor::TensorView`、`storage::Storage`、`identity::DeviceId`、`weight::WeightBag` |
 | TileLang | 调度空间（线程绑定/布局/张量化/流水）与数据流解耦，收为注解与原语；多级 tile（Global→Shared→Fragment）；`Pipelined(num_stages)`、`Parallel`、tile GEMM | `tile::dsl::TileStmt`、`tile::desc::ScheduleAnnot`、`tile::primitives` |
 | vLLM | PagedAttention 固定块 + 逻辑/物理块表 + 按需分配 + 引用计数 CoW；free block 池；连续批处理每步选候选；KV 预算由显存利用率 − 权重 − 激活推算 | `engine::paged_kv`、`engine::scheduler`、`config::EngineConfig` |
 | SGLang | RadixAttention 前缀树复用；cache-aware 调度按最长共享前缀优先，避免缓存抖动 | `engine::scheduler::SchedulePolicy::CacheAwareLongestPrefix`、`Request.prefix_match_len` |

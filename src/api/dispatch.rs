@@ -2,8 +2,8 @@
 
 use crate::api::contract::{Inputs, Outputs, Port, Result, TensorView};
 use crate::api::operator::{ExecutionContext, Kernel};
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::prof::operator::OpKind;
 use crate::profile::OperatorConfig;
 use crate::shape::MemoryLayout;

@@ -6,8 +6,8 @@
 
 use crate::api::{KernelRegistry, P2PCommunicator};
 use crate::context::Context;
-use crate::device::DeviceId;
 use crate::graph::{Executable, Graph, VMExecutor};
+use crate::identity::DeviceId;
 use crate::profile::{ParallelConfig, ProfileConfig};
 use crate::reference::{reference_factory, register_kernels, KernelFactoryFn};
 use crate::registry::Dispatcher;
@@ -45,32 +45,32 @@ pub fn backend_factories() -> Vec<(DeviceId, KernelFactoryFn)> {
     vec![
         #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
         (
-            DeviceId::gpu(crate::device::Vendor::new("apple"), 0),
+            DeviceId::gpu(crate::identity::Vendor::new("apple"), 0),
             crate::device::driver::metal_factory,
         ),
         #[cfg(feature = "cuda")]
         (
-            DeviceId::gpu(crate::device::Vendor::new("nvidia"), 0),
+            DeviceId::gpu(crate::identity::Vendor::new("nvidia"), 0),
             crate::device::driver::cuda_factory,
         ),
         #[cfg(feature = "musa")]
         (
-            DeviceId::gpu(crate::device::Vendor::new("mthreads"), 0),
+            DeviceId::gpu(crate::identity::Vendor::new("mthreads"), 0),
             crate::device::driver::musa_factory,
         ),
         #[cfg(feature = "sycl")]
         (
-            DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+            DeviceId::gpu(crate::identity::Vendor::new("intel"), 0),
             crate::device::driver::sycl_factory,
         ),
         #[cfg(feature = "opencl")]
         (
-            DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+            DeviceId::gpu(crate::identity::Vendor::new("intel"), 0),
             crate::device::driver::opencl_factory,
         ),
         #[cfg(feature = "vulkan")]
         (
-            DeviceId::gpu(crate::device::Vendor::new("intel"), 0),
+            DeviceId::gpu(crate::identity::Vendor::new("intel"), 0),
             crate::device::driver::vulkan_factory,
         ),
     ]

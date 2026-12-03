@@ -6,8 +6,8 @@
 
 use crate::context::Context;
 use crate::device::framework::Framework;
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::nn::{
     assemble, assemble_archive, builtin_registry, load_shipped_model_arch, stack_spec, Layer,
     NnArchive,

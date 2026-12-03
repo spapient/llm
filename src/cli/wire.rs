@@ -8,8 +8,8 @@
 #![allow(dead_code)]
 
 use llm::api::contract::Result;
-use llm::device::DeviceId;
 use llm::dtype::DType;
+use llm::identity::DeviceId;
 use llm::shape::Shape;
 use llm::std::error::FrameError;
 use llm::std::wire::Cursor;
@@ -527,8 +527,8 @@ impl HttpResponse {
 /// 无法复用，故在装配侧内聚一份同语义最小件，供传输 / 后端各测试引用。
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use llm::device::DeviceId;
     use llm::dtype::DType;
+    use llm::identity::DeviceId;
     use llm::shape::Shape;
     use llm::storage::Storage;
     use llm::tensor::TensorView;

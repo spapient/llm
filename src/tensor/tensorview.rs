@@ -3,8 +3,8 @@
 //! [`TensorView`] 贯穿 dispatch / engine / format；共享 `Arc<Storage>`，
 //! reshape / 切片只改视图元数据，不复制字节。
 
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::shape::{MemoryLayout, Shape, Strides};
 use crate::std::error::{FrameError, Result};
 use crate::storage::Storage;

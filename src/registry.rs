@@ -3,8 +3,8 @@
 
 use crate::api::{ExecutionContext, Kernel, KernelRunner, KernelSelector, OpKey};
 use crate::device::framework::Capability;
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::prof::operator::{OpKind, OpLabel};
 use crate::profile::{OperatorConfig, OperatorSetConfig};
 use crate::shape::MemoryLayout;

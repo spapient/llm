@@ -9,8 +9,8 @@
 //! - [`VMExecutor`]：寄存器帧上执行指令流；[`VMInstruction::If`] 按条件寄存器标量非零真值跳转。
 
 use crate::api::{ExecutableKernel, ExecutionContext, Kernel, KernelSelector};
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::prof::operator::{OpDef, OpKind};
 use crate::shape::{MemoryLayout, Shape};
 use crate::std::error::{FrameError, Result};
@@ -959,8 +959,8 @@ fn check_label(code: &[VMInstruction], label: usize) -> Result<()> {
 mod tests {
     use super::*;
     use crate::api::Operator;
-    use crate::device::DeviceId;
     use crate::dtype::DType;
+    use crate::identity::DeviceId;
     use crate::prof::operator::{OpDef, OpKind};
     use crate::shape::{MemoryLayout, Shape};
     use crate::test::{

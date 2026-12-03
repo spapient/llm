@@ -7,10 +7,10 @@
 use llm::api::ExecutionContext;
 use llm::api::{Kernel, OpKey, Operator};
 use llm::context::Context;
-use llm::device::DeviceId;
 use llm::dtype::DType;
 use llm::format::{read_as, write, FormatKind};
 use llm::graph::{Executable, VMExecutor, VMInstruction};
+use llm::identity::DeviceId;
 use llm::pipeline::{assemble_dispatcher, backend_factories};
 use llm::prof::operator::{OpDef, OpKind};
 use llm::registry::Dispatcher;

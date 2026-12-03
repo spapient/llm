@@ -210,11 +210,11 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceId;
     use crate::dtype::DType;
     use crate::engine::model::Model;
     use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
     use crate::engine::tokenizer::{Tokenizer, TokenizerConfig};
+    use crate::identity::DeviceId;
     use crate::shape::Shape;
     use crate::storage::Storage;
     use crate::tensor::TensorView;

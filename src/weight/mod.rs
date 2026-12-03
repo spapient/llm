@@ -784,7 +784,7 @@ mod tests {
             0,
             8,
             DType::F32,
-            crate::device::DeviceId::cpu(),
+            crate::identity::DeviceId::cpu(),
             None,
         )
         .expect("lazy");
@@ -823,7 +823,7 @@ mod tests {
                 0,
                 8,
                 DType::U8,
-                crate::device::DeviceId::cpu(),
+                crate::identity::DeviceId::cpu(),
                 None,
             )
             .expect("lazy");
@@ -869,7 +869,7 @@ mod tests {
                 0,
                 8,
                 DType::U8,
-                crate::device::DeviceId::cpu(),
+                crate::identity::DeviceId::cpu(),
                 None,
             )
             .expect("lazy");
@@ -913,7 +913,7 @@ mod tests {
                 0,
                 8,
                 DType::U8,
-                crate::device::DeviceId::cpu(),
+                crate::identity::DeviceId::cpu(),
                 None,
             )
             .expect("lazy");

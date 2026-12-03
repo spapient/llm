@@ -19,8 +19,8 @@
 use crate::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::device::framework::FrameworkRegistry;
 use crate::device::{
-    DeviceArchive, DeviceConfig, DeviceId, DriverArchive, DriverBinding, FirmwareArchive,
-    FrameworkAdapter, FrameworkArchive, KernelArchive, LinkMode,
+    DeviceArchive, DeviceConfig, DriverArchive, DriverBinding, FirmwareArchive, FrameworkAdapter,
+    FrameworkArchive, KernelArchive, LinkMode,
 };
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::error::{FrameError, Result};
@@ -28,8 +28,8 @@ use crate::std::toml::{self, extract, extract_array, extract_or, table_array, Ta
 use crate::strategy::{KernelEligibility, KernelPolicy, KernelStrategy};
 
 use crate::device::framework::CapabilityFlag;
-use crate::device::IsaPreference;
 use crate::dtype::DType;
+use crate::identity::{DeviceId, IsaPreference};
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::shape::MemoryLayout;
 use crate::train::{LossConfig, LossSet, LrSchedulerConfig, OptimizerConfig, TrainConfig};
@@ -1210,7 +1210,7 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
 mod tests {
     use super::*;
     use crate::device::framework::Framework;
-    use crate::device::IsaPreference;
+    use crate::identity::IsaPreference;
     use crate::shape::MemoryLayout;
     use crate::std::toml::parse;
     use crate::train::CombineOp;

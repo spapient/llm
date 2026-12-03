@@ -251,7 +251,7 @@ mod tests {
     });
 
     crate::rstest!(geometry_check_rejects_host_length_mismatch, [] {
-        use crate::device::DeviceId;
+        use crate::identity::DeviceId;
         use crate::dtype::DType;
         use crate::shape::Shape;
         use crate::storage::Storage;

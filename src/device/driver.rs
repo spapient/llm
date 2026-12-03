@@ -35,7 +35,6 @@ use crate::device::hardware::{DetectedDevice, DeviceProbe};
     feature = "musa"
 ))]
 use crate::device::registry::{DriverArchive, DriverEntry, FirmwareEntry};
-use crate::device::DeviceId;
 #[cfg(any(
     feature = "metal",
     feature = "cuda",
@@ -46,6 +45,7 @@ use crate::device::DeviceId;
     feature = "musa"
 ))]
 use crate::device::{FirmwareInfo, FirmwareReport, Health};
+use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::storage::BufferId;
 #[cfg(any(
@@ -992,7 +992,7 @@ mod native {
             .map(|i| {
                 let name = b.device_name(i);
                 DetectedDevice {
-                    id: DeviceId::gpu(crate::device::Vendor::new(vendor(&name)), i as u32),
+                    id: DeviceId::gpu(crate::identity::Vendor::new(vendor(&name)), i as u32),
                     model: Some(name),
                 }
             })
@@ -1058,8 +1058,8 @@ mod native {
         use super::{ctx, Ctx};
         use crate::api::{ExecutionContext, Kernel, OpKey, Operator};
         use crate::device::registry::KernelEntry;
-        use crate::device::DeviceId;
         use crate::dtype::DType;
+        use crate::identity::DeviceId;
         use crate::prof::operator::{OpDef, OpKind};
         use crate::reference::host::{read_view, write_view};
         use crate::shape::MemoryLayout;
@@ -1624,8 +1624,8 @@ mod native {
         #[cfg(test)]
         mod slice_guard {
             use super::VendorKernel;
-            use crate::device::DeviceId;
             use crate::dtype::DType;
+            use crate::identity::DeviceId;
             use crate::shape::{MemoryLayout, Shape, Strides};
             use crate::storage::Storage;
             use crate::strategy::KernelStrategy;
@@ -1788,8 +1788,8 @@ mod metal {
         use super::super::native;
         use crate::api::Kernel;
         use crate::device::registry::KernelEntry;
-        use crate::device::DeviceId;
         use crate::dtype::DType;
+        use crate::identity::DeviceId;
         use crate::shape::MemoryLayout;
         use crate::strategy::KernelStrategy;
         use std::collections::HashMap;
@@ -1804,7 +1804,8 @@ mod metal {
             use super::*;
             use super::{metal_factory, mps_map};
             use crate::device::driver::vendor_test as vt;
-            use crate::device::{KernelArchive, KernelEntry, Vendor};
+            use crate::device::{KernelArchive, KernelEntry};
+            use crate::identity::Vendor;
             use crate::prof::operator::OpKind;
             use crate::reference::host::{self, read_view};
             use crate::registry::Dispatcher;
@@ -2072,7 +2073,8 @@ mod metal {
     mod tests {
         use super::*;
         use crate::device::framework::{Capability, CapabilityFlag};
-        use crate::device::{DeviceKind, Health, Vendor};
+        use crate::device::Health;
+        use crate::identity::{DeviceKind, Vendor};
 
         fn ctx_or_skip() -> Arc<Ctx> {
             context().expect("Apple Silicon 真机应有 Metal 设备")
@@ -2201,7 +2203,7 @@ mod cuda {
             let Some(ctx) = context() else { return };
             let mut ownership = Ownership::default();
             ownership
-                .entry(crate::device::DeviceKind::Gpu)
+                .entry(crate::identity::DeviceKind::Gpu)
                 .or_default()
                 .insert(Box::from("nvidia"), Capability::default());
             let driver = VendorDriver {
@@ -2220,7 +2222,7 @@ mod cuda {
             let Some(ctx) = context() else { return };
             let mut ownership = Ownership::default();
             ownership
-                .entry(crate::device::DeviceKind::Gpu)
+                .entry(crate::identity::DeviceKind::Gpu)
                 .or_default()
                 .insert(Box::from("nvidia"), Capability::default());
             let fw = VendorFirmware {
@@ -2460,7 +2462,7 @@ mod musa {
         fn musa_ownership() -> Ownership {
             let mut ownership = Ownership::default();
             ownership
-                .entry(crate::device::DeviceKind::Gpu)
+                .entry(crate::identity::DeviceKind::Gpu)
                 .or_default()
                 .insert(Box::from("mthreads"), Capability::default());
             ownership
@@ -2623,7 +2625,7 @@ mod opencl {
 
     use super::libload::{entry, vendor_name};
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
@@ -2798,7 +2800,7 @@ mod opencl {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::device::DeviceKind;
+        use crate::identity::DeviceKind;
 
         fn intel_ownership() -> Ownership {
             let mut ownership = Ownership::default();
@@ -3131,7 +3133,7 @@ mod rocm {
 
     use super::libload::entry;
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
     use std::ffi::c_char;
 
     type HipError = i32;
@@ -3211,7 +3213,7 @@ mod vulkan {
 
     use super::libload::entry;
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
     use std::ffi::{c_char, c_void};
     use std::sync::OnceLock;
 
@@ -3647,8 +3649,8 @@ mod sycl {
     use super::*;
     use crate::api::Kernel;
     use crate::device::registry::KernelEntry;
-    use crate::device::DeviceId;
     use crate::dtype::DType;
+    use crate::identity::DeviceId;
     use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
@@ -3732,7 +3734,7 @@ mod sycl {
         fn sycl_ownership() -> Ownership {
             let mut ownership = Ownership::default();
             ownership
-                .entry(crate::device::DeviceKind::Gpu)
+                .entry(crate::identity::DeviceKind::Gpu)
                 .or_default()
                 .insert(Box::from("intel"), Capability::default());
             ownership
@@ -4046,8 +4048,8 @@ mod vendor_test {
     #![allow(dead_code)]
 
     use crate::device::registry::{KernelArchive, KernelEntry};
-    use crate::device::{DeviceId, Vendor};
     use crate::dtype::DType;
+    use crate::identity::{DeviceId, Vendor};
     use crate::prof::operator::OpKind;
     use crate::reference::host::read_view;
     use crate::reference::{register_kernels, KernelFactoryFn};
@@ -4144,7 +4146,7 @@ mod vendor_test {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
 
     crate::rstest!(cpu_driver_bounds_to_reference, [] {
         let driver = CpuDriver;

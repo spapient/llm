@@ -5,7 +5,7 @@
 
 use crate::api::ExecutionContext;
 use crate::device::framework::{Capability, Framework, FrameworkAdapter};
-use crate::device::DeviceId;
+use crate::identity::DeviceId;
 use std::sync::Arc;
 
 /// 执行上下文集合：设备 / 框架 / 已解析适配。

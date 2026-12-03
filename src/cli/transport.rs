@@ -643,13 +643,13 @@ impl<S: InferenceService> TcpServer<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm::device::DeviceId;
     use llm::dtype::DType;
     use llm::engine::model::Model;
     use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
     use llm::engine::sampler::SamplingConfig;
     use llm::engine::tokenizer::{Tokenizer, TokenizerConfig};
     use llm::engine::Engine;
+    use llm::identity::DeviceId;
     use llm::profile::EngineConfig;
     use llm::shape::Shape;
     use llm::std::toml::parse;

@@ -404,7 +404,7 @@ mod tests {
             0,
             len,
             DType::F32,
-            crate::device::DeviceId::cpu(),
+            crate::identity::DeviceId::cpu(),
             None,
         )
         .expect("lazy");

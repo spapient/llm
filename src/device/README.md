@@ -28,7 +28,7 @@
 | 文件 | 行数 | 状态 | 锚点 |
 | --- | --- | --- | --- |
 | `mod.rs` | 22 | 模块声明 + 公共再导出 | `src/device/mod.rs:1-22` |
-| `device.rs` | 220 | 身份值对象 + `require_cpu` 守卫（含测试） | `src/device/device.rs:1-220` |
+| `device.rs` | 220 | 身份值对象 + `require_cpu` 守卫（含测试） | `src/identity.rs:1-220` |
 | `framework.rs` | 619 | 适配 trait、`Platform`、两种内置平台、能力画像、平台注册表 + 门控/绑定对账测试 | `src/device/framework.rs:1-619`；决策记录见 `docs/device-framework-architecture.md` |
 | `registry.rs` | 512 | 档案条目结构、解析、校验、派生反查、栈优先级序、键白名单分组，已落地（含测试） | `src/device/registry.rs:1-512` |
 | `hardware.rs` | 58 | 探测端口 `DeviceProbe` + CPU 参考实现 `CpuProbe`（含测试） | `src/device/hardware.rs:1-58` |
@@ -41,10 +41,10 @@
 
 | 抽象 | 种类 | 锚点 | 职责 |
 | --- | --- | --- | --- |
-| `DeviceKind` | 封闭枚举 | `src/device/device.rs:11-23` | 大类：`Cpu/Gpu/Npu/Apu/Accelerator`，承载 `is_cpu()` 等行为判定 |
-| `IsaPreference` | 封闭枚举 | `src/device/device.rs:37-45` | 指令集 / 原生路径偏好：`Auto/Neon/Avx2/Avx512/Sse/Vendor` |
-| `Vendor` | 开放字符串值对象 | `src/device/device.rs:56-72` | 厂商分类标签；`open_label!` 生成 `as_str/Display`，小写归一，空值/大类名拒绝 |
-| `DeviceId` | 值对象（可作缓存键） | `src/device/device.rs:79-84` | `kind + vendor + index`；序号区分物理实例 |
+| `DeviceKind` | 封闭枚举 | `src/identity.rs:11-23` | 大类：`Cpu/Gpu/Npu/Apu/Accelerator`，承载 `is_cpu()` 等行为判定 |
+| `IsaPreference` | 封闭枚举 | `src/identity.rs:37-45` | 指令集 / 原生路径偏好：`Auto/Neon/Avx2/Avx512/Sse/Vendor` |
+| `Vendor` | 开放字符串值对象 | `src/identity.rs:56-72` | 厂商分类标签；`open_label!` 生成 `as_str/Display`，小写归一，空值/大类名拒绝 |
+| `DeviceId` | 值对象（可作缓存键） | `src/identity.rs:79-84` | `kind + vendor + index`；序号区分物理实例 |
 | `Framework` | 开放字符串值对象 | `src/device/framework.rs:20-43` | 原生栈标识；`open_label!` 生成 `as_str/Display`，`native` 为主机参考路径 |
 | `Capability` | 能力画像结构 | `src/device/framework.rs:60-66` | 能力位掩码（`CapabilityFlag::mask` 合成）+ 共享内存、线程数 |
 | `CapabilityFlag` | 封闭枚举 | `src/device/framework.rs:71-82` | 资格谓词可判定的硬件能力标志 |
@@ -62,7 +62,7 @@
 ### 1.3 已落地的架构决策【事实】
 
 - **三轴正交**：身份轴（`kind/vendor/model`）、软件轴（`frameworks/optimal_framework`）、画像轴（`arch/dtypes/isas/容量/算力/accelerator`）互不存冗余字段；反向关系全部派生【`src/device/registry.rs:1-12,154-182`】。
-- **闭开二分**：`DeviceKind/IsaPreference/CapabilityFlag` 封闭并由 `name_enum!` 同源生成 `as_str/from_name/Display`【`src/device/device.rs:25,47`】；`Vendor/Framework` 开放字符串，由 `open_label!` 同源生成 `as_str/Display`，解析归一复用 `parse_open_label`【`src/std/name.rs`】【`src/device/device.rs:56`】【`src/device/framework.rs:20`】。
+- **闭开二分**：`DeviceKind/IsaPreference/CapabilityFlag` 封闭并由 `name_enum!` 同源生成 `as_str/from_name/Display`【`src/identity.rs:25,47`】；`Vendor/Framework` 开放字符串，由 `open_label!` 同源生成 `as_str/Display`，解析归一复用 `parse_open_label`【`src/std/name.rs`】【`src/identity.rs:56`】【`src/device/framework.rs:20`】。
 - **目录层 / 运行时层分离**：`DeviceEntry` 存静态目录画像；`Capability` 留给适配器运行时上报【`src/device/registry.rs:37-40`】【`src/device/framework.rs:171,207-220`】。
 - **依赖倒置**：上游 `Context` 只持 `Option<Arc<dyn FrameworkAdapter>>`，不依赖具体厂商【`src/context.rs`】；中立接缝 `ExecutionContext` 只暴露 `device()`【`src/api/mod.rs`】。
 - **编译门控与档案归属正交**：`compiled()` 回查栈档案的 feature 名与平台约束，编译期 `cfg!` 判定收敛在 `feature_enabled()` 一处；档案列哪些栈是归属事实，是否随产物链接是构建事实【`src/device/framework.rs:226-248,272-307`】。
@@ -326,7 +326,7 @@ optimal_isa = "vendor"
 
 | 决策 | 纯档案可改 | 依据 / 缺口 |
 | --- | --- | --- |
-| 识别新厂商标签 | 是 | `Vendor` 开放字符串【`device.rs:64-72`】 |
+| 识别新厂商标签 | 是 | `Vendor` 开放字符串【`identity.rs:64-72`】 |
 | 登记新型号及其画像 | 是 | 条目级追加，`validate` 自动对账【`registry.rs:178-219`】 |
 | 登记设备支持的栈清单与最优栈 | 是 | `frameworks/optimal_framework`；最优栈经 `framework_order()` 置顶回退序【`registry.rs:49-52,81-87`】 |
 | 登记精度/ISA/容量/算力/加速单元 | 是 | 画像轴字段【`registry.rs:54-71`】 |
@@ -433,7 +433,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 ### 6.3 类型安全保障
 
 - 编译期秩/精度包装：`TypedTensor<const R, E>` 构造时校验秩与 dtype【`src/tensor.rs:191-212`】；后端标记包装 `BackendTensor<B>` 阻止跨后端误用【`src/tensor.rs:231-251`】。
-- 设备标识 `DeviceId` 实现 `PartialEq + Eq + Hash`，可直接作注册表/缓存键【`src/device/device.rs:100-105`】。
+- 设备标识 `DeviceId` 实现 `PartialEq + Eq + Hash`，可直接作注册表/缓存键【`src/identity.rs:100-105`】。
 
 ### 6.4 生命周期与 unsafe 边界【提案】
 
@@ -566,7 +566,7 @@ OpenCL 后端（P2 L3+L4 已落地，配置读 Lib + opencl.toml 内嵌 native �
 | 主题 | 锚点 |
 | --- | --- |
 | 模块声明与再导出 | `src/device/mod.rs:1-22` |
-| 设备大类 / ISA / 厂商 / 实例标识 / CPU 守卫 | `src/device/device.rs:9-176` |
+| 设备大类 / ISA / 厂商 / 实例标识 / CPU 守卫 | `src/identity.rs:9-176` |
 | 栈标识 / 能力画像 / 能力标志 / 占位句柄 | `src/device/framework.rs:20-105` |
 | 适配 trait / Platform 捆绑 / 平台注册表 | `src/device/framework.rs:107-357` |
 | 探测 / 驱动 / 上报端口与 CPU 参考实现 | `src/device/hardware.rs`；`src/device/driver.rs`；`src/device/firmware.rs` |

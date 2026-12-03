@@ -187,7 +187,7 @@ impl Body<'_> {
         len: usize,
         checksum: Option<u32>,
     ) -> Result<TensorView> {
-        let device = crate::device::DeviceId::cpu();
+        let device = crate::identity::DeviceId::cpu();
         let storage = match self {
             Self::Block(block) => Storage::from_block(block.clone(), at, len, dtype, device)?,
             Self::Lazy(source) => {

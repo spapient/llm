@@ -5,7 +5,7 @@
 //! 只提供端口契约与主机 CPU 参考实现。
 
 use crate::device::framework::Capability;
-use crate::device::DeviceId;
+use crate::identity::DeviceId;
 use crate::std::error::Result;
 
 /// 设备健康状态。
@@ -72,7 +72,7 @@ impl FirmwareReport for CpuFirmware {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
 
     crate::rstest!(cpu_firmware_reports_healthy_and_keeps_profile, [] {
         let report = CpuFirmware;

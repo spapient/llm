@@ -798,7 +798,7 @@ mod tests {
             codec.quantize_block(values, chunk).expect("quantize block");
         }
         let storage =
-            crate::storage::Storage::from_host(block, dtype, crate::device::DeviceId::cpu());
+            crate::storage::Storage::from_host(block, dtype, crate::identity::DeviceId::cpu());
         crate::tensor::TensorView::contiguous(storage, crate::shape::Shape::new(dims))
             .expect("quant weight view")
     }

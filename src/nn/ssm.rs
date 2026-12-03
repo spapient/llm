@@ -6,8 +6,8 @@
 use crate::api::run_one;
 use crate::api::{ExecutionContext, KernelRunner};
 use crate::container_store;
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::leaf_store;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
@@ -948,7 +948,7 @@ pub fn subset_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceId;
+    use crate::identity::DeviceId;
     use crate::nn::basic::{Linear, RmsNorm, Sequential};
     use crate::nn::kind::LayerKind;
     use crate::nn::layer::Layer;

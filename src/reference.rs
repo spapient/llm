@@ -21,8 +21,8 @@ pub(crate) mod host {
     /// 段序约定在 [`mimo_block_seq`] 注释固化）。
     pub(crate) const MIMO_BLOCK_SEG_COUNT: usize = 8;
 
-    use crate::device::DeviceId;
     use crate::dtype::DType;
+    use crate::identity::DeviceId;
     use crate::shape::Shape;
     use crate::std::error::{FrameError, Result};
     use crate::std::scalar::Float;
@@ -4844,8 +4844,9 @@ mod bridge {
     };
     use crate::api::ExecutionContext;
     use crate::api::{Kernel, OpKey, Operator};
-    use crate::device::{DeviceId, FrameworkArchive, KernelArchive};
+    use crate::device::{FrameworkArchive, KernelArchive};
     use crate::dtype::DType;
+    use crate::identity::DeviceId;
     use crate::prof::operator::{Adjoint, OpDef};
     use crate::registry::Dispatcher;
     use crate::shape::MemoryLayout;
@@ -5167,8 +5168,8 @@ mod compare {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::device::DeviceId;
         use crate::dtype::DType;
+        use crate::identity::DeviceId;
         use crate::reference::host::read_view;
         use crate::shape::Shape;
         use crate::storage::Storage;
@@ -5333,8 +5334,8 @@ mod tests {
         SplitAdjoint, SqrtAdjoint, SsmScanAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
-    use crate::device::DeviceId;
     use crate::dtype::DType;
+    use crate::identity::DeviceId;
     use crate::prof::operator::{Adjoint, OpKind};
     use crate::prof::parameter::{Parameter, ParameterSet};
     use crate::registry::Dispatcher;

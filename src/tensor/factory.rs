@@ -4,7 +4,7 @@
 //! 设备侧随机初始化（显存初始化算子）为后端适配点，不在本层。
 
 use super::tensorview::TensorView;
-use crate::device::DeviceId;
+use crate::identity::DeviceId;
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::std::rng::Rng;

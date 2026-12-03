@@ -6,8 +6,8 @@
 //! 字节向量；不引文件 / mmap 源，不回引设备句柄。
 
 use super::{validate_name, WeightBag, WeightEntry};
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::shape::Shape;
 use crate::std::crc::crc32;
 use crate::std::error::{FrameError, Result};

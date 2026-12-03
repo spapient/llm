@@ -2,8 +2,8 @@
 //! 视图之间不复制字节；块归属（Owned / Slice / Device）与字节长度在构造期固定，
 //! 复用池与跨块分配属 P2 接线边界，骨架期不经池中转。
 
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::std::remote::{check_range, RemoteTransport};
 use crate::std::wire::RangeSource;
@@ -808,8 +808,8 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{DeviceId, Vendor};
     use crate::dtype::DType;
+    use crate::identity::{DeviceId, Vendor};
 
     /// 编译期守卫：`T: Send + Sync`；存储跨上下文共享，上界放松即编译失败。
     fn assert_send_sync<T: Send + Sync>() {}

@@ -47,11 +47,11 @@ use crate::api::ExecutionContext;
 #[cfg(test)]
 use crate::device::registry::{DeviceArchive, DriverArchive, FirmwareArchive, FrameworkArchive};
 #[cfg(test)]
-use crate::device::DeviceId;
-#[cfg(test)]
-use crate::device::Vendor;
-#[cfg(test)]
 use crate::dtype::DType;
+#[cfg(test)]
+use crate::identity::DeviceId;
+#[cfg(test)]
+use crate::identity::Vendor;
 #[cfg(test)]
 use crate::meta::archive_paths;
 #[cfg(test)]

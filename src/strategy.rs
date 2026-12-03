@@ -5,8 +5,8 @@
 //! 择优纯函数由 [`crate::registry`] 调用。
 
 use crate::device::framework::{Capability, CapabilityFlag};
-use crate::device::IsaPreference;
 use crate::dtype::DType;
+use crate::identity::IsaPreference;
 use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
 

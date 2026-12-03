@@ -14,8 +14,8 @@
 use super::wire::TensorFrame;
 use llm::api::contract::{Result, TensorView};
 use llm::api::protocol::{CollectiveCommunicator, Communicator, P2PCommunicator, ReduceOp};
-use llm::device::DeviceId;
 use llm::dtype::DType;
+use llm::identity::DeviceId;
 use llm::shape::Shape;
 use llm::std::coord::{lock_mutex, validate_peer, validate_rank_world};
 use llm::std::error::FrameError;

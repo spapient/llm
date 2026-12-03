@@ -52,6 +52,7 @@ pub mod dtype;
 pub mod engine;
 pub mod format;
 pub mod graph;
+pub mod identity;
 pub mod meta;
 pub mod nn;
 pub mod pipeline;
@@ -83,11 +84,10 @@ pub mod prelude {
         Batch, BatchConfig, DataLoader, Dataset, DistributedSampler, VecDataset,
     };
     pub use crate::device::framework::{Framework, FrameworkRegistry};
-    pub use crate::device::{
-        DeviceArchive, DeviceEntry, DeviceId, DeviceKind, FrameworkArchive, FrameworkEntry, Vendor,
-    };
+    pub use crate::device::{DeviceArchive, DeviceEntry, FrameworkArchive, FrameworkEntry};
     pub use crate::dtype::{DType, FloatInfo};
     pub use crate::graph::{Graph, VMExecutor};
+    pub use crate::identity::{DeviceId, DeviceKind, Vendor};
     pub use crate::nn::{
         Embedding, GatedMlp, Gelu, Layer, LayerKind, LayerNorm, LayerRegistry, Linear, Residual,
         RmsNorm, Sequential, Softmax,

@@ -18,7 +18,7 @@ use llm::api::Kernel;
 #[cfg(test)]
 use llm::context::Context;
 #[cfg(test)]
-use llm::device::DeviceId;
+use llm::identity::DeviceId;
 #[cfg(test)]
 use llm::profile::ToleranceSpec;
 #[cfg(test)]

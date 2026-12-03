@@ -1,12 +1,12 @@
-//! 设备标识：种类 + 厂商 + 索引。设备只描述“在哪”，具体调用由 [`super::framework`] 适配。
+//! 设备标识：种类 + 厂商 + 索引。标识是跨层共享键，只描述“在哪”；
+//! 具体适配 / 装配留在设备层，不在本模块反向引用装配结构。
 
 use crate::std::error::{FrameError, Result};
 
 /// 加速器大类。
 ///
 /// 大类是有代码行为的结构轴（如 [`DeviceKind::is_cpu`] 判定主机参考路径），保留封闭枚举；
-/// 厂商 / 型号 / 栈归属等硬件事实全部由设备档案 [`crate::device::registry::DeviceArchive`] 登记，
-/// 不在代码里维护厂商表。
+/// 厂商 / 型号 / 栈归属等硬件事实全部由设备档案登记，不在代码里维护厂商表。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     /// 主机 CPU 处理器。

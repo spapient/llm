@@ -8,8 +8,8 @@
 //! [`TensorView`]），不回引层装配或具体后端实现。
 
 use crate::api::{ExecutionContext, KernelRegistry, Recorder};
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::Parameter;
 use crate::shape::{MemoryLayout, Shape};

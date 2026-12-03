@@ -140,7 +140,7 @@ mod tests {
         let storage = crate::storage::Storage::from_host(
             vec![1u8, 2],
             crate::dtype::DType::I8,
-            crate::device::DeviceId::cpu(),
+            crate::identity::DeviceId::cpu(),
         );
         let view = crate::tensor::TensorView::contiguous(storage, crate::shape::Shape::new(&[2]))
             .expect("view");

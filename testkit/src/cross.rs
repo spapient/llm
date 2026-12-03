@@ -10,8 +10,8 @@
 //!   对拍仍由各栈驱动单测按精度容差覆盖，本矩阵 v1 只跑 f32 matmul。
 
 use llm::context::Context;
-use llm::device::{DeviceId, Vendor};
 use llm::dtype::DType;
+use llm::identity::{DeviceId, Vendor};
 use llm::pipeline::{assemble_dispatcher, backend_factories};
 use llm::prof::operator::OpKind;
 use llm::reference::CompareReport;

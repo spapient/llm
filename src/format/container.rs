@@ -1210,7 +1210,7 @@ mod tests {
         let storage = crate::storage::Storage::from_host(
             vec![1u8, 0, 1],
             DType::Bool,
-            crate::device::DeviceId::cpu(),
+            crate::identity::DeviceId::cpu(),
         );
         let view = crate::tensor::TensorView::contiguous(
             storage,
@@ -1396,7 +1396,7 @@ mod tests {
         let storage = crate::storage::Storage::from_host(
             vec![1u8, 0, 1],
             DType::Bool,
-            crate::device::DeviceId::cpu(),
+            crate::identity::DeviceId::cpu(),
         );
         let view = crate::tensor::TensorView::contiguous(
             storage,

@@ -6,8 +6,8 @@
 
 use crate::api::contract::{Inputs, Outputs, Port, Result};
 use crate::device::framework::Capability;
-use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::identity::DeviceId;
 use crate::prof::operator::{Adjoint, OpDef, OpKind};
 use crate::shape::MemoryLayout;
 use crate::strategy::KernelStrategy;

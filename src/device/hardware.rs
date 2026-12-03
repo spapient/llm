@@ -4,7 +4,7 @@
 //! 识别不到时回退 `kind + vendor` 宽匹配。真实 OS / 驱动枚举（CUDA 设备序号、Metal 设备、
 //! Level-Zero 枚举等）属 P2；骨架期只提供端口契约与主机 CPU 参考实现。
 
-use crate::device::DeviceId;
+use crate::identity::DeviceId;
 use crate::std::error::Result;
 
 /// 探测到的一台物理设备：实例身份 + 目录型号。

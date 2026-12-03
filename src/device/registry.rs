@@ -1,7 +1,7 @@
 //! 登记表：设备表与栈表两张目录档案，身份轴 / 软件轴 / 画像轴正交。
 //!
 //! - 身份轴：[`DeviceEntry::kind`]（大类）+ [`DeviceEntry::vendor`]（厂商分类标签）+
-//!   [`DeviceEntry::model`]（型号 SKU）。序号只属于运行时实例 [`crate::device::DeviceId`]：
+//!   [`DeviceEntry::model`]（型号 SKU）。序号只属于运行时实例 [`crate::identity::DeviceId`]：
 //!   同一型号画像可被多个物理实例（多 CPU / 多 GPU / 多 NPU）按序号共享，目录不按卡复制条目。
 //! - 软件轴：[`DeviceEntry::frameworks`] 支持栈清单 + [`DeviceEntry::optimal_framework`]
 //!   最优栈；栈名开放登记（代码不维护封闭枚举），是否随编译启用由 feature 门控把关。
@@ -14,8 +14,8 @@
 //! 属后续阶段。
 
 use crate::device::framework::{CapabilityFlag, Framework};
-use crate::device::{DeviceId, DeviceKind, IsaPreference};
 use crate::dtype::DType;
+use crate::identity::{DeviceId, DeviceKind, IsaPreference};
 use crate::prof::operator::OpKind;
 use crate::std::error::{FrameError, Result};
 use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};
@@ -1421,7 +1421,7 @@ const KERNEL_ENTRY_KEYS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
     use crate::meta::archive_paths;
     use crate::std::toml::{load_table, parse};
     use crate::test::fixture_archives;

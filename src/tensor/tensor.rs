@@ -4,7 +4,7 @@
 //! - [`Backend`]：后端抽象（缓冲句柄 / 关联张量 / 设备锚点）；
 //! - [`TypedTensor`] / [`BackendTensor`]：编译期秩 / 精度 / 后端标记包装。
 
-use crate::device::DeviceId;
+use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
 use std::marker::PhantomData;
@@ -135,7 +135,7 @@ mod generic_stub {
     //! + 精度上单态满足编译期约束。
 
     use super::*;
-    use crate::device::DeviceId;
+    use crate::identity::DeviceId;
     use crate::prof::module::Forward;
     use crate::prof::operator::{KernelOp, OpDef};
     use crate::std::scalar::Float;

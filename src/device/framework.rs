@@ -22,8 +22,8 @@ use crate::device::registry::{
     DeviceArchive, DeviceEntry, DriverArchive, DriverEntry, FirmwareArchive, FirmwareEntry,
     FrameworkArchive, FrameworkStatus,
 };
-use crate::device::{DeviceId, DeviceKind};
 use crate::dtype::DType;
+use crate::identity::{DeviceId, DeviceKind};
 use crate::std::error::{FrameError, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -674,7 +674,7 @@ impl FrameworkRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Vendor;
+    use crate::identity::Vendor;
     use crate::std::toml::{load_table, Table, Value};
     use crate::test::fixture_archives;
     use std::collections::{HashMap, HashSet};

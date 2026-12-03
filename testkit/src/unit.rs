@@ -3,8 +3,8 @@
 //! 夹具一律落在主机 CPU 参考路径，不触设备侧句柄；档案路径回查主 crate 项目配置锚点
 //! （`llm::meta::archive_paths`），本 crate 不各自拼目录段。
 
-use llm::device::DeviceId;
 use llm::dtype::DType;
+use llm::identity::DeviceId;
 use llm::meta::archive_paths;
 use llm::profile::ProfileConfig;
 use llm::shape::Shape;
