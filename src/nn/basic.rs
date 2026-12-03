@@ -3,13 +3,13 @@
 //! 叶子层参数登记进 [`ParamStore`]，遍历 / state dict 递归复用 [`Module`] 默认实现；
 //! 每层只声明族标识、属性表与前向本体。SSM/MIMO 族见 [`super::ssm`]。
 
+use crate::api::run_one;
 use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
 use crate::container_store;
 use crate::leaf_store;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
 use crate::nn::store::LeafStore;
-use crate::pipeline::run_one;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::prof::parameter::Parameter;

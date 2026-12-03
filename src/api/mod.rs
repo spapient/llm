@@ -15,7 +15,7 @@ pub mod protocol;
 pub mod recorder;
 
 pub use contract::{Inputs, Outputs, Port};
-pub use dispatch::{KernelRegistry, KernelRunner, KernelSelector};
+pub use dispatch::{run_one, KernelRegistry, KernelRunner, KernelSelector};
 pub use operator::{ExecutableKernel, ExecutionContext, Kernel, OpKey, Operator};
 pub use protocol::{CollectiveCommunicator, Communicator, P2PCommunicator, ReduceOp};
 pub use recorder::{Edge, Recorder};

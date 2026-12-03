@@ -3,6 +3,7 @@
 //! 叶子参数登记进 [`ParamStore`]，容器子层经 [`Module`] 递归收集；几何超参与段表进属性表，
 //! 构造期一次性形状对账。基础族（线性/嵌入/归一化/激活/容器）见 [`super::basic`]。
 
+use crate::api::run_one;
 use crate::api::{ExecutionContext, KernelRunner};
 use crate::container_store;
 use crate::device::DeviceId;
@@ -11,7 +12,6 @@ use crate::leaf_store;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
 use crate::nn::store::LeafStore;
-use crate::pipeline::run_one;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::prof::parameter::Parameter;

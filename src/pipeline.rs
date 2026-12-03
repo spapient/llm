@@ -4,15 +4,13 @@
 //! - 流水并行：多阶段分布在不同 rank，阶段间激活经 `Communicator` 传递；
 //! - 张量 / 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
-use crate::api::{ExecutionContext, KernelRegistry, KernelRunner, P2PCommunicator};
+use crate::api::{KernelRegistry, P2PCommunicator};
 use crate::context::Context;
 use crate::device::DeviceId;
 use crate::graph::{Executable, Graph, VMExecutor};
-use crate::prof::operator::OpKind;
 use crate::profile::{ParallelConfig, ProfileConfig};
 use crate::reference::{reference_factory, register_kernels, KernelFactoryFn};
 use crate::registry::Dispatcher;
-use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 
@@ -102,21 +100,6 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
     dispatcher
 }
 
-/// 经注册表跑单输出算子（行主序）并取首输出；标签进错误信息便于定位。
-///
-/// nn 层与优化器共用这一“选核 → 前向 → 取首视图”序列，避免两侧各写一遍
-/// `registry.run` + [`tensor::first_view`](crate::tensor::first_view)。
-pub fn run_one<R: KernelRunner + ?Sized>(
-    ctx: &dyn ExecutionContext,
-    registry: &R,
-    op: OpKind,
-    inputs: &[TensorView],
-    label: &str,
-) -> Result<TensorView> {
-    let outs = registry.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
-    crate::tensor::first_view(outs, label)
-}
-
 /// 设备流水：阶段序列 + 共享选核注册表抽象 + 并行配置。
 ///
 /// 字段持 `dyn KernelRegistry` trait 对象；具体注册表只在装配桥 [`assemble_dispatcher`]
@@ -202,7 +185,7 @@ mod tests {
     use crate::shape::{MemoryLayout, Shape};
     use crate::storage::Storage;
     use crate::tensor::TensorView;
-    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry};
+    use crate::test::{fixture_cpu_ctx, fixture_reference_registry};
 
     crate::rstest!(assemble_wires_reference_fallback, [] {
         let profile = ProfileConfig::load_shipped().expect("archives load");
@@ -245,14 +228,5 @@ mod tests {
 
         // 阶段未编译出 Executable：显式报错，不克隆空产物静默返回空输出。
         assert!(pipe.forward(&[], None).is_err());
-    });
-
-    crate::rstest!(run_one_dispatches_first_output, [] {
-        let registry = fixture_reference_registry();
-        let ctx = fixture_cpu_ctx();
-        let input = fixture_f32(&[2], &[0.0, 1.0]);
-        let out = run_one(&ctx, &registry, OpKind::Silu, &[input], "silu")
-            .expect("run_one dispatches");
-        assert_eq!(out.shape().dims(), &[2]);
     });
 }

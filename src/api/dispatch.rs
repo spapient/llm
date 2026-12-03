@@ -1,6 +1,6 @@
 //! 选核 / 执行族端口：按算子族 / 名解析候选，选中后立即派发前向；注册表为两者组合别名。
 
-use crate::api::contract::{Inputs, Outputs, Port, Result};
+use crate::api::contract::{Inputs, Outputs, Port, Result, TensorView};
 use crate::api::operator::{ExecutionContext, Kernel};
 use crate::device::DeviceId;
 use crate::dtype::DType;
@@ -60,3 +60,33 @@ pub trait KernelRunner: Port {
 pub trait KernelRegistry: KernelSelector + KernelRunner {}
 
 impl<T: KernelSelector + KernelRunner> KernelRegistry for T {}
+
+/// 经注册表跑单输出算子（行主序）并取首输出；标签进错误信息便于定位。
+///
+/// nn 层与优化器共用这一“选核 → 前向 → 取首视图”序列，避免两侧各写一遍
+/// `registry.run` + [`tensor::first_view`](crate::tensor::first_view)。
+pub fn run_one<R: KernelRunner + ?Sized>(
+    ctx: &dyn ExecutionContext,
+    registry: &R,
+    op: OpKind,
+    inputs: &[TensorView],
+    label: &str,
+) -> Result<TensorView> {
+    let outs = registry.run(op, ctx, inputs, MemoryLayout::RowMajor)?;
+    crate::tensor::first_view(outs, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prof::operator::OpKind;
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry};
+
+    crate::rstest!(run_one_dispatches_first_output, [] {
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let input = fixture_f32(&[2], &[0.0, 1.0]);
+        let out = super::run_one(&ctx, &registry, OpKind::Silu, &[input], "silu")
+            .expect("run_one dispatches");
+        assert_eq!(out.shape().dims(), &[2]);
+    });
+}
