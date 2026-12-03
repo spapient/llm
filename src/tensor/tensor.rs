@@ -1,0 +1,209 @@
+//! 后端契约与类型化张量包装。
+//!
+//! - [`BackendTensorLike`]：后端张量暴露的擦除视图出口；
+//! - [`Backend`]：后端抽象（缓冲句柄 / 关联张量 / 设备锚点）；
+//! - [`TypedTensor`] / [`BackendTensor`]：编译期秩 / 精度 / 后端标记包装。
+
+use crate::device::DeviceId;
+use crate::std::error::{FrameError, Result};
+use crate::std::scalar::Scalar;
+use std::marker::PhantomData;
+
+pub(crate) use super::tensorview::TensorView;
+
+/// 后端张量在类型层必须暴露的擦除视图出口。后端内部可持有强类型句柄 / 设备指针，
+/// 跨后端边界统一经 [`TensorView`] 进出。
+pub trait BackendTensorLike<E: Scalar>: Send + Sync + Clone {
+    /// 引用擦除视图（形状 / 步长 / 精度 / 设备）。
+    fn view(&self) -> &TensorView;
+
+    /// 消费自身得到擦除视图（装配桥交还注册表 / 图 / 格式层）。
+    fn into_view(self) -> TensorView;
+}
+
+/// 后端抽象：具体后端持有设备、执行上下文与缓冲资源。装饰器（Autodiff / Fusion /
+/// Router）在 `dispatch` / `train` 层包裹实现，不侵入张量视图。
+///
+/// 关联类型：
+/// - [`Backend::Buffer`]：后端缓冲句柄（主机 `Vec<u8>`、显存 USM、设备队列外成都可实现）；
+/// - [`Backend::Tensor`]：后端关联张量，参数化于元素精度 `E`，是泛型算子 / 模块 / 优化器
+///   的签名锚点；擦除注册表仍只用 [`TensorView`]。
+pub trait Backend: 'static + Send + Sync {
+    /// 后端缓冲句柄类型。
+    type Buffer: Send + Sync;
+
+    /// 后端关联张量，按元素精度 `E` 单态化。
+    type Tensor<E: Scalar>: BackendTensorLike<E>;
+
+    fn device_id(&self) -> DeviceId;
+}
+
+/// 擦除视图持有壳：统一 `view` / `into_view` 出口；类型秩 / 精度 / 后端标记由外层包装携带，
+/// 不进本壳。
+#[derive(Debug, Clone)]
+struct ViewHolder {
+    view: TensorView,
+}
+
+impl ViewHolder {
+    fn new(view: TensorView) -> Self {
+        Self { view }
+    }
+
+    fn view(&self) -> &TensorView {
+        &self.view
+    }
+
+    fn into_view(self) -> TensorView {
+        self.view
+    }
+}
+
+/// 编译期秩 `R` + 元素类型 `E` 绑定的张量包装。
+///
+/// - 构造时校验运行时秩等于 `R`、运行时 dtype 与 `E::DTYPE` 对齐，不匹配提前报错；
+/// - 元素类型只在类型层参与内核选择，底层字节仍经 [`TensorView`] 擦除贯穿 dispatch /
+///   engine / format；单态化在装配桥边界完成。
+#[derive(Debug, Clone)]
+pub struct TypedTensor<const R: usize, E: Scalar> {
+    holder: ViewHolder,
+    _elem: PhantomData<E>,
+}
+
+impl<const R: usize, E: Scalar> TypedTensor<R, E> {
+    /// 从擦除视图构造；秩与 dtype 不一致返回形状 / 精度错误。
+    pub fn new(view: TensorView) -> Result<Self> {
+        view.shape().rank_checked(R)?;
+        if view.dtype().as_str() != E::DTYPE {
+            return Err(FrameError::UnsupportedDtype(view.dtype().as_str()));
+        }
+        Ok(Self {
+            holder: ViewHolder::new(view),
+            _elem: PhantomData,
+        })
+    }
+
+    pub fn view(&self) -> &TensorView {
+        self.holder.view()
+    }
+
+    pub fn into_view(self) -> TensorView {
+        self.holder.into_view()
+    }
+
+    /// 编译期秩（恒等于 `R`）。
+    pub const fn rank(&self) -> usize {
+        R
+    }
+}
+
+/// 绑定后端类型的张量包装，编译期阻止跨后端误用；元素与秩在装配单态边界恢复到
+/// [`TypedTensor`]，此处只携带后端标记。
+#[derive(Debug, Clone)]
+pub struct BackendTensor<B: Backend> {
+    holder: ViewHolder,
+    _backend: PhantomData<B>,
+}
+
+impl<B: Backend> BackendTensor<B> {
+    pub fn new(view: TensorView) -> Self {
+        Self {
+            holder: ViewHolder::new(view),
+            _backend: PhantomData,
+        }
+    }
+
+    pub fn view(&self) -> &TensorView {
+        self.holder.view()
+    }
+
+    pub fn into_view(self) -> TensorView {
+        self.holder.into_view()
+    }
+}
+
+/// 取内核输出列表的首个视图；空列表按内部不变量违约上报，算子标签进错误信息便于定位。
+pub(crate) fn first_view(outs: Vec<TensorView>, label: &str) -> Result<TensorView> {
+    outs.into_iter()
+        .next()
+        .ok_or_else(|| FrameError::Internal(format!("{label} produced no output")))
+}
+
+#[cfg(test)]
+mod generic_stub {
+    //! 测试桩后端：验证泛型核心 trait（`KernelOp` / `Forward`）能在具体后端
+    //! + 精度上单态满足编译期约束。
+
+    use super::*;
+    use crate::device::DeviceId;
+    use crate::prof::module::Forward;
+    use crate::prof::operator::{KernelOp, OpDef};
+    use crate::std::scalar::Float;
+
+    pub(crate) struct CpuBackend;
+
+    impl CpuBackend {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+    }
+
+    impl Backend for CpuBackend {
+        type Buffer = Vec<u8>;
+        type Tensor<E: Scalar> = CpuTensor<E>;
+
+        fn device_id(&self) -> DeviceId {
+            DeviceId::cpu()
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct CpuTensor<E: Scalar> {
+        holder: ViewHolder,
+        _elem: PhantomData<E>,
+    }
+
+    impl<E: Scalar> BackendTensorLike<E> for CpuTensor<E> {
+        fn view(&self) -> &TensorView {
+            self.holder.view()
+        }
+
+        fn into_view(self) -> TensorView {
+            self.holder.into_view()
+        }
+    }
+
+    struct StubOp {
+        def: OpDef,
+    }
+
+    impl KernelOp<CpuBackend, f32> for StubOp {
+        fn def(&self) -> &OpDef {
+            &self.def
+        }
+
+        fn forward(
+            &self,
+            _backend: &CpuBackend,
+            _inputs: &[CpuTensor<f32>],
+        ) -> Result<Vec<CpuTensor<f32>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubModule;
+
+    impl Forward<CpuBackend, f32> for StubModule {
+        fn forward(&self, _backend: &CpuBackend, _x: &CpuTensor<f32>) -> Result<CpuTensor<f32>> {
+            Err(FrameError::Internal("stub module".into()))
+        }
+    }
+
+    /// 编译期断言：桩类型满足各泛型核心 trait 的后端 / 精度约束。
+    fn assert_generic_bounds<B: Backend, E: Float, O: KernelOp<B, E>, M: Forward<B, E>>() {}
+
+    crate::rstest!(generic_core_bounds, [] {
+        assert_generic_bounds::<CpuBackend, f32, StubOp, StubModule>();
+        let _ = CpuBackend::new();
+    });
+}

@@ -3,12 +3,17 @@
 //! 工厂产出 CPU 主机连续 F32 视图；随机序列经 [`Rng`] 端口取源，种子固定即可复现。
 //! 设备侧随机初始化（显存初始化算子）为后端适配点，不在本层。
 
+use super::tensorview::TensorView;
 use crate::device::DeviceId;
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::std::rng::Rng;
 use crate::storage::Storage;
-use crate::tensor::TensorView;
+
+/// 校验形状并返回元素数。
+fn numel(dims: &[usize]) -> Result<usize> {
+    Shape::new(dims).numel_checked()
+}
 
 /// 由 f32 元素列表装配 CPU 主机连续视图。
 fn f32_view(elems: Vec<f32>, dims: &[usize]) -> Result<TensorView> {
@@ -16,34 +21,35 @@ fn f32_view(elems: Vec<f32>, dims: &[usize]) -> Result<TensorView> {
     TensorView::contiguous(storage, Shape::new(dims))
 }
 
+/// 定值填充内核；常量族经此薄壳收敛。
+fn fill(dims: &[usize], value: f32) -> Result<TensorView> {
+    f32_view(vec![value; numel(dims)?], dims)
+}
+
 /// 全零张量。
 pub fn zeros(dims: &[usize]) -> Result<TensorView> {
-    let numel = Shape::new(dims).numel_checked()?;
-    f32_view(vec![0.0; numel], dims)
+    fill(dims, 0.0)
 }
 
 /// 全一张量。
 pub fn ones(dims: &[usize]) -> Result<TensorView> {
-    let numel = Shape::new(dims).numel_checked()?;
-    f32_view(vec![1.0; numel], dims)
+    fill(dims, 1.0)
 }
 
 /// 定值填充张量。
 pub fn full(dims: &[usize], value: f32) -> Result<TensorView> {
-    let numel = Shape::new(dims).numel_checked()?;
-    f32_view(vec![value; numel], dims)
+    fill(dims, value)
 }
 
 /// 均匀分布 `[0, 1)` 张量；随机源由调用方持有。
 pub fn rand_uniform(dims: &[usize], rng: &dyn Rng) -> Result<TensorView> {
-    let numel = Shape::new(dims).numel_checked()?;
-    let elems = (0..numel).map(|_| rng.next_f32()).collect();
+    let elems = (0..numel(dims)?).map(|_| rng.next_f32()).collect();
     f32_view(elems, dims)
 }
 
 /// 标准正态张量（Box–Muller）：均值 0、方差 1；成对产出，奇数末元素取余弦分支。
 pub fn rand_normal(dims: &[usize], rng: &dyn Rng) -> Result<TensorView> {
-    let numel = Shape::new(dims).numel_checked()?;
+    let numel = numel(dims)?;
     let mut elems = Vec::with_capacity(numel);
     while elems.len() < numel {
         let mut u1 = rng.next_f32();
@@ -68,8 +74,7 @@ pub fn rand_bernoulli(dims: &[usize], prob: f32, rng: &dyn Rng) -> Result<Tensor
             "bernoulli prob {prob} out of [0,1]"
         )));
     }
-    let numel = Shape::new(dims).numel_checked()?;
-    let elems = (0..numel)
+    let elems = (0..numel(dims)?)
         .map(|_| if rng.next_f32() < prob { 1.0 } else { 0.0 })
         .collect();
     f32_view(elems, dims)
