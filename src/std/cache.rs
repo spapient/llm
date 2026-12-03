@@ -2,6 +2,10 @@
 //!
 //! 与 [`crate::std::remote`] 传输簇同属远程域；本文件只做缓存 / 分片装饰，回源仍委托
 //! `RemoteTransport` 端口。纯 std 叶子，不回引存储 / 上层。
+//!
+//! 线程模型：[`CachedRemote`] 经 `Arc` 跨线程共享；内存缓冲、磁盘句柄、在途登记表各持
+//! `Mutex`；同段并发回源经 [`Flight`] 的 `Condvar` 去重，等待者复用首个回源结果；锁中毒
+//! 经 `remote::locked` 映射为 [`FrameError`]。
 
 use super::{checked_end, locked, RemoteTransport};
 use crate::std::error::{FrameError, Result};

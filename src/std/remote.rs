@@ -7,6 +7,10 @@
 //!
 //! 分层口径：本模块为 std 叶子，不回引 storage / weight / dtype；远程后端适配见
 //! [`crate::storage::LazyRemote`]。
+//!
+//! 线程模型：[`HttpRemote`] 句柄经 `Arc` 跨线程共享；连接池空闲队列与已知总长各持
+//! `Mutex` 串行化，连接句柄仅在借占期间归属当前线程。本模块不实现缓存与分片装饰，
+//! 见 [`cache`] 簇。
 
 use crate::std::error::{FrameError, Result};
 use std::collections::VecDeque;
