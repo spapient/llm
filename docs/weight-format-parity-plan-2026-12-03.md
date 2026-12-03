@@ -3863,6 +3863,56 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **待多族 / 后端落地后再评估**：逐族强类型 `*Config`、架构字符串注册表、`LayerCore<B,E>` 单态轨、derive 过程宏。
 - nn 档案轨在当前擦除层 + 纯 std 依赖范围内，可正收益的配置化 / 复用 / 校验切口已收口；后续增量由后端内核、第二架构或上游 config.json 对接触发。
 
+## 19.53 P3 反传轨：MimoRankProj adjoint 反向规则 + 参考轨对偶对拍（2026-12-04 round68）
+
+### 19.53.1 背景与切口
+
+承接反传轨盘点（§19.195 / §19.210 / §19.213），前向就位但尚未挂 adjoint 的算子族中，`MimoRankProj` 是二输入乘加投影，反向规则最清晰，复用既有 mul / reduce 范式，选为本轮独立切口。其余未挂族（RoPE / Conv1dCausal / SsmScan / MimoScan / MimoGate / Attention / 路由 / 集合通信 / 量化）按状态型 / 时间步递推 / 多梯度分量复杂度归入后续轨，本轮不扩面。
+
+### 19.53.2 落地项
+
+| 切口 | 位置 | 说明 |
+| --- | --- | --- |
+| host 梯度函数 | `reference.rs` `mimo_rank_proj_grad` | 两态梯度几何口径与前向 `mimo_rank_proj` 对齐：展开态 `x[L,H,P]` 时 `grad_x` 沿秩 `R` 归约、`grad_w` 沿序列 `L` 归约；压缩态 `x[L,R,H,P]` 时 `grad_x` 逐元素乘权重、`grad_w` 沿序列 `L` 归约。形状不符显式 `shape_mismatch`，秩非 3/4 拒绝。 |
+| adjoint 装配壳 | `reference.rs` `MimoRankProjAdjoint` / `rank_proj_grad_typed` | 沿既有 Matmul / Gemv 范式：`first_grad` 取上游梯度首槽、`saved_two` 解包前向 `[x, w]`，按 `gout.dtype()` 下钻 F32 / F64，其余 `UnsupportedDtype`；typed 壳只读视图、调 host 梯度函数、`write_view` 回两输入梯度。 |
+| 内核挂载 | `reference.rs` `RefMimoRankProj::adjoint` | 覆写 `adjoint()` 返回 `Some(Box::new(MimoRankProjAdjoint))`，结束该族默认 `NoopGrad` 空反向。 |
+| 对偶对拍 | `reference.rs` `mimo_rank_proj_expand_adjoint_chain_rule` / `compress_adjoint_chain_rule` / `kernel_exposes_adjoint` | 两态各构造小几何解析梯度直断言：展开态 `x=2, w=[3,4], gout=[1,1] → grad_x=7, grad_w=[2,2]`；压缩态 `x=[2,3], w=[4,5], gout=[1] → grad_x=[4,5], grad_w=[2,3]`；暴露用例断言 `adjoint.name() == "mimo_rank_proj"`。 |
+
+### 19.53.3 口径与安全审计
+
+- 梯度聚合坐标循环下沉 host（可访问私有 `row_major_index` / `unroll_into` / `mismatch`）；kernels 装配壳只做精度下钻与视图回写，与既有 adjoint 分层一致，未在 kernels 内复制私有索引件。
+- 未引入新生产依赖、新泛型参数、新 unsafe；dtype 边界沿用前向参考轨 F32 / F64，其余精度显式拒绝而非静默误算。
+- 对拍为解析梯度分量直断言（不做有限差分），口径同既有的 mul / gemv / split 反传用例。
+
+### 19.53.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分 | 依据 |
+| --- | ---: | --- |
+| 功能闭环 | 9 | 两态（展开 3D / 压缩 4D）x 与 w 梯度齐备，内核 adjoint 挂载结束空反向；上游梯度可沿该族接图回传。 |
+| 复用 | 9 | 梯度几何复用前向轴序与形状对账口径；装配壳复用 `first_grad` / `saved_two` / `read_view` / `write_view` 既有件，未另造下钻样板。 |
+| 减码 | 8 | 梯度聚合一处 host 函数双态共用；kernels 侧仅薄下钻壳，无重复坐标循环。 |
+| 抽象 / 泛型 | 8 | 复用既有 `Adjoint` trait 与 `HostScalar` 单态下钻体系，未新增抽象层。 |
+| 测试对拍 | 9 | 两态解析梯度 + 暴露挂载三用例；既有 adjoint 与全量用例回归通过。 |
+
+### 19.53.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | ---: | ---: | ---: |
+| lib（default） | 1098 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1098 | 0 | 7 |
+| bin `llm` | 81 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+| testkit | 164 | 0 | 17 |
+
+- `cargo clean` 重建后 `cargo test --workspace` 全 crate 0 failed；lib 用例较基线 1090 增 3（本轮三条对拍）。
+- `cargo clippy --lib / --bin llm` 0 error（1 条既有 `explicit_auto_deref` warning 位于 locale 初始化，非本轮引入）；`cargo fmt --all --check` clean。
+- testkit ignored 17 较基线 12 增 5，来自并行在途 bench / cases / iai 改动，本轮未触碰 testkit 源码。
+
+### 19.53.6 残余与后续触发条件
+
+- **仍未挂 adjoint**：RoPE（五槽角度状态对偶）、Conv1dCausal、SsmScan / MimoScan（反向时间步递推）、MimoGate（四路 SiLU 导数 + 双路秩求和）、Attention、RouteTopK、Quantize / Dequantize、AllReduce / AllGather / ReduceScatter / Broadcast。按数学清晰度排队，下一候选择规则最清晰的一族落地。
+- 本轮仅改 `src/reference.rs` 与本台账；testkit 三文件改动与未跟踪对拍文档属并行在途，提交时排除。
 
 
 

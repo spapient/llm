@@ -463,6 +463,96 @@ pub(crate) mod host {
         }
     }
 
+    /// MIMO 秩投影反向：返回 `(grad_x, grad_w)`，几何口径对齐 [`mimo_rank_proj`]。
+    ///
+    /// - 展开态 `x[L,H,P]`：`grad_x` 沿秩 `R` 归约，`grad_w` 沿序列 `L` 归约；
+    /// - 压缩态 `x[L,R,H,P]`：`grad_x` 逐元素乘权重，`grad_w` 沿序列 `L` 归约。
+    pub(crate) fn mimo_rank_proj_grad<E: HostScalar>(
+        gout: &Slice<E>,
+        x: &Slice<E>,
+        w: &Slice<E>,
+    ) -> Result<(Slice<E>, Slice<E>)> {
+        if w.dims.len() != 3 {
+            return Err(mismatch(&[3], &w.dims));
+        }
+        let (h, r, p) = (w.dims[0], w.dims[1], w.dims[2]);
+        match x.dims.len() {
+            3 => {
+                let (l, xh, xp) = (x.dims[0], x.dims[1], x.dims[2]);
+                if (xh, xp) != (h, p) {
+                    return Err(mismatch(&[l, h, p], &x.dims));
+                }
+                if gout.dims != vec![l, r, h, p] {
+                    return Err(mismatch(&gout.dims, &[l, r, h, p]));
+                }
+                let mut gx = vec![E::zero(); l * h * p];
+                let mut gw = vec![E::zero(); h * r * p];
+                for ll in 0..l {
+                    for rr in 0..r {
+                        for hh in 0..h {
+                            for pp in 0..p {
+                                let gv = gout.elems[row_major_index(&gout.dims, &[ll, rr, hh, pp])];
+                                let wv = w.elems[row_major_index(&w.dims, &[hh, rr, pp])];
+                                let xv = x.elems[row_major_index(&x.dims, &[ll, hh, pp])];
+                                let gi = row_major_index(&x.dims, &[ll, hh, pp]);
+                                let wi = row_major_index(&w.dims, &[hh, rr, pp]);
+                                gx[gi] = gx[gi] + gv * wv;
+                                gw[wi] = gw[wi] + gv * xv;
+                            }
+                        }
+                    }
+                }
+                Ok((
+                    Slice {
+                        dims: x.dims.clone(),
+                        elems: gx,
+                    },
+                    Slice {
+                        dims: w.dims.clone(),
+                        elems: gw,
+                    },
+                ))
+            }
+            4 => {
+                let (l, xr, xh, xp) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
+                if (xr, xh, xp) != (r, h, p) {
+                    return Err(mismatch(&[l, r, h, p], &x.dims));
+                }
+                if gout.dims != vec![l, h, p] {
+                    return Err(mismatch(&gout.dims, &[l, h, p]));
+                }
+                let mut gx = vec![E::zero(); l * r * h * p];
+                let mut gw = vec![E::zero(); h * r * p];
+                for ll in 0..l {
+                    for rr in 0..r {
+                        for hh in 0..h {
+                            for pp in 0..p {
+                                let gv = gout.elems[row_major_index(&gout.dims, &[ll, hh, pp])];
+                                let wv = w.elems[row_major_index(&w.dims, &[hh, rr, pp])];
+                                let xv = x.elems[row_major_index(&x.dims, &[ll, rr, hh, pp])];
+                                let gi = row_major_index(&x.dims, &[ll, rr, hh, pp]);
+                                let wi = row_major_index(&w.dims, &[hh, rr, pp]);
+                                gx[gi] = gv * wv;
+                                gw[wi] = gw[wi] + gv * xv;
+                            }
+                        }
+                    }
+                }
+                Ok((
+                    Slice {
+                        dims: x.dims.clone(),
+                        elems: gx,
+                    },
+                    Slice {
+                        dims: w.dims.clone(),
+                        elems: gw,
+                    },
+                ))
+            }
+            rank => Err(FrameError::shape_mismatch(&[3, 4], &[rank])),
+        }
+    }
+
     /// MIMO 门控压缩组合（单 token 步进，对齐上游非 outproj_norm fused 路径）。
     ///
     /// - 输入：`out_r [R,N,H]`（扫描未门控输出）、`z [N,H]`、`zproj [R,N,H]`（`mimo_z`）、
@@ -1913,10 +2003,11 @@ mod kernels {
     use super::host::{
         arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv,
         gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm, layer_norm_grad, matmul,
-        matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj, mimo_scan, read_ids, read_view,
-        recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, sigmoid, sigmoid_grad, silu,
-        silu_grad, softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice,
-        sqrt_grad, ssm_scan, trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan,
+        read_ids, read_view, recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, sigmoid,
+        sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus, softplus_grad,
+        split_grad_put, split_slice, sqrt_grad, ssm_scan, trap_mix, unary, write_view, HostScalar,
+        Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3415,6 +3506,45 @@ mod kernels {
             let out = mimo_rank_proj(&x, &w)?;
             Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(MimoRankProjAdjoint))
+        }
+    }
+
+    /// MIMO 秩投影反向：按 `x` 秩分派两态梯度（展开 3D / 压缩 4D）。
+    pub(crate) struct MimoRankProjAdjoint;
+
+    impl Adjoint for MimoRankProjAdjoint {
+        fn name(&self) -> &str {
+            "mimo_rank_proj"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("mimo_rank_proj adjoint", grad_out)?;
+            let (x, w) = saved_two("mimo_rank_proj adjoint saved", saved)?;
+            let (grad_x, grad_w) = match gout.dtype() {
+                DType::F32 => rank_proj_grad_typed::<f32>(gout, x, w)?,
+                DType::F64 => rank_proj_grad_typed::<f64>(gout, x, w)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(vec![grad_x, grad_w])
+        }
+    }
+
+    fn rank_proj_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        x: &TensorView,
+        w: &TensorView,
+    ) -> Result<(TensorView, TensorView)> {
+        let g = read_view::<E>(gout)?;
+        let xv = read_view::<E>(x)?;
+        let wv = read_view::<E>(w)?;
+        let (gx, gw) = mimo_rank_proj_grad(&g, &xv, &wv)?;
+        Ok((
+            write_view(&gx.dims, &gx.elems, gout.device())?,
+            write_view(&gw.dims, &gw.elems, gout.device())?,
+        ))
     }
 
     /// MIMO 门控压缩参考内核：四槽 `[out_r, z, zproj, oproj]`，输出 `[out]`；形状见
@@ -3960,13 +4090,13 @@ mod tests {
     use super::kernels::ReferenceKernel;
     use super::kernels::{
         AddAdjoint, ClampMaxAdjoint, EmbeddingAdjoint, GateAdjoint, GemvAdjoint, HeavyTailAdjoint,
-        LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MulAdjoint, RecipAdjoint, RefAdd,
-        RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv,
-        RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
-        RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
-        RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
-        RefSub, RefTrapMix, RmsNormAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint,
-        SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
+        LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MimoRankProjAdjoint, MulAdjoint,
+        RecipAdjoint, RefAdd, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate,
+        RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate,
+        RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved,
+        RefRopePairwise, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt,
+        RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint, SigmoidAdjoint, SoftmaxAdjoint,
+        SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -5368,6 +5498,43 @@ mod tests {
     crate::rstest!(split_kernel_exposes_adjoint, [] {
         let adjoint = RefSplit.adjoint().expect("split exposes adjoint");
         assert_eq!(adjoint.name(), "split");
+    });
+
+    crate::rstest!(mimo_rank_proj_expand_adjoint_chain_rule, [] {
+        // 展开态 `x[1,1,1]=2`, `w[1,2,1]=[3,4]`, `gout[1,2,1]=[1,1]`。
+        // grad_x = Σ_r gout·w = 1·3 + 1·4 = 7；grad_w = gout·l·x = [2, 2]。
+        let x = view_f32(&[1, 1, 1], &[2.0]);
+        let w = view_f32(&[1, 2, 1], &[3.0, 4.0]);
+        let gout = view_f32(&[1, 2, 1, 1], &[1.0, 1.0]);
+        let grads = MimoRankProjAdjoint
+            .apply(&[gout], &[x, w])
+            .expect("mimo_rank_proj expand adjoint applies");
+        assert_eq!(grads[0].shape().dims(), &[1, 1, 1]);
+        assert_eq!(read_f32(&grads[0]), &[7.0]);
+        assert_eq!(grads[1].shape().dims(), &[1, 2, 1]);
+        assert_eq!(read_f32(&grads[1]), &[2.0, 2.0]);
+    });
+
+    crate::rstest!(mimo_rank_proj_compress_adjoint_chain_rule, [] {
+        // 压缩态 `x[1,2,1,1]=[2,3]`, `w[1,2,1]=[4,5]`, `gout[1,1,1]=[1]`。
+        // grad_x 逐元素 = gout·w = [4, 5]；grad_w = gout·x = [2, 3]。
+        let x = view_f32(&[1, 2, 1, 1], &[2.0, 3.0]);
+        let w = view_f32(&[1, 2, 1], &[4.0, 5.0]);
+        let gout = view_f32(&[1, 1, 1], &[1.0]);
+        let grads = MimoRankProjAdjoint
+            .apply(&[gout], &[x, w])
+            .expect("mimo_rank_proj compress adjoint applies");
+        assert_eq!(grads[0].shape().dims(), &[1, 2, 1, 1]);
+        assert_eq!(read_f32(&grads[0]), &[4.0, 5.0]);
+        assert_eq!(grads[1].shape().dims(), &[1, 2, 1]);
+        assert_eq!(read_f32(&grads[1]), &[2.0, 3.0]);
+    });
+
+    crate::rstest!(mimo_rank_proj_kernel_exposes_adjoint, [] {
+        let adjoint = RefMimoRankProj
+            .adjoint()
+            .expect("mimo_rank_proj exposes adjoint");
+        assert_eq!(adjoint.name(), "mimo_rank_proj");
     });
 
     crate::rstest!(scale_kernel_reuses_mul_adjoint, [] {
