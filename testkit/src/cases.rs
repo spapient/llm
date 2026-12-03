@@ -59,6 +59,9 @@ use std::collections::HashMap;
 use std::hint::black_box;
 
 use crate::gate::CaseSpec;
+use llm::dtype::DType;
+use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
+use llm::engine::sampler::{Sampler, SamplingConfig, TopPSampler};
 use llm::std::rng::Rng;
 
 /// 单轮输入字节规模（4 KiB）：保证 release 下单轮耗时可测，又不撑大采样预算。
@@ -400,6 +403,84 @@ impl Boundary for FormatRoundtrip {
     }
 }
 
+/// 核采样：一维 logits 经温度 / softmax / top-p 抽取下一个 token；纯 CPU 视图读取，不触设备。
+pub struct SamplerSample {
+    logits: llm::tensor::TensorView,
+    config: SamplingConfig,
+    sampler: TopPSampler,
+}
+
+impl SamplerSample {
+    pub fn new() -> Self {
+        let elems: Vec<f32> = (0..32).map(|i| i as f32 * 0.25 - 4.0).collect();
+        let logits = crate::unit::f32_view(&[32], &elems);
+        let config = SamplingConfig {
+            top_p: 0.9,
+            ..Default::default()
+        };
+        Self {
+            logits,
+            config,
+            sampler: TopPSampler::new(24_301),
+        }
+    }
+}
+
+impl Boundary for SamplerSample {
+    const LABEL: &'static str = "sampler_sample";
+    const AREA: &'static str = "engine";
+
+    fn step(&mut self, _iter: u64) {
+        let token = self.sampler.sample(&self.logits, &self.config);
+        black_box(token.ok());
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
+/// 分页 KV 块循环：申请 → fork 共享 → 归还两表；纯内存槽位表，不触设备存储。
+pub struct PagedKvCycle {
+    manager: PagedKvManager,
+    req: u64,
+}
+
+impl PagedKvCycle {
+    pub fn new() -> Self {
+        let config = PagedKvConfig {
+            block_size: 16,
+            num_blocks: 64,
+            num_layers: 2,
+            num_kv_heads: 4,
+            head_dim: 64,
+            dtype: DType::F32,
+        };
+        Self {
+            manager: PagedKvManager::new(config),
+            req: 1,
+        }
+    }
+}
+
+impl Boundary for PagedKvCycle {
+    const LABEL: &'static str = "paged_kv_cycle";
+    const AREA: &'static str = "kv";
+
+    fn step(&mut self, _iter: u64) {
+        let _ = self.manager.alloc(self.req, 32);
+        let fork = self.req + 1;
+        let _ = self.manager.fork(self.req, fork);
+        self.manager.free(fork);
+        self.manager.free(self.req);
+        black_box(self.manager.available());
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        3
+    }
+}
+
 /// 档案驱动注册表：按执行体名构造边界夹具为对象安全的 [`BoundaryOp`]。
 ///
 /// 档案 `executor` 名在此 match 一次；未落地 / 未知名返回 `None`，由调用方区分
@@ -412,6 +493,8 @@ pub fn boundary(name: &str, _spec: Option<&CaseSpec>) -> Option<Box<dyn Boundary
         "weight_shard" => Box::new(WeightShard::new()),
         "format_detect" => Box::new(FormatDetect::new()),
         "format_roundtrip" => Box::new(FormatRoundtrip::new()),
+        "sampler_sample" => Box::new(SamplerSample::new()),
+        "paged_kv_cycle" => Box::new(PagedKvCycle::new()),
         _ => return None,
     };
     Some(case)
@@ -423,15 +506,10 @@ mod tests {
     use crate::gate::{CaseArchive, Layer};
     use llm::rstest;
 
-    /// 尚未落地的基准执行体：依赖 tensor / device / engine 在途域，待对应域稳定后补夹具。
+    /// 尚未落地的基准执行体：依赖内核注册表 / 执行上下文装配链，待接线后补夹具。
     /// 白名单外出现未注册名即视为拼写漂移或漏注册，测试失败，不静默空跑。
-    const BENCH_GAPS: &[&str] = &[
-        "dispatch_select",
-        "paged_kv_cycle",
-        "sampler_sample",
-        "optimizer_step",
-    ];
-    const IAI_GAPS: &[&str] = &["dispatch_select", "sampler_sample"];
+    const BENCH_GAPS: &[&str] = &["dispatch_select", "optimizer_step"];
+    const IAI_GAPS: &[&str] = &["dispatch_select"];
 
     /// 返回档案该层是否声明用例，以及注册表未命中的执行体名。
     fn missing(layer: Layer) -> (bool, Vec<String>) {

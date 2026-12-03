@@ -81,7 +81,7 @@ fn emit(report: &IaiReport) {
 mod tests {
     use crate::cases::{
         ArchiveParse, CrcAbsorb, FormatDetect, FormatRoundtrip, JsonRoundtrip, RngSample,
-        Sha256Digest, ShapeArithmetic,
+        SamplerSample, Sha256Digest, ShapeArithmetic,
     };
 
     iai!(iai_crc32_absorb, CrcAbsorb::new());
@@ -92,4 +92,5 @@ mod tests {
     iai!(iai_format_detect, FormatDetect::new());
     iai!(iai_archive_parse, ArchiveParse::new());
     iai!(iai_format_roundtrip, FormatRoundtrip::new());
+    iai!(iai_sampler_sample, SamplerSample::new());
 }
