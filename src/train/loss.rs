@@ -831,6 +831,15 @@ pub fn perplexity(logits: &[f32], tokens: &[u32], vocab: usize) -> Result<f32> {
 
 // ── 散度叶子：KL / JS 蒸馏 ──────────────────────────────────────────
 
+/// KL 散度单元素项：`a·(ln a − ln b)`；`a≤0` 按 0 处理（`0·ln 0` 极限），`b` 取 `MIN` 防 `ln(0)`。
+fn kl_term(a: f32, b: f32) -> f64 {
+    if a <= 0.0 {
+        0.0
+    } else {
+        (a * (a.ln() - b.max(f32::MIN).ln())) as f64
+    }
+}
+
 /// 退火 softmax：`softmax(x / T)`。
 fn annealed_softmax(logits: &[f32], temp: f32) -> Vec<f32> {
     let scaled: Vec<f32> = logits.iter().map(|&x| x / temp).collect();
@@ -851,13 +860,7 @@ pub fn kl_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Resu
     let kl: f64 = q
         .iter()
         .zip(&p)
-        .map(|(&qi, &pi)| {
-            if qi <= 0.0 {
-                0.0
-            } else {
-                (qi * (qi.ln() - pi.max(f32::MIN).ln())) as f64
-            }
-        })
+        .map(|(&qi, &pi)| kl_term(qi, pi))
         .sum();
     let t2 = (temp * temp) as f64;
     Ok((t2 * kl / n) as f32)
@@ -883,13 +886,7 @@ pub fn kl_div_grad_student(
     let kl: f64 = q
         .iter()
         .zip(&p)
-        .map(|(&qi, &pi)| {
-            if qi <= 0.0 {
-                0.0
-            } else {
-                (qi * (qi.ln() - pi.max(f32::MIN).ln())) as f64
-            }
-        })
+        .map(|(&qi, &pi)| kl_term(qi, pi))
         .sum();
     let scale = temp / n as f32;
     Ok(q.iter()
@@ -920,13 +917,7 @@ pub fn js_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Resu
     let kl = |a: &[f32], b: &[f32]| -> f64 {
         a.iter()
             .zip(b)
-            .map(|(&ai, &bi)| {
-                if ai <= 0.0 {
-                    0.0
-                } else {
-                    (ai * (ai.ln() - bi.max(f32::MIN).ln())) as f64
-                }
-            })
+            .map(|(&ai, &bi)| kl_term(ai, bi))
             .sum()
     };
     let value = 0.5 * kl(&q, &m) + 0.5 * kl(&p, &m);
