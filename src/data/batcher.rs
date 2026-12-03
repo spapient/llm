@@ -1,16 +1,15 @@
 //! 批组配置与索引切批：把一轮样本索引切成定长批，末批按配置丢弃或保留。
 //!
 //! 切批只操作下标，不读样本；样本装配在 [`crate::data::loader`](loader) 层按批索引回取。
+//! 洗牌与多 rank 分片归 [`crate::data::loader::DistributedSampler`](loader)，本配置只描述批形状。
 
 use crate::std::error::{FrameError, Result};
 
-/// 批组配置：批大小、末批策略、是否洗牌与洗牌种子。
+/// 批组配置：批大小与末批策略；洗牌 / 分片归采样器。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchConfig {
     pub batch_size: usize,
     pub drop_last: bool,
-    pub shuffle: bool,
-    pub seed: u64,
 }
 
 impl BatchConfig {
@@ -40,8 +39,6 @@ impl Default for BatchConfig {
         Self {
             batch_size: 1,
             drop_last: false,
-            shuffle: false,
-            seed: 0,
         }
     }
 }
@@ -73,8 +70,6 @@ mod tests {
         let cfg = BatchConfig {
             batch_size: 2,
             drop_last: false,
-            shuffle: false,
-            seed: 0,
         };
         let batches = cfg.split(&[0, 1, 2, 3, 4]);
         assert_eq!(batches, vec![vec![0, 1], vec![2, 3], vec![4]]);
@@ -84,8 +79,6 @@ mod tests {
         let cfg = BatchConfig {
             batch_size: 2,
             drop_last: true,
-            shuffle: false,
-            seed: 0,
         };
         let batches = cfg.split(&[0, 1, 2, 3, 4]);
         assert_eq!(batches, vec![vec![0, 1], vec![2, 3]]);
@@ -95,8 +88,6 @@ mod tests {
         let cfg = BatchConfig {
             batch_size: 0,
             drop_last: false,
-            shuffle: false,
-            seed: 0,
         };
         assert!(cfg.validate().is_err());
     });

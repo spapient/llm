@@ -1839,6 +1839,39 @@ mod tests {
         }
     });
 
+    crate::rstest!(vendor_kernels_match_shader_language_and_artifact, [] {
+        use crate::device::shader::{ArtifactKind, KernelLanguage};
+        let (_, _, kernels) = shipped_port_archives();
+        for entry in kernels.kernels.iter().filter(|e| e.backend != "native") {
+            let language = KernelLanguage::for_stack(&entry.backend)
+                .expect("vendor backend maps to a shader language");
+            let artifact = ArtifactKind::for_language(language);
+            match language {
+                // BLAS / 预编译框架：库函数 / 类名槽非空，产物为链接库，无自有 shader。
+                KernelLanguage::BlasLibrary => {
+                    let has_slot = entry.mps.is_some()
+                        || entry.cublas.is_some()
+                        || entry.musa.is_some()
+                        || entry.sycl.is_some();
+                    assert!(has_slot, "{}: blas library slot absent", entry.name);
+                    assert_eq!(artifact, ArtifactKind::Blas);
+                }
+                // OpenCL C：内嵌桥 JIT 内核名槽非空。
+                KernelLanguage::OpenClC => {
+                    assert!(entry.opencl.is_some(), "{}: opencl kernel slot absent", entry.name);
+                    assert_eq!(artifact, ArtifactKind::SourceJit);
+                }
+                // Vulkan GLSL：离线 SPIR-V compute shader 符号槽非空。
+                KernelLanguage::GlslSpirV => {
+                    assert!(entry.vulkan.is_some(), "{}: vulkan shader slot absent", entry.name);
+                    assert_eq!(artifact, ArtifactKind::OfflineBinary);
+                }
+                // 预留自定义内核语言槽：既有档案暂无精确键，不强制槽位。
+                _ => {}
+            }
+        }
+    });
+
     crate::rstest!(driver_unknown_key_rejected, [] {
         let text = r#"
         [[drivers]]

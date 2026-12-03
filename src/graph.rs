@@ -8,7 +8,8 @@
 //! - [`VMExecutor`]：寄存器帧上执行指令流。
 
 use crate::api::{ExecutableKernel, ExecutionContext};
-use crate::prof::operator::OpDef;
+use crate::prof::operator::{OpDef, OpKind};
+use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +26,7 @@ impl NodeId {
 }
 
 /// 图边：某节点的第 `slot` 个输出。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Edge {
     pub node: NodeId,
     pub slot: usize,
@@ -48,6 +49,8 @@ pub struct Graph {
     inputs: Vec<Edge>,
     outputs: Vec<Edge>,
     constants: HashMap<String, TensorView>,
+    /// 图输入边的形状表，按 [`Self::inputs`] 槽位对齐；形状推导入口对账用。
+    input_shapes: Vec<Shape>,
 }
 
 impl Graph {
@@ -70,6 +73,15 @@ impl Graph {
 
     pub fn set_outputs(&mut self, outputs: Vec<Edge>) {
         self.outputs = outputs;
+    }
+
+    /// 绑定图输入形状表，按输入边槽位对齐。
+    pub fn set_input_shapes(&mut self, shapes: Vec<Shape>) {
+        self.input_shapes = shapes;
+    }
+
+    pub fn input_shapes(&self) -> &[Shape] {
+        &self.input_shapes
     }
 
     pub fn add_constant(&mut self, name: impl Into<String>, value: TensorView) {
@@ -340,6 +352,234 @@ impl NodeVisitor for DeadBranchElimination {
     }
 }
 
+// ── 形状推导 ──────────────────────────────────────────────────────────────
+
+/// 节点输出形状表：节点 id → 各输出槽形状；分析期回填，供 Pass / lowering 对账。
+#[derive(Default, Debug)]
+pub struct ShapeTable {
+    slots: HashMap<NodeId, Vec<Shape>>,
+}
+
+impl ShapeTable {
+    /// 取某条边的输出形状；未推导返回 `None`。
+    pub fn output(&self, edge: &Edge) -> Option<&Shape> {
+        self.slots.get(&edge.node).and_then(|v| v.get(edge.slot))
+    }
+
+    fn set(&mut self, node: NodeId, outputs: Vec<Shape>) {
+        self.slots.insert(node, outputs);
+    }
+
+    /// 表内已推导形状的节点数（自检锚点）。
+    pub fn node_count(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// 入参个数不符时的形状错误。
+fn arity_shape(kind: &OpKind, expected: usize, actual: usize) -> FrameError {
+    FrameError::InvalidState(format!(
+        "shape infer {kind:?}: expected {expected} inputs, got {actual}"
+    ))
+}
+
+/// 按算子族从输入形状推导单输出形状；不支持静态推导的族返回 `Ok(None)`，不臆造形状。
+///
+/// 规则与参考档前向形状约定对齐：一元逐元素 / 归一化 / 激活同形；二元逐元素尾部广播；
+/// [`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；[`OpKind::Gemv`] `[M,K]×[K]→[M]`。
+fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>> {
+    let shape = match kind {
+        OpKind::Sqrt
+        | OpKind::Recip
+        | OpKind::Silu
+        | OpKind::Gelu
+        | OpKind::Softplus
+        | OpKind::HeavyTail
+        | OpKind::Sigmoid
+        | OpKind::Softmax
+        | OpKind::RmsNorm
+        | OpKind::LayerNorm => {
+            let [s] = inputs else {
+                return Err(arity_shape(kind, 1, inputs.len()));
+            };
+            (*s).clone()
+        }
+        OpKind::Add
+        | OpKind::Sub
+        | OpKind::Mul
+        | OpKind::Maximum
+        | OpKind::ClampMax
+        | OpKind::Scale
+        | OpKind::TrapMix => {
+            let [a, b] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            a.broadcast(b)?
+        }
+        OpKind::Matmul => {
+            let [a, b] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            let m = a.dim_checked(0)?;
+            let k = a.dim_checked(1)?;
+            let k2 = b.dim_checked(0)?;
+            let n = b.dim_checked(1)?;
+            if k != k2 {
+                return Err(FrameError::shape_mismatch(&[k], &[k2]));
+            }
+            Shape::new(&[m, n])
+        }
+        OpKind::Gemv => {
+            let [a, x] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            let m = a.dim_checked(0)?;
+            let k = a.dim_checked(1)?;
+            let k2 = x.dim_checked(0)?;
+            if k != k2 {
+                return Err(FrameError::shape_mismatch(&[k], &[k2]));
+            }
+            Shape::new(&[m])
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(shape))
+}
+
+/// 拓扑序形状推导：入边形状取自上游输出或图输入形状表；推导结果与算子静态输出形状对账。
+pub fn infer_shapes(graph: &Graph) -> Result<ShapeTable> {
+    let order = graph.topo_order_checked()?;
+    let entry: HashMap<Edge, usize> = graph
+        .inputs()
+        .iter()
+        .enumerate()
+        .map(|(slot, edge)| (*edge, slot))
+        .collect();
+    let input_shapes = graph.input_shapes().to_vec();
+    let mut table = ShapeTable::default();
+
+    for id in order {
+        let node =
+            graph.nodes().iter().find(|n| n.id == id).ok_or_else(|| {
+                FrameError::InvalidState("graph node missing in topo order".into())
+            })?;
+        // 叶节点：形状来自算子静态声明，不走族规则对账。
+        if node.inputs.is_empty() {
+            table.set(id, node.def.outputs.clone());
+            continue;
+        }
+        let mut incoming: Vec<&Shape> = Vec::with_capacity(node.inputs.len());
+        for edge in &node.inputs {
+            let shape = table
+                .output(edge)
+                .or_else(|| entry.get(edge).and_then(|slot| input_shapes.get(*slot)))
+                .ok_or_else(|| {
+                    FrameError::InvalidState(format!(
+                        "shape infer: no shape for edge node {} slot {}",
+                        edge.node.index(),
+                        edge.slot
+                    ))
+                })?;
+            incoming.push(shape);
+        }
+        let inferred = infer_output_shape(&node.def.kind, &incoming)?;
+        let outputs = match inferred {
+            Some(shape) => {
+                if let Some(declared) = node.def.outputs.first() {
+                    if declared != &shape {
+                        return Err(FrameError::shape_mismatch(declared.dims(), shape.dims()));
+                    }
+                }
+                vec![shape]
+            }
+            None => node.def.outputs.clone(),
+        };
+        table.set(id, outputs);
+    }
+    Ok(table)
+}
+
+/// 形状推导 Pass：跑 [`infer_shapes`]，对账失败即中断流水线；只读分析，不回写节点几何。
+pub struct ShapeInferencePass;
+
+impl NodeVisitor for ShapeInferencePass {
+    fn name(&self) -> &str {
+        "shape_inference"
+    }
+
+    fn visit_graph(&self, graph: &mut Graph) -> Result<()> {
+        infer_shapes(graph)?;
+        Ok(())
+    }
+}
+
+// ── 公共子表达式消除 ──────────────────────────────────────────────────────
+
+fn node_at(graph: &Graph, id: NodeId) -> Result<&Node> {
+    graph
+        .nodes
+        .iter()
+        .find(|node| node.id == id)
+        .ok_or_else(|| FrameError::InvalidState("graph node missing".into()))
+}
+
+/// 两节点是否可合并为同一子表达式：同算子族、同入边序列、同属性；叶节点不参与合并。
+fn cse_equivalent(a: &Node, b: &Node) -> bool {
+    !a.inputs.is_empty()
+        && a.def.kind == b.def.kind
+        && a.inputs == b.inputs
+        && a.def.attrs == b.def.attrs
+}
+
+/// 公共子表达式消除（CSE）：重复节点的后继入边重定向到首个等价节点，重复节点随后由
+/// 死分支清理回收。等价键覆盖算子族 / 入边序列 / 属性；常量与参数叶节点保留不合并。
+pub struct CommonSubexprElimination;
+
+impl Pass for CommonSubexprElimination {
+    fn name(&self) -> &str {
+        "cse"
+    }
+
+    fn run(&self, graph: &mut Graph) -> Result<()> {
+        let order = graph.topo_order_checked()?;
+        let mut canonical: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut kept: Vec<NodeId> = Vec::new();
+
+        for &id in &order {
+            let node = node_at(graph, id)?;
+            let duplicate = kept.iter().copied().find(|&c| {
+                let canon = node_at(graph, c).expect("canonical node retained in kept list");
+                cse_equivalent(canon, node)
+            });
+            match duplicate {
+                Some(c) => {
+                    canonical.insert(id, c);
+                }
+                None => kept.push(id),
+            }
+        }
+
+        if canonical.is_empty() {
+            return Ok(());
+        }
+
+        for node in &mut graph.nodes {
+            for edge in node.inputs.iter_mut() {
+                if let Some(&c) = canonical.get(&edge.node) {
+                    edge.node = c;
+                }
+            }
+        }
+        for edge in graph.outputs.iter_mut() {
+            if let Some(&c) = canonical.get(&edge.node) {
+                edge.node = c;
+            }
+        }
+        graph.retain_nodes(|id| !canonical.contains_key(id));
+        Ok(())
+    }
+}
+
 /// VM 指令 opcode（对齐 Relax VM：只做编排，不算数学）。
 #[derive(Clone, Debug)]
 pub enum VMInstruction {
@@ -353,7 +593,7 @@ pub enum VMInstruction {
     Ret(Vec<usize>),
     /// 无条件跳转。
     Goto(usize),
-    /// 条件跳转（寄存器非零）。
+    /// 条件跳转（标量寄存器非零）。
     If { cond: usize, label: usize },
 }
 
@@ -462,8 +702,7 @@ impl VMExecutor {
                     continue;
                 }
                 VMInstruction::If { cond, label } => {
-                    let take = self.frame.get(*cond).is_some_and(|v| v.is_some());
-                    if take {
+                    if scalar_truth(&self.frame, *cond)? {
                         check_label(exec.code(), *label)?;
                         pc = *label;
                         continue;
@@ -474,6 +713,24 @@ impl VMExecutor {
         }
         Ok(outputs)
     }
+}
+
+/// 读取条件寄存器的标量真值：寄存器必须存在、元素数为 1 且主机可读；解码为 f64，非零为真。
+fn scalar_truth(frame: &[Option<TensorView>], slot: usize) -> Result<bool> {
+    let view = frame
+        .get(slot)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| FrameError::InvalidState("missing branch condition register".into()))?;
+    if view.numel_checked()? != 1 {
+        return Err(FrameError::InvalidState(
+            "branch condition must be a scalar tensor".into(),
+        ));
+    }
+    let host = view.storage().host_bytes().ok_or_else(|| {
+        FrameError::UnsupportedDevice("branch condition requires host-readable scalar".into())
+    })?;
+    let value = view.dtype().decode_host_f64(host, 0)?;
+    Ok(value != 0.0)
 }
 
 fn ensure_slot(frame: &mut Vec<Option<TensorView>>, slot: usize) {
@@ -496,7 +753,7 @@ mod tests {
     use crate::api::Operator;
     use crate::prof::operator::{OpDef, OpKind};
     use crate::shape::Shape;
-    use crate::test::{fixture_cpu_ctx, fixture_f32};
+    use crate::test::{fixture_cpu_ctx, fixture_f32, read_f32};
 
     /// 带单个输出槽的算子定义桩：供图边槽位校验用例声明合法输出。
     fn def_with_outputs(kind: OpKind) -> OpDef {
@@ -762,5 +1019,179 @@ mod tests {
 
         pipeline.run(&mut graph).expect("pipeline runs");
         assert_eq!(*order.lock().expect("lock"), vec!["first", "second"]);
+    });
+
+    /// 指定输出形状的算子定义桩。
+    fn def_shape(kind: OpKind, dims: &[usize]) -> OpDef {
+        let mut def = OpDef::new(kind, "ir");
+        def.outputs = vec![Shape::new(dims)];
+        def
+    }
+
+    crate::rstest!(shape_inference_matmul_derives_output, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        let y = graph.add_node(def_shape(OpKind::Sqrt, &[4, 6]), Vec::new(), "y");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[3, 6]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: y, slot: 0 }],
+            "mm",
+        );
+        graph.set_outputs(vec![Edge { node: mm, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: mm, slot: 0 }).unwrap().dims(),
+            &[3, 6]
+        );
+    });
+
+    crate::rstest!(shape_inference_binary_broadcasts_tail_axes, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(def_shape(OpKind::Sqrt, &[2, 1]), Vec::new(), "a");
+        let b = graph.add_node(def_shape(OpKind::Sqrt, &[1, 5]), Vec::new(), "b");
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2, 5]),
+            vec![Edge { node: a, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: add, slot: 0 }).unwrap().dims(),
+            &[2, 5]
+        );
+    });
+
+    crate::rstest!(shape_inference_matmul_k_mismatch_rejected, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        let y = graph.add_node(def_shape(OpKind::Sqrt, &[5, 6]), Vec::new(), "y");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[3, 6]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: y, slot: 0 }],
+            "mm",
+        );
+        graph.set_outputs(vec![Edge { node: mm, slot: 0 }]);
+
+        assert!(infer_shapes(&graph).is_err());
+    });
+
+    crate::rstest!(shape_inference_rejects_declared_output_mismatch, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        let y = graph.add_node(def_shape(OpKind::Sqrt, &[4, 6]), Vec::new(), "y");
+        // 静态声明末维错成 5，与推导 [3,6] 不符。
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[3, 5]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: y, slot: 0 }],
+            "mm",
+        );
+        graph.set_outputs(vec![Edge { node: mm, slot: 0 }]);
+
+        assert!(infer_shapes(&graph).is_err());
+    });
+
+    crate::rstest!(cse_merges_equivalent_repeated_nodes, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        let a = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "a",
+        );
+        let b = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "b",
+        );
+        let c = graph.add_node(
+            def_shape(OpKind::Mul, &[3, 4]),
+            vec![Edge { node: a, slot: 0 }, Edge { node: b, slot: 0 }],
+            "c",
+        );
+        graph.set_outputs(vec![Edge { node: c, slot: 0 }]);
+
+        CommonSubexprElimination
+            .run(&mut graph)
+            .expect("cse runs");
+
+        // 重复节点 b 被合并：图内剩 x / a / c 三节点，c 的两条入边都回指首等价节点 a。
+        assert_eq!(graph.nodes().len(), 3);
+        let c_node = graph
+            .nodes()
+            .iter()
+            .find(|node| node.name == "c")
+            .expect("c retained");
+        assert!(c_node.inputs.iter().all(|edge| edge.node == a));
+    });
+
+    crate::rstest!(cse_keeps_nodes_with_distinct_inputs, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        let y = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "y");
+        let a = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "a",
+        );
+        let b = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: y, slot: 0 }],
+            "b",
+        );
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        CommonSubexprElimination
+            .run(&mut graph)
+            .expect("cse runs");
+        assert_eq!(graph.nodes().len(), 4);
+    });
+
+    crate::rstest!(vm_if_takes_branch_on_nonzero_scalar, [] {
+        let kernels = vec![
+            stub_kernel(vec![fixture_f32(&[1], &[10.0])]),
+            stub_kernel(vec![fixture_f32(&[1], &[20.0])]),
+        ];
+        let code = vec![
+            VMInstruction::If { cond: 0, label: 3 },
+            VMInstruction::Call { kernel: 1, inputs: vec![], outputs: vec![1] },
+            VMInstruction::Goto(4),
+            VMInstruction::Call { kernel: 0, inputs: vec![], outputs: vec![1] },
+            VMInstruction::Ret(vec![1]),
+        ];
+        let exec = Executable::new(kernels, code);
+
+        let mut taken = VMExecutor::new(fixture_cpu_ctx());
+        let true_out = taken
+            .run(&exec, &[fixture_f32(&[1], &[1.0])])
+            .expect("nonzero takes branch");
+        assert_eq!(read_f32(&true_out[0]), &[10.0]);
+
+        let mut fallen = VMExecutor::new(fixture_cpu_ctx());
+        let false_out = fallen
+            .run(&exec, &[fixture_f32(&[1], &[0.0])])
+            .expect("zero falls through");
+        assert_eq!(read_f32(&false_out[0]), &[20.0]);
+    });
+
+    crate::rstest!(vm_if_rejects_non_scalar_condition, [] {
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let code = vec![
+            VMInstruction::If { cond: 0, label: 1 },
+            VMInstruction::Ret(vec![]),
+        ];
+        let exec = Executable::new(Vec::new(), code);
+        assert!(executor
+            .run(&exec, &[fixture_f32(&[2], &[1.0, 2.0])])
+            .is_err());
+    });
+
+    crate::rstest!(vm_if_missing_condition_register_rejected, [] {
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let code = vec![VMInstruction::If { cond: 9, label: 1 }];
+        let exec = Executable::new(Vec::new(), code);
+        assert!(executor.run(&exec, &[]).is_err());
     });
 }

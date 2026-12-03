@@ -5,6 +5,7 @@
 
 pub mod framework;
 pub mod registry;
+pub mod shader;
 
 #[allow(clippy::module_inception)]
 pub mod device;
@@ -25,3 +26,4 @@ pub use registry::{
     FrameworkDep, FrameworkEntry, FrameworkStatus, HandleKind, KernelArchive, KernelEntry,
     LibraryPath, LinkMode, TargetPlatform,
 };
+pub use shader::{ArtifactKind, KernelLanguage, KernelSpec};

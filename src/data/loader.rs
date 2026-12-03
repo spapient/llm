@@ -139,8 +139,6 @@ mod tests {
         let cfg = BatchConfig {
             batch_size: 2,
             drop_last: false,
-            shuffle: false,
-            seed: 0,
         };
         let loader = DataLoader::new(ds, cfg).expect("loader");
         let batches = loader.batches().expect("batches");
@@ -155,8 +153,6 @@ mod tests {
         let cfg = BatchConfig {
             batch_size: 2,
             drop_last: true,
-            shuffle: false,
-            seed: 0,
         };
         let loader = DataLoader::new(ds, cfg).expect("loader");
         let batches = loader.batches().expect("batches");
@@ -208,5 +204,92 @@ mod tests {
             epoch: 0,
         };
         assert!(bad.indices(4).is_err());
+    });
+
+    crate::rstest!(loader_empty_dataset_yields_no_batches, [] {
+        let ds = VecDataset::new(Vec::<i32>::new());
+        let loader = DataLoader::new(ds, BatchConfig::default()).expect("loader");
+        assert!(loader.batches().expect("batches").is_empty());
+    });
+
+    crate::rstest!(loader_batch_indices_align_with_samples, [] {
+        let ds = VecDataset::new(vec![10i32, 20, 30, 40, 50]);
+        let cfg = BatchConfig {
+            batch_size: 2,
+            drop_last: false,
+        };
+        let loader = DataLoader::new(ds, cfg).expect("loader");
+        let batches = loader.batches().expect("batches");
+        for batch in &batches {
+            for (&idx, &sample) in batch.indices.iter().zip(batch.samples.iter()) {
+                assert_eq!(sample, ((idx + 1) * 10) as i32);
+            }
+        }
+    });
+
+    crate::rstest!(loader_advance_epoch_reshuffles_sequence, [] {
+        let sampler = DistributedSampler {
+            rank: 0,
+            world: 1,
+            shuffle: true,
+            seed: 7,
+            epoch: 0,
+        };
+        let ds = VecDataset::new((0..16).collect::<Vec<i32>>());
+        let mut loader = DataLoader::with_sampler(
+            ds,
+            BatchConfig {
+                batch_size: 4,
+                drop_last: false,
+            },
+            sampler,
+        )
+        .expect("loader");
+        let first: Vec<Vec<i32>> = loader
+            .batches()
+            .expect("first")
+            .into_iter()
+            .map(|b| b.samples)
+            .collect();
+        loader.advance_epoch();
+        let second: Vec<Vec<i32>> = loader
+            .batches()
+            .expect("second")
+            .into_iter()
+            .map(|b| b.samples)
+            .collect();
+        assert_ne!(first, second, "epoch 推进后洗牌序列应换流");
+    });
+
+    crate::rstest!(loader_is_send_sync, [] {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DataLoader<VecDataset<i32>>>();
+    });
+
+    crate::rstest!(distributed_loader_partitions_batches_across_ranks, [] {
+        let cfg = BatchConfig {
+            batch_size: 2,
+            drop_last: false,
+        };
+        let mk = |rank: usize| {
+            let ds = VecDataset::new(vec![10i32, 20, 30, 40, 50, 60]);
+            let sampler = DistributedSampler {
+                rank,
+                world: 2,
+                shuffle: false,
+                seed: 0,
+                epoch: 0,
+            };
+            DataLoader::with_sampler(ds, cfg.clone(), sampler)
+                .expect("loader")
+                .batches()
+                .expect("batches")
+                .into_iter()
+                .flat_map(|b| b.indices)
+                .collect::<Vec<usize>>()
+        };
+        let mut union: Vec<usize> = mk(0).into_iter().chain(mk(1)).collect();
+        union.sort();
+        assert_eq!(union, vec![0, 1, 2, 3, 4, 5]);
     });
 }
