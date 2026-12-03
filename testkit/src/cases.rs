@@ -354,3 +354,47 @@ impl Boundary for WeightShard {
         2
     }
 }
+
+/// 格式序列化往返：基准袋写出 L2m 再回读装配；纯内存编解码，不触文件或设备句柄。
+pub struct FormatRoundtrip {
+    bag: llm::weight::WeightBag,
+}
+
+impl FormatRoundtrip {
+    pub fn new() -> Self {
+        let bag = match crate::unit::fixture_view(&[8, 8]) {
+            Ok(view) => {
+                let mut bag = llm::weight::WeightBag::new(llm::weight::FormatKind::L2m);
+                let _ = bag.insert("head", llm::weight::WeightEntry::new(view));
+                bag
+            }
+            Err(_) => llm::weight::WeightBag::new(llm::weight::FormatKind::L2m),
+        };
+        Self { bag }
+    }
+}
+
+impl Boundary for FormatRoundtrip {
+    const LABEL: &'static str = "format_roundtrip";
+    const AREA: &'static str = "format";
+
+    fn step(&mut self, _iter: u64) {
+        let kind = llm::weight::FormatKind::L2m;
+        let mut out = Vec::new();
+        let written = llm::format::write(kind, &self.bag, &mut out);
+        let back = match written {
+            Ok(()) => llm::format::read_as(kind, &out).ok(),
+            Err(_) => None,
+        };
+        let entries = back.as_ref().map(|b| b.entry_count()).unwrap_or(0);
+        black_box((entries, out.len()));
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        self.bag.stored_bytes()
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
