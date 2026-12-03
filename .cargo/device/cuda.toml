@@ -8,6 +8,8 @@ source = '''
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 // Windows 动态库需显式导出统一 C ABI 符号；其他平台默认可见。
 #ifdef _WIN32
@@ -44,6 +46,69 @@ LLM_EXPORT int llm_cap_flags(int idx) {
     int flags = 1;
     if (prop.major >= 8) flags |= 2;
     return flags;
+}
+
+// 设备缓冲登记表：Rust 侧只存索引（i64），不解引用裸设备指针；索引复用空槽。
+struct LlmEntry { void* ptr; size_t len; };
+static std::mutex buf_mtx;
+static std::vector<LlmEntry> buf_reg;
+
+// 按字节数分配设备缓冲，登记到表并返回索引；失败 / 零字节返 -1。dtype 标签首版保留。
+LLM_EXPORT long long llm_alloc(size_t bytes, int dtype) {
+    (void)dtype;
+    if (bytes == 0) return -1;
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) return -1;
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    for (size_t i = 0; i < buf_reg.size(); ++i) {
+        if (!buf_reg[i].ptr) { buf_reg[i] = LlmEntry{p, bytes}; return (long long)i; }
+    }
+    buf_reg.push_back(LlmEntry{p, bytes});
+    return (long long)(buf_reg.size() - 1);
+}
+
+// 释放登记表索引；未知 / 已释放项幂等返 -1，成功返 0。
+LLM_EXPORT int llm_free(long long index) {
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    if (index < 0 || (size_t)index >= buf_reg.size()) return -1;
+    LlmEntry& e = buf_reg[(size_t)index];
+    if (!e.ptr) return -1;
+    cudaFree(e.ptr);
+    e.ptr = nullptr;
+    e.len = 0;
+    return 0;
+}
+
+// host → device：dst 索引、host 指针、字节数；越界 / 空指针 / 长度不足 / 拷贝失败返 -1/-2。
+LLM_EXPORT int llm_upload(long long dst, const void* host, size_t bytes) {
+    if (dst < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    if ((size_t)dst >= buf_reg.size() || !buf_reg[(size_t)dst].ptr) return -1;
+    if (buf_reg[(size_t)dst].len < bytes) return -1;
+    if (cudaMemcpy(buf_reg[(size_t)dst].ptr, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return -2;
+    return 0;
+}
+
+// device → host：src 索引、host 输出指针、字节数；越界 / 空指针 / 长度不足 / 拷贝失败返 -1/-2。
+LLM_EXPORT int llm_download(long long src, void* host, size_t bytes) {
+    if (src < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    if ((size_t)src >= buf_reg.size() || !buf_reg[(size_t)src].ptr) return -1;
+    if (buf_reg[(size_t)src].len < bytes) return -1;
+    if (cudaMemcpy(host, buf_reg[(size_t)src].ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
+    return 0;
+}
+
+// 复位登记表；cuBLAS 句柄保留至进程退出析构；幂等返 0。
+LLM_EXPORT int llm_destroy() {
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    for (auto& e : buf_reg) {
+        if (e.ptr) cudaFree(e.ptr);
+        e.ptr = nullptr;
+        e.len = 0;
+    }
+    buf_reg.clear();
+    return 0;
 }
 
 // 句柄与创建状态只初始化一次；创建失败时保留 cuBLAS 原始 status，避免被统一 -1 抹平后无法定位。

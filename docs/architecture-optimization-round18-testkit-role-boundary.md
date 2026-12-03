@@ -1876,4 +1876,47 @@ out[n,h]      = Σ_r out_r[r,n,h] · outproj[r,n,h]    # mimo_o 秩压缩；无 
 - **后端厂商内核**：CUDA / OpenCL / SYCL / Vulkan / MUSA / Metal 无对应 Mamba 族厂商实现，全部走 native 参考兜底；`split` / 新激活 / 秩投影 / clamp / trap 等族厂商槽位仅登记策略偏好，未落地原生内核。
 
 
+### 28.34 厂商 shader / ISA 语言与产物形态抽象 + 档案驱动对账
+
+补厂商内核的静态描述轴。本层只做**语言 → 产物形态**映射与档案对账：不持有设备句柄、不触发编译、不产生内核数值；既有七栈实现真实形态以各栈档案头部注释与 registry.toml 预置名槽为事实依据。
+
+**① 抽象层（`src/device/shader.rs`）**
+- `KernelLanguage` 封闭轴：`Native / BlasLibrary / OpenClC / GlslSpirV / CudaC / MusaC / SyclCpp / MetalShader / HipC`，复用 `name_enum!` 生成名表往返；后五个为既有档案暂无精确键的预留自定义内核槽位。
+- `ArtifactKind` 产物形态：`Native / Blas / SourceJit / OfflineBinary`；产物由语言派生（`GlslSpirV→OfflineBinary`、`BlasLibrary→Blas`、其余 JIT 语言槽→`SourceJit`）。
+- `KernelSpec{stack, language, artifact, entry, work_group}`：`for_stack` 按栈装配、未知栈返回 `None` 交档案校验；`with_work_group` 链式附加三维工作组配置。
+
+**② 栈 → 语言 / 产物映射（既有实现事实口径）**：`native→Native/Native`；`cuda→BlasLibrary/Blas`（`cublasSgemm`）；`musa→BlasLibrary/Blas`（`mublasSgemm`）；`sycl→BlasLibrary/Blas`（`mklSgemm`）；`metal/metal-mps/metal-mpsgraph→BlasLibrary/Blas`（MPS 类名槽）；`opencl→OpenClC/SourceJit`（`sgemmXe` 内嵌 JIT）；`vulkan→GlslSpirV/OfflineBinary`（`vkSgemm`，`gemm_tiled.comp` 离线 SPIR-V）；`rocm→HipC` 预留、无 source。
+
+**③ 档案对账夹具**：遍历非 native 条目按族校验预置名槽一致（BLAS 库槽 ↔ `Blas`；OpenCL C ↔ `SourceJit`；GLSL/SPIR-V ↔ `OfflineBinary`；预留槽不强制）。**不新增 vendor 条目、不登记新算子族 / 工厂**。
+
+**④ 边界**：本机 Apple Silicon 无真机；各栈自写自定义内核时复用同一语言轴切产物形态，装配链路不动。真机 shader 源 / JIT / 离线产物链路与数值对拍留对拍机（Win A3000、region41 V100、sha1 S4000）。
+
+**⑤ 计数与闸门**：未新增 registry vendor 条目、未登记新算子族 / 工厂，operators **36**、registry **38 / 31 / 28 / 3** 不变；shader 抽象与对账夹具随全量基线回归，clippy / fmt 干净，未引新依赖。
+
+### 28.35 HTTP/RPC 编解码、连接生命周期与并发连接边界
+
+承接 §28.33 通信侧，在 `src/comm/` 新增信封、连接矩阵、HTTP 编解码三条子链；与既有 `std::remote`（权重远程 Range 客户端：连接池 / 缓存 / 分片 / 代理 / 可选 TLS）分层不重叠——本轮三层是 RPC 通道的线格式原语与连接边界，不含 Range 语义、连接池或 TLS。
+
+**① RPC 消息信封（`src/comm/envelope.rs`）**
+- `MessageKind` 封闭轴：`Request / Response / Error / Hello / Close / Barrier / AllReduce / AllGather / ReduceScatter / Broadcast`，名表经 `name_enum!` 往返。
+- `Envelope{id, src, dst, kind, payload}`；线布局 `magic(u32)·version(u32)·id(u64)·src(u32)·dst(u32)·kind(u32)·payload_len(u64)·payload`，全小端游标读取。
+- 魔数不符、版本不匹配、未知 kind、载荷越界 / 截断显式拒绝；错误应答载荷 = 错误码(u32 LE) + UTF-8 文案，`error_body` 回解。多帧拼接流按消费字节数逐帧解码。
+
+**② 生命周期状态机（`src/comm/connection.rs`）**
+- `ConnState{Disconnected, Handshaking, Connected, HalfClosed, Closed}`，合法转移表显式登记，非法转移回 `InvalidState`，不在运行期隐式回退。
+- `PeerConnection{peer, stream, state, send_seq, recv_seq}`：`attach→mark_connected→half_close→close`；关闭释放流并 `shutdown`。
+- 握手：Hello 信封载荷 `rank·world`；`accept_hello` 校验 world 一致、rank 不与本进程冲突、路由指向本 rank。
+
+**③ 并发连接矩阵（`ConnectionTable`）**
+- 每 peer 一槽、独立 `Mutex`：同 peer 收发串行，不同 peer 槽互不阻塞（`thread::scope` 双 peer 并发收发夹具验证槽隔离）。
+- 边界：peer 越界、未知 peer、未完成握手收发、重复建连、断线后收发均显式拒绝；首版一 peer 一流，不做连接池化 / 多路复用。
+
+**④ HTTP/1.1 编解码（`src/comm/http.rs`）**
+- `HttpMethod{Get, Post, Put, Delete}` 封闭轴；`HttpRequest{method, path, headers, body}` / `HttpResponse{status, reason, headers, body}`。
+- 编码补 `Content-Length`；解码游标解析请求行 / 状态行 / 头块 / 空行 / 定长 body；坏方法、坏状态码、缺头块终止符、坏长度显式拒绝；头名查找大小写不敏感；解码剥离派生的 `Content-Length` 头。loopback TcpStream 请求 / 响应往返夹具。
+- 边界：不启服务端路由、不做 keep-alive 管道复用、不解析 chunked、不接 TLS，均为后续轨；无第三方 HTTP 依赖。
+
+**⑤ 计数与闸门**：operators **36**、registry **38 / 31 / 28 / 3** 不变。本轮 comm 子树 **31 passed / 0 failed**（envelope 6 + connection 6 + http 5 及既有 local/frame/rpc/factory），comm 文件 clippy **0 warning**、fmt 干净，未引新依赖。全量 lib **1072 passed / 5 failed**、opencl **1090 passed / 5 failed**；5 个失败全部位于并发在途的未跟踪目录 `src/serve/`（推理服务流式夹具，非本轮 comm 产物），待该模块收口后复跑全量闸门。
+
+
 

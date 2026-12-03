@@ -12,7 +12,7 @@ use crate::tensor::TensorView;
 /// 温度低于该阈值视同贪心（对齐 vLLM `_SAMPLING_EPS`），不再除法缩放。
 const TEMP_EPS: f32 = 1e-5;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SamplingConfig {
     pub temperature: f32,
     pub top_k: usize,

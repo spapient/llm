@@ -2,14 +2,17 @@
 //!
 //! 参照 TVM Relax（图级 IR 描述算子与数据流）+ Relax VM（寄存器式解释器，
 //! Call/Ret/Goto/If 四类 opcode，自身不做数学计算，只把工作派给编译好的内核）：
-//! - [`Graph`]：节点 = 算子，边 = 张量值；常量与输入输出显式登记。
-//! - [`PassPipeline`]：融合、布局提升、常量折叠、内存规划等优化按序落地。
-//! - [`Executable`]：编译产物（内核索引 + 指令流 + 常量）。
-//! - [`VMExecutor`]：寄存器帧上执行指令流。
+//! - [`Graph`]：节点 = 算子，边 = 张量值；常量与输入输出显式登记，输入形状表随图绑定。
+//! - 形状推导：[`infer_shapes`] 拓扑序按族推导输出几何并与静态声明对账；[`ShapeInferencePass`] 接入流水线。
+//! - [`PassPipeline`]：公共子表达式消除（[`CommonSubexprElimination`]）、死分支回收按序落地；融合 / 常量折叠 / 内存规划仍为预留轨。
+//! - [`Graph::lower`]：拓扑序分配寄存器、内核句柄去重入表，发射 `Call`/`Ret` 装配 [`Executable`]。
+//! - [`VMExecutor`]：寄存器帧上执行指令流；[`VMInstruction::If`] 按条件寄存器标量非零真值跳转。
 
-use crate::api::{ExecutableKernel, ExecutionContext};
+use crate::api::{ExecutableKernel, ExecutionContext, KernelSelector};
+use crate::device::DeviceId;
+use crate::dtype::DType;
 use crate::prof::operator::{OpDef, OpKind};
-use crate::shape::Shape;
+use crate::shape::{MemoryLayout, Shape};
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,13 +36,28 @@ pub struct Edge {
 }
 
 /// 图节点：算子定义 + 入边 + 出边槽位。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Node {
     pub id: NodeId,
     pub name: String,
     pub def: OpDef,
     pub inputs: Vec<Edge>,
     pub outputs: Vec<usize>,
+    /// 前向执行句柄：装配侧选核后挂载；lowering 据此去重入可执行体内核表。
+    kernel: Option<Arc<dyn ExecutableKernel>>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("def", &self.def)
+            .field("inputs", &self.inputs)
+            .field("outputs", &self.outputs)
+            .field("kernel", &self.kernel.is_some())
+            .finish()
+    }
 }
 
 /// 图级 IRModule。
@@ -63,8 +81,49 @@ impl Graph {
             def,
             inputs,
             outputs,
+            kernel: None,
         });
         id
+    }
+
+    /// 挂载节点前向内核句柄；装配侧选核后调用，lowering 据此发射 `Call` 指令。
+    pub fn attach_kernel(&mut self, id: NodeId, kernel: Arc<dyn ExecutableKernel>) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.kernel = Some(kernel);
+        }
+    }
+
+    /// 按选核端口为图内计算节点批量挂载前向句柄。
+    ///
+    /// 装配期图内尚无实际输入视图，选核键只取族 / 设备 / 精度 / 布局；候选资格与代价在
+    /// 运行期输入到达后由执行路径复核。选中的 `Arc<dyn Kernel>` 经算子→可执行泛型桥
+    /// 上转为 [`Arc<dyn ExecutableKernel>`]；外部输入占位节点不选核。选核失败按节点名与族
+    /// 收敛为不变量错误。
+    pub fn attach_from_selector(
+        &mut self,
+        selector: &dyn KernelSelector,
+        device: DeviceId,
+        dtype: DType,
+        layout: MemoryLayout,
+    ) -> Result<()> {
+        let order = self.topo_order_checked()?;
+        let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
+        for id in order {
+            if input_nodes.contains(&id) {
+                continue;
+            }
+            let node = node_at(self, id)?;
+            let kind = node.def.kind.clone();
+            let name = node.name.clone();
+            let kernel = selector
+                .select(kind.clone(), device.clone(), dtype, layout, &[])
+                .map_err(|err| {
+                    FrameError::InvalidState(format!("attach kernel `{name}` ({kind:?}): {err}"))
+                })?;
+            let exec: Arc<dyn ExecutableKernel> = kernel;
+            self.attach_kernel(id, exec);
+        }
+        Ok(())
     }
 
     pub fn set_inputs(&mut self, inputs: Vec<Edge>) {
@@ -98,6 +157,93 @@ impl Graph {
 
     pub fn outputs(&self) -> &[Edge] {
         &self.outputs
+    }
+
+    /// 把图 lowering 为可执行体：拓扑序分配寄存器、节点句柄去重入内核表、发射 `Call`/`Ret`。
+    ///
+    /// 图输入边占初始帧寄存器 `0..inputs.len()`；节点输出槽依次分配后续寄存器；
+    /// 同一内核句柄（[`Arc::ptr_eq`]）在表内只存一份。节点未挂句柄报不变量错误。
+    pub fn lower(&self) -> Result<Executable> {
+        let order = self.topo_order_checked()?;
+
+        let mut reg: HashMap<Edge, usize> = HashMap::new();
+        for (slot, edge) in self.inputs().iter().enumerate() {
+            reg.insert(*edge, slot);
+        }
+        let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
+        let mut next_reg = self.inputs().len();
+
+        let mut kernels: Vec<Arc<dyn ExecutableKernel>> = Vec::new();
+        let mut code: Vec<VMInstruction> = Vec::new();
+
+        for &id in &order {
+            let node = node_at(self, id)?;
+            // 外部输入占位节点：寄存器已由初始帧输入边映射，不发射 Call、不要求内核句柄。
+            if input_nodes.contains(&id) {
+                continue;
+            }
+
+            let input_regs = node
+                .inputs
+                .iter()
+                .map(|edge| {
+                    reg.get(edge).copied().ok_or_else(|| {
+                        FrameError::InvalidState(format!(
+                            "lower: no register for edge node {} slot {}",
+                            edge.node.index(),
+                            edge.slot
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut out_slots = Vec::with_capacity(node.outputs.len());
+            for _ in &node.outputs {
+                out_slots.push(next_reg);
+                next_reg += 1;
+            }
+
+            let kernel = node.kernel.as_ref().ok_or_else(|| {
+                FrameError::InvalidState(format!("lower: node `{}` has no kernel", node.name))
+            })?;
+            let kernel_idx = match kernels.iter().position(|k| Arc::ptr_eq(k, kernel)) {
+                Some(index) => index,
+                None => {
+                    kernels.push(Arc::clone(kernel));
+                    kernels.len() - 1
+                }
+            };
+
+            for (slot, &register) in out_slots.iter().enumerate() {
+                reg.insert(Edge { node: id, slot }, register);
+            }
+            code.push(VMInstruction::Call {
+                kernel: kernel_idx,
+                inputs: input_regs,
+                outputs: out_slots,
+            });
+        }
+
+        let ret = self
+            .outputs()
+            .iter()
+            .map(|edge| {
+                reg.get(edge).copied().ok_or_else(|| {
+                    FrameError::InvalidState(format!(
+                        "lower: no register for output edge node {} slot {}",
+                        edge.node.index(),
+                        edge.slot
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        code.push(VMInstruction::Ret(ret));
+
+        Ok(Executable {
+            kernels,
+            code,
+            constants: self.constants.clone(),
+        })
     }
 
     /// 拓扑排序（骨架：按节点编号已满足构造序；含环校验留给 Pass）。
@@ -1147,6 +1293,8 @@ mod tests {
             .run(&mut graph)
             .expect("cse runs");
         assert_eq!(graph.nodes().len(), 4);
+        let retained: Vec<NodeId> = graph.nodes().iter().map(|node| node.id).collect();
+        assert!(retained.contains(&a) && retained.contains(&b));
     });
 
     crate::rstest!(vm_if_takes_branch_on_nonzero_scalar, [] {
@@ -1193,5 +1341,87 @@ mod tests {
         let code = vec![VMInstruction::If { cond: 9, label: 1 }];
         let exec = Executable::new(Vec::new(), code);
         assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(lower_emits_call_ret_and_runs_vm, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[1, 2]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[2, 1]), Vec::new(), "w");
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }]);
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[1, 1]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        graph.attach_kernel(mm, stub_kernel(vec![fixture_f32(&[1, 1], &[3.0])]));
+        graph.set_outputs(vec![Edge { node: mm, slot: 0 }]);
+
+        let exec = graph.lower().expect("lower");
+        assert_eq!(exec.kernels.len(), 1);
+        match &exec.code()[0] {
+            VMInstruction::Call { kernel, inputs, outputs } => {
+                assert_eq!(*kernel, 0);
+                assert_eq!(inputs, &[0, 1]);
+                assert_eq!(outputs, &[2]);
+            }
+            _ => panic!("expected first instruction Call"),
+        }
+        assert!(matches!(&exec.code()[1], VMInstruction::Ret(ret) if ret.as_slice() == [2]));
+
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor
+            .run(
+                &exec,
+                &[
+                    fixture_f32(&[1, 2], &[1.0, 2.0]),
+                    fixture_f32(&[2, 1], &[3.0, 4.0]),
+                ],
+            )
+            .expect("executable runs");
+        assert_eq!(read_f32(&out[0]), &[3.0]);
+    });
+
+    crate::rstest!(lower_deduplicates_shared_kernel_handle, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        let a = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "a",
+        );
+        let b = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "b",
+        );
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        let kernel = stub_kernel(vec![fixture_f32(&[3, 4], &[1.0; 12])]);
+        graph.attach_kernel(a, kernel.clone());
+        graph.attach_kernel(b, kernel);
+
+        let exec = graph.lower().expect("lower");
+        assert_eq!(exec.kernels.len(), 1);
+        let calls = exec
+            .code()
+            .iter()
+            .filter(|inst| matches!(inst, VMInstruction::Call { .. }))
+            .count();
+        assert_eq!(calls, 2);
+    });
+
+    crate::rstest!(lower_rejects_compute_node_without_kernel, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        let a = graph.add_node(
+            def_shape(OpKind::Sqrt, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "a",
+        );
+        graph.set_outputs(vec![Edge { node: a, slot: 0 }]);
+
+        assert!(graph.lower().is_err());
     });
 }

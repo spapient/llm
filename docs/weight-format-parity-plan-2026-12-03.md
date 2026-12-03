@@ -2764,3 +2764,77 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **特征输入为常量边**：x 不登记参数叶子，其梯度算出后无接收节点；输入侧可训练嵌入（Embedding 参数化）反传待嵌入族端到端链落地。
 - 改动全部留在工作树，未 git commit。
 
+## 19.37 图 lowering 闭环回执（2026-12-04 round54，Graph→Executable 寄存器分配与指令发射）
+
+### 19.37.1 深度分析与范式定位
+
+承接 §19.36.6 标注的 lowering 缺口：`Graph` 节点此前只持有静态 `OpDef`，`Executable` 内核表与指令流只能由测试 / 装配侧手工绑定，图 IR 到 VM 执行之间没有发射链路。本轮盘点先厘清两套图的职责边界：`train::GradGraph` 是反传磁带（`GradFn` + 入边 + saved 快照，由 `Trace` 录制、逆拓扑反传）；`graph::Graph` 是前向计算图 IR（节点—边—Pass—VM），二者不强行合并，本轮只把前向 IR 侧打通到可执行体。
+
+范式对标：Relax VM  lowering 按拓扑序为每个结果分配寄存器，算子发射 `Call`（输入寄存器列表 → 输出寄存器列表），函数参数占初始帧寄存器，末尾 `Ret` 汇总输出；同一内核句柄在编译产物内核表内只存一份。本轮沿用本仓既有端口架构：节点预挂 `Arc<dyn ExecutableKernel>` 前向句柄（装配侧选核后挂载，lowering 期不做无视图的 `select`），`Graph::lower` 单方法完成寄存器分配、句柄去重、`Call`/`Ret` 发射与常量拷贝；图输入占位节点不发射 `Call`、不要求内核句柄。
+
+### 19.37.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/graph.rs` | `Node.kernel` L44；`impl Debug for Node` L47 | 节点增加前向执行句柄槽（`Option<Arc<dyn ExecutableKernel>>`）；因 `ExecutableKernel` 未继承 `Debug`，`Node` 手写 `Debug`，句柄只打印是否挂载，不扩散 Debug 边界到端口 trait。 |
+| `src/graph.rs` | `attach_kernel` L87 | 装配侧选核后把句柄挂到指定节点；未挂载节点在 lowering 时报不变量错误。 |
+| `src/graph.rs` | `Graph::lower` L130；`input_nodes` L137；占位跳过 L146 | 拓扑序校验后分配寄存器：图输入边占初始帧 `0..inputs.len()`，计算节点输出槽依次分配；入边解析到上游输出寄存器或输入寄存器；内核按 `Arc::ptr_eq` 去重入表；发射 `Call`，末尾按图输出边发射 `Ret`；常量张量整体拷入可执行体。 |
+| `src/graph.rs` | 模块注释 L5-9 | 补形状推导 / CSE / lowering / VM 真值分支口径，标注融合、常量折叠、内存规划为预留轨。 |
+
+设计要点：
+- **端口泛型、无按族分支**：lowering 面向 `ExecutableKernel` 擦除端口，不关心内核具体后端 / 精度；寄存器与指令发射不含算子族匹配逻辑。
+- **无 `unsafe`、无张量字节复制**：寄存器是 `usize` 槽位映射；内核句柄 `Arc` 共享，去重只存句柄不复制视图；常量按 `Arc` 克隆入可执行体。
+- **输入与计算分流**：被 `Graph.inputs()` 引用的占位节点识别为外部参数，占初始帧寄存器但不发射 `Call`，避免为输入伪造内核。
+
+### 19.37.3 口径与安全审计
+
+- 拓扑环复用 `topo_order_checked` 把守；悬空边 / 输出槽越界仍由既有 `validate` 预检。
+- 计算节点未挂内核 → `InvalidState`（`lower: node '<name>' has no kernel`），不取空句柄静默派发。
+- 入边 / 输出边解析不到寄存器 → 显式 `InvalidState`，不回退到越界槽位。
+- 内核去重基于 `Arc::ptr_eq`：同一 `Arc` 句柄复用表内索引；不同句柄即便同族也分别入表，不做跨句柄值等价。
+- 依赖方向：`graph` 仅依赖 `api / prof / shape / std / tensor`，未反向引用 `nn / train / serve`。
+
+### 19.37.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | lowering 为 `Graph` 中立方法，面向 `ExecutableKernel` 端口；寄存器分配、句柄去重、指令发射三段内聚在单方法；输入占位与计算节点分流清晰。 |
+| 配置化 | 8 | 本轮为编译 lowering 机制，无新增 TOML 档位；内核句柄由装配侧挂载，寄存器策略为固定单调分配。 |
+| 功能闭环 | 8 | `Graph → Executable → VMExecutor` 直线链路打通：串行图 lowering 后 VM 实跑回挂输出；寄存器映射、内核去重、`Ret` 汇总、常量拷贝就位；控制流指令发射、常量载入寄存器未接入（见边界）。 |
+| 性能 | 9 | 内核按指针等价去重，不重复入表；寄存器单调分配，分析期不复制张量；帧内一次性分配，尚未做寄存器生命周期复用 / 压缩。 |
+| 可验证对拍 | 10 | `Call` 输入/输出寄存器与 `Ret` 目标寄存器逐槽断言；共享句柄两节点内核表长度为 1、两条 `Call` 引用同一索引；缺内核节点报错；VM 实跑回挂视图逐元素对拍。 |
+| 安全边界 | 10 | 缺内核、悬空边、无寄存器映射、拓扑环均显式报错；无 `unsafe`；句柄去重不误并不同内核。 |
+| 精简度 | 9 | 全部落入既有 `src/graph.rs` 单文件；lowering 单方法 + 节点句柄槽；手写 Debug 仅为绕开 dyn 无 Debug 边界，未新增文件或辅助模块。 |
+| 测试覆盖 | 8 | 单链串行图、去重、缺内核三类路径覆盖；多输出槽、多分支、常量载入指令、真实参考内核端到端 lowering 未对拍。 |
+| 文档同步 | 9 | 模块注释与本回执锚点一致；仓内无独立 graph README 单页。 |
+| 分层依赖 | 10 | 未形成上层反向引用；lowering 只依赖下层端口与几何契约。 |
+
+### 19.37.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍（`src/graph.rs`）：
+- `lower_emits_call_ret_and_runs_vm`：两输入占位 + 单 Matmul 计算节点；断言 `Call(kernel 0, inputs [0,1], outputs [2])`、`Ret [2]`，内核表长度 1；VM 喂入两视图跑通，输出回挂 `[3.0]` 逐元素对拍。
+- `lower_deduplicates_shared_kernel_handle`：两计算节点挂同一 `Arc` 句柄；lowering 后内核表长度 1，两条 `Call` 均引用索引 0。
+- `lower_rejects_compute_node_without_kernel`：计算节点未挂载柄，`lower()` 报错。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 1060 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：在 serve 在制品变动前的 `cargo clean` 重建快照上均 0 failed（lib 1060 / 7 ignored，testkit 164，cli 23，agent 18，xtask 40）。
+- 收口核对：`cargo check --lib` 两口径均 0 error；`cargo clippy --lib` 两口径均 0 error / 0 warning；`rustfmt --check src/graph.rs` clean。
+- 当前工作树 `src/serve/` 为并行会话未提交在制品，其测试段存在类型不匹配与线程闭包借用错误，阻断 `cargo test --lib` 的 test 目标编译；graph 自身 29 例在上述全绿快照中已跑通，serve 修复后需复跑全量 test 收口。
+
+### 19.37.6 本轮诚实边界
+
+- **寄存器无生命周期复用**：骨架期每个输出槽单调分配独立寄存器，未做作用域结束回收、跨指令寄存器复用或压力压缩；寄存器分配器为直连口径。
+- **lowering 期不选核**：节点句柄由装配侧 `registry.select` 后 `attach_kernel` 挂载；lowering 阶段图内无实际输入张量视图，不触发 `select`。生产参考内核 → 节点句柄的装配适配桥尚未接入，当前对拍以内核桩回挂固定输出验证发射链路正确性。
+- **常量未载入寄存器**：常量张量仅拷贝进 `Executable.constants`，VM 尚未提供常量槽载入寄存器的指令 / 路径。
+- **控制流指令未由图发射**：本轮 lowering 只发射直线 `Call`/`Ret`；`If`/`Goto` 仍由装配层手工绑定，图 IR 也尚无 Select / 循环节点建模。
+- **图输入为占位叶节点表达**：无独立参数节点类型，输入边形状与句柄未做声明式绑定；多输出槽节点的 lowering 映射仅按槽位序数对齐。
+- **并行在制品口径**：`src/serve/`、`src/comm/*` 与 `src/lib.rs` 模块排序属另一并行会话未提交改动；其 `rustfmt` 排序 diff、comm loopback 测试偶发并发瞬态，以及 serve 测试段当前的类型 / 借用编译错误，均未在本轮越界改动。本轮生产代码改动仅限 `src/graph.rs`，另加本回执文档；serve 修复后需复跑两口径全量 test 复核。
+- 改动全部留在工作树，未 git commit。
+
