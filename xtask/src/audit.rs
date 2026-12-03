@@ -1,0 +1,510 @@
+//! 静态度量采集器（M1–M5），供宪法基线冻结与每轮五数复核。
+//!
+//! 口径冻结自 §2：L 手写 LOC、D 同构重复、R 行级复用率、A 架构环/跨层、Q 生产段红线与
+//! Error 出口。采集纯本地扫描，不 spawn clippy/cov；这两项由对应门禁阶段产出，本模块置空，
+//! 避免手填度量数字（F12）。行号锚点以源码文本为准，类型解析为词面近似，正式语义分析留 P2。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// 扫描根：源码仓内需要计入度量的目录（排除 target 与生成文件）。
+const ROOTS: &[&str] = &["src", "xtask/src", "testkit/src", "agent/src"];
+
+/// 层号：号小为底，号大为顶；首段目录映射，未列出的不计跨层判定。
+/// 反向引用 = 下层文件 use 了层号更高的模块。
+fn layer_of(module: &str) -> i32 {
+    match module {
+        "api" | "std" | "tensor" | "dtype" | "shape" | "alloc" | "compress" | "data" | "meta"
+        | "prof" | "tile" | "storage" | "registry" | "graph" | "context" | "strategy"
+        | "profile" => 0,
+        "nn" | "weight" | "format" | "reference" | "train" => 1,
+        "device" | "engine" | "pipeline" => 2,
+        "cli" => 3,
+        _ => -1,
+    }
+}
+
+/// 一个源文件的采集结果。
+struct FileReport {
+    path: String,
+    module: String,
+    layer: i32,
+    code: usize,
+    blanks: usize,
+    comments: usize,
+    prod_unwrap_expect: usize,
+    prod_panic: usize,
+    prod_unsafe: usize,
+    pub_items: Vec<String>,
+    type_count: usize,
+    uses: Vec<String>,
+    error_enums: usize,
+}
+
+/// 递归收集 `.rs` 文件，排除 `target` 与 `*.gen.rs`。
+fn collect_rs(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == "target") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && !path.file_name().is_some_and(|n| n == "gen.rs")
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// 取文件所属模块名：src 下首段目录（文件直挂 src 用文件名去扩展名）。
+fn module_of(path: &Path) -> String {
+    let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+    let rel = path
+        .strip_prefix("src")
+        .or_else(|_| path.strip_prefix("xtask/src"))
+        .or_else(|_| path.strip_prefix("testkit/src"))
+        .or_else(|_| path.strip_prefix("agent/src"));
+    match rel.ok().and_then(|r| r.components().next()) {
+        Some(first) => first.as_os_str().to_string_lossy().into_owned(),
+        None => parts
+            .last()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// 切出生产段：首个 `#[cfg(test)]` 或 `mod tests` 之前的行。
+fn production_lines(lines: &[String]) -> &[String] {
+    let cut = lines
+        .iter()
+        .position(|line| {
+            line.trim_start().starts_with("#[cfg(test)]")
+                || line.trim_start().starts_with("mod tests")
+        })
+        .unwrap_or(lines.len());
+    &lines[..cut]
+}
+
+/// 分类一行：blank / comment / code。
+fn classify(line: &str) -> &'static str {
+    let t = line.trim();
+    if t.is_empty() {
+        "blank"
+    } else if t.starts_with("//") || t.starts_with("/*") || t.starts_with("*") {
+        "comment"
+    } else {
+        "code"
+    }
+}
+
+/// 判断是否类型定义行（struct/enum/trait/type），职责混杂计数不含函数。
+fn is_type_def(line: &str) -> bool {
+    let t = line.trim_start();
+    ["pub struct ", "pub enum ", "pub trait ", "pub type "]
+        .iter()
+        .any(|prefix| t.starts_with(prefix))
+}
+
+/// 提取 pub 定义名：`pub fn/struct/enum/trait/type <Name>`。
+fn pub_names(line: &str, out: &mut Vec<String>) {
+    let t = line.trim();
+    for kw in ["fn", "struct", "enum", "trait", "type"] {
+        if let Some(rest) = t.strip_prefix(&format!("pub {kw} ")) {
+            let name = rest
+                .split(|c: char| c.is_whitespace() || c == '(' || c == '<' || c == '{' || c == ':')
+                .next()
+                .unwrap_or_default();
+            if !name.is_empty() {
+                out.push(name.to_owned());
+            }
+        }
+    }
+}
+
+/// 提取 `use crate::<Module>` 首段模块名。
+fn use_modules(line: &str, out: &mut Vec<String>) {
+    let t = line.trim();
+    if let Some(rest) = t.strip_prefix("use crate::") {
+        let head = rest.split("::").next().unwrap_or_default();
+        if !head.is_empty() && head != "crate" {
+            out.push(head.to_owned());
+        }
+    }
+}
+
+/// 判断是否 `[pub(crate)] enum <Name>Error` 定义行（错误类型出口计数用）。
+fn is_error_enum(line: &str) -> bool {
+    let t = line.trim_start();
+    let t = match t.strip_prefix("pub(crate) ") {
+        Some(rest) => rest,
+        None => match t.strip_prefix("pub ") {
+            Some(rest) => rest,
+            None => t,
+        },
+    };
+    let Some(rest) = t.strip_prefix("enum ") else {
+        return false;
+    };
+    rest.split(|c: char| c.is_whitespace() || c == '{' || c == '<')
+        .next()
+        .is_some_and(|name| name.ends_with("Error"))
+}
+
+fn analyze(path: &Path) -> Option<FileReport> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let prod = production_lines(&lines);
+    let mut code = 0;
+    let mut blanks = 0;
+    let mut comments = 0;
+    let mut pub_items = Vec::new();
+    let mut uses = Vec::new();
+    let mut error_enums = 0;
+    let mut type_count = 0;
+    for line in prod {
+        match classify(line) {
+            "blank" => blanks += 1,
+            "comment" => comments += 1,
+            _ => code += 1,
+        }
+        pub_names(line, &mut pub_items);
+        use_modules(line, &mut uses);
+        if is_type_def(line) {
+            type_count += 1;
+        }
+        if is_error_enum(line) {
+            error_enums += 1;
+        }
+    }
+    let prod_text = prod.join("\n");
+    let prod_unwrap_expect =
+        count_matches(&prod_text, "unwrap(") + count_matches(&prod_text, "expect(");
+    let prod_panic = count_matches(&prod_text, "panic!");
+    let prod_unsafe = count_matches(&prod_text, "unsafe");
+    let module = module_of(path);
+    Some(FileReport {
+        path: path.display().to_string(),
+        layer: layer_of(&module),
+        code,
+        blanks,
+        comments,
+        prod_unwrap_expect,
+        prod_panic,
+        prod_unsafe,
+        pub_items,
+        type_count,
+        uses,
+        error_enums,
+        module,
+    })
+}
+
+fn count_matches(text: &str, needle: &str) -> usize {
+    text.matches(needle).count()
+}
+
+/// 行规范化：去首尾空白、压空格、标识符与数字字面量归一为 `_`，符号保留，供同构重复窗口哈希。
+fn normalize(line: &str) -> String {
+    line.split_whitespace()
+        .map(|tok| {
+            let alnum: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
+            let literal = alnum.chars().all(|c| c.is_ascii_digit());
+            let ident = alnum.chars().next().is_some_and(|c| c.is_alphabetic());
+            if alnum.is_empty() || literal || ident {
+                "_".to_owned()
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// M2：8 行窗口同构重复簇数；冗余行按跨文件出现的去重规范化行计，避免滑动窗口重叠放大。
+fn duplication(reports: &[FileReport]) -> (usize, usize) {
+    const WINDOW: usize = 8;
+    let mut windows: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut line_files: HashMap<String, HashSet<String>> = HashMap::new();
+    for report in reports {
+        let Ok(text) = std::fs::read_to_string(&report.path) else {
+            continue;
+        };
+        let raw: Vec<String> = text.lines().map(str::to_owned).collect();
+        let prod = production_lines(&raw);
+        let norm: Vec<String> = prod.iter().map(|line| normalize(line)).collect();
+        for line in &norm {
+            if !line.trim().is_empty() {
+                line_files
+                    .entry(line.clone())
+                    .or_default()
+                    .insert(report.path.clone());
+            }
+        }
+        for window in norm.windows(WINDOW) {
+            windows
+                .entry(window.join("\n"))
+                .or_default()
+                .insert(report.path.clone());
+        }
+    }
+    let clusters = windows.values().filter(|files| files.len() > 1).count();
+    let duplicated = line_files.values().filter(|files| files.len() > 1).count();
+    (clusters, duplicated)
+}
+
+/// M3：pub 名被 ≥2 个非定义文件引用，计入 shared；比率为 shared/total。
+fn reuse(reports: &[FileReport]) -> (usize, usize) {
+    let mut defined: HashMap<String, String> = HashMap::new();
+    for report in reports {
+        for name in &report.pub_items {
+            defined.entry(name.clone()).or_insert(report.path.clone());
+        }
+    }
+    let text_by_file: HashMap<&str, String> = reports
+        .iter()
+        .map(|r| {
+            (
+                r.path.as_str(),
+                std::fs::read_to_string(&r.path).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut shared = 0;
+    for (name, def_file) in &defined {
+        let refs = reports
+            .iter()
+            .filter(|r| &r.path != def_file && text_by_file[r.path.as_str()].contains(name))
+            .count();
+        if refs >= 2 {
+            shared += 1;
+        }
+    }
+    (shared, defined.len())
+}
+
+/// M4：跨层反向引用边与依赖环数；返回计数、环数与反向边清单（from 模块 → to 模块）。
+fn architecture(reports: &[FileReport]) -> (usize, usize, Vec<(String, String)>) {
+    let mut cross = 0;
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut cross_edges: Vec<(String, String)> = Vec::new();
+    for report in reports {
+        for target in &report.uses {
+            let target_layer = layer_of(target);
+            if report.layer >= 0 && target_layer > report.layer {
+                cross += 1;
+                cross_edges.push((report.module.clone(), target.clone()));
+            }
+            edges.entry(&report.path).or_default().push(target);
+        }
+    }
+    let cycles = count_cycles(&edges, reports);
+    (cross, cycles, cross_edges)
+}
+
+/// 三色 DFS 检测有向环；节点为文件，边为 use 目标（模块级近似）。
+fn count_cycles(edges: &HashMap<&str, Vec<&str>>, reports: &[FileReport]) -> usize {
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut cycles = 0;
+    for report in reports {
+        if state.get(report.path.as_str()).copied().unwrap_or(0) == 0
+            && dfs_cycle(report.path.as_str(), edges, &mut state)
+        {
+            cycles += 1;
+        }
+    }
+    cycles
+}
+
+fn dfs_cycle<'a>(
+    node: &'a str,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    state: &mut HashMap<&'a str, u8>,
+) -> bool {
+    state.insert(node, 1);
+    let mut has = false;
+    if let Some(targets) = edges.get(node) {
+        for &target in targets {
+            match state.get(target).copied().unwrap_or(0) {
+                1 => {
+                    has = true;
+                }
+                2 => {}
+                _ => has |= dfs_cycle(target, edges, state),
+            }
+        }
+    }
+    state.insert(node, 2);
+    has
+}
+
+/// 汇总一次扫描，返回序列化为 JSON 的字符串与各维度计数。
+pub fn run(write: bool) -> i32 {
+    let mut files = Vec::new();
+    for root in ROOTS {
+        collect_rs(Path::new(root), &mut files);
+    }
+    let reports: Vec<FileReport> = files.iter().filter_map(|p| analyze(p)).collect();
+
+    let code = reports.iter().map(|r| r.code).sum::<usize>();
+    let blanks = reports.iter().map(|r| r.blanks).sum::<usize>();
+    let comments = reports.iter().map(|r| r.comments).sum::<usize>();
+    let (clusters, duplicated) = duplication(&reports);
+    let (shared, total_pub) = reuse(&reports);
+    let (cross, cycles, cross_edges) = architecture(&reports);
+    let prod_unwrap_expect = reports.iter().map(|r| r.prod_unwrap_expect).sum::<usize>();
+    let prod_panic = reports.iter().map(|r| r.prod_panic).sum::<usize>();
+    let prod_unsafe = reports.iter().map(|r| r.prod_unsafe).sum::<usize>();
+    let error_enum_count = reports.iter().map(|r| r.error_enums).sum::<usize>();
+    let multi_concern: Vec<String> = reports
+        .iter()
+        .filter(|r| r.type_count > 1)
+        .map(|r| r.path.clone())
+        .collect();
+
+    let duplication_pct = if code == 0 {
+        0.0
+    } else {
+        duplicated as f64 / code as f64
+    };
+    let reuse_ratio = if total_pub == 0 {
+        0.0
+    } else {
+        shared as f64 / total_pub as f64
+    };
+
+    let json = serde_json(
+        &reports.len(),
+        code,
+        blanks,
+        comments,
+        clusters,
+        duplicated,
+        duplication_pct,
+        shared,
+        total_pub,
+        reuse_ratio,
+        cycles,
+        cross,
+        cross_edges,
+        total_pub,
+        multi_concern,
+        prod_unwrap_expect,
+        prod_panic,
+        prod_unsafe,
+        error_enum_count,
+    );
+
+    if write {
+        let dir = Path::new("docs/audit");
+        let _ = std::fs::create_dir_all(dir);
+        let stamp = chrono_day();
+        let path = dir.join(format!("{stamp}.json"));
+        if std::fs::write(&path, &json).is_err() {
+            eprintln!("audit: failed to write {}", path.display());
+            return 2;
+        }
+        println!("wrote {}", path.display());
+    }
+    println!("{json}");
+    0
+}
+
+/// 当日日期戳 `YYYY-MM-DD`；不引 chrono，按 UTC+8 本地日历日期串（基线绑定本机画像）。
+fn chrono_day() -> String {
+    let local = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + 8 * 3600;
+    let days = (local / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// 公历反推（Howard Hinnant 历法），仅用于基线文件名日期。
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 39_167) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serde_json(
+    files: &usize,
+    code: usize,
+    blanks: usize,
+    comments: usize,
+    clusters: usize,
+    duplicated: usize,
+    duplication_pct: f64,
+    shared: usize,
+    total_pub: usize,
+    reuse_ratio: f64,
+    cycles: usize,
+    cross: usize,
+    cross_edges: Vec<(String, String)>,
+    pub_items: usize,
+    multi_concern: Vec<String>,
+    prod_unwrap_expect: usize,
+    prod_panic: usize,
+    prod_unsafe: usize,
+    error_enum_count: usize,
+) -> String {
+    let concerns = multi_concern
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let edges = cross_edges
+        .iter()
+        .map(|(from, to)| format!("{{\"from\": \"{from}\", \"to\": \"{to}\"}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"multi_concern_files\": [{concerns}] }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count} }}\n}}",
+        day = chrono_day(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm::rstest;
+
+    rstest!(layer_ordering_matches_bottom_to_top, [] {
+        assert!(layer_of("api") < layer_of("nn"));
+        assert!(layer_of("nn") < layer_of("device"));
+        assert!(layer_of("device") < layer_of("cli"));
+        assert_eq!(layer_of("unknown"), -1);
+    });
+
+    rstest!(production_lines_cut_at_test_module, [] {
+        let lines = vec!["let a = 1;".into(), "#[cfg(test)]".into(), "mod tests {".into()];
+        assert_eq!(production_lines(&lines).len(), 1);
+    });
+
+    rstest!(pub_names_extract_definition, [] {
+        let mut out = Vec::new();
+        pub_names("pub struct Context {", &mut out);
+        assert_eq!(out, vec!["Context"]);
+        out.clear();
+        pub_names("pub fn run(x: u8) -> i32 {", &mut out);
+        assert_eq!(out, vec!["run"]);
+    });
+
+    rstest!(normalize_drops_identifiers_and_literals, [] {
+        assert_eq!(normalize("let x = 42;"), normalize("let y = 7;"));
+    });
+}

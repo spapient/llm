@@ -1,2 +1,3 @@
 轮次	假设	预测Δ	实测Δ	偏差	S类	结论	触及文件	回滚命令
 R20-P0	采集器落地前不冻结正式基线；重复候选先按 S1–S4 定位锚点	L/D/R/A/Q 待命令采集，不手填	本轮零代码改动，五数未实测	—	S2-1/2/3, S4-1~5	保留测绘清单；冻结基线被 audit 命令缺失阻塞，列 P0.5 批准项	docs/architecture-optimization-round20-p0-survey.md	git checkout -- docs/architecture-optimization-round20-p0-survey.md docs/refactor-log.tsv
+R20-P0.5	假设：纯 std 采集器可在 xtask 内固化 M1–M5 口径并产出合法 JSON；基线五数可复现	新增工具层代码，生产 src ΔL=0	基线 L=35564/153 文件，D dup 44 行(0.12%)，R=0.5609，A cycles=0/cross=13，Q unwrap60/panic7/unsafe70/err=1；xtask 44 passed，clippy 0 warning	—	基础设施（非 S 类重构）	保留；采集器落地，基线 docs/audit/2026-12-04.json 冻结；clippy/coverage 留 null 由门禁阶段回填	xtask/src/audit.rs, xtask/src/main.rs, docs/audit/2026-12-04.json	git revert <commit>；删除 docs/audit/2026-12-04.json

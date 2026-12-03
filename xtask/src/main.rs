@@ -4,6 +4,7 @@
 //! 命令序列。本入口只做编排，不在此重新实现各项检查逻辑。提示文案经
 //! `llm::std::i18n::render` 取自随仓 `.cargo/i18n` 字典。
 
+mod audit;
 mod matrix;
 mod runner;
 mod stage;
@@ -21,6 +22,12 @@ fn main() {
 
 /// 解析参数并执行；阶段表自洽缺陷、未知阶段与门禁失败分别映射到退出码 `2` / `2` / `1`。
 fn run(args: Vec<String>) -> i32 {
+    // 静态度量子命令独立于阶段编排：`audit --json` 出 M1–M5 基线；`--write` 落 docs/audit/<date>.json。
+    // 与阶段表内 `audit`（`cargo audit` 安全审计）区分：仅带 `--json` 时进入度量采集器。
+    if args.first().map(String::as_str) == Some("audit") && args.iter().any(|a| a == "--json") {
+        let write = args.iter().any(|a| a == "--write");
+        return audit::run(write);
+    }
     if let Err(reason) = Runner::registry_health() {
         eprintln!("internal registry inconsistency: {reason}");
         return 2;

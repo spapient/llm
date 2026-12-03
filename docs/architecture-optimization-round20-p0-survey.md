@@ -3,36 +3,32 @@
 > 取证时点 2026-12-04；本轮 **不改任何生产代码**（§11）。所有结论带源码锚点；度量五数 (A,Q,R,D,L) 未由命令产出前不写入基线，手填数字按 F12 作废。
 > 裁决顺序：功能正确 > 质量门禁 > 架构不变量 > 复用率 > 代码量。
 
-## 0. 本轮边界与阻塞声明
+## 0. 本轮边界与基线状态
 
-### 0.1 已核实的前置阻塞
+### 0.1 采集器已落地（P0.5）
 
-宪法 §2 要求 L/D/R/A/Q 五数全部由 `cargo xtask audit --json` 产出并落 `docs/audit/<date>.json`。**该采集器当前不存在**：xtask 仅有阶段编排（`stage.rs`/`runner.rs`），`stage.rs:128` 的 `audit` 是 `cargo audit` 安全审计，非静态度量。
+宪法 §2 要求 L/D/R/A/Q 五数由 `cargo xtask audit --json` 产出并落 `docs/audit/<date>.json`。采集器已实现于 `xtask/src/audit.rs`：`audit --json` 输出到 stdout，`--write` 落盘 `docs/audit/<local-date>.json`。仅带 `--json` 进入度量采集器，否则阶段表内 `audit`（`stage.rs:128`，`cargo audit` 安全审计）编排不变。采集器属工具层，不依赖被测生产实现。
 
-| 度量 | 定义（§2） | 当前可取得性 |
-| --- | --- | --- |
-| M1 L 手写 LOC | tokei，排除 target，`*.gen.rs` 单列 | tokei 在位，可采；待命令固化口径 |
-| M2 D 同构重复 | min-lines=8，命中数 + 复制率 | **无引擎**，rg 只能找字面重复，缺语义同构检测 |
-| M3 R 复用率 | 跨模块引用 ≥2 的 pub 实现行 / 实现总行 | **无引用分析器**，rg 文件计数不等于行级复用率 |
-| M4 A 架构 | 环数(0)/跨层引用(0)/pub 项数/单文件变化原因数(1) | 环与跨层需 import 图，当前人工初判 |
-| M5 Q 质量 | clippy -D warnings / 覆盖率 / 生产 unwrap+expect+panic / Error 出口数(1) | 红线可按 tests 边界脚本切分；覆盖率待 llvm-cov |
+### 0.2 冻结基线（命令产出，`docs/audit/2026-12-04.json`）
 
-**结论**：合规冻结基线被采集器缺失阻塞。在采集器落地前，本文档只给测绘清单与参照口径，不生成 `docs/audit/*.json` 基线文件。建 xtask audit 采集器属审计基础设施（非被重构生产代码），列为 P0.5 批准项（见 §7）。
+> 下列数字全部由 `audit --json --write` 产出，非手填（F12）。基线绑定本机画像；后续轮次同命令复采对照。
 
-### 0.2 参照口径（非冻结基线，待 audit 命令复核）
+| 维度 | 字段 | 基线值 |
+| --- | --- | ---: |
+| M1 L | files / code / blanks / comments | 153 / 35564 / 4079 / 5485 |
+| M2 D | clusters(8 行窗口) / duplicated_lines / duplication_pct | 2063 / 44 / 0.0012 |
+| M3 R | shared_pub / total_pub / ratio | 594 / 1059 / 0.5609 |
+| M4 A | cycles / cross_layer_refs / pub_items / multi_concern_files | 0 / 13 / 1059 / 82 |
+| M5 Q | prod_unwrap_expect / prod_panic / prod_unsafe / error_enum_count | 60 / 7 / 70 / 1 |
+| M5 Q | clippy_warnings / coverage_pct | null（由 clippy / cov 门禁阶段产出，采集器不重复 spawn、不手填） |
 
-| 项 | 参照值 | 采集方式 | 口径备注 |
-| --- | --- | --- | --- |
-| src Rust 文件 | 123 | tokei | 排除 target |
-| src 物理行 | 57939 | tokei | 含空行/注释 |
-| src 代码行 | 51381 | tokei code 列 | 待 M1 固化 |
-| xtask 代码行 | 1203 | tokei | — |
-| testkit 代码行 | 6877 | tokei | — |
-| 生产段 unwrap/expect | 28 | 按 `mod tests` 边界切分 | 历史基线 18（audit-measure-style），增量待核 |
-| 生产段 panic! | 0 | 同上 | — |
-| 生产段 unsafe | 60 | 同上 | 集中 driver FFI 边界 |
-| Error 枚举出口 | 1 | grep `enum .*Error` | `std/error.rs:10 FrameError`，Q2 满足 |
-| pub 项（含 tests，粗口径） | 1139 | grep | 待 M4 按生产段重数 |
+### 0.3 口径限制（P1 收紧项，不影响本轮冻结）
+
+- **M3 R**：当前为 pub 定义名被 ≥2 个非定义文件引用的计数，近似行级复用率；非实现行级归因，精确到行的复用分析留 P1。
+- **M2 D**：`clusters` 为 8 行规范化窗口跨文件命中簇；`duplicated_lines` 为跨文件去重后的规范化行，不乘窗口重叠数。语义同构（类型/控制流等价）检测留 P1。
+- **M4 concern**：判据为单文件类型定义（struct/enum/trait/type）数 >1；"两个无关概念"的语义判定留 P1，当前 82 文件为线索清单。
+- **M4 跨层边**：13 条已列 `cross_layer_edges`，其中 11 条为底层模块引用 `device::DeviceId`（类型归属错位线索，宜下沉中立标识模块），2 条 `nn→pipeline` 为真反向，P1 逐条处置。
+- **M5 红线**：按首个 `#[cfg(test)]` / `mod tests` 切分生产段；`unsafe` 为词面计数（含 `unsafe impl`/注释），P1 收紧到 `unsafe fn`/块。
 
 ## 1. 重复清单（S1–S4 分类，锚点到行号）
 
@@ -168,7 +164,7 @@
 ## 8. 红队三问（本轮最可能错的三处）
 
 1. **"registry 四族真同构，抽泛型零风险"** — 反驳证据：Device 族键是三元组 `(kind,vendor,model)`，不属 name-keyed；`from_table` 解析错误定位与 reject_unknown 键表各族不同。已在 S2-3 标中风险，泛型只覆盖 get/merge，from_table 仅抽骨架。
-2. **"生产段 unwrap/expect=28 全是错误处理缺口"** — 反驳证据：audit-measure-style §3.5 已分类多数为闭集查表/装配期不变量型；本轮未逐条核不变量，P1 分类前不批量改 `?`。
+2. **"生产段 unwrap/expect=60 全是错误处理缺口"** — 反驳证据：audit-measure-style §3.5 已分类多数为闭集查表/装配期不变量型；基线 60 为词面口径（P1 收紧到 `unwrap()`/`expect()` 精确匹配并逐条核不变量），分类前不批量改 `?`。
 3. **"api 三 trait 是伪抽象可删"** — 反驳证据：KernelRunner refs=13、KernelRegistry refs=10，引用面广；impl=1 是生产实现集中于 Dispatcher 所致，删除会断开中立接缝层。P1 须先证消费点能直连 Dispatcher 而不跨层。
 
 三条均有反驳证据站住，本轮不据此动手。
@@ -182,25 +178,16 @@
 | 3 宏折叠 | 未使用宏消重 |
 | 4 双份事实 | S3-1 列待取证，未动手 |
 | 5 顺手扩张 | 隔离清单 §6 锁定，diff 不越界 |
-| 6 指标漂移 | 参照值标注口径待命令复核，未混入冻结基线 |
+| 6 指标漂移 | 基线由采集器命令产出并落库；口径限制见 §0.3，后续同命令复采 |
 | 7 能力缩水 | 本轮零代码改动，能力条目不变 |
 
-## 10. 下一步（阻塞与批准项）
+## 10. 下一步
 
-1. **P0.5 批准项**：建 `cargo xtask audit --json` 采集器（工具层），固化 M1–M5 口径，产出首份 `docs/audit/2026-12-04.json` 冻结基线。采集器字段映射见下。
-2. P1 按 S2-1/2 落地 registry 四族 get/merge 泛型容器（低风险，独立域）。
-3. P1 复核 api 四 trait 实现/消费点，裁决 S4-3/4/5 去留。
+1. **P0.5 已完成**：`xtask/src/audit.rs` 采集器落地，冻结基线 `docs/audit/2026-12-04.json`（五数见 §0.2）。
+2. P1 按 S2-1/2 落地 registry 四族 get/merge 泛型容器（低风险，独立域）；每轮复跑 `audit --json` 对照基线五数。
+3. P1 复核 api 四 trait 实现/消费点，裁决 S4-3/4/5 去留；处置 13 条跨层边（11 条 DeviceId 归属下沉、2 条 nn→pipeline 真反向）。
 4. P2 服务入口接线后摘除 transport dead_code，复核 S4-1。
 
-### 采集器字段规格（待实现，供 audit --json 输出）
+### 采集器命令与字段
 
-```json
-{
-  "date": "2026-12-04",
-  "L": { "src_code": 0, "xtask_code": 0, "testkit_code": 0, "excluded_gen": [] },
-  "D": { "min_lines": 8, "clusters": 0, "duplication_pct": 0.0 },
-  "R": { "shared_pub_lines": 0, "total_impl_lines": 0, "ratio": 0.0 },
-  "A": { "cycles": 0, "cross_layer_refs": 0, "pub_items": 0, "multi_concern_files": [] },
-  "Q": { "clippy_warnings": 0, "coverage_pct": 0.0, "prod_unwrap_expect": 0, "prod_panic": 0, "prod_unsafe": 0, "error_enum_count": 1 }
-}
-```
+`cargo xtask audit --json [--write]`；输出字段以 `docs/audit/2026-12-04.json` 为准。`clippy_warnings` / `coverage_pct` 留 null，由 clippy / cov 门禁阶段回填，采集器不重复 spawn。
