@@ -1,6 +1,7 @@
 # A1 · S3a 设备缓冲（alloc/free/destroy）实施清单
 
 > 状态：动工前拆解，**未写生产码**。本文只做字段级改动点、接缝与待裁决盘点，供 S3a 定稿后落码。
+> 落地注记（2026-12-04，本机 Metal 模板）：未走 `VendorDriver` 注入槽，分配/上下行经内核 `Ctx/bridge` 收口为 `DevBuf` 句柄（定稿 A）；`alloc/free/upload/download` 槽在 `Bridge` 解析，native  VendorKernel 读取，libloading 族仍 `None` 降级。句柄显式 `release`、幂等置 `-1`，首版不挂 `Drop`（裁决 6.4）。`Storage::alloc` 设备分支未接通，设备缓冲由内核侧产出（定稿 A）。
 > 关联：`phase2-a1-s1s3-ffi-contract.md`（FFI 契约定稿）、`phase2-a1-x2-metal-gap.md`（G1–G9 缺口）。
 > 基线：NCLOC 24993 / 82，633 passed / 8 skipped / 0 failed。
 

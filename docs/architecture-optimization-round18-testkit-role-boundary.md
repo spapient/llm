@@ -1843,6 +1843,29 @@ out[n,h]      = Σ_r out_r[r,n,h] · outproj[r,n,h]    # mimo_o 秩压缩；无 
 **④ 计数与闸门**：未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **976 passed / 0 failed / 7 ignored**、opencl **994 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
 
 
+### 28.33 数据侧 Dataset/Batcher/DataLoader + 通信侧 concrete 通信器 / RPC 帧 / 工厂
+
+补齐台账既有赤字（数据集入口、具体通信器）：新增 `src/data/` 与 `src/comm/` 两条独立子树，均不回引未落地的张量设备搬运 / 自动微分链。
+
+**① 数据侧（`src/data/`）**
+- `dataset.rs`：`Dataset` 端口（`len` / `is_empty` / `sample`，关联样本类型 `Sample: Clone+Send+Sync`）+ `VecDataset` 内存 concrete；越界样本回 `InvalidState`。
+- `batcher.rs`：`BatchConfig{batch_size, drop_last, shuffle, seed}` 校验批大小 >0；`split` 把一轮索引切定长批，末批按 `drop_last` 丢弃或保留；`Batch{indices, samples}`。
+- `loader.rs`：`DataLoader` 一轮流程 = 全量下标 → 分布式 rank 切片 → 确定性洗牌（`XorShift64`，种子 + epoch 派生随机流）→ 切批 → 按批下标回取样本；`DistributedSampler{rank,world,shuffle,seed,epoch}` 洗牌后按路模取子集，校验 rank<world；`advance_epoch` 换洗牌流。空数据集返回空批序列。
+- 边界：数据层只持有样本与下标，不绑 `TensorView` / 设备；张量化与设备搬运在训练步闭包内完成；样本 padding（序列补位）未做，属张量化层职责。
+
+**② 通信侧（`src/comm/`）**
+- `local.rs`：`LocalCommunicator` 按 `world` 建组，`LocalCommunicator::world(n)` 返回对等句柄组。集合族经共享阶段槽 + 条件变量 rendezvous：各 rank 登记输入，末到者聚合并回写结果，其余等待结果就绪。真实实现 `all_reduce`（Sum/Mean/Max/Min）、`all_gather`（dim0 拼接，rank 序）、`reduce_scatter`（聚合后各 rank 按自身坐标切 dim0 块）、`broadcast`（root 槽覆盖）；P2P 按 `[dest][src]` 队列收发；`barrier` 到齐计数放行。多线程并行夹具对拍集合语义与 P2P 回环。
+- `frame.rs`：`TensorFrame{dtype, dims, bytes}` 自描述线帧，布局 `dtype_tag(u32)·rank(u32)·dims(u32)·payload_len(u64)·payload`；`from_view` 物化主机连续缓冲，`encode` / `decode` 游标读帧，`to_view` 在指定设备还原。线支持 F32/F64/F16/BF16/I8/I32/I64/U8，量化块类型与未列窄类型显式拒绝。
+- `rpc.rs`：`RpcCommunicator` 连接矩阵（`from_streams` 装配每 peer 可选流），P2P `send/recv` 走帧长度前缀 + 流读写，loopback 回环夹具验证。跨进程集合握手（reduce/gather/scatter/broadcast/barrier 同步协议）返回 `NotImplemented`，不编伪聚合数值。
+- `factory.rs`：`CommBackend{InMemory,Rpc,Nccl}` + `CommConfig{backend,rank,world,endpoints}`；`validate` 校验坐标与 Rpc 端点数；`build` 产 `Box<dyn Communicator>`。`InMemory` 直装 `LocalCommunicator`；`Rpc` 连接引导（listener 接纳 + 端点握手）为部署编排槽位；`Nccl` 为 feature 门控槽位，仓内不引 FFI / 系统库，未启用显式报未实现。
+
+**③ 接线与边界**
+- 既有 `pipeline.rs` 注入点接受 `Option<&dyn P2PCommunicator>`；`LocalCommunicator` / `RpcCommunicator` 经 blanket impl 自动满足 `CollectiveCommunicator + P2PCommunicator → Communicator` 端口，pipeline / trainer 既有签名不改。
+- 通信聚合首版仅吃主机连续 F32 视图；窄浮点、设备侧句柄、非 0 维拼接显式拒绝。Trainer 单步管线不绑 Dataset：训练循环（遍历 loader 批 → 每批 `Trainer::step`）属上层编排，Trainer 职责仍限定单步清梯度→前向→反传→步进。
+- 未引新依赖（仓内仍仅 `toml`）；未登记新算子族 / 工厂。
+
+**④ 计数与闸门**：operators **36**、registry **38/31/28/3** 不变。lib **1014 passed / 0 failed / 7 ignored**、opencl **1032 passed / 0 failed / 7 ignored**、clippy **0 warning**；本轮 `data/` `comm/` 文件 fmt 干净（`src/device/driver.rs` 遗留未提交 import 排序 diff 非本轮产物，保留不动）。
+
 
 - **MIMO 秩投影入扫描**：`mimo_x` 秩外积已接进 `MimoScan` 状态写回（§28.12）；`mimo_z` SiLU 门控 + `mimo_o` 沿秩压缩的参考组合族已落地（§28.14 `MimoGate`）；九项子层参数槽已在构造期落进 `MimoMixer` 实例并遍历参数树（§28.15）；四件递归状态（angle/ssm/k/v）形状锚定与零初始化契约已落地（§28.16 `MimoState`）。残余是该组合族在层前向真正编进 scan 输出路径，以及 headdim × rank 混合进整层递归——组合内核当前只吃单 token 的 `out_r [R,N,H]`，层内逐 token 状态循环本体未接（P1）。
 - **段布局前向消费**：八段列偏移已由超参推导进蓝图段表（§28.8，1.5B 对账 9440），预处理算子在参考档串联贯通（§28.9），mixer 参数规格已回填蓝图并通过装配形状对账（§28.10），九槽实例已落进 `MimoMixer`（§28.15）；旧五段 `MambaBlock` 仍按旧五段段名 `seg_x/seg_dt/seg_b/seg_c/seg_z` 读 attrs 且保留不动，MIMO 八段独立容器族 `MimoBlock` 已落地（§28.20：八段段表构造期对账、工厂按 `seg_<name>/seg_<name>_hi` 读边界、蓝图 `mamba_block_spec` 已切族）；段表驱动列切 helper `split_projections` 已落地（§28.24 D3a），段内 reshape / 头维广播 helper `reshape` / `expand_axis` 已落地（§28.25 D3c），host 序列装配 `mimo_block_seq` 已把切段→重排→`mimo_step_seq` scan-gate 串成可单测纯函数链（§28.25 D4）；**序列前向**已接进 `MimoBlock::forward`：in_proj → 八段列切 → `mimo_block_seq` 栈上递归 → out_proj，零状态起流转、形状贯通夹具验证（§28.30）。残余：`forward_one` 增量单 token 跨调用缓存通道未接（trait 无状态入出参）；`B_norm/C_norm` 子层运行时挂接与 mixer 叶子单独前向未接；头维排列与工厂段名映射的运行时对账仍靠构造期规格。

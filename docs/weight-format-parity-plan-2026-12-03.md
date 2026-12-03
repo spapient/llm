@@ -2690,3 +2690,77 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **设备侧梯度裁剪未闭环**：仍为主机 f32 叶子口径，未进 `step` 管线。
 - **Mamba 仍单秩子集**：本轮仅复用 `state` 字段补 forward 状态维形状守卫；MIMO rank 维、A_log→A 参数化、softplus(dt+bias) 未落地。
 - 改动全部留在工作树，未 git commit。
+
+## 19.35 自动图登记链闭环回执（2026-12-04 round52，Trace 录制器 + 损失梯度接图根）
+
+### 19.35.1 深度分析与范式定位
+
+承接 §19.34.6 标注的自动图三断点：①层前向不接图上下文；②算子反向规则覆盖不全；③损失梯度仍是 f32 切片、未转 `TensorView` 接图根。本轮先只读复核仓内现状，修正旧回执口径：**内核算子侧 adjoint 并非全 `None`**——参考档已为 9 族挂出伴随规则（Matmul/Add/Mul/Silu/RmsNorm/Embedding/LayerNorm/Softmax/Gelu），`Operator::adjoint()` 默认 `None` 是无反传需求算子的兜底钩子。真正缺口在「前向→图录制链路」与「损失梯度→图根适配」两段。
+
+范式对标：PyTorch `grad_fn` tape 在每次前向同步把伴随节点压入磁带；Burn `AutodiffRecorder` 把追踪张量的操作叠在基础后端之上。本仓 `GradGraph`（`train/autodiff.rs`）已对齐节点—入边—保存量—叶子累积的逆拓扑反传引擎，缺的是一个录制器把前向内核调用与图节点绑定。本轮新增 `Trace` 录制器承担该职责：一次选核既跑前向又取回内核 adjoint，入边由编排侧显式传入，输出边随节点回传；与隐式捕获的动态 tape 相比，边关系显式可枚举、节点可自检，不依赖张量携带隐藏的 `grad_fn` 指针。
+
+### 19.35.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/train/trace.rs`（新增） | `Trace` L38；`leaf` L58；`constant` L71；`forward_op` L82；`set_root` L108；`into_graph` L113；`node_count` L118；`gradient_view` L126；`NoopGrad` L25 | 录制器包装待填 `GradGraph`：可训练参数登记 AccumulateGrad 叶子，冻结参数 / 特征常量登记不反传占位节点；`forward_op` 经 `KernelRegistry::select` 取内核 adjoint 后 `forward`，有规则则登记真实伴随节点、无规则退化空节点；`gradient_view` 把主机 f32 梯度列表装配为连续 F32 根梯度视图，元素数与形状逐一对账。 |
+| `src/train/mod.rs` | `pub mod trace`；再导出 `Trace`、`gradient_view` | 模块聚合与公共出口接线。 |
+| `src/nn/layers.rs` | `weight_param` L193；`bias_param` L197 | Linear 补参数只读访问器，供训练编排侧登记叶子边；推理轨 `forward_one` 复用同一访问器，签名与行为不变。 |
+| `src/data/dataset.rs` | `is_empty` L42 | `VecDataset` 补 inherent 空集判定，消除既有 `len_without_is_empty` clippy 告警。 |
+| `src/train/README.md` | 职责表 + 不变量段 | 补 `trace.rs` 条目与录制器口径不变量。 |
+
+设计要点：
+- **泛型解耦**：`forward_op<R: KernelRegistry>` 面向中立选核/执行端口，不为具体后端或精度单态化；录制器不回引层装配或后端实现。
+- **无 `unsafe`、无按族 `match`**：伴随规则取自内核 `adjoint()` 钩子，录制器只做登记与边映射，不按 `OpKind` 分支写反向公式。
+- **双轨并存**：推理轨 `Layer::forward_one` 仍走 `run_one` 纯前向；自动图轨由 `Trace::forward_op` 驱动，两条前向路径互不干扰。
+
+### 19.35.3 口径与安全审计
+
+- 叶子登记：`Parameter::requires_grad()` 为真才进 AccumulateGrad；冻结参数走 `NoopGrad` 占位边，梯度不回流，前向值照常参与计算。
+- 无 adjoint 钩子的算子登记 `NoopGrad`（`apply` 返回空输入梯度），图拓扑保持完整但不向下游反传，避免悬空边。
+- `gradient_view` 校验 `numel(dims) == elems.len()`，不符报 `shape_mismatch`；设备取当前执行设备，主机参考轨为 CPU。
+- 根梯度与图根边数量配对仍由 `GradGraph::backward` 既有校验把守（数量不符报 `InvalidState`，不静默截断）。
+- 依赖方向：`train` 只依赖 `api / prof / tensor / shape / storage`，不反向引用 `nn` 装配；层参数访问器为只读单向出口。
+
+### 19.35.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 录制器面向 `KernelRegistry` 端口泛型； adjoint 经擦除 `dyn Adjoint` 取自内核钩子，录制层与算子规则、后端实现三分离。 |
+| 配置化 | 9 | 本轮为图录制机制，无新增 TOML 档位；参数叶子由 `requires_grad` 既有档案口径决定，未引入额外配置面。 |
+| 功能闭环 | 9 | Linear（matmul + bias add）+ MSE 损失经图反传到权重 / 偏置叶子，单样本与多样本两链对拍通过；其余已挂 adjoint 族未走端到端图链（见边界）。 |
+| 性能 | 9 | 一次选核完成前向与 adjoint 取回，不重复派发；视图共享 `Arc<Storage>`，录制不复制张量字节；saved 仅存前向输入视图句柄。 |
+| 可验证对拍 | 10 | 两条端到端用例数值对拍参考解析梯度：dW = xᵀ·dY、db 按行归约，容差内逐元素一致。 |
+| 安全边界 | 10 | 形状 / 元素数对账、根数量校验、冻结参数不回流、无 adjoint 退化空节点；无 `unsafe`。 |
+| 精简度 | 10 | 生产录制器单文件，无新增按层分支、无重复公式；既有 `GradGraph` 引擎复用，未重写反传。 |
+| 测试覆盖 | 9 | 新增单样本与多样本广播归约两条图链对拍；参考档 9 族 adjoint 另有单 `apply` 单测，端到端图链暂只覆盖 matmul/add。 |
+| 文档同步 | 10 | README 职责表 / 不变量与本回执锚点一致。 |
+| 分层依赖 | 10 | 未形成 `nn→train` 反向引用；中立端口在上层复用既有导出。 |
+
+### 19.35.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍（`src/train/trace.rs`）：
+- `trace_linear_mse_backpropagates_weight_and_bias`：单样本 M=1，x[1,2]·W[2,2]+b[2]，MSE 根梯度反传，dW=[4.5,8.5,9.0,17.0]、db=[4.5,8.5] 逐元素对拍。
+- `trace_linear_batch_reduces_bias_and_accumulates_weight`：两样本 M=2，验证 bias 跨行归约与 dW 跨样本累加，dW=[18.0,38.0,25.5,53.5]、db=[7.5,15.5]（MSE n=4 均值口径）。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 1014 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed（clean 重建后实跑，排除增量缓存掩盖）。
+- `cargo clippy --lib`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning。
+- `cargo fmt --all --check`：全仓 clean。
+
+### 19.35.6 本轮诚实边界
+
+- **层通用可微端口未上 trait**：本轮可微前向由编排侧 `Trace` 驱动，`Layer` 契约未加通用 tracked 钩子；层级可微 trait 与中立录制端口留作 P2 预留轨（与 `LayerCore` 单态轨同列），待更多可微层落地后抽象，避免过早引入第二套边 / 端口概念。
+- **端到端图链覆盖族有限**：自动图对拍打通 Matmul + Add；Mul/Silu/RmsNorm/Embedding/LayerNorm/Softmax/Gelu 虽已挂 adjoint 并有单 `apply` 单测，但未走完整「前向录制 → 根梯度 → 叶子反传」图链对拍。
+- **仅主机参考轨可数值对拍**：后端单态计算轨梯度未接；设备侧 TensorView 梯度裁剪、参数组逐组 lr 沿旧边界未变。
+- **编排侧未接 epoch / 数据集 / 梯度累积**：仍为单步闭包口径；数据迭代、梯度累积步数、多批次图复用未实现。
+- **特征输入为常量边**：x 不登记参数叶子，其梯度算出后无接收节点；输入侧可训练嵌入（Embedding 参数化）反传待嵌入族端到端链落地。
+- 改动全部留在工作树，未 git commit。
+

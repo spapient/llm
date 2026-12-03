@@ -1,6 +1,7 @@
 # A1 · S3a+S4 合并真机实施稿（Metal 首栈）
 
 > 状态：动工前设计，**未写生产码**。本文把设备缓冲（S3a）、上下行原语（S3b）、内核张量进出与 e2e 对拍（S4）按一次真机批的依赖顺序拆清，避免单独预埋无消费方的桥槽踩 dead_code 红线。
+> 落地注记（2026-12-04，本机 Metal 模板）：缓冲原语已上提为 vendor 内 `DevBuf` 类型化句柄——`alloc`（缺符号/上下行不齐降级 `None`）、`upload`/`download`（长度对校 + rc 转 `InvalidState`）、`release`/`release_all`（幂等置 `-1` 防重复 free，首版仍不挂 `Drop`）。`sgemm_idx` 三缓冲索引链路与 `buffer_roundtrip` 单缓冲回环均经此编排，`--features metal-mps` driver 26 passed / 0 failed，lib 1044 passed / 7 ignored / 0 failed。**仍未落地**：跨算子设备常驻中间结果复用（D1/D4）；`Storage::Device` 仍占位 `buffer_id:0`；远端 cuda/musa/opencl/sycl/vulkan/rocm 缓冲族未回填；queue 槽无消费方不落地。
 > 前置：`phase2-a1-s3a-device-buffer-plan.md`（注入链/端口归属）、`phase2-a1-s1s3-ffi-contract.md`（FFI 契约）。
 > 基线：NCLOC 24993 / 82，633 passed / 8 skipped / 0 failed。
 

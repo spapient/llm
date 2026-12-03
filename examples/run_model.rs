@@ -101,8 +101,8 @@ fn main() {
         .host_bytes()
         .expect("host reference storage readable");
     let values: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .chunks(4)
+        .filter_map(|c| c.try_into().map(f32::from_le_bytes).ok())
         .collect();
     let nan = values.iter().filter(|v| v.is_nan()).count();
     let inf = values.iter().filter(|v| v.is_infinite()).count();

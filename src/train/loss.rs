@@ -1229,8 +1229,10 @@ mod tests {
     });
 
     crate::rstest!(loss_config_rejects_out_of_range_params, [] {
-        let mut cfg = LossConfig::default();
-        cfg.smoothing = Some(1.5);
+        let mut cfg = LossConfig {
+            smoothing: Some(1.5),
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
         cfg.smoothing = None;
         cfg.lp_power = Some(0.5);

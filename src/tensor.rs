@@ -13,6 +13,8 @@ use crate::storage::Storage;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+pub mod factory;
+
 #[derive(Debug, Clone)]
 pub struct TensorView {
     storage: Arc<Storage>,

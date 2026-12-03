@@ -1107,91 +1107,106 @@ mod native {
         }
 
         /// 桥内登记表索引句柄：单次内核调用内分配的设备缓冲。
-///
-/// 首版不挂 `Drop` 回收（契约 6.3：悬挂 / 重复 free 风险），由内核路径在各出口显式
-/// [`release`](Self::release)；`release` 幂等，置负句柄防重复释放。句柄独占、不派生
-/// `Clone`，避免两处持有同一登记表索引。
-struct DevBuf {
-    index: i64,
-    bytes: usize,
-    free: Option<FnFree>,
-    upload: Option<FnUpload>,
-    download: Option<FnDownload>,
-}
-
-impl DevBuf {
-    /// 经桥分配 `bytes` 字节的 Shared 缓冲；缺 `alloc`/上下行符号返回 `Ok(None)` 走主机降级
-    /// 路径，桥返回负索引记 `Err`，不标设备缓冲已接通。
-    fn alloc(bridge: &Bridge, bytes: usize) -> Result<Option<Self>> {
-        let (Some(alloc), Some(upload), Some(download)) =
-            (bridge.alloc, bridge.upload, bridge.download)
-        else {
-            return Ok(None);
-        };
-        // SAFETY: C ABI；`bytes` 按元素精度派生，dtype 标签首版保留 0。
-        let index = unsafe { alloc(bytes, 0) };
-        if index < 0 {
-            return Err(FrameError::InvalidState("device alloc failed".into()));
+        ///
+        /// 首版不挂 `Drop` 回收（契约 6.3：悬挂 / 重复 free 风险），由内核路径在各出口显式
+        /// [`release`](Self::release)；`release` 幂等，置负句柄防重复释放。句柄独占、不派生
+        /// `Clone`，避免两处持有同一登记表索引。
+        struct DevBuf {
+            index: i64,
+            bytes: usize,
+            free: Option<FnFree>,
+            upload: Option<FnUpload>,
+            download: Option<FnDownload>,
         }
-        Ok(Some(Self {
-            index,
-            bytes,
-            free: bridge.free,
-            upload: Some(upload),
-            download: Some(download),
-        }))
-    }
 
-    /// host → device；源字节数须与分配长度一致，否则记形状错误。
-    fn upload(&self, src: &[u8]) -> Result<()> {
-        let Some(upload) = self.upload else {
-            return Err(FrameError::InvalidState("native: llm_upload absent".into()));
-        };
-        if src.len() != self.bytes {
-            return Err(FrameError::shape_mismatch(&[self.bytes], &[src.len()]));
-        }
-        // SAFETY: 源区间长度经对校等于分配字节数；索引为桥登记表有效句柄。
-        let rc = unsafe { upload(self.index, src.as_ptr(), self.bytes) };
-        if rc != 0 {
-            return Err(FrameError::InvalidState(format!("native upload rc={rc}")));
-        }
-        Ok(())
-    }
-
-    /// device → host；目标字节数须与分配长度一致。
-    fn download(&self, dst: &mut [u8]) -> Result<()> {
-        let Some(download) = self.download else {
-            return Err(FrameError::InvalidState("native: llm_download absent".into()));
-        };
-        if dst.len() != self.bytes {
-            return Err(FrameError::shape_mismatch(&[self.bytes], &[dst.len()]));
-        }
-        // SAFETY: 目标区间长度经对校等于分配字节数；索引为桥登记表有效句柄。
-        let rc = unsafe { download(self.index, dst.as_mut_ptr(), self.bytes) };
-        if rc != 0 {
-            return Err(FrameError::InvalidState(format!("native download rc={rc}")));
-        }
-        Ok(())
-    }
-
-    /// 登记表索引（供索引内核按句柄取设备缓冲）。
-    fn index(&self) -> i64 {
-        self.index
-    }
-
-    /// 幂等回收：仅释放非负句柄，随后置 `-1` 防重复 free。
-    fn release(&mut self) {
-        if self.index >= 0 {
-            if let Some(free) = self.free {
-                // SAFETY: 索引为本句柄 alloc 得到且非负，每个出口至多回收一次。
-                let _ = unsafe { free(self.index) };
+        impl DevBuf {
+            /// 经桥分配 `bytes` 字节的 Shared 缓冲；缺 `alloc`/上下行符号返回 `Ok(None)` 走主机降级
+            /// 路径，桥返回负索引记 `Err`，不标设备缓冲已接通。
+            fn alloc(bridge: &Bridge, bytes: usize) -> Result<Option<Self>> {
+                let (Some(alloc), Some(upload), Some(download)) =
+                    (bridge.alloc, bridge.upload, bridge.download)
+                else {
+                    return Ok(None);
+                };
+                // SAFETY: C ABI；`bytes` 按元素精度派生，dtype 标签首版保留 0。
+                let index = unsafe { alloc(bytes, 0) };
+                if index < 0 {
+                    return Err(FrameError::InvalidState("device alloc failed".into()));
+                }
+                Ok(Some(Self {
+                    index,
+                    bytes,
+                    free: bridge.free,
+                    upload: Some(upload),
+                    download: Some(download),
+                }))
             }
-            self.index = -1;
-        }
-    }
-}
 
-/// 厂商预置内核：持 native 上下文 + 操作档位；前向经统一 C ABI。
+            /// host → device；`bytes` 须与分配长度一致，否则记形状错误。
+            ///
+            /// # Safety
+            /// 调用方保证 `src` 指向 `bytes` 字节有效可读区间。
+            unsafe fn upload(&self, src: *const u8, bytes: usize) -> Result<()> {
+                let Some(upload) = self.upload else {
+                    return Err(FrameError::InvalidState("native: llm_upload absent".into()));
+                };
+                if bytes != self.bytes {
+                    return Err(FrameError::shape_mismatch(&[self.bytes], &[bytes]));
+                }
+                // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；源区间由调用方保证有效。
+                let rc = unsafe { upload(self.index, src, bytes) };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("native upload rc={rc}")));
+                }
+                Ok(())
+            }
+
+            /// device → host；`bytes` 须与分配长度一致，否则记形状错误。
+            ///
+            /// # Safety
+            /// 调用方保证 `dst` 指向 `bytes` 字节有效可写区间。
+            unsafe fn download(&self, dst: *mut u8, bytes: usize) -> Result<()> {
+                let Some(download) = self.download else {
+                    return Err(FrameError::InvalidState(
+                        "native: llm_download absent".into(),
+                    ));
+                };
+                if bytes != self.bytes {
+                    return Err(FrameError::shape_mismatch(&[self.bytes], &[bytes]));
+                }
+                // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；目标区间由调用方保证有效。
+                let rc = unsafe { download(self.index, dst, bytes) };
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("native download rc={rc}")));
+                }
+                Ok(())
+            }
+
+            /// 登记表索引（供索引内核按句柄取设备缓冲）。
+            fn index(&self) -> i64 {
+                self.index
+            }
+
+            /// 批量幂等回收一组句柄（各出口统一调用，避免遗漏释放）。
+            fn release_all(slots: &mut [&mut DevBuf]) {
+                for slot in slots {
+                    slot.release();
+                }
+            }
+
+            /// 幂等回收：仅释放非负句柄，随后置 `-1` 防重复 free。
+            fn release(&mut self) {
+                if self.index >= 0 {
+                    if let Some(free) = self.free {
+                        // SAFETY: 索引为本句柄 alloc 得到且非负，每个出口至多回收一次。
+                        let _ = unsafe { free(self.index) };
+                    }
+                    self.index = -1;
+                }
+            }
+        }
+
+        /// 厂商预置内核：持 native 上下文 + 操作档位；前向经统一 C ABI。
         pub(crate) struct VendorKernel {
             def: OpDef,
             key: OpKey,
@@ -1304,13 +1319,7 @@ impl DevBuf {
                 n: usize,
             ) -> Result<Option<Vec<f32>>> {
                 let bridge = &self.ctx.bridge;
-                let (Some(f), Some(alloc), Some(upload), Some(download), Some(free)) = (
-                    bridge.sgemm_idx,
-                    bridge.alloc,
-                    bridge.upload,
-                    bridge.download,
-                    bridge.free,
-                ) else {
+                let Some(f) = bridge.sgemm_idx else {
                     return Ok(None);
                 };
                 if m * n == 0 {
@@ -1319,47 +1328,53 @@ impl DevBuf {
                 let ab = m * k * 4;
                 let bb = k * n * 4;
                 let cb = m * n * 4;
-                // SAFETY: C ABI；字节数按 f32 精度派生，dtype 标签首版保留 0。
-                let ai = unsafe { alloc(ab, 0) };
-                let bi = unsafe { alloc(bb, 0) };
-                let ci = unsafe { alloc(cb, 0) };
-                let idxs = [ai, bi, ci];
-                // 统一回收：仅释放本函数 alloc 得到的非负句柄，负句柄表示该槽分配失败、跳过。
-                let release = || {
-                    for i in idxs {
-                        if i >= 0 {
-                            // SAFETY: i 为本函数 alloc 返回且非负的登记表句柄，每个出口恰好回收一次。
-                            let _ = unsafe { free(i) };
-                        }
+                let mut slots = [
+                    DevBuf::alloc(bridge, ab)?,
+                    DevBuf::alloc(bridge, bb)?,
+                    DevBuf::alloc(bridge, cb)?,
+                ];
+                // 任一缓冲未接通：回收已分配句柄，整体回退主机指针路径。
+                if slots.iter().any(Option::is_none) {
+                    for slot in slots.iter_mut().flatten() {
+                        slot.release();
                     }
+                    return Ok(None);
+                }
+                let [mut a_buf, mut b_buf, mut c_buf] =
+                    slots.map(|slot| slot.expect("presence checked"));
+                // SAFETY: a/b 指向 host f32 切片，长度匹配 m·k / k·n。
+                if let Err(e) = unsafe {
+                    a_buf
+                        .upload(a.as_ptr() as *const u8, ab)
+                        .and_then(|_| b_buf.upload(b.as_ptr() as *const u8, bb))
+                } {
+                    DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
+                    return Err(e);
+                }
+                // SAFETY: 三缓冲长度匹配 m·k / k·n / m·n，索引为桥登记表有效句柄。
+                let rc = unsafe {
+                    f(
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        a_buf.index(),
+                        b_buf.index(),
+                        c_buf.index(),
+                    )
                 };
-                if ai < 0 || bi < 0 || ci < 0 {
-                    release();
-                    return Err(FrameError::InvalidState("device alloc failed".into()));
-                }
-                let rc1 = unsafe { upload(ai, a.as_ptr() as *const u8, ab) };
-                let rc2 = unsafe { upload(bi, b.as_ptr() as *const u8, bb) };
-                if rc1 != 0 || rc2 != 0 {
-                    release();
-                    return Err(FrameError::InvalidState(format!(
-                        "native idx upload rc={rc1}/{rc2}"
-                    )));
-                }
-                let rc = unsafe { f(m as i32, n as i32, k as i32, ai, bi, ci) };
                 if rc != 0 {
-                    release();
+                    DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
                     return Err(FrameError::InvalidState(format!(
                         "native sgemm_idx rc={rc}"
                     )));
                 }
                 let mut out = vec![0f32; m * n];
-                let rc3 = unsafe { download(ci, out.as_mut_ptr() as *mut u8, cb) };
-                release();
-                if rc3 != 0 {
-                    return Err(FrameError::InvalidState(format!(
-                        "native idx download rc={rc3}"
-                    )));
+                // SAFETY: out 长度 m·n，字节区间 cb 有效可写。
+                if let Err(e) = unsafe { c_buf.download(out.as_mut_ptr() as *mut u8, cb) } {
+                    DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
+                    return Err(e);
                 }
+                DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
                 Ok(Some(out))
             }
 
@@ -1400,37 +1415,22 @@ impl DevBuf {
             /// 计算仍走主机指针契约，设备缓冲原语借此贯通；缺 `alloc` 符号降级直通主机向量，
             /// 既有对拍路径不变（契约 6.4）。首版随调用结束显式 free，Drop 不挂回收（6.3/6.4）。
             fn buffer_roundtrip(&self, elems: Vec<f32>) -> Result<Vec<f32>> {
-                let Some(alloc) = self.ctx.bridge.alloc else {
+                let bytes = elems.len() * 4;
+                let Some(mut buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
+                    // 缺缓冲 / 上下行符号：直通主机向量，不标设备缓冲已接通（契约 6.4）。
                     return Ok(elems);
                 };
-                let bytes = elems.len() * 4;
-                // SAFETY: C ABI；bytes 为 f32 元素数 ×4，dtype 标签首版保留 0。
-                let idx = unsafe { alloc(bytes, 0) };
-                if idx < 0 {
-                    return Err(FrameError::InvalidState("device alloc failed".into()));
-                }
-                let free = self.ctx.bridge.free;
                 let mut result = vec![0f32; elems.len()];
-                match (self.ctx.bridge.upload, self.ctx.bridge.download) {
-                    (Some(upload), Some(download)) => {
-                        // SAFETY: 两个 f32 向量等长；字节区间各自有效，索引经桥登记表校验。
-                        let rc1 = unsafe { upload(idx, elems.as_ptr() as *const u8, bytes) };
-                        let rc2 = unsafe { download(idx, result.as_mut_ptr() as *mut u8, bytes) };
-                        if rc1 != 0 || rc2 != 0 {
-                            if let Some(f) = free {
-                                let _ = unsafe { f(idx) };
-                            }
-                            return Err(FrameError::InvalidState(format!(
-                                "native buffer xfer rc={rc1}/{rc2}"
-                            )));
-                        }
-                    }
-                    // 上下行符号不齐：回退直通主机向量，不标设备缓冲已接通。
-                    _ => result = elems,
+                // SAFETY: 两个 f32 向量等长；字节区间各自有效，索引经桥登记表校验。
+                let outcome = unsafe {
+                    buf.upload(elems.as_ptr() as *const u8, bytes)
+                        .and_then(|_| buf.download(result.as_mut_ptr() as *mut u8, bytes))
+                };
+                if let Err(e) = outcome {
+                    buf.release();
+                    return Err(e);
                 }
-                if let Some(f) = free {
-                    let _ = unsafe { f(idx) };
-                }
+                buf.release();
                 Ok(result)
             }
         }

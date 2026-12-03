@@ -2530,7 +2530,7 @@ mod tests {
         let err = match block.forward_one(
             &ctx,
             &kernels,
-            &fixture_f32(&[1, 8], &vec![0.0; 8]),
+            &fixture_f32(&[1, 8], &[0.0; 8]),
         ) {
             Err(e) => e,
             Ok(_) => panic!("mimo block forward must report unwired recurrent state"),

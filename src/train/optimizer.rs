@@ -752,8 +752,10 @@ mod tests {
     });
 
     crate::rstest!(sgd_config_rejects_out_of_range, [] {
-        let mut cfg = SgdConfig::default();
-        cfg.lr = -1.0;
+        let mut cfg = SgdConfig {
+            lr: -1.0,
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
         cfg.lr = 1e-3;
         cfg.momentum = 1.5;
@@ -761,8 +763,10 @@ mod tests {
     });
 
     crate::rstest!(adamw_config_rejects_out_of_range, [] {
-        let mut cfg = AdamWConfig::default();
-        cfg.beta2 = 1.2;
+        let mut cfg = AdamWConfig {
+            beta2: 1.2,
+            ..Default::default()
+        };
         assert!(cfg.validate().is_err());
         cfg.beta2 = 0.999;
         cfg.eps = 0.0;
