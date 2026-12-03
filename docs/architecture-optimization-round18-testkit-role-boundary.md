@@ -1880,10 +1880,10 @@ out[n,h]      = Σ_r out_r[r,n,h] · outproj[r,n,h]    # mimo_o 秩压缩；无 
 
 补厂商内核的静态描述轴。本层只做**语言 → 产物形态**映射与档案对账：不持有设备句柄、不触发编译、不产生内核数值；既有七栈实现真实形态以各栈档案头部注释与 registry.toml 预置名槽为事实依据。
 
-**① 抽象层（`src/device/shader.rs`）**
+**① 抽象层（`src/device/registry.rs` 内核形态轴段；原独立 `shader.rs` 已分摊并入）**
 - `KernelLanguage` 封闭轴：`Native / BlasLibrary / OpenClC / GlslSpirV / CudaC / MusaC / SyclCpp / MetalShader / HipC`，复用 `name_enum!` 生成名表往返；后五个为既有档案暂无精确键的预留自定义内核槽位。
 - `ArtifactKind` 产物形态：`Native / Blas / SourceJit / OfflineBinary`；产物由语言派生（`GlslSpirV→OfflineBinary`、`BlasLibrary→Blas`、其余 JIT 语言槽→`SourceJit`）。
-- `KernelSpec{stack, language, artifact, entry, work_group}`：`for_stack` 按栈装配、未知栈返回 `None` 交档案校验；`with_work_group` 链式附加三维工作组配置。
+- 原 `KernelSpec` 组装描述结构生产零构造零消费，随 `shader.rs` 删除一并移除；保留两轴仅做语言→产物映射与档案对账。
 
 **② 栈 → 语言 / 产物映射（既有实现事实口径）**：`native→Native/Native`；`cuda→BlasLibrary/Blas`（`cublasSgemm`）；`musa→BlasLibrary/Blas`（`mublasSgemm`）；`sycl→BlasLibrary/Blas`（`mklSgemm`）；`metal/metal-mps/metal-mpsgraph→BlasLibrary/Blas`（MPS 类名槽）；`opencl→OpenClC/SourceJit`（`sgemmXe` 内嵌 JIT）；`vulkan→GlslSpirV/OfflineBinary`（`vkSgemm`，`gemm_tiled.comp` 离线 SPIR-V）；`rocm→HipC` 预留、无 source。
 
