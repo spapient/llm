@@ -1,0 +1,74 @@
+# 残余负债清单（L1/L2 减码轮停机交接）
+
+> 交接基准：`docs/audit/2026-12-04-r13.json`（命令 `cargo run -p xtask -- audit --json` 产出，非手填）。
+> 冻结基线：`docs/audit/2026-12-04.json`（`9a0e8a6`），口径不得中途变更（F11）。
+> 停机判定：L1 可落地跨层边已清零；L2 冻结口径内正确性项已修；单轮可落地正收益假设耗尽，
+> 连续两轮 ΔL/L < 2%、R 不再上升。下列各项均属结构重构、口径变更或 P2 语义分析，不在本批减码轮内磨。
+
+## 0. 基准五数（r13 实时）
+
+| 维度 | 值 | 基线（冻结） | 说明 |
+| --- | --- | --- | --- |
+| L 手写 LOC | 35524 行 / 154 文件 | 35567 / 153 | 采集器自身实现与测试计入 |
+| D 重复 | 簇 2067 / 重复行 44 / 0.0012 | 2064 / 44 / 0.0012 | 8 行规范化窗口 |
+| R 复用率 | 594 / 1060 = 0.5604 | 594 / 1059 = 0.5609 | 子串包含近似口径 |
+| A 架构 | 环 0 / 跨层 4 / pub 1060 | 环 0 / 跨层 13 / pub 1059 | 跨层边见 §1 |
+| Q 质量 | unwrap+expect 59 / panic 7 / unsafe 61 / Error 出口 1 | 60 / 7 / 70 / 1 | R23 排除注释与标识符子串误命中后真实值 |
+
+门禁（r13 轮全绿）：lib 1116 passed / 7 ignored / 0 failed；testkit 172 / 22 / 0；cli 81 / 0；agent 18 / 0；xtask 47 / 0；clippy 0 warning；fmt 净。
+
+## 1. L1 架构残余跨层边（cross 4）
+
+采集器 `layer_of` 层表：L0 `api/std/tensor/dtype/shape/alloc/compress/data/meta/prof/tile/storage/registry/graph/strategy/profile/identity/capability`；
+L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3 `cli`。合法方向 L3→L2→L1→L0。
+
+| # | 边 | 锚点 | 事实定性 | 处置方案 | 优先级 | 解除/证伪条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | profile → device | `src/profile.rs:20` `FrameworkRegistry`；`registry()` :1007–1008、`active_adapter()` :1017 构造/返回装配产物 | L0 画像层调用 L2 装配注册表与 `Arc<dyn FrameworkAdapter>` | 随 #2 ProfileConfig 拆分，装配方法归 L2 装配侧 | P1 | 拆分后 profile 不再构造注册表；若 `Platform/Ports` 链成环则回退 |
+| 2 | profile → device | `src/profile.rs:21–24` 档案条目族 `DeviceConfig/DeviceArchive/FrameworkArchive/DriverArchive/FirmwareArchive/KernelArchive/DriverBinding/LinkMode`；字段 :791–805 | `ProfileConfig` 混 L0 中立画像 + L2 档案聚合 + L1 训练配置（职责混杂 M4） | 甲：Archive 条目族分轮下沉 L0 中立档案定义；乙：拆 `ProfileConfig` 为画像/档案/train 三结构体 | P1（甲分轮）/ P2（乙） | 甲：条目反向引用 `device` 装配实现成环即止；乙：破坏 `merge` :813 三层合并对拍即回退 |
+| 3 | profile → train | `src/profile.rs:35/:808` `TrainConfig/LossConfig/LossSet/LrSchedulerConfig/OptimizerConfig` | `train` 字段生产段零外部消费方，属预留能力（C1 不得删）；L0 持有 L1 配置 | 随 #2 乙方案拆分，train 配置归 L1 持有方；本轮保留 | P2 | 若出现 train 配置真实装配消费点，前置拆分 |
+| 4 | reference → device | `src/reference.rs:4847` `mod bridge` 内 `FrameworkArchive/KernelArchive` | **隔离段另案**，不属本批减码；reference 生产逻辑隔离 | 隔离复核轮单独处置 | P3 | 解除隔离后按端口持有/非法反向/层级归属三类重判 |
+
+### 1.1 H-prof 三方案阻塞测绘结论（#126 / #128）
+
+- **甲 Archive 下沉**：条目值类型依赖已核全 L0（`capability/dtype/identity/prof/strategy/std`），文件内无 `Platform/FrameworkAdapter/Arc<dyn>` 回环。阻塞：`device/registry.rs` 2114 行值条目 / TOML `parse_*` / `validate` / `merge_by_key` / 测试全交织；`framework.rs` 装配实现把 Archive 条目作为入参深度消费（`all(archive)`、`from_archives(...)`、`compiled(frameworks)`）。单轮切值块 diff 超限，须先分离解析/校验辅助归属，分多轮进行。
+- **乙 拆 ProfileConfig**：波及 `merge` :813、`resolve` :832、`load_device_file` 装载链路；持有/传参方含 `registry::from_profile`、`pipeline::assemble_dispatcher`、`context::from_profile`、`cli/app.rs` 六字段直读、`driver.rs` 七处 `load_shipped`。拆分增跨结构体接线代码，违反 C5 净增为负；列后批结构负债。
+- **丙 profile 上调 L2**：可消 profile→device 同层，但残留 profile→train(L1) 反向，且把 `precision/parallel/quant/engine/operators` 纯中立画像抬错层，违反职责单一（C2）；**否决**。
+
+## 2. L2 采集器口径负债（冻结基线内不动）
+
+| # | 维度 | 现状近似 | 收紧方向 | 阻塞 | 优先级 |
+| --- | --- | --- | --- | --- | --- |
+| 5 | M3 复用率 | `reuse()` pub 名全文 `contains`，≥2 文件计 shared；子串寄生（`CompressParallelConfig` 含 `ParallelConfig`）与短名（`i64/u8/f32/has/set/get`）误命中。复刻：子串 shared 492 / 词边界 454 / dropped 38 | 引用判定改标识符词边界 + 排除注释行 | **F11**：基线 R 0.5604 基于子串口径，改判定即变更 M3，须另开口径评审轮并重新冻结基线，不得夹带减码轮 | P2 |
+| 6 | M2 同构 | 8 行规范化窗口哈希，未做 AST 语义同构；`duplicated_lines` 按跨文件去重规范化行计 | P2 语义同构分析 | 类型解析为词面近似（采集器注释 :5 已声明） | P3 |
+| 7 | M4 职责混杂 | `multi_concern` 仅按 `type_count > 1` 判文件，未区分同概念族与跨概念混杂 | 概念族聚类判定 | 同上词面近似 | P3 |
+| 8 | M5 红线 | 字符串字面量内出现 `unwrap(/panic!/unsafe` 仍计入（例：`audit.rs:182` 字符串 `"panic!"`） | 词法引号解析排除 | P2 词法分析 | P3 |
+| 9 | 门禁回填 | `clippy_warnings` / `coverage_pct` 置 null | 门禁阶段 spawn clippy / 覆盖率工具回填 | 采集器不 spawn 外部工具（F12 禁手填）；设计如此 | P2（门禁轮） |
+
+## 3. L3 driver FFI 桥 unsafe 边界（不参与减码）
+
+- `src/device/driver.rs` 承载七栈 FFI 桥 `unsafe` 块与 `unsafe extern "C" fn` 类型签名，属 ADR-19-3 既定 unsafe 边界。
+- 清单内 unsafe 61 中 driver.rs 占大头（独立脚本统计约 46），按架构决议保留，不在本轮减码/去 unsafe 范围。
+- 其余 unsafe 落点：`storage.rs`（mmap 裸指针）、`alloc/measure.rs`（GlobalAlloc 实现）、`reference.rs`（隔离段）、`std/cache.rs`（libc fallocate）。
+
+## 4. L4 隔离在途未复核
+
+- 隔离清单（本批提交均未 add）：`src/reference.rs`、`src/engine/*`、`src/weight/*`、`src/nn/*` 生产逻辑；driver 七栈 FFI 桥 unsafe 边界。
+- 工作树并行在途文件（不属本轮产物，提交时保留未 add）：`docs/refactor-prompt-contract-config.md`、`src/nn/nn-design.md`（D）、`docs/COMPARISON-2026-12-04-r23-24dim.md`、`docs/COMPARISON-2026-12-04-r24-24dim.md`、`src/nn/README.md`。
+- 复核轮入口：解除隔离后逐条核能力条目（C1）、跨层边（C2）、红线（Q1）与测试覆盖（C3）。
+
+## 5. L5 transport HTTP/SSE 接线（P2 能力轮）
+
+- `InferenceService` 端口待 transport 入口接线后复核去留；HTTP Range 远程后端、SSE 服务闭环属能力轮，不在减法重构范围。
+- 接线完成前，相关端口与 `ProfileConfig` 档案聚合字段的复用/去留判定保留，不预先抽抽象（F8）。
+
+## 6. Q 红线存量（后续质量轮）
+
+- unwrap+expect 59 / panic 7 / unsafe 61 / Error 出口 1。Error 出口满足 Q2 单一枚举；红线存量按文件分布属后续质量轮逐处收敛，收敛前须证不变量并注释理由（Q1）。
+- 注意：testkit / xtask / agent 内联测试与夹具段的 unwrap 不计入生产红线由 `production_lines` 切除；采集器 ROOTS 内含测试夹具目录，口径以 JSON 生产段计数为准。
+
+## 7. 口径与反作弊声明
+
+- 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..13}.json` 与冻结基线 `2026-12-04.json` 并列保留，未覆盖基线（F11/F12）。
+- 本批落地轮次：R21 context 层号修正（cross 5→4）、R23 红线计数收紧（注释行 + unsafe 词边界）；其余 R22/R24 为只读测绘。
+- 未发生：删功能换绿（F1）、注释代码（F2）、`#[cfg(any())]`（F3）、逻辑藏宏/TOML 字符串（F4）、降断言/跳用例/吞错误（F5）、搬 examples/docs/testkit（F6）、v2 平行重写（F7）、零消费者抽象留存（F8）、只加不删（F9）、trait 冒充复用（F10）、改统计口径（F11）、手填数字（F12）。
