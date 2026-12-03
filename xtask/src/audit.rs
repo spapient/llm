@@ -167,11 +167,20 @@ fn analyze(path: &Path) -> Option<FileReport> {
     let mut uses = Vec::new();
     let mut error_enums = 0;
     let mut type_count = 0;
+    let mut prod_unwrap_expect = 0;
+    let mut prod_panic = 0;
+    let mut prod_unsafe = 0;
     for line in prod {
+        let is_code = classify(line) == "code";
         match classify(line) {
             "blank" => blanks += 1,
             "comment" => comments += 1,
             _ => code += 1,
+        }
+        if is_code {
+            prod_unwrap_expect += count_matches(line, "unwrap(") + count_matches(line, "expect(");
+            prod_panic += count_matches(line, "panic!");
+            prod_unsafe += keyword_count(line, "unsafe");
         }
         pub_names(line, &mut pub_items);
         use_modules(line, &mut uses);
@@ -182,11 +191,6 @@ fn analyze(path: &Path) -> Option<FileReport> {
             error_enums += 1;
         }
     }
-    let prod_text = prod.join("\n");
-    let prod_unwrap_expect =
-        count_matches(&prod_text, "unwrap(") + count_matches(&prod_text, "expect(");
-    let prod_panic = count_matches(&prod_text, "panic!");
-    let prod_unsafe = count_matches(&prod_text, "unsafe");
     let module = module_of(path);
     Some(FileReport {
         path: path.display().to_string(),
@@ -207,6 +211,24 @@ fn analyze(path: &Path) -> Option<FileReport> {
 
 fn count_matches(text: &str, needle: &str) -> usize {
     text.matches(needle).count()
+}
+
+/// 关键字词边界计数：前后字符均非字母数字/下划线，避免命中 `prod_unsafe` 等标识符子串。
+fn keyword_count(line: &str, kw: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(kw) {
+        let pos = start + rel;
+        let prev = pos.checked_sub(1).map(|b| bytes[b]).unwrap_or(0);
+        let next = bytes.get(pos + kw.len()).copied().unwrap_or(0);
+        let boundary = |c: u8| !(c.is_ascii_alphanumeric() || c == b'_');
+        if boundary(prev) && boundary(next) {
+            count += 1;
+        }
+        start = pos + 1;
+    }
+    count
 }
 
 /// 行规范化：去首尾空白、压空格、标识符与数字字面量归一为 `_`，符号保留，供同构重复窗口哈希。
@@ -513,5 +535,21 @@ mod tests {
 
     rstest!(normalize_drops_identifiers_and_literals, [] {
         assert_eq!(normalize("let x = 42;"), normalize("let y = 7;"));
+    });
+
+    rstest!(redline_excludes_doc_comment_lines, [] {
+        // 模块 doc 注释里的 `.expect("numel")` 示例片段不计入生产红线；comment 行不进 code 分支。
+        let doc = "//!     assert_eq!(shape.numel_checked().expect(\"numel\"), 24);";
+        assert_eq!(classify(doc), "comment");
+        assert_eq!(count_matches(doc, "expect("), 1);
+        let code = "let v = shape.numel_checked().expect(\"numel\");";
+        assert_eq!(classify(code), "code");
+    });
+
+    rstest!(keyword_count_respects_identifier_boundary, [] {
+        assert_eq!(keyword_count("let _ = unsafe { x };", "unsafe"), 1);
+        assert_eq!(keyword_count("unsafe fn alloc(&self) -> *mut u8", "unsafe"), 1);
+        assert_eq!(keyword_count("prod_unsafe: usize,", "unsafe"), 0);
+        assert_eq!(keyword_count("unsafe_extern_fn", "unsafe"), 0);
     });
 }
