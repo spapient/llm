@@ -6,6 +6,7 @@ use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
 use crate::std::remote::RemoteTransport;
+use crate::std::wire::RangeSource;
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(unix)]
@@ -62,6 +63,17 @@ pub trait LazySource: Send + Sync {
     ///
     /// 越界、溢出或容量不符返回 [`FrameError::Format`]；读不出来由具体后端给类别。
     fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
+}
+
+/// 惰性后端即满足中立区间源契约：解析回路只依赖 [`RangeSource`]，不绑定本层惰性语义。
+impl<T: LazySource + ?Sized> RangeSource for T {
+    fn len(&self) -> usize {
+        LazySource::len(self)
+    }
+
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+        LazySource::read_into(self, offset, len, out)
+    }
 }
 
 /// 持有向量的按需读入后端：测试夹具与已物化进内存的装配路径复用。
@@ -871,16 +883,16 @@ mod tests {
 
     crate::rstest!(lazy_owned_reads_interval_and_rejects_bounds, [] {
         let source = LazyOwned::new(vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(source.len(), 6);
+        assert_eq!(LazySource::len(&source), 6);
         assert!(!source.is_empty());
         let mut out = [0u8; 3];
-        source.read_into(2, 3, &mut out).expect("read");
+        LazySource::read_into(&source, 2, 3, &mut out).expect("read");
         assert_eq!(out, [3, 4, 5]);
 
         let mut bad = [0u8; 3];
-        assert!(source.read_into(5, 3, &mut bad).is_err());
+        assert!(LazySource::read_into(&source, 5, 3, &mut bad).is_err());
         let mut short = [0u8; 2];
-        assert!(source.read_into(0, 3, &mut short).is_err());
+        assert!(LazySource::read_into(&source, 0, 3, &mut short).is_err());
     });
 
     crate::rstest!(lazy_source_is_send_sync, [] {
@@ -1095,7 +1107,7 @@ mod tests {
         let path = std::env::temp_dir().join("llm-storage-lazy-file.bin");
         std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
         let source = LazyFile::open(&path).expect("open");
-        assert_eq!(source.len(), 6);
+        assert_eq!(LazySource::len(&source), 6);
         let storage =
             Storage::from_lazy(Arc::new(source), 1, 3, DType::U8, DeviceId::cpu(), None).expect("lazy");
         assert!(!storage.is_resident());
@@ -1126,14 +1138,14 @@ mod tests {
         let path = std::env::temp_dir().join("llm-storage-lazy-mmap.bin");
         std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
         let source = LazyMmap::open(&path).expect("open mmap lazy");
-        assert_eq!(source.len(), 6);
+        assert_eq!(LazySource::len(&*source), 6);
         let mut out = [0u8; 3];
-        source.read_into(1, 3, &mut out).expect("read");
+        LazySource::read_into(&*source, 1, 3, &mut out).expect("read");
         assert_eq!(out, [20, 30, 40]);
         let mut bad = [0u8; 3];
-        assert!(source.read_into(5, 3, &mut bad).is_err());
+        assert!(LazySource::read_into(&*source, 5, 3, &mut bad).is_err());
         let mut short = [0u8; 2];
-        assert!(source.read_into(0, 3, &mut short).is_err());
+        assert!(LazySource::read_into(&*source, 0, 3, &mut short).is_err());
         let _ = std::fs::remove_file(&path);
     });
 

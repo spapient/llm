@@ -284,6 +284,22 @@ impl<'a> Writer<'a> {
     }
 }
 
+// ── 区间源端口 ────────────────────────────────────────────────────────────────
+
+/// 只读区间源：按偏移 / 长度把一段字节拷进调用方缓冲，不要求整包驻留。
+///
+/// 基础层通用契约：内存 / 文件 / mmap / 远程后端各自适配；上层惰性后端在此之上补
+/// 空判定、并发等语义。解析中央目录等只读回路只依赖本端口，不反向绑定具体后端。
+pub(crate) trait RangeSource {
+    /// 源承载的总字节数。
+    fn len(&self) -> usize;
+
+    /// 把 `[offset, offset + len)` 段拷进 `out`；`out` 长度须等于 `len`。
+    ///
+    /// 越界、溢出或容量不符返回 [`FrameError::Format`]；读不出来由具体后端给类别。
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

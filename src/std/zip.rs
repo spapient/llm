@@ -6,7 +6,7 @@
 
 use crate::std::crc::Crc32;
 use crate::std::error::{bad, FrameError, Result};
-use crate::std::wire::{le_u16, le_u32, le_u64};
+use crate::std::wire::{le_u16, le_u32, le_u64, RangeSource};
 
 // ── ZIP STORED 核心 ─────────────────────────────────────────────────────────────
 
@@ -49,15 +49,6 @@ impl ArchiveEntry {
     }
 }
 
-/// 区间读入源：目录解析按偏移 / 长度供给一次读入，不要求整包驻留。与上层 [`crate::storage::LazySource`]
-/// 同构，基础层自定义边界避免反向依赖；适配由调用层完成。
-pub(crate) trait RangeSource {
-    /// 源承载的总字节数。
-    fn len(&self) -> usize;
-    /// 把 `[offset, offset + len)` 段拷进 `out`；`out` 长度须等于 `len`。
-    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
-}
-
 /// 只持有成员目录（名字 / 方法 / 绝对区间）的档案索引，不借用整包字节；供惰性装载回路从
 /// [`RangeSource`] 区间解析中央目录，存储成员字节不在装配期读入。
 #[derive(Debug, Default)]
@@ -68,7 +59,7 @@ pub(crate) struct ArchiveIndex {
 impl ArchiveIndex {
     /// 从区间源解析中央目录：尾部窗口定位 EOCD → 读中央目录段 → 逐条解析成员区间。
     /// 条目数谎报超规模先拒绝；ZIP64 宽字段 / 多盘归档首版显式不支持（仓内写出只产窄 STORED）。
-    pub(crate) fn read(source: &dyn RangeSource, max_entries: usize) -> Result<Self> {
+    pub(crate) fn read<S: RangeSource + ?Sized>(source: &S, max_entries: usize) -> Result<Self> {
         let file_len = source.len();
         let eocd = locate_eocd_source(source, file_len)?;
         let mut eocd_buf = [0u8; 22];
@@ -188,7 +179,7 @@ fn dir_record(central: &[u8], at: usize, file_len: usize) -> Result<(DirRecord, 
 }
 
 /// 本地头起点：区间读 30 字节固定段，签名对得上则按名字 / extra 长度推数据起点。
-fn local_start_source(source: &dyn RangeSource, local: usize) -> Result<usize> {
+fn local_start_source<S: RangeSource + ?Sized>(source: &S, local: usize) -> Result<usize> {
     let mut head = [0u8; 30];
     source.read_into(local, 30, &mut head)?;
     if le_u32(&head, 0, "zip u32")? != LOCAL_SIG {
@@ -202,7 +193,7 @@ fn local_start_source(source: &dyn RangeSource, local: usize) -> Result<usize> {
 }
 
 /// 尾部窗口反向定位 EOCD：窗口长 `22 + 65535`，返回 EOCD 绝对偏移。
-fn locate_eocd_source(source: &dyn RangeSource, file_len: usize) -> Result<usize> {
+fn locate_eocd_source<S: RangeSource + ?Sized>(source: &S, file_len: usize) -> Result<usize> {
     let window_len = (22 + 65535).min(file_len);
     let window_start = file_len - window_len;
     let mut window = vec![0u8; window_len];

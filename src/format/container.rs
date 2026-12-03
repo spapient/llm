@@ -18,23 +18,10 @@ use crate::format::wire::{
 use crate::format::{limits, spec, WeightCodec};
 use crate::std::error::Result;
 use crate::std::json::{parse, Json};
-use crate::std::zip::{build_stored, Archive, ArchiveIndex, RangeSource};
+use crate::std::zip::{build_stored, Archive, ArchiveIndex};
 use crate::storage::LazySource;
 use crate::weight::{FormatKind, WeightBag};
 use std::sync::Arc;
-
-/// 上层按需后端 → zip 区间读源适配：基础层 `RangeSource` 不反向依赖 storage，签名同构委托。
-struct LazyRange(Arc<dyn LazySource>);
-
-impl RangeSource for LazyRange {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        self.0.read_into(offset, len, out)
-    }
-}
 
 /// 按成员表装配 ZIP STORED 归档：名字与多段有序字节一一对应，分段落盘直接追加进 `out`。
 fn store_members(out: &mut Vec<u8>, members: Vec<(String, Vec<&[u8]>)>) {
@@ -83,7 +70,7 @@ impl WeightCodec for PickleContainer {
         _head: &[u8],
         _file_len: usize,
     ) -> Result<WeightBag> {
-        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let arch = ArchiveIndex::read(source.as_ref(), limits().max_prealloc)?;
         let declared = spec(FormatKind::Torch);
         let index_name = declared.index_member.as_str();
         let index_entry = arch.entry_where(index_name, |e| e.name().ends_with(index_name))?;
@@ -119,7 +106,7 @@ impl WeightCodec for PickleContainer {
         _head: &[u8],
         _file_len: usize,
     ) -> Result<InspectedFile> {
-        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let arch = ArchiveIndex::read(source.as_ref(), limits().max_prealloc)?;
         let declared = spec(FormatKind::Torch);
         let index_name = declared.index_member.as_str();
         let index_entry = arch.entry_where(index_name, |e| e.name().ends_with(index_name))?;
@@ -246,7 +233,7 @@ impl WeightCodec for ArrayContainer {
             crate::weight::ledger::check_geometry(&bag)?;
             return Ok(bag);
         }
-        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let arch = ArchiveIndex::read(source.as_ref(), limits().max_prealloc)?;
         let suffix = &spec(FormatKind::Numpy).member_suffix;
         let mut members = 0usize;
         for entry in arch.entries() {
@@ -288,7 +275,7 @@ impl WeightCodec for ArrayContainer {
                 entries,
             });
         }
-        let arch = ArchiveIndex::read(&LazyRange(source.clone()), limits().max_prealloc)?;
+        let arch = ArchiveIndex::read(source.as_ref(), limits().max_prealloc)?;
         let suffix = &spec(FormatKind::Numpy).member_suffix;
         let mut entries = Vec::new();
         let mut members = 0usize;
