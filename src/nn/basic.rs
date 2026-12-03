@@ -1,7 +1,7 @@
 //! 基础族内置层：线性、嵌入、归一化、激活、门控 MLP 与组合容器。
 //!
 //! 叶子层参数登记进 [`ParamStore`]，遍历 / state dict 递归复用 [`Module`] 默认实现；
-//! 每层只声明族标识、属性表与前向本体。SSM/MIMO 族见 [`super::layers`]。
+//! 每层只声明族标识、属性表与前向本体。SSM/MIMO 族见 [`super::ssm`]。
 
 use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
 use crate::leaf_store;

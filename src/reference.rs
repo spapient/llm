@@ -17,7 +17,7 @@ pub(crate) mod host {
     //! 参考内核在 [`HostScalar`] 边界上单态化；视图解码为连续 [`Slice`]，数学 helper 只吃
     //! 物化向量，计算后再编码回 [`TensorView`]。设备侧不透明存储在此边界显式拒绝。
 
-    /// MIMO 投影八段计数；对齐 `nn::layers::MIMO_BLOCK_SEGS`（reference 不反向依赖 nn，
+    /// MIMO 投影八段计数；对齐 `nn::ssm::MIMO_BLOCK_SEGS`（reference 不反向依赖 nn，
     /// 段序约定在 [`mimo_block_seq`] 注释固化）。
     pub(crate) const MIMO_BLOCK_SEG_COUNT: usize = 8;
 

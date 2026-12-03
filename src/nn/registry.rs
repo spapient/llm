@@ -1,6 +1,6 @@
 //! 内置层族注册表：工厂闭包按蓝图族名派发，核心不写按具体层的 `match` 分支。
 //!
-//! 新层族 = 层结构体 + 前向实现（见 [`super::layers`]）+ 一条构造闭包经
+//! 新层族 = 层结构体 + 前向实现（见 [`super::basic`] / [`super::ssm`]）+ 一条构造闭包经
 //! [`LayerRegistry::register`] 加入本注册表，不改派发代码。
 
 use crate::nn::basic::{
@@ -8,10 +8,10 @@ use crate::nn::basic::{
 };
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
-use crate::nn::layers::{
+use crate::nn::spec::LayerSpec;
+use crate::nn::ssm::{
     MambaBlock, MambaBlockConfig, MambaLayer, MambaMixer, MimoBlock, MimoMixer, MIMO_BLOCK_SEGS,
 };
-use crate::nn::spec::LayerSpec;
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
 use std::sync::Arc;
