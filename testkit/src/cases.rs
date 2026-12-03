@@ -73,6 +73,7 @@ use llm::shape::MemoryLayout;
 use llm::std::rng::Rng;
 use llm::tensor::TensorView;
 use llm::train::{Optimizer, Sgd, SgdConfig};
+use llm::weight::{FormatKind, WeightBag, WeightEntry};
 
 /// 单轮输入字节规模（4 KiB）：保证 release 下单轮耗时可测，又不撑大采样预算。
 const BENCH_BYTES: usize = 4096;
@@ -222,13 +223,19 @@ impl Boundary for JsonRoundtrip {
 pub struct ShapeArithmetic {
     shape: llm::shape::Shape,
     coord: Vec<usize>,
+    ops: Option<u64>,
 }
 
 impl ShapeArithmetic {
     pub fn new() -> Self {
+        Self::from_spec(None)
+    }
+
+    fn from_spec(spec: Option<&CaseSpec>) -> Self {
         Self {
             shape: llm::shape::Shape::new(&[4, 1024, 256]),
             coord: vec![1, 2, 3],
+            ops: spec.and_then(|s| s.ops),
         }
     }
 }
@@ -249,7 +256,7 @@ impl Boundary for ShapeArithmetic {
     }
 
     fn ops_per_iter(&self) -> u64 {
-        1
+        self.ops.unwrap_or(1)
     }
 }
 
@@ -335,18 +342,25 @@ impl Boundary for ArchiveParse {
 
 /// 权重分片：基准袋沿首维切两档；纯内存视图切分，不触设备侧句柄。
 pub struct WeightShard {
-    bag: llm::weight::WeightBag,
+    bag: WeightBag,
 }
 
 impl WeightShard {
     pub fn new() -> Self {
-        let bag = match crate::unit::fixture_view(&[64, 64]) {
+        Self::from_spec(None)
+    }
+
+    fn from_spec(spec: Option<&CaseSpec>) -> Self {
+        let shape = spec
+            .and_then(|s| s.shape.clone())
+            .unwrap_or_else(|| vec![64, 64]);
+        let bag = match crate::unit::fixture_view(&shape) {
             Ok(view) => {
-                let mut bag = llm::weight::WeightBag::new(llm::weight::FormatKind::L2m);
-                let _ = bag.insert("w", llm::weight::WeightEntry::new(view));
+                let mut bag = WeightBag::new(FormatKind::L2m);
+                let _ = bag.insert("w", WeightEntry::new(view));
                 bag
             }
-            Err(_) => llm::weight::WeightBag::new(llm::weight::FormatKind::L2m),
+            Err(_) => WeightBag::new(FormatKind::L2m),
         };
         Self { bag }
     }
@@ -369,22 +383,28 @@ impl Boundary for WeightShard {
     }
 }
 
-/// 格式序列化往返：基准袋写出 L2m 再回读装配；纯内存编解码，不触文件或设备句柄。
+/// 格式序列化往返：基准袋写出再回读装配；纯内存编解码，不触文件或设备句柄。
 pub struct FormatRoundtrip {
-    bag: llm::weight::WeightBag,
+    bag: WeightBag,
+    kind: FormatKind,
 }
 
 impl FormatRoundtrip {
     pub fn new() -> Self {
+        Self::from_spec(None)
+    }
+
+    fn from_spec(spec: Option<&CaseSpec>) -> Self {
+        let kind = spec.and_then(|s| s.format).unwrap_or(FormatKind::L2m);
         let bag = match crate::unit::fixture_view(&[8, 8]) {
             Ok(view) => {
-                let mut bag = llm::weight::WeightBag::new(llm::weight::FormatKind::L2m);
-                let _ = bag.insert("head", llm::weight::WeightEntry::new(view));
+                let mut bag = WeightBag::new(kind);
+                let _ = bag.insert("head", WeightEntry::new(view));
                 bag
             }
-            Err(_) => llm::weight::WeightBag::new(llm::weight::FormatKind::L2m),
+            Err(_) => WeightBag::new(kind),
         };
-        Self { bag }
+        Self { bag, kind }
     }
 }
 
@@ -393,11 +413,10 @@ impl Boundary for FormatRoundtrip {
     const AREA: &'static str = "format";
 
     fn step(&mut self, _iter: u64) {
-        let kind = llm::weight::FormatKind::L2m;
         let mut out = Vec::new();
-        let written = llm::format::write(kind, &self.bag, &mut out);
+        let written = llm::format::write(self.kind, &self.bag, &mut out);
         let back = match written {
-            Ok(()) => llm::format::read_as(kind, &out).ok(),
+            Ok(()) => llm::format::read_as(self.kind, &out).ok(),
             Err(_) => None,
         };
         let entries = back.as_ref().map(|b| b.entry_count()).unwrap_or(0);
@@ -538,21 +557,39 @@ impl Boundary for OptimizerStep {
     }
 }
 
+/// 档案算子名 → 算子族；内置族按名映射，未知名落 `Custom` 由注册表回退链裁决。
+fn op_kind(op: Option<&str>) -> OpKind {
+    match op {
+        Some("matmul") => OpKind::Matmul,
+        Some("gemv") => OpKind::Gemv,
+        Some("add") => OpKind::Add,
+        Some(name) => OpKind::Custom(name.to_owned()),
+        None => OpKind::Matmul,
+    }
+}
+
 /// 按族选核：参考注册表上按算子族 / 设备 / 精度 / 布局解析内核候选；CPU 参考路径。
 pub struct DispatchSelect {
     registry: Dispatcher,
     inputs: Vec<TensorView>,
+    kind: OpKind,
 }
 
 impl DispatchSelect {
     pub fn new() -> Self {
+        Self::from_spec(None)
+    }
+
+    fn from_spec(spec: Option<&CaseSpec>) -> Self {
         let mut registry = Dispatcher::new();
         register_reference(&mut registry, DeviceId::cpu());
         let a = crate::unit::f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let b = crate::unit::f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+        let kind = op_kind(spec.and_then(|s| s.op.as_deref()));
         Self {
             registry,
             inputs: vec![a, b],
+            kind,
         }
     }
 }
@@ -563,7 +600,7 @@ impl Boundary for DispatchSelect {
 
     fn step(&mut self, _iter: u64) {
         let selected = self.registry.select(
-            OpKind::Matmul,
+            self.kind.clone(),
             DeviceId::cpu(),
             DType::F32,
             MemoryLayout::RowMajor,
@@ -580,19 +617,20 @@ impl Boundary for DispatchSelect {
 /// 档案驱动注册表：按执行体名构造边界夹具为对象安全的 [`BoundaryOp`]。
 ///
 /// 档案 `executor` 名在此 match 一次；未落地 / 未知名返回 `None`，由调用方区分
-/// 「预期缺口」与「拼写漂移」。参数化口径（格式 / 形状 / 工作量）经 [`CaseSpec`]
-/// 传入，预留后续夹具按档案覆盖自报口径；本轮已落地夹具取内置默认构造。
-pub fn boundary(name: &str, _spec: Option<&CaseSpec>) -> Option<Box<dyn BoundaryOp>> {
+/// 「预期缺口」与「拼写漂移」。参数化口径经 [`CaseSpec`] 传入：`format` 覆盖格式族、
+/// `shape` 覆盖视图形状、`op` 映射算子族、`ops` 覆盖每轮操作数；不消费档案口径的
+/// 夹具取内置默认构造。
+pub fn boundary(name: &str, spec: Option<&CaseSpec>) -> Option<Box<dyn BoundaryOp>> {
     let case: Box<dyn BoundaryOp> = match name {
-        "shape_arithmetic" => Box::new(ShapeArithmetic::new()),
+        "shape_arithmetic" => Box::new(ShapeArithmetic::from_spec(spec)),
         "archive_parse" => Box::new(ArchiveParse::new()),
-        "weight_shard" => Box::new(WeightShard::new()),
+        "weight_shard" => Box::new(WeightShard::from_spec(spec)),
         "format_detect" => Box::new(FormatDetect::new()),
-        "format_roundtrip" => Box::new(FormatRoundtrip::new()),
+        "format_roundtrip" => Box::new(FormatRoundtrip::from_spec(spec)),
         "sampler_sample" => Box::new(SamplerSample::new()),
         "paged_kv_cycle" => Box::new(PagedKvCycle::new()),
         "optimizer_step" => Box::new(OptimizerStep::new()),
-        "dispatch_select" => Box::new(DispatchSelect::new()),
+        "dispatch_select" => Box::new(DispatchSelect::from_spec(spec)),
         _ => return None,
     };
     Some(case)
@@ -668,5 +706,13 @@ mod tests {
     rstest!(optimizer_step_reference_runs_one_step, [] {
         let mut case = super::OptimizerStep::new();
         case.step(0);
+    });
+
+    rstest!(op_kind_maps_known_family_and_custom_fallback, [] {
+        assert!(matches!(super::op_kind(None), OpKind::Matmul));
+        assert!(matches!(super::op_kind(Some("matmul")), OpKind::Matmul));
+        assert!(matches!(super::op_kind(Some("gemv")), OpKind::Gemv));
+        assert!(matches!(super::op_kind(Some("add")), OpKind::Add));
+        assert!(matches!(super::op_kind(Some("ssm_scan")), OpKind::Custom(_)));
     });
 }
