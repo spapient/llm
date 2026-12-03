@@ -602,6 +602,62 @@ pub(crate) mod host {
         })
     }
 
+    /// MimoGate 反向四槽梯度：`[dout_r, dz, dzproj, doproj]`，与入边同序。
+    pub(crate) type MimoGateGrads<E> = (Vec<E>, Vec<E>, Vec<E>, Vec<E>);
+
+    /// 门控秩压缩反传：`z_r=z·zproj`，`gate=σ(z_r)`，`gated=out_r·gate`。
+    /// `dout_r=gout·gate·oproj`；`doproj=gout·gated`；
+    /// `dz_r=gout·out_r·oproj·σ'(z_r)`；`dz=Σ_r dz_r·zproj`；`dzproj=dz_r·z`。
+    /// `dz` 沿秩维归约（与前向 Σ_r 压缩对称）。
+    pub(crate) fn mimo_gate_grad<E: HostScalar>(
+        gout: &Slice<E>,
+        out_r: &Slice<E>,
+        z: &Slice<E>,
+        zproj: &Slice<E>,
+        oproj: &Slice<E>,
+    ) -> Result<MimoGateGrads<E>> {
+        let (r, n, h) = (out_r.dims[0], out_r.dims[1], out_r.dims[2]);
+        if gout.dims != vec![n, h] {
+            return Err(mismatch(&[n, h], &gout.dims));
+        }
+        if z.dims != vec![n, h] {
+            return Err(mismatch(&[n, h], &z.dims));
+        }
+        for tens in [zproj, oproj] {
+            if tens.dims != vec![r, n, h] {
+                return Err(mismatch(&[r, n, h], &tens.dims));
+            }
+        }
+        let idx3 = |rr: usize, nn: usize, hh: usize| (rr * n + nn) * h + hh;
+        let idx2 = |nn: usize, hh: usize| nn * h + hh;
+        let zero = E::zero();
+        let one = E::one();
+        let mut dout_r = vec![zero; r * n * h];
+        let mut dz = vec![zero; n * h];
+        let mut dzproj = vec![zero; r * n * h];
+        let mut doproj = vec![zero; r * n * h];
+        for nn in 0..n {
+            for hh in 0..h {
+                let g = gout.elems[idx2(nn, hh)];
+                let z_v = z.elems[idx2(nn, hh)];
+                for rr in 0..r {
+                    let i = idx3(rr, nn, hh);
+                    let z_r = z_v * zproj.elems[i];
+                    let gate = silu_value(z_r);
+                    let gated = out_r.elems[i] * gate;
+                    dout_r[i] = g * gate * oproj.elems[i];
+                    doproj[i] = g * gated;
+                    let sig = one / (one + (-z_r).exp());
+                    let deriv = sig * (one + z_r * (one - sig));
+                    let dz_r = g * out_r.elems[i] * oproj.elems[i] * deriv;
+                    dzproj[i] = dz_r * z_v;
+                    dz[idx2(nn, hh)] = dz[idx2(nn, hh)] + dz_r * zproj.elems[i];
+                }
+            }
+        }
+        Ok((dout_r, dz, dzproj, doproj))
+    }
+
     /// MIMO 单 token 步进权重槽（物理轴序 `[N,R,*]` 由编排内置换到内核槽位 `[R,N,*]`）。
     #[allow(dead_code)] // P1-B host 编排聚合槽；P1-C 层内逐 token 循环接线时由 nn 层实例装配。
     pub(crate) struct MimoWeights<E> {
@@ -2742,11 +2798,11 @@ mod kernels {
         arity, attention, attention_grad, binary, conv1d_causal, conv1d_causal_grad, embedding,
         embedding_grad, gelu, gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail,
         heavy_tail_grad, layer_norm, layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b,
-        mimo_gate, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, read_ids,
-        read_view, recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, rope_grad, route_topk,
-        route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus,
-        softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix,
-        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        mimo_gate, mimo_gate_grad, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad,
+        read_ids, read_view, recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, rope_grad,
+        route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad,
+        softplus, softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad,
+        trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -4695,6 +4751,56 @@ mod kernels {
             let out = mimo_gate(&out_r, &z, &zproj, &oproj)?;
             Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(MimoGateAdjoint))
+        }
+    }
+
+    /// MimoGate 反向：saved 四槽 `[out_r, z, zproj, oproj]`；梯度 `[gout]`；
+    /// 返回同序 `[dout_r, dz, dzproj, doproj]`。
+    pub(crate) struct MimoGateAdjoint;
+
+    impl Adjoint for MimoGateAdjoint {
+        fn name(&self) -> &str {
+            "mimo_gate"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let [gout] = grad_out else {
+                return Err(arity("mimo_gate adjoint grad", 1, grad_out.len()));
+            };
+            let [out_r, z, zproj, oproj] = saved else {
+                return Err(arity("mimo_gate adjoint saved", 4, saved.len()));
+            };
+            let grads = match gout.dtype() {
+                DType::F32 => mimo_gate_grad_typed::<f32>(out_r, z, zproj, oproj, gout)?,
+                DType::F64 => mimo_gate_grad_typed::<f64>(out_r, z, zproj, oproj, gout)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(grads)
+        }
+    }
+
+    fn mimo_gate_grad_typed<E: HostScalar>(
+        out_r: &TensorView,
+        z: &TensorView,
+        zproj: &TensorView,
+        oproj: &TensorView,
+        gout: &TensorView,
+    ) -> Result<Vec<TensorView>> {
+        let orv = read_view::<E>(out_r)?;
+        let zv = read_view::<E>(z)?;
+        let zpv = read_view::<E>(zproj)?;
+        let opv = read_view::<E>(oproj)?;
+        let gv = read_view::<E>(gout)?;
+        let (dout_r, dz, dzproj, doproj) = mimo_gate_grad(&gv, &orv, &zv, &zpv, &opv)?;
+        Ok(vec![
+            write_view(&orv.dims, &dout_r, gout.device())?,
+            write_view(&zv.dims, &dz, gout.device())?,
+            write_view(&zpv.dims, &dzproj, gout.device())?,
+            write_view(&opv.dims, &doproj, gout.device())?,
+        ])
     }
 
     /// 两端点线性混合参考内核：`[trap, cur, prev] → trap·cur + (1−trap)·prev`。
@@ -5217,14 +5323,14 @@ mod tests {
     use super::kernels::{
         AddAdjoint, AttentionAdjoint, ClampMaxAdjoint, Conv1dCausalAdjoint, EmbeddingAdjoint,
         GateAdjoint, GemvAdjoint, HeavyTailAdjoint, LayerNormAdjoint, MatmulAdjoint,
-        MaximumAdjoint, MimoRankProjAdjoint, MimoScanAdjoint, MulAdjoint, RecipAdjoint, RefAdd,
-        RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu,
-        RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
-        RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
-        RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt,
-        RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint, RopeAdjoint, RouteTopKAdjoint,
-        SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SsmScanAdjoint,
-        SubAdjoint, TrapMixAdjoint,
+        MaximumAdjoint, MimoGateAdjoint, MimoRankProjAdjoint, MimoScanAdjoint, MulAdjoint,
+        RecipAdjoint, RefAdd, RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding,
+        RefFp8Matmul, RefGate, RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum,
+        RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
+        RefRopeHalved, RefRopePairwise, RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax,
+        RefSoftplus, RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint,
+        RopeAdjoint, RouteTopKAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint,
+        SplitAdjoint, SqrtAdjoint, SsmScanAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -6100,6 +6206,54 @@ mod tests {
         let gate = 2.0 / (1.0 + (-2.0_f32).exp());
         let expect = 3.0 * gate * 0.5 + 4.0 * gate * 2.0;
         assert!((read_f32(&out[0])[0] - expect).abs() < 1e-5);
+    });
+
+    crate::rstest!(mimo_gate_adjoint_backpropagates_gate_and_rank_slots, [] {
+        // R=N=H=1；z_r=z·zproj=0.5，gate=silu(0.5)，gated=out_r·gate。
+        // 四路：dout_r=gout·gate·oproj；doproj=gout·gated；
+        // dz_r=gout·out_r·oproj·σ'(z_r)；dz=dz_r·zproj；dzproj=dz_r·z。
+        let out_r = view_f32(&[1, 1, 1], &[2.0]);
+        let z = view_f32(&[1, 1], &[1.0]);
+        let zproj = view_f32(&[1, 1, 1], &[0.5]);
+        let oproj = view_f32(&[1, 1, 1], &[0.25]);
+        let gout = view_f32(&[1, 1], &[1.0]);
+        let grads = MimoGateAdjoint
+            .apply(&[gout], &[out_r, z, zproj, oproj])
+            .expect("mimo_gate adjoint applies");
+        assert_eq!(grads.len(), 4);
+        let z_r: f32 = 1.0 * 0.5;
+        let sig = 1.0 / (1.0 + (-z_r).exp());
+        let gate = z_r * sig;
+        let deriv = sig * (1.0 + z_r * (1.0 - sig));
+        let gated = 2.0 * gate;
+        let dz_r = 1.0 * 2.0 * 0.25 * deriv;
+        assert_close(&read_f32(&grads[0]), &[gate * 0.25], 1e-4);
+        assert_close(&read_f32(&grads[1]), &[dz_r * 0.5], 1e-4);
+        assert_close(&read_f32(&grads[2]), &[dz_r * 1.0], 1e-4);
+        assert_close(&read_f32(&grads[3]), &[gated], 1e-4);
+        for slot in &grads {
+            let g = read_f32(slot);
+            assert!(g.iter().all(|v| v.is_finite()));
+        }
+    });
+
+    crate::rstest!(mimo_gate_adjoint_reduces_z_grad_across_rank, [] {
+        // N=H=1、R=2；z_r=2.0，两路 dz_r 经 zproj 归约到 dz。
+        let out_r = view_f32(&[2, 1, 1], &[3.0, 4.0]);
+        let z = view_f32(&[1, 1], &[2.0]);
+        let zproj = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let oproj = view_f32(&[2, 1, 1], &[0.5, 2.0]);
+        let gout = view_f32(&[1, 1], &[1.0]);
+        let grads = MimoGateAdjoint
+            .apply(&[gout], &[out_r, z, zproj, oproj])
+            .expect("mimo_gate adjoint rank applies");
+        let sig = 1.0 / (1.0 + (-2.0_f32).exp());
+        let deriv = sig * (1.0 + 2.0 * (1.0 - sig));
+        let dz_r0 = 1.0 * 3.0 * 0.5 * deriv;
+        let dz_r1 = 1.0 * 4.0 * 2.0 * deriv;
+        let dz = dz_r0 * 1.0 + dz_r1 * 1.0;
+        assert_close(&read_f32(&grads[1]), &[dz], 1e-4);
+        assert_close(&read_f32(&grads[2]), &[dz_r0 * 2.0, dz_r1 * 2.0], 1e-4);
     });
 
     crate::rstest!(reference_mimo_step_chains_preprocess_norm_rope_scan_gate, [] {

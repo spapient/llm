@@ -4295,4 +4295,41 @@ SNN 仅后置边缘后端算子槽。
 - 剩余可落地族为 P0-B `MimoGate` 门控秩压缩反传；层间混合编排与统一状态回环避让 nn
   在途改动后接入；SNN / EP / 融合内核后置。
 
+## 19.65 P0-B MimoGate 门控秩压缩反传对拍（2026-12-04 round80）
+
+### 19.65.1 落地内容
+
+- **host `mimo_gate_grad`**：对齐前向 `mimo_gate` 几何（out_r/zproj/oproj `[R,N,H]`，
+  z `[N,H]` → out `[N,H]`）。`z_r=z·zproj`，`gate=silu(z_r)`，`gated=out_r·gate`。
+- **四槽复合偏导**：`dout_r=gout·gate·oproj`；`doproj=gout·gated`；
+  `dz_r=gout·out_r·oproj·σ'(z_r)`；`dz=Σ_r dz_r·zproj`（沿秩归约，与前向 Σ_r 压缩对称）；
+  `dzproj=dz_r·z`。四元组返回收束为别名 `MimoGateGrads<E>`。SiLU 导数复用
+  `silu_grad` 同口径 `σ(x)·(1+x·(1−σ(x)))`。
+- **参考内核 adjoint 接线**：`RefMimoGate` 挂 `MimoGateAdjoint`；saved 四槽
+  `[out_r, z, zproj, oproj]`、梯度一槽 `gout`，按 `gout.dtype()` 下钻 F32/F64，其余
+  `UnsupportedDtype`；`mimo_gate_grad_typed` 物化读取后回写四槽，形状沿用各入边视图。
+- **对拍用例**：`mimo_gate_adjoint_backpropagates_gate_and_rank_slots`
+  （R=N=H=1，逐槽对账 dout_r/dz/dzproj/doproj 解析分量）；
+  `mimo_gate_adjoint_reduces_z_grad_across_rank`（R=2，验证 dz 双秩归约与
+  dzproj 逐秩分解）。
+- **登记**：MimoGate 前向 oracle 早已在内核登记，本轮仅补 adjoint，不新增条目，
+  registry 计数维持 40 / 33 / 30 / 3。
+
+### 19.65.2 回归回执
+
+- `cargo clean` 后：lib default 1116 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1116 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；agent 18 / 0；
+  xtask 44 / 0（其中 4 例来自在途未跟踪 `xtask/src/audit.rs`，非本轮引入）；
+  `cargo test --workspace` 0 failed。
+- clippy 0 error / 0 warning；`cargo fmt --all --check` clean。
+
+### 19.65.3 边界与后置
+
+- 首版覆盖 f32/f64 host adjoint；fp8/量化窄化精度在边界显式拒绝。SiLU 门控导数在
+  z_r 域内联复算，不回传 zproj 之外的旁路；跨 token 状态链不在本算子内臆造。
+- 五类有前向可反传族（Conv1dCausal / MimoGate / RoPE / SsmScan / MimoScan）至此全部
+  挂接 adjoint；层间混合编排与统一状态回环避让 nn 在途改动后接入；SNN / EP /
+  融合内核后置。
+
+
 
