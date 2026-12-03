@@ -1918,5 +1918,28 @@ out[n,h]      = Σ_r out_r[r,n,h] · outproj[r,n,h]    # mimo_o 秩压缩；无 
 
 **⑤ 计数与闸门**：operators **36**、registry **38 / 31 / 28 / 3** 不变。本轮 comm 子树 **31 passed / 0 failed**（envelope 6 + connection 6 + http 5 及既有 local/frame/rpc/factory），comm 文件 clippy **0 warning**、fmt 干净，未引新依赖。全量 lib **1072 passed / 5 failed**、opencl **1090 passed / 5 failed**；5 个失败全部位于并发在途的未跟踪目录 `src/serve/`（推理服务流式夹具，非本轮 comm 产物），待该模块收口后复跑全量闸门。
 
+### 28.36 共享流读写与前缀帧原语下沉（streamio 去重复口）
+
+承接 §28.35，消除 `rpc.rs` 与 `connection.rs` 各自重复的 TCP 流读写与长度前缀帧实现；对外端口签名与既有 loopback 夹具保持不变，状态机 / 信封 / 张量帧分层不变。
+
+**① 唯一共享原语（`src/comm/streamio.rs`）**
+- `read_exact(&mut TcpStream, &mut [u8])`：读满缓冲区，短读 / 中断映射 `FrameError::Internal`。
+- `write_all(&mut TcpStream, &[u8])`：全量写入，短写映射内部错误。
+- `write_prefixed(&mut TcpStream, &[u8])`：`payload_len(u64 LE) · payload` 整帧发送。
+- `read_prefixed(&mut TcpStream) -> Result<Vec<u8>>`：先读 8 字节小端长度，再读对应载荷；长度截断 / 流中断回内部错误。
+- 四原语均 `pub(crate)`；上层线格式（Envelope / TensorFrame）只负责自身字节编解码，帧分块与阻塞读写统一走本模块。
+
+**② 复用收口**
+- `rpc.rs`：`send_frame = TensorFrame::from_view → encode → write_prefixed`，`recv_frame = read_prefixed → TensorFrame::decode → to_view`；私有流读写 helper 与 `Read/Write` import 删除。
+- `connection.rs`：`send = Envelope::encode → write_prefixed`，`recv = read_prefixed → Envelope::decode`；私有 `read_exact/write_all` 删除，改引用 streamio。
+- `mod.rs` 注册 `streamio` 模块并补职责注释；无新增文件、无新依赖、无公开契约变更。
+
+**③ 闸门与边界（观测时点）**
+- streamio 两夹具 `prefixed_frame_roundtrip_over_loopback`、`prefixed_frame_rejects_truncated_length` 单独通过；comm 子树排除 local 后 **25 passed / 0 failed**（rpc/connection/envelope/http/streamio/factory/frame），comm 文件 clippy **0 warning**、fmt 干净。
+- 全量 lib 排除唯一卡死夹具后 **1090 passed / 0 failed / 7 ignored**，本轮去重未引入其他回归。
+- 在途边界（非本轮 streamio 范围，待对应模块收口后复跑四闸门）：`local.rs` 被并发改动 +200/-20，夹具 `local_collective_repeats_across_two_rounds_without_residue` 第二轮 all_reduce rendezvous 死等（单独跑亦被 SIGKILL）；并发在途期间 `local.rs` 还出现编译半成品痕迹（`GroupState` 缺 `reduce_cv/gather_cv` 字段、`rendezvous` 实参与闭包签名错位、impl 头被改坏，E0609/E0277/E0061），一度阻塞 opencl 测试编译；`graph.rs` 并发在途出现 `E0599`（`contains` / `LoadConst` 变体未对齐）。两者均属并发未收口模块，本轮不改其生产逻辑。
+- 闸门观测时点：默认 lib 排除唯一卡死夹具后 **1090 passed / 0 failed / 7 ignored**，comm 子树 **25 passed / 0 failed**（排除 local）；opencl 因上述 `local.rs` 在途半成品当前未能取得全量计数，待该模块收口后复跑。
+
+
 
 

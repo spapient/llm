@@ -5,6 +5,7 @@
 //! - [`envelope`]：RPC 消息信封（路由 / 序号 / 类型 / 错误体）编解码。
 //! - [`connection`]：连接生命周期状态机与按 peer 分锁的连接矩阵。
 //! - [`http`]：极简 HTTP/1.1 请求 / 响应字节编解码（无第三方依赖）。
+//! - [`streamio`]：共享 TCP 流定长读写与长度前缀帧原语，供 rpc/connection 复用。
 //! - [`rpc`]：基于 `std::net` TCP 的通信器连接矩阵。
 //! - [`factory`]：按 [`CommConfig`](factory::CommConfig) 选择 concrete 后端；NCCL 为 feature 门控槽位。
 
@@ -15,6 +16,7 @@ pub mod frame;
 pub mod http;
 pub mod local;
 pub mod rpc;
+pub mod streamio;
 
 pub use connection::ConnectionTable;
 pub use envelope::{Envelope, MessageKind};

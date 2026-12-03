@@ -16,30 +16,31 @@ use crate::storage::Storage;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-/// 单个集合阶段：输入槽 / 到达计数 / 结果槽；`done` 标记本轮已聚合完毕，供下一轮重置。
-struct CollectivePhase {
+/// 单轮集合的可变槽位：输入 / 到达计数 / 结果 / 错误；结果与错误只服务本轮。
+struct RoundInner {
     inputs: Vec<Option<Arc<TensorView>>>,
     arrived: u32,
     result: Option<Arc<TensorView>>,
-    done: bool,
+    error: Option<FrameError>,
 }
 
-impl CollectivePhase {
+/// 一轮集合的共享句柄：自带锁与条件变量；新一轮换全新 `Round`，旧轮结果随旧 Arc 留存。
+struct Round {
+    inner: Mutex<RoundInner>,
+    cv: Condvar,
+}
+
+impl Round {
     fn new(world: usize) -> Self {
         Self {
-            inputs: (0..world).map(|_| None).collect(),
-            arrived: 0,
-            result: None,
-            done: false,
+            inner: Mutex::new(RoundInner {
+                inputs: (0..world).map(|_| None).collect(),
+                arrived: 0,
+                result: None,
+                error: None,
+            }),
+            cv: Condvar::new(),
         }
-    }
-
-    /// 上一轮收尾后清空，进入新一轮 rendezvous。
-    fn reset(&mut self, world: usize) {
-        self.inputs = (0..world).map(|_| None).collect();
-        self.arrived = 0;
-        self.result = None;
-        self.done = false;
     }
 }
 
@@ -47,16 +48,30 @@ struct BarrierPhase {
     arrived: u32,
 }
 
+/// 单条 P2P 槽：接收队列与专属条件变量一一绑定；不同 peer 队列互不共享 cv。
+struct PeerSlot {
+    queue: Mutex<VecDeque<Arc<TensorView>>>,
+    cv: Condvar,
+}
+
+impl PeerSlot {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
 struct GroupState {
     world: u32,
-    reduce: Mutex<CollectivePhase>,
-    gather: Mutex<CollectivePhase>,
-    scatter: Mutex<CollectivePhase>,
-    broadcast: Mutex<CollectivePhase>,
+    reduce: Mutex<Arc<Round>>,
+    gather: Mutex<Arc<Round>>,
+    scatter: Mutex<Arc<Round>>,
+    broadcast: Mutex<Arc<Round>>,
     barrier: Mutex<BarrierPhase>,
     barrier_cv: Condvar,
-    peers: Vec<Vec<Mutex<VecDeque<Arc<TensorView>>>>>,
-    p2p_cv: Condvar,
+    peers: Vec<Vec<PeerSlot>>,
 }
 
 /// 进程内通信器句柄：共享组状态 + 本 rank 坐标。
@@ -78,18 +93,17 @@ impl LocalCommunicator {
         }
         let n = world as usize;
         let peers = (0..n)
-            .map(|_| (0..n).map(|_| Mutex::new(VecDeque::new())).collect())
+            .map(|_| (0..n).map(|_| PeerSlot::new()).collect())
             .collect();
         let shared = Arc::new(GroupState {
             world,
-            reduce: Mutex::new(CollectivePhase::new(n)),
-            gather: Mutex::new(CollectivePhase::new(n)),
-            scatter: Mutex::new(CollectivePhase::new(n)),
-            broadcast: Mutex::new(CollectivePhase::new(n)),
+            reduce: Mutex::new(Arc::new(Round::new(n))),
+            gather: Mutex::new(Arc::new(Round::new(n))),
+            scatter: Mutex::new(Arc::new(Round::new(n))),
+            broadcast: Mutex::new(Arc::new(Round::new(n))),
             barrier: Mutex::new(BarrierPhase { arrived: 0 }),
             barrier_cv: Condvar::new(),
             peers,
-            p2p_cv: Condvar::new(),
         });
         Ok((0..n)
             .map(|rank| Self {
@@ -110,40 +124,55 @@ impl LocalCommunicator {
     }
 
     /// 通用集合 rendezvous：登记本 rank 输入，末到者执行聚合闭包，结果回写全部 rank。
-    fn rendezvous<F>(
-        &self,
-        phase: &Mutex<CollectivePhase>,
-        cv: &Condvar,
-        view: &TensorView,
-        f: F,
-    ) -> Result<TensorView>
+    /// 每轮持独立 `Round`；上一轮到齐后下一轮换全新空槽，旧轮结果随旧 Arc 留给未退出的 rank。
+    fn rendezvous<F>(&self, slot: &Mutex<Arc<Round>>, view: &TensorView, f: F) -> Result<TensorView>
     where
         F: Fn(&[Option<Arc<TensorView>>], u32) -> Result<TensorView>,
     {
         let world = self.shared.world;
-        let mut guard = lock(phase.lock())?;
-        if guard.done {
-            guard.reset(world as usize);
-        }
-        guard.inputs[self.rank as usize] = Some(Arc::new(view.clone()));
-        guard.arrived += 1;
+        let round = {
+            let mut guard = lock(slot.lock())?;
+            let complete = {
+                let inner = lock(guard.inner.lock())?;
+                inner.arrived == world
+            };
+            if complete {
+                *guard = Arc::new(Round::new(world as usize));
+            }
+            guard.clone()
+        };
 
-        if guard.arrived == world {
-            let out = f(&guard.inputs, world)?;
-            let arc = Arc::new(out);
-            let reply = arc.as_ref().clone();
-            guard.result = Some(arc);
-            guard.done = true;
-            cv.notify_all();
-            return Ok(reply);
+        let mut inner = lock(round.inner.lock())?;
+        inner.inputs[self.rank as usize] = Some(Arc::new(view.clone()));
+        inner.arrived += 1;
+
+        if inner.arrived == world {
+            match f(&inner.inputs, world) {
+                Ok(out) => {
+                    let arc = Arc::new(out);
+                    let reply = arc.as_ref().clone();
+                    inner.result = Some(arc);
+                    round.cv.notify_all();
+                    return Ok(reply);
+                }
+                Err(e) => {
+                    // 聚合失败回写错误槽并广播，等待方取回同一错误，避免死等结果。
+                    inner.error = Some(e.clone());
+                    round.cv.notify_all();
+                    return Err(e);
+                }
+            }
         }
 
         loop {
-            let waited = lock(cv.wait(guard))?;
+            let waited = lock(round.cv.wait(inner))?;
             if let Some(ref result) = waited.result {
                 return Ok(result.as_ref().clone());
             }
-            guard = waited;
+            if let Some(ref err) = waited.error {
+                return Err(err.clone());
+            }
+            inner = waited;
         }
     }
 }
@@ -222,56 +251,41 @@ impl CollectiveCommunicator for LocalCommunicator {
     }
 
     fn all_reduce(&self, x: &TensorView, op: ReduceOp) -> Result<TensorView> {
-        self.rendezvous(
-            &self.shared.reduce,
-            &self.shared.barrier_cv,
-            x,
-            |inputs, world| {
-                let dims = shape_check(inputs, world)?;
-                let device = input_view(inputs, 0).device();
-                let acc = reduce_accum(inputs, world, op)?;
-                f32_view(acc, &dims, &device)
-            },
-        )
+        self.rendezvous(&self.shared.reduce, x, |inputs, world| {
+            let dims = shape_check(inputs, world)?;
+            let device = input_view(inputs, 0).device();
+            let acc = reduce_accum(inputs, world, op)?;
+            f32_view(acc, &dims, &device)
+        })
     }
 
     fn all_gather(&self, x: &TensorView, dim: usize) -> Result<TensorView> {
         if dim != 0 {
             return Err(FrameError::NotImplemented("all_gather dim != 0"));
         }
-        self.rendezvous(
-            &self.shared.gather,
-            &self.shared.barrier_cv,
-            x,
-            |inputs, world| {
-                let base_dims = shape_check(inputs, world)?;
-                let device = input_view(inputs, 0).device();
-                let mut gathered: Vec<f32> = Vec::new();
-                for r in 0..world as usize {
-                    gathered.extend(read_f32(input_view(inputs, r))?);
-                }
-                let mut out_dims = base_dims;
-                out_dims[0] *= world as usize;
-                f32_view(gathered, &out_dims, &device)
-            },
-        )
+        self.rendezvous(&self.shared.gather, x, |inputs, world| {
+            let base_dims = shape_check(inputs, world)?;
+            let device = input_view(inputs, 0).device();
+            let mut gathered: Vec<f32> = Vec::new();
+            for r in 0..world as usize {
+                gathered.extend(read_f32(input_view(inputs, r))?);
+            }
+            let mut out_dims = base_dims;
+            out_dims[0] *= world as usize;
+            f32_view(gathered, &out_dims, &device)
+        })
     }
 
     fn reduce_scatter(&self, x: &TensorView, dim: usize) -> Result<TensorView> {
         if dim != 0 {
             return Err(FrameError::NotImplemented("reduce_scatter dim != 0"));
         }
-        let full = self.rendezvous(
-            &self.shared.scatter,
-            &self.shared.barrier_cv,
-            x,
-            |inputs, world| {
-                let dims = shape_check(inputs, world)?;
-                let device = input_view(inputs, 0).device();
-                let acc = reduce_accum(inputs, world, ReduceOp::Sum)?;
-                f32_view(acc, &dims, &device)
-            },
-        )?;
+        let full = self.rendezvous(&self.shared.scatter, x, |inputs, world| {
+            let dims = shape_check(inputs, world)?;
+            let device = input_view(inputs, 0).device();
+            let acc = reduce_accum(inputs, world, ReduceOp::Sum)?;
+            f32_view(acc, &dims, &device)
+        })?;
         let rows = full.shape().dims()[0];
         let world = self.shared.world as usize;
         if rows % world != 0 {
@@ -290,12 +304,9 @@ impl CollectiveCommunicator for LocalCommunicator {
 
     fn broadcast(&self, x: &mut TensorView, root: u32) -> Result<()> {
         self.validate_peer(root)?;
-        let out = self.rendezvous(
-            &self.shared.broadcast,
-            &self.shared.barrier_cv,
-            x,
-            |inputs, _world| Ok(input_view(inputs, root as usize).clone()),
-        )?;
+        let out = self.rendezvous(&self.shared.broadcast, x, |inputs, _world| {
+            Ok(input_view(inputs, root as usize).clone())
+        })?;
         *x = out;
         Ok(())
     }
@@ -304,20 +315,22 @@ impl CollectiveCommunicator for LocalCommunicator {
 impl P2PCommunicator for LocalCommunicator {
     fn send(&self, x: &TensorView, to: u32) -> Result<()> {
         self.validate_peer(to)?;
-        let mut queue = lock(self.shared.peers[to as usize][self.rank as usize].lock())?;
+        let slot = &self.shared.peers[to as usize][self.rank as usize];
+        let mut queue = lock(slot.queue.lock())?;
         queue.push_back(Arc::new(x.clone()));
-        self.shared.p2p_cv.notify_all();
+        slot.cv.notify_all();
         Ok(())
     }
 
     fn recv(&self, from: u32) -> Result<TensorView> {
         self.validate_peer(from)?;
-        let mut queue = lock(self.shared.peers[self.rank as usize][from as usize].lock())?;
+        let slot = &self.shared.peers[self.rank as usize][from as usize];
+        let mut queue = lock(slot.queue.lock())?;
         loop {
             if let Some(arc) = queue.pop_front() {
                 return Ok(arc.as_ref().clone());
             }
-            queue = lock(self.shared.p2p_cv.wait(queue))?;
+            queue = lock(slot.cv.wait(queue))?;
         }
     }
 
@@ -460,5 +473,146 @@ mod tests {
         let comms = LocalCommunicator::world(2).expect("world");
         assert!(comms[0].send(&fixture_f32(&[1], &[1.0]), 5).is_err());
         assert!(comms[0].recv(5).is_err());
+    });
+
+    fn fixture_i32(dims: &[usize], elems: &[i32]) -> TensorView {
+        let mut bytes = Vec::with_capacity(elems.len() * 4);
+        for e in elems {
+            bytes.extend_from_slice(&e.to_le_bytes());
+        }
+        let storage = Storage::from_host(bytes, DType::I32, DeviceId::cpu());
+        TensorView::contiguous(storage, Shape::new(dims)).expect("view")
+    }
+
+    crate::rstest!(local_all_reduce_four_ops_across_three_ranks, [] {
+        let inputs: [&[f32]; 3] = [&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0]];
+        let want = [
+            (ReduceOp::Sum, vec![9.0, 12.0]),
+            (ReduceOp::Mean, vec![3.0, 4.0]),
+            (ReduceOp::Max, vec![5.0, 6.0]),
+            (ReduceOp::Min, vec![1.0, 2.0]),
+        ];
+        for (op, expected) in want {
+            let outs = parallel_world(3, |rank, c| {
+                let x = fixture_f32(&[2], inputs[rank as usize]);
+                c.all_reduce(&x, op).expect("reduce")
+            });
+            for out in &outs {
+                assert_eq!(crate::test::read_f32(out), expected);
+            }
+        }
+    });
+
+    crate::rstest!(local_all_gather_three_ranks_keeps_rank_order, [] {
+        let inputs: [&[f32]; 3] = [&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0]];
+        let outs = parallel_world(3, |rank, c| {
+            c.all_gather(&fixture_f32(&[2], inputs[rank as usize]), 0)
+                .expect("gather")
+        });
+        for out in &outs {
+            assert_eq!(out.shape().dims(), &[6]);
+            assert_eq!(crate::test::read_f32(out), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        }
+    });
+
+    crate::rstest!(local_reduce_scatter_three_ranks_splits_aggregated_rows, [] {
+        let outs = parallel_world(3, |rank, c| {
+            let rows = match rank {
+                0 => [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                1 => [2.0; 6],
+                _ => [3.0; 6],
+            };
+            c.reduce_scatter(&fixture_f32(&[3, 2], &rows), 0)
+                .expect("scatter")
+        });
+        for out in &outs {
+            assert_eq!(out.shape().dims(), &[1, 2]);
+            assert_eq!(crate::test::read_f32(out), vec![6.0, 6.0]);
+        }
+    });
+
+    crate::rstest!(local_broadcast_copies_nonzero_root_to_peers, [] {
+        let outs: Vec<Vec<f32>> = parallel_world(3, |rank, c| {
+            let mut view = match rank {
+                2 => fixture_f32(&[2], &[7.0, 8.0]),
+                _ => fixture_f32(&[2], &[0.0, 0.0]),
+            };
+            c.broadcast(&mut view, 2).expect("broadcast");
+            crate::test::read_f32(&view)
+        });
+        assert!(outs.iter().all(|v| v == &vec![7.0, 8.0]));
+    });
+
+    crate::rstest!(local_collective_repeats_across_two_rounds_without_residue, [] {
+        let outs: Vec<(Vec<f32>, Vec<f32>)> = parallel_world(2, |rank, c| {
+            let first = match rank {
+                0 => fixture_f32(&[2], &[1.0, 2.0]),
+                _ => fixture_f32(&[2], &[3.0, 4.0]),
+            };
+            let round1 = c.all_reduce(&first, ReduceOp::Sum).expect("round1");
+            let second = match rank {
+                0 => fixture_f32(&[2], &[10.0, 20.0]),
+                _ => fixture_f32(&[2], &[30.0, 40.0]),
+            };
+            let round2 = c.all_reduce(&second, ReduceOp::Sum).expect("round2");
+            (
+                crate::test::read_f32(&round1),
+                crate::test::read_f32(&round2),
+            )
+        });
+        for (r1, r2) in &outs {
+            assert_eq!(r1, &vec![4.0, 6.0]);
+            assert_eq!(r2, &vec![40.0, 60.0]);
+        }
+    });
+
+    crate::rstest!(local_communicator_satisfies_send_sync_port, [] {
+        fn assert_port<T: crate::api::communicator::Communicator + crate::api::contract::Port + Send + Sync>(
+            _: &T,
+        ) {
+        }
+        let comms = LocalCommunicator::world(2).expect("world");
+        assert_port(&comms[0]);
+    });
+
+    crate::rstest!(local_rejects_mismatched_shape_all_reduce, [] {
+        let outs: Vec<Result<TensorView>> = parallel_world(2, |rank, c| {
+            let x = match rank {
+                0 => fixture_f32(&[2], &[1.0, 2.0]),
+                _ => fixture_f32(&[3], &[3.0, 4.0, 5.0]),
+            };
+            c.all_reduce(&x, ReduceOp::Sum)
+        });
+        assert!(outs.iter().all(|r| r.is_err()));
+    });
+
+    crate::rstest!(local_rejects_non_f32_dtype_in_collective, [] {
+        let outs: Vec<Result<TensorView>> = parallel_world(2, |_rank, c| {
+            let x = fixture_i32(&[2], &[1, 2]);
+            c.all_reduce(&x, ReduceOp::Sum)
+        });
+        assert!(outs.iter().all(|r| r.is_err()));
+    });
+
+    crate::rstest!(local_p2p_fan_out_one_to_two_peers, [] {
+        let res: Vec<Option<Vec<f32>>> = parallel_world(3, |rank, c| match rank {
+            0 => {
+                c.send(&fixture_f32(&[2], &[1.0, 1.0]), 1).expect("send 1");
+                c.send(&fixture_f32(&[2], &[2.0, 2.0]), 2).expect("send 2");
+                None
+            }
+            1 => Some(crate::test::read_f32(&c.recv(0).expect("recv 1"))),
+            _ => Some(crate::test::read_f32(&c.recv(0).expect("recv 2"))),
+        });
+        assert_eq!(res[1], Some(vec![1.0, 1.0]));
+        assert_eq!(res[2], Some(vec![2.0, 2.0]));
+    });
+
+    crate::rstest!(local_single_rank_all_reduce_echoes_input, [] {
+        let outs = parallel_world(1, |_rank, c| {
+            c.all_reduce(&fixture_f32(&[2], &[4.0, 5.0]), ReduceOp::Sum)
+                .expect("reduce")
+        });
+        assert_eq!(crate::test::read_f32(&outs[0]), vec![4.0, 5.0]);
     });
 }

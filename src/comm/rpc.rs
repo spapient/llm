@@ -7,9 +7,9 @@
 use crate::api::communicator::{CollectiveCommunicator, P2PCommunicator, ReduceOp};
 use crate::api::contract::{Result, TensorView};
 use crate::comm::frame::TensorFrame;
+use crate::comm::streamio::{read_prefixed, write_prefixed};
 use crate::device::DeviceId;
 use crate::std::error::FrameError;
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Mutex, MutexGuard};
 
@@ -17,31 +17,14 @@ fn lock<T>(guard: std::sync::LockResult<MutexGuard<'_, T>>) -> Result<MutexGuard
     guard.map_err(|_| FrameError::Internal("rpc mutex poisoned".into()))
 }
 
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> Result<()> {
-    stream
-        .read_exact(buf)
-        .map_err(|e| FrameError::Internal(format!("rpc stream: {e}")))
-}
-
-fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<()> {
-    stream
-        .write_all(buf)
-        .map_err(|e| FrameError::Internal(format!("rpc stream: {e}")))
-}
-
 fn send_frame(stream: &mut TcpStream, view: &TensorView) -> Result<()> {
     let frame = TensorFrame::from_view(view)?;
     let bytes = frame.encode()?;
-    write_all(stream, &(bytes.len() as u64).to_le_bytes())?;
-    write_all(stream, &bytes)
+    write_prefixed(stream, &bytes)
 }
 
 fn recv_frame(stream: &mut TcpStream, device: &DeviceId) -> Result<TensorView> {
-    let mut len_buf = [0u8; 8];
-    read_exact(stream, &mut len_buf)?;
-    let len = u64::from_le_bytes(len_buf) as usize;
-    let mut payload = vec![0u8; len];
-    read_exact(stream, &mut payload)?;
+    let payload = read_prefixed(stream)?;
     let (frame, _) = TensorFrame::decode(&payload)?;
     frame.to_view(device)
 }

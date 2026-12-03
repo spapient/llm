@@ -9,6 +9,7 @@ use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::shape::Shape;
 use crate::std::error::FrameError;
+use crate::std::wire::Cursor;
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 
@@ -49,28 +50,6 @@ fn dtype_of(tag: u32) -> Result<DType> {
     })
 }
 
-fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
-    let end = at
-        .checked_add(4)
-        .ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
-    let chunk = bytes
-        .get(*at..end)
-        .ok_or_else(|| FrameError::Format("wire frame truncated".into()))?;
-    *at = end;
-    Ok(u32::from_le_bytes(chunk.try_into().unwrap()))
-}
-
-fn read_u64(bytes: &[u8], at: &mut usize) -> Result<u64> {
-    let end = at
-        .checked_add(8)
-        .ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
-    let chunk = bytes
-        .get(*at..end)
-        .ok_or_else(|| FrameError::Format("wire frame truncated".into()))?;
-    *at = end;
-    Ok(u64::from_le_bytes(chunk.try_into().unwrap()))
-}
-
 impl TensorFrame {
     /// 由连续主机视图装配帧；非连续视图先物化，设备 / 惰性存储无主机字节时拒绝。
     pub fn from_view(view: &TensorView) -> Result<Self> {
@@ -107,27 +86,21 @@ impl TensorFrame {
 
     /// 从字节游标解码一帧；返回帧与消费字节数。
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
-        let mut at = 0usize;
-        let tag = read_u32(bytes, &mut at)?;
-        let rank = read_u32(bytes, &mut at)? as usize;
+        let mut cur = Cursor::le(bytes, "wire frame");
+        let tag = cur.u32()?;
+        let rank = cur.usize32()?;
         let mut dims = Vec::with_capacity(rank);
         for _ in 0..rank {
-            dims.push(read_u32(bytes, &mut at)? as usize);
+            dims.push(cur.usize32()?);
         }
-        let payload_len = read_u64(bytes, &mut at)? as usize;
-        let end = at
-            .checked_add(payload_len)
-            .ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
-        let payload = bytes
-            .get(at..end)
-            .ok_or_else(|| FrameError::Format("wire frame truncated".into()))?
-            .to_vec();
+        let payload_len = cur.usize()?;
+        let payload = cur.take(payload_len)?.to_vec();
         let frame = Self {
             dtype: dtype_of(tag)?,
             dims,
             bytes: payload,
         };
-        Ok((frame, end))
+        Ok((frame, cur.pos()))
     }
 
     /// 在指定设备上还原连续视图。

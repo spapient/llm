@@ -2838,3 +2838,77 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **并行在制品口径**：`src/serve/`、`src/comm/*` 与 `src/lib.rs` 模块排序属另一并行会话未提交改动；其 `rustfmt` 排序 diff、comm loopback 测试偶发并发瞬态，以及 serve 测试段当前的类型 / 借用编译错误，均未在本轮越界改动。本轮生产代码改动仅限 `src/graph.rs`，另加本回执文档；serve 修复后需复跑两口径全量 test 复核。
 - 改动全部留在工作树，未 git commit。
 
+---
+
+## §19.38 选核装配桥：注册表内核批量挂载到图节点
+
+### 19.38.1 背景与对标
+
+承接 §19.37.6 标注的边界：上一轮 lowering 已打通 `Graph → Executable → VMExecutor` 直线链路，但节点句柄只能由测试桩手工挂载，**生产参考内核 → 节点句柄的装配适配桥未接**。本轮补齐这一断口：图构造完成后，经中立选核端口为每个计算节点选中内核并挂载，再 lowering 出可执行体，使端到端回路落到真实参考内核而非回挂固定输出的桩。
+
+范式对标：Relax / TorchScript 的图编译期在“图已绑定权重与示例形状”时做 kernel binding；本仓装配期图内尚无实际输入张量视图（选核 `Inputs` 需要视图切片），故装配桥只取族 / 设备 / 精度 / 布局四元选核键，不物化输入张量；候选资格与 autotune 代价在运行期输入到达后由执行路径复核。选核产物 `Arc<dyn Kernel>` 与图句柄槽 `Arc<dyn ExecutableKernel>` 是两条 trait 视图：已擦除为 `dyn Kernel` 的对象拿不到第二 trait 对象视图，不能直接 unsized coerce（`operator.rs` 测试里的上转成功案例发生在具体类型 `Arc<StubKernel>` 上，而非已擦除的 dyn 句柄），因此落地一个私有薄壳转发 `forward`，共享同一 `Arc`，不复制内核。
+
+### 19.38.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/graph.rs` | use L11 | 引入 `Kernel`、`KernelSelector` 端口与 `DeviceId` / `DType` / `MemoryLayout`；`ExecutionContext` 沿用既有 VM 段。 |
+| `src/graph.rs` | `Graph::attach_from_selector` L102 | 拓扑序逐计算节点经 `selector.select(kind, device, dtype, layout, &[])` 选核；图输入占位节点不选核；选核失败按节点名 + 族收敛为 `InvalidState`；产物包壳后挂入节点句柄槽。 |
+| `src/graph.rs` | `struct KernelHandle` L345；`impl ExecutableKernel` L347 | 私有适配壳：持有 `Arc<dyn Kernel>`，`ExecutableKernel::forward` 直接转发到 `Operator::forward`；零拷贝共享句柄，不新增内核状态。 |
+| `src/graph.rs` | e2e 用例 L1460；拒绝用例 L1501 | Add 二元图经参考注册表选核挂载 → lowering → VM 实跑，与 `registry.run` 参考路径逐元素对拍；未登记 `Custom` 族在装配期拒绝。 |
+
+设计要点：
+- **端口抽象、无按族分支**：装配面向 `&dyn KernelSelector`，遍历与挂载不含算子族匹配；新增后端 / 精度只改选核端口实现，图装配方法不动。
+- **零拷贝适配**：薄壳只转发 `forward`，句柄 `Arc` 共享；lowering 侧既有的 `Arc::ptr_eq` 去重对壳句柄同样生效。
+- **装配期不读张量**：选核 `Inputs` 传空切片；参考档 `autotune_cost` 恒 0、族路径资格不依赖输入视图，运行期输入到达后执行路径再复核资格与代价。
+
+### 19.38.3 口径与安全审计
+
+- 占位输入节点（被 `Graph.inputs()` 引用）跳过选核，不向参数叶节点伪造内核；计算节点才进入装配。
+- 选核未命中（无精确键且无族回退）→ `InvalidState`，错误文案带节点名与族；不挂空句柄进入 lowering。
+- 适配壳只转发 `forward`，不改变算子定义 / 反向钩子；`Kernel` 视图的选核键、策略档位、代价在选核侧已使用，执行句柄侧按 `ExecutableKernel` 窄面暴露。
+- 依赖方向：`graph` 仅依赖 `api / device / dtype / prof / shape / std / tensor`，未反向引用 `nn / train / serve / comm`。
+- 无 `unsafe`；无装配期张量物化或字节复制。
+
+### 19.38.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 装配为 `Graph` 中立方法，面向 `KernelSelector` 端口；dyn `Kernel` → `ExecutableKernel` 经单薄壳适配，转发路径内聚，无后端 / 族 match 分支。 |
+| 配置化 | 8 | 设备 / 精度 / 布局由装配参数注入；选核策略链、回退与资格谓词仍由注册表 profile 驱动，本轮未新增图级 TOML 装配档位。 |
+| 功能闭环 | 9 | 打通“图构造 → 选核挂载 → lowering → VM 实跑 → 参考内核数值对拍”；装配期无视图，资格 / 代价复核留运行期，多输出槽与常数节点装配未覆盖。 |
+| 性能 | 9 | 薄壳零拷贝共享 `Arc`；装配一次性遍历拓扑序；无装配期张量物化；未做装配期代价预排序缓存。 |
+| 可验证对拍 | 10 | VM 实跑输出与 `registry.run` 参考路径同输入 `assert_close`；未登记族装配期显式拒绝；图内 31 例全绿。 |
+| 安全边界 | 10 | 选核失败带节点名 / 族报错；占位输入不选核；壳不泄露第二视图；无 `unsafe`。 |
+| 精简度 | 9 | 全部落入既有 `src/graph.rs`：一个私有壳结构 + 一个装配方法；未新增文件或辅助模块。 |
+| 测试覆盖 | 8 | 二元 Add 端到端 + 未登记族拒绝两条路径；多族链、多输出槽、常数节点入图装配、跨后端选核未对拍。 |
+| 文档同步 | 9 | 模块注释与本回执锚点一致；仓内无独立 graph README 单页。 |
+| 分层依赖 | 10 | 未形成上层反向引用；装配桥只依赖下层选核端口与几何 / 设备契约。 |
+
+### 19.38.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍（`src/graph.rs`）：
+- `attach_selector_mounts_reference_kernel_e2e`：两输入占位 + 单 `Add` 节点；`attach_from_selector` 挂参考注册表内核，lowering 后 VM 喂 `[1.0,2.0]`、`[3.0,4.0]` 实跑；输出与 `registry.run(Add, …)` 参考路径结果 `assert_close`（容差 1e-5）。
+- `attach_selector_rejects_unregistered_kind`：未登记的 `Custom("absent_kernel")` 族节点，装配期返回错误。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1048 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）与 `--features remote-tls,remote-hole` 均 0 failed（`--skip comm::`，43 个 comm 用例过滤）；其余 workspace crate 0 failed。
+- `cargo clippy --lib` 两口径均 0 error / 0 warning；`rustfmt --check src/graph.rs` clean。
+- **并行在制品口径**：`src/comm/streamio.rs` 未跟踪，`local.rs / connection.rs / mod.rs / rpc.rs` 已修改；其 loopback 两例（`comm::local_collective…`、`comm::streamio…truncated`）在全量并发口径下挂起导致进程被 SIGKILL，阻断全量 `cargo test --lib` 收口。本轮未越界改动 comm；上述两口径结果为排除 comm 后的绿快照，comm 修复后需复跑全量复核。
+
+### 19.38.6 本轮诚实边界
+
+- **装配期无输入视图**：选核 `Inputs` 传空切片，资格谓词与 autotune 代价未在装配期按真实形状 / 精度采样；运行期输入到达后由执行路径 redispatch 复核，装配期选中的候选可能在运行期资格不足。
+- **壳适配为图内私有**：`KernelHandle` 仅服务图装配桥；跨 `Kernel` → `ExecutableKernel` 的通用适配器若后续多处复用，可上提到 `api` 层，本轮不提前抽象。
+- **精度 / 布局装配参数单一**：`attach_from_selector` 收一组全局 `dtype` / `layout`；节点级精度、布局差异（如嵌入表 I32 索引槽）尚未在图 IR 建模。
+- **常数节点未参与选核**：`constants` 仍只拷贝进 `Executable.constants`，无载入寄存器指令，也不经装配桥挂内核。
+- **控制流 / 循环节点未接入装配**：图 IR 仍无 Select / 循环节点，`If` / `Goto` 由装配层手工绑定。
+- 改动全部留在工作树，未 git commit。
+
+

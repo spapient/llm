@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FrameError {
     /// 形状不匹配：期望 vs 实际维度。
     ShapeMismatch {

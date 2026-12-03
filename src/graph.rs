@@ -1,14 +1,14 @@
 //! 计算图 IR 与执行器。
 //!
 //! 参照 TVM Relax（图级 IR 描述算子与数据流）+ Relax VM（寄存器式解释器，
-//! Call/Ret/Goto/If 四类 opcode，自身不做数学计算，只把工作派给编译好的内核）：
+//! Call/LoadConst/Ret/Goto/If 五类 opcode，自身不做数学计算，只把工作派给编译好的内核）：
 //! - [`Graph`]：节点 = 算子，边 = 张量值；常量与输入输出显式登记，输入形状表随图绑定。
 //! - 形状推导：[`infer_shapes`] 拓扑序按族推导输出几何并与静态声明对账；[`ShapeInferencePass`] 接入流水线。
 //! - [`PassPipeline`]：公共子表达式消除（[`CommonSubexprElimination`]）、死分支回收按序落地；融合 / 常量折叠 / 内存规划仍为预留轨。
-//! - [`Graph::lower`]：拓扑序分配寄存器、内核句柄去重入表，发射 `Call`/`Ret` 装配 [`Executable`]。
+//! - [`Graph::lower`]：拓扑序分配寄存器、内核句柄去重入表，计算节点发射 `Call`、常量叶节点发射 `LoadConst`、末尾 `Ret` 装配 [`Executable`]。
 //! - [`VMExecutor`]：寄存器帧上执行指令流；[`VMInstruction::If`] 按条件寄存器标量非零真值跳转。
 
-use crate::api::{ExecutableKernel, ExecutionContext, KernelSelector};
+use crate::api::{ExecutableKernel, ExecutionContext, Kernel, KernelSelector};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::{OpDef, OpKind};
@@ -45,6 +45,8 @@ pub struct Node {
     pub outputs: Vec<usize>,
     /// 前向执行句柄：装配侧选核后挂载；lowering 据此去重入可执行体内核表。
     kernel: Option<Arc<dyn ExecutableKernel>>,
+    /// 常量条目绑定：叶节点取值来自图常量表；lowering 据此发射 `LoadConst`，不要求内核。
+    constant: Option<String>,
 }
 
 impl std::fmt::Debug for Node {
@@ -56,6 +58,7 @@ impl std::fmt::Debug for Node {
             .field("inputs", &self.inputs)
             .field("outputs", &self.outputs)
             .field("kernel", &self.kernel.is_some())
+            .field("constant", &self.constant)
             .finish()
     }
 }
@@ -82,6 +85,7 @@ impl Graph {
             inputs,
             outputs,
             kernel: None,
+            constant: None,
         });
         id
     }
@@ -109,10 +113,11 @@ impl Graph {
         let order = self.topo_order_checked()?;
         let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
         for id in order {
-            if input_nodes.contains(&id) {
+            let node = node_at(self, id)?;
+            // 外部输入占位与常量叶节点均不选核：前者由初始帧喂入，后者由 LoadConst 载入。
+            if input_nodes.contains(&id) || node.constant.is_some() {
                 continue;
             }
-            let node = node_at(self, id)?;
             let kind = node.def.kind.clone();
             let name = node.name.clone();
             let kernel = selector
@@ -120,8 +125,7 @@ impl Graph {
                 .map_err(|err| {
                     FrameError::InvalidState(format!("attach kernel `{name}` ({kind:?}): {err}"))
                 })?;
-            let exec: Arc<dyn ExecutableKernel> = kernel;
-            self.attach_kernel(id, exec);
+            self.attach_kernel(id, Arc::new(KernelHandle(kernel)));
         }
         Ok(())
     }
@@ -145,6 +149,27 @@ impl Graph {
 
     pub fn add_constant(&mut self, name: impl Into<String>, value: TensorView) {
         self.constants.insert(name.into(), value);
+    }
+
+    /// 登记常量并建绑定该条目的叶节点：输出槽 0 取常量表条目，lowering 发射 `LoadConst`，
+    /// 不挂载内核、不参与选核。
+    pub fn add_constant_node(&mut self, name: impl Into<String>, value: TensorView) -> NodeId {
+        let name = name.into();
+        let shape = value.shape().clone();
+        self.constants.insert(name.clone(), value);
+        let mut def = OpDef::new(OpKind::Custom("constant".into()), name.clone());
+        def.outputs = vec![shape];
+        let id = NodeId(self.nodes.len());
+        self.nodes.push(Node {
+            id,
+            name: name.clone(),
+            def,
+            inputs: Vec::new(),
+            outputs: vec![0],
+            kernel: None,
+            constant: Some(name),
+        });
+        id
     }
 
     pub fn nodes(&self) -> &[Node] {
@@ -183,6 +208,29 @@ impl Graph {
                 continue;
             }
 
+            let mut out_slots = Vec::with_capacity(node.outputs.len());
+            for _ in &node.outputs {
+                out_slots.push(next_reg);
+                next_reg += 1;
+            }
+            for (slot, &register) in out_slots.iter().enumerate() {
+                reg.insert(Edge { node: id, slot }, register);
+            }
+
+            // 常量叶节点：从常量表载入寄存器，不挂内核、不入内核表。
+            if let Some(constant) = node.constant.clone() {
+                if !self.constants.contains_key(&constant) {
+                    return Err(FrameError::InvalidState(format!(
+                        "lower: constant `{constant}` not in table"
+                    )));
+                }
+                code.push(VMInstruction::LoadConst {
+                    constant,
+                    output: out_slots[0],
+                });
+                continue;
+            }
+
             let input_regs = node
                 .inputs
                 .iter()
@@ -197,12 +245,6 @@ impl Graph {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            let mut out_slots = Vec::with_capacity(node.outputs.len());
-            for _ in &node.outputs {
-                out_slots.push(next_reg);
-                next_reg += 1;
-            }
-
             let kernel = node.kernel.as_ref().ok_or_else(|| {
                 FrameError::InvalidState(format!("lower: node `{}` has no kernel", node.name))
             })?;
@@ -214,9 +256,6 @@ impl Graph {
                 }
             };
 
-            for (slot, &register) in out_slots.iter().enumerate() {
-                reg.insert(Edge { node: id, slot }, register);
-            }
             code.push(VMInstruction::Call {
                 kernel: kernel_idx,
                 inputs: input_regs,
@@ -338,6 +377,20 @@ impl Graph {
             visitor.visit_node_mut(node)?;
         }
         Ok(())
+    }
+}
+
+/// 选核产物 → 可执行句柄适配桥：已擦除为 `dyn Kernel` 的句柄拿不到第二 trait 对象视图，
+/// 包一层薄壳转发 `forward`；不复制内核，仅共享同一 [`Arc`]。
+struct KernelHandle(Arc<dyn Kernel>);
+
+impl ExecutableKernel for KernelHandle {
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        self.0.forward(ctx, inputs)
     }
 }
 
@@ -735,6 +788,8 @@ pub enum VMInstruction {
         inputs: Vec<usize>,
         outputs: Vec<usize>,
     },
+    /// 从常量池条目载入寄存器：常量名 → 目标输出寄存器。
+    LoadConst { constant: String, output: usize },
     /// 返回指定寄存器。
     Ret(Vec<usize>),
     /// 无条件跳转。
@@ -829,6 +884,13 @@ impl VMExecutor {
                         self.frame[*slot] = Some(value);
                     }
                 }
+                VMInstruction::LoadConst { constant, output } => {
+                    let value = exec.constants.get(constant).cloned().ok_or_else(|| {
+                        FrameError::InvalidState(format!("missing constant `{constant}`"))
+                    })?;
+                    ensure_slot(&mut self.frame, *output);
+                    self.frame[*output] = Some(value);
+                }
                 VMInstruction::Ret(slots) => {
                     outputs = slots
                         .iter()
@@ -897,9 +959,13 @@ fn check_label(code: &[VMInstruction], label: usize) -> Result<()> {
 mod tests {
     use super::*;
     use crate::api::Operator;
+    use crate::device::DeviceId;
+    use crate::dtype::DType;
     use crate::prof::operator::{OpDef, OpKind};
-    use crate::shape::Shape;
-    use crate::test::{fixture_cpu_ctx, fixture_f32, read_f32};
+    use crate::shape::{MemoryLayout, Shape};
+    use crate::test::{
+        assert_close, fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32,
+    };
 
     /// 带单个输出槽的算子定义桩：供图边槽位校验用例声明合法输出。
     fn def_with_outputs(kind: OpKind) -> OpDef {
@@ -1423,5 +1489,130 @@ mod tests {
         graph.set_outputs(vec![Edge { node: a, slot: 0 }]);
 
         assert!(graph.lower().is_err());
+    });
+
+    crate::rstest!(attach_selector_mounts_reference_kernel_e2e, [] {
+        let registry = fixture_reference_registry();
+
+        let mut graph = Graph::default();
+        let a = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "a");
+        let b = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "b");
+        graph.set_inputs(vec![Edge { node: a, slot: 0 }, Edge { node: b, slot: 0 }]);
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: a, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
+
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts reference kernels");
+
+        let exec = graph.lower().expect("lower");
+        assert_eq!(exec.kernels.len(), 1);
+
+        let ta = fixture_f32(&[2], &[1.0, 2.0]);
+        let tb = fixture_f32(&[2], &[3.0, 4.0]);
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor
+            .run(&exec, &[ta.clone(), tb.clone()])
+            .expect("e2e executable runs");
+
+        let reference = registry
+            .run(OpKind::Add, &fixture_cpu_ctx(), &[ta, tb], MemoryLayout::RowMajor)
+            .expect("reference path runs");
+        assert_close(
+            &read_f32(&out[0]),
+            &read_f32(&reference[0]),
+            1e-5,
+            "graph vm vs reference add",
+        );
+    });
+
+    crate::rstest!(attach_selector_rejects_unregistered_kind, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let a = graph.add_node(def_shape(OpKind::Sqrt, &[2]), Vec::new(), "a");
+        graph.set_inputs(vec![Edge { node: a, slot: 0 }]);
+        let missing = graph.add_node(
+            def_shape(OpKind::Custom("absent_kernel".into()), &[2]),
+            vec![Edge { node: a, slot: 0 }],
+            "missing",
+        );
+        graph.set_outputs(vec![Edge { node: missing, slot: 0 }]);
+
+        let result = graph.attach_from_selector(
+            &registry,
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        );
+        assert!(result.is_err(), "unregistered kind must reject at attach");
+    });
+
+    crate::rstest!(lower_loads_constant_into_frame_and_runs, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "x");
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        let w = graph.add_constant_node("w", fixture_f32(&[2], &[3.0, 4.0]));
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "add",
+        );
+        graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
+
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts reference kernels");
+
+        let exec = graph.lower().expect("lower");
+        // 常量叶节点不入内核表：表内只有 Add 参考内核。
+        assert_eq!(exec.kernels.len(), 1);
+        assert!(
+            exec.code()
+                .iter()
+                .any(|inst| matches!(inst, VMInstruction::LoadConst { .. })),
+            "a LoadConst instruction is emitted"
+        );
+
+        let tx = fixture_f32(&[2], &[1.0, 2.0]);
+        let tw = fixture_f32(&[2], &[3.0, 4.0]);
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor
+            .run(&exec, &[tx.clone()])
+            .expect("constant-backed graph runs");
+
+        let reference = registry
+            .run(OpKind::Add, &fixture_cpu_ctx(), &[tx, tw], MemoryLayout::RowMajor)
+            .expect("reference path runs");
+        assert_close(
+            &read_f32(&out[0]),
+            &read_f32(&reference[0]),
+            1e-5,
+            "graph const add vs reference",
+        );
+    });
+
+    crate::rstest!(vm_load_constant_missing_entry_rejected, [] {
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let code = vec![VMInstruction::LoadConst {
+            constant: "ghost".into(),
+            output: 0,
+        }];
+        let exec = Executable::new(Vec::new(), code);
+        assert!(executor.run(&exec, &[]).is_err());
     });
 }

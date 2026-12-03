@@ -5,6 +5,7 @@
 //! 或其他线格式填入。无第三方 RPC 依赖，全小端、游标逐项读取。
 
 use crate::std::error::FrameError;
+use crate::std::wire::Cursor;
 
 /// 线帧魔数（小端 `LLMB`）；收到不符的字节显式拒绝。
 const WIRE_MAGIC: u32 = 0x4C4C4D42;
@@ -129,31 +130,25 @@ impl Envelope {
 
     /// 从字节游标解码一帧；返回信封与消费字节数。
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), FrameError> {
-        let mut at = 0usize;
-        let magic = read_u32(bytes, &mut at)?;
+        let mut cur = Cursor::le(bytes, "envelope");
+        let magic = cur.u32()?;
         if magic != WIRE_MAGIC {
             return Err(FrameError::Format("envelope magic mismatch".into()));
         }
-        let version = read_u32(bytes, &mut at)?;
+        let version = cur.u32()?;
         if version != WIRE_VERSION {
             return Err(FrameError::Format(format!(
                 "envelope version {version} unsupported"
             )));
         }
-        let id = read_u64(bytes, &mut at)?;
-        let src = read_u32(bytes, &mut at)?;
-        let dst = read_u32(bytes, &mut at)?;
-        let kind_tag = read_u32(bytes, &mut at)?;
+        let id = cur.u64()?;
+        let src = cur.u32()?;
+        let dst = cur.u32()?;
+        let kind_tag = cur.u32()?;
         let kind = MessageKind::from_tag(kind_tag)
             .ok_or_else(|| FrameError::Format("envelope unknown kind".into()))?;
-        let payload_len = read_u64(bytes, &mut at)? as usize;
-        let end = at
-            .checked_add(payload_len)
-            .ok_or_else(|| FrameError::Format("envelope overflow".into()))?;
-        let payload = bytes
-            .get(at..end)
-            .ok_or_else(|| FrameError::Format("envelope truncated".into()))?
-            .to_vec();
+        let payload_len = cur.usize()?;
+        let payload = cur.take(payload_len)?.to_vec();
         Ok((
             Self {
                 id,
@@ -162,31 +157,9 @@ impl Envelope {
                 kind,
                 payload,
             },
-            end,
+            cur.pos(),
         ))
     }
-}
-
-fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, FrameError> {
-    let end = at
-        .checked_add(4)
-        .ok_or_else(|| FrameError::Format("envelope overflow".into()))?;
-    let chunk = bytes
-        .get(*at..end)
-        .ok_or_else(|| FrameError::Format("envelope truncated".into()))?;
-    *at = end;
-    Ok(u32::from_le_bytes(chunk.try_into().unwrap()))
-}
-
-fn read_u64(bytes: &[u8], at: &mut usize) -> Result<u64, FrameError> {
-    let end = at
-        .checked_add(8)
-        .ok_or_else(|| FrameError::Format("envelope overflow".into()))?;
-    let chunk = bytes
-        .get(*at..end)
-        .ok_or_else(|| FrameError::Format("envelope truncated".into()))?;
-    *at = end;
-    Ok(u64::from_le_bytes(chunk.try_into().unwrap()))
 }
 
 #[cfg(test)]

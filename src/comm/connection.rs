@@ -6,8 +6,8 @@
 
 use crate::api::contract::Result;
 use crate::comm::envelope::{Envelope, MessageKind};
+use crate::comm::streamio::{read_prefixed, write_prefixed};
 use crate::std::error::FrameError;
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Mutex, MutexGuard};
 
@@ -241,8 +241,7 @@ impl ConnectionTable {
             .as_mut()
             .ok_or_else(|| FrameError::Internal("connection stream missing".into()))?;
         let bytes = env.encode()?;
-        write_all(stream, &(bytes.len() as u64).to_le_bytes())?;
-        write_all(stream, &bytes)?;
+        write_prefixed(stream, &bytes)?;
         guard.advance_send();
         Ok(())
     }
@@ -259,11 +258,7 @@ impl ConnectionTable {
             .stream
             .as_mut()
             .ok_or_else(|| FrameError::Internal("connection stream missing".into()))?;
-        let mut len_buf = [0u8; 8];
-        read_exact(stream, &mut len_buf)?;
-        let len = u64::from_le_bytes(len_buf) as usize;
-        let mut payload = vec![0u8; len];
-        read_exact(stream, &mut payload)?;
+        let payload = read_prefixed(stream)?;
         let (env, _) = Envelope::decode(&payload)?;
         guard.advance_recv();
         Ok(env)
@@ -283,18 +278,6 @@ impl ConnectionTable {
     pub fn is_connected(&self, peer: u32) -> Result<bool> {
         Ok(self.slot(peer)?.is_connected())
     }
-}
-
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> Result<()> {
-    stream
-        .read_exact(buf)
-        .map_err(|e| FrameError::Internal(format!("connection stream: {e}")))
-}
-
-fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<()> {
-    stream
-        .write_all(buf)
-        .map_err(|e| FrameError::Internal(format!("connection stream: {e}")))
 }
 
 #[cfg(test)]
