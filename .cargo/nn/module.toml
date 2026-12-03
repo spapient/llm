@@ -46,3 +46,25 @@ enabled = true
 [[family]]
 kind = "softmax"
 enabled = true
+
+# SSM / MIMO 状态空间族：几何头/维/状态/秩/核/分组与投影段表由蓝图条目 `attrs` 声明，
+# 族级不写几何硬默认（错配会在构造期形状对账拒绝）；新增同类序列架构在此追加登记条目。
+[[family]]
+kind = "mamba_mixer"
+enabled = true
+
+[[family]]
+kind = "mimo_mixer"
+enabled = true
+
+[[family]]
+kind = "mamba_block"
+enabled = true
+
+[[family]]
+kind = "mimo_block"
+enabled = true
+
+[[family]]
+kind = "mamba_layer"
+enabled = true

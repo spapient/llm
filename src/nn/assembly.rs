@@ -1220,4 +1220,198 @@ mod tests {
             assert_eq!(hi as usize, split.hi);
         }
     });
+
+    crate::rstest!(archive_mimo_mixer_geometry_from_toml, [] {
+        // MIMO mixer 几何头/秩/状态/头维/角度与九槽参数规格全部由蓝图档案声明；
+        // 代码侧只按 attrs 读几何、按 params 对账槽位，不在工厂里拼几何。
+        let text = r#"
+        [[layer]]
+        kind = "mimo_mixer"
+        name = "mixer"
+
+        [layer.attrs]
+        head = 2
+        rank = 1
+        state = 4
+        headdim = 3
+        rope_angles = 0
+
+        [[layer.params]]
+        name = "dt_bias"
+        dims = [2]
+
+        [[layer.params]]
+        name = "D"
+        dims = [2]
+
+        [[layer.params]]
+        name = "B_bias"
+        dims = [2, 1, 4]
+
+        [[layer.params]]
+        name = "C_bias"
+        dims = [2, 1, 4]
+
+        [[layer.params]]
+        name = "mimo_x"
+        dims = [2, 1, 3]
+
+        [[layer.params]]
+        name = "mimo_z"
+        dims = [2, 1, 3]
+
+        [[layer.params]]
+        name = "mimo_o"
+        dims = [2, 1, 3]
+
+        [[layer.params]]
+        name = "B_norm.weight"
+        dims = [4]
+
+        [[layer.params]]
+        name = "C_norm.weight"
+        dims = [4]
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let entries = crate::std::toml::table_array(&table, "layer");
+        let entry = entries.first().expect("one layer");
+        let spec = LayerSpec::from_table(entry).expect("spec parses");
+        spec.validate().expect("spec valid");
+        assert_eq!(spec.attrs.i64("head"), Some(2));
+        assert_eq!(spec.attrs.i64("headdim"), Some(3));
+
+        let bag = bag_from_spec(&spec);
+        let mut registry = builtin_registry();
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let mut roots = assemble_archive(&mut registry, &archive, &bag)
+            .expect("mimo mixer assembles from archive");
+        let mixer = roots.pop().expect("root");
+        assert_eq!(mixer.kind(), LayerKind::MimoMixer);
+    });
+
+    crate::rstest!(archive_mimo_block_segments_from_toml, [] {
+        // MIMO block 八段投影段表（左闭右开区间）直接由蓝图档案 `attrs` 声明；
+        // 装配期按段序对账段数 / 非负 / 左右连续，段宽不再由 Rust 几何反推。
+        let text = r#"
+        [[layer]]
+        kind = "mimo_block"
+        name = "block"
+
+        [layer.attrs]
+        residual = true
+        seg_z = 0
+        seg_z_hi = 2
+        seg_x = 2
+        seg_x_hi = 4
+        seg_B = 4
+        seg_B_hi = 8
+        seg_C = 8
+        seg_C_hi = 12
+        seg_dd_dt = 12
+        seg_dd_dt_hi = 14
+        seg_dd_A = 14
+        seg_dd_A_hi = 16
+        seg_trap = 16
+        seg_trap_hi = 18
+        seg_angles = 18
+        seg_angles_hi = 19
+
+        [[layer.children]]
+        kind = "linear"
+        name = "in_proj"
+
+        [[layer.children.params]]
+        name = "weight"
+        dims = [3, 19]
+
+        [[layer.children]]
+        kind = "mimo_mixer"
+        name = "mixer"
+
+        [layer.children.attrs]
+        head = 2
+        rank = 1
+        state = 4
+        headdim = 3
+        rope_angles = 0
+
+        [[layer.children.params]]
+        name = "dt_bias"
+        dims = [2]
+
+        [[layer.children.params]]
+        name = "D"
+        dims = [2]
+
+        [[layer.children.params]]
+        name = "B_bias"
+        dims = [2, 1, 4]
+
+        [[layer.children.params]]
+        name = "C_bias"
+        dims = [2, 1, 4]
+
+        [[layer.children.params]]
+        name = "mimo_x"
+        dims = [2, 1, 3]
+
+        [[layer.children.params]]
+        name = "mimo_z"
+        dims = [2, 1, 3]
+
+        [[layer.children.params]]
+        name = "mimo_o"
+        dims = [2, 1, 3]
+
+        [[layer.children.params]]
+        name = "B_norm.weight"
+        dims = [4]
+
+        [[layer.children.params]]
+        name = "C_norm.weight"
+        dims = [4]
+
+        [[layer.children]]
+        kind = "linear"
+        name = "out_proj"
+
+        [[layer.children.params]]
+        name = "weight"
+        dims = [19, 3]
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let entries = crate::std::toml::table_array(&table, "layer");
+        let entry = entries.first().expect("one layer");
+        let spec = LayerSpec::from_table(entry).expect("spec parses");
+        spec.validate().expect("spec valid");
+
+        let expected: [(&str, usize, usize); 8] = [
+            ("z", 0, 2),
+            ("x", 2, 4),
+            ("B", 4, 8),
+            ("C", 8, 12),
+            ("dd_dt", 12, 14),
+            ("dd_A", 14, 16),
+            ("trap", 16, 18),
+            ("angles", 18, 19),
+        ];
+        for (name, lo, hi) in expected {
+            assert_eq!(spec.attrs.i64(&format!("seg_{name}")), Some(lo as i64));
+            assert_eq!(spec.attrs.i64(&format!("seg_{name}_hi")), Some(hi as i64));
+        }
+
+        let bag = bag_from_spec(&spec);
+        let mut registry = builtin_registry();
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let mut roots = assemble_archive(&mut registry, &archive, &bag)
+            .expect("mimo block assembles from declared segment table");
+        let block = roots.pop().expect("root");
+        assert_eq!(block.kind(), LayerKind::MimoBlock);
+    });
 }
