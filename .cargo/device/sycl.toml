@@ -185,6 +185,41 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k,
     }
 }
 
+// 设备索引版 GEMM：a/b/c 为登记表索引；数据已在 shared USM 缓冲内，桥内不再 memcpy 输入，
+// 结果留在 c 缓冲由 Rust download 回主机。row_major 口径同 llm_sgemm。
+LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
+                             long long a_idx, long long b_idx, long long c_idx) {
+    try {
+        if (m <= 0 || n <= 0 || k <= 0) return 0;
+        const float *da = nullptr;
+        const float *db = nullptr;
+        float *dc = nullptr;
+        {
+            std::lock_guard<std::mutex> rlock(buf_mtx);
+            if (a_idx < 0 || b_idx < 0 || c_idx < 0) return -1;
+            size_t ai = (size_t)a_idx, bi = (size_t)b_idx, ci = (size_t)c_idx;
+            if (ai >= buf_reg.size() || bi >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+            if (!buf_reg[ai].ptr || !buf_reg[bi].ptr || !buf_reg[ci].ptr) return -1;
+            if (buf_reg[ai].len < (size_t)m * k * 4 || buf_reg[bi].len < (size_t)k * n * 4 ||
+                buf_reg[ci].len < (size_t)m * n * 4) return -1;
+            da = (const float *)buf_reg[ai].ptr;
+            db = (const float *)buf_reg[bi].ptr;
+            dc = (float *)buf_reg[ci].ptr;
+        }
+        static std::mutex mtx_idx;
+        std::lock_guard<std::mutex> lock(mtx_idx);
+        oneapi::mkl::blas::row_major::gemm(
+            buf_queue(),
+            oneapi::mkl::transpose::nontrans,
+            oneapi::mkl::transpose::nontrans,
+            m, n, k, 1.0f, da, k, db, n, 0.0f, dc, n);
+        buf_queue().wait();
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
 // fp16：binary16 位模式直通 oneMKL SYCL half GEMM（sycl::half 与 uint16_t 同宽同布局，
 // 按位 memcpy 不做中间 f32 物化）；缓冲复用口径与 sgemm 一致。
 LLM_EXPORT int llm_hgemm(int m, int n, int k,
