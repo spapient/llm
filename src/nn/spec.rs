@@ -585,8 +585,7 @@ mod tests {
     });
 
     crate::rstest!(shipped_archive_loads_without_error, [] {
-        let specs = load_shipped_layer_specs().expect("shipped archive loads");
-        let _ = specs;
+        load_shipped_layer_specs().expect("shipped archive loads");
     });
 
     fn first_family(text: &str) -> FamilySpec {
@@ -648,8 +647,7 @@ mod tests {
     });
 
     crate::rstest!(shipped_module_archive_loads_without_error, [] {
-        let families = load_shipped_module_families().expect("shipped module archive loads");
-        let _ = families;
+        load_shipped_module_families().expect("shipped module archive loads");
     });
 
     crate::rstest!(valid_spec_passes_invariants, [] {

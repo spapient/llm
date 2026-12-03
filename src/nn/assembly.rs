@@ -106,7 +106,7 @@ fn resolve_params(spec: &LayerSpec, bag: &WeightBag, path: &str) -> Result<Param
         let entry = bag.get(&key).ok_or_else(|| {
             FrameError::InvalidState(format!("assembly: weight `{key}` missing from bag"))
         })?;
-        check_param_shape(ps, &key, entry.tensor.shape().dims())?;
+        check_param_shape(ps, entry.tensor.shape().dims())?;
         let parameter = if ps.trainable {
             Parameter::trainable(&ps.name, entry.tensor.clone())
         } else {
@@ -117,7 +117,7 @@ fn resolve_params(spec: &LayerSpec, bag: &WeightBag, path: &str) -> Result<Param
     Ok(ParameterSet::new(params))
 }
 
-fn check_param_shape(ps: &ParamSpec, key: &str, actual: &[usize]) -> Result<()> {
+fn check_param_shape(ps: &ParamSpec, actual: &[usize]) -> Result<()> {
     if ps.dims.is_empty() {
         return Ok(());
     }
@@ -131,7 +131,6 @@ fn check_param_shape(ps: &ParamSpec, key: &str, actual: &[usize]) -> Result<()> 
             return Err(FrameError::shape_mismatch(&ps.dims, actual));
         }
     }
-    let _ = key;
     Ok(())
 }
 
@@ -566,8 +565,9 @@ fn mamba3_mixer_params(arch: &MambaArch) -> Vec<ParamSpec> {
 
 fn gated_mlp_spec(name: &str, d_model: usize, intermediate: usize) -> LayerSpec {
     // 隐层宽轴置 0（任意）：以权重实测形状为准；config `d_intermediate` 与权重漂移
-    // 时不硬对账，输入 / 输出模型维仍严格相等。`intermediate` 保留供画像 / 探测使用。
-    let _ = intermediate;
+    // 时不硬对账，输入 / 输出模型维仍严格相等。`intermediate` 写入 attrs 供画像 / 探测读取。
+    let mut attrs = AttrMap::default();
+    attrs.set("intermediate", AttrValue::I64(intermediate as i64));
     let gate = linear_spec("gate", d_model, 0, false);
     let up = linear_spec("up", d_model, 0, false);
     let down = linear_spec("down", 0, d_model, false);
@@ -576,7 +576,7 @@ fn gated_mlp_spec(name: &str, d_model: usize, intermediate: usize) -> LayerSpec 
         name: name.to_string(),
         inputs: 1,
         outputs: 1,
-        attrs: AttrMap::default(),
+        attrs,
         params: vec![],
         children: vec![gate, up, down],
         op_chain: vec![],
