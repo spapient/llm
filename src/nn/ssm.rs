@@ -514,7 +514,8 @@ impl MambaBlock {
             .checked_mul(dim)
             .ok_or_else(|| FrameError::InvalidState("mamba_block: head*dim overflow".into()))?;
         for (lo, hi) in segs {
-            if hi <= lo || hi - lo != channels {
+            span_nonempty(lo, hi, "mamba_block")?;
+            if hi - lo != channels {
                 return Err(FrameError::shape_mismatch(&[channels], &[hi - lo]));
             }
         }
@@ -557,6 +558,16 @@ impl MambaBlock {
         debug_assert_eq!(out.shape().dim(0), seq);
         Ok(out)
     }
+}
+
+/// 段表区间非空不变量：`hi > lo`；空区间按布局非法状态拒绝（与宽度/连续规则解耦）。
+fn span_nonempty(lo: usize, hi: usize, owner: &str) -> Result<()> {
+    if hi <= lo {
+        return Err(FrameError::InvalidState(format!(
+            "{owner}: segment interval [{lo}, {hi}) is empty"
+        )));
+    }
+    Ok(())
 }
 
 /// 构造 `[axis, lo, hi]` i32 边界视图（split 算子的段规格输入）。
@@ -663,9 +674,7 @@ impl MimoBlock {
         }
         let mut prev_hi: Option<usize> = None;
         for &(lo, hi) in &segs {
-            if hi <= lo {
-                return Err(FrameError::shape_mismatch(&[lo], &[hi]));
-            }
+            span_nonempty(lo, hi, "mimo_block")?;
             if let Some(ph) = prev_hi {
                 if ph != lo {
                     return Err(FrameError::InvalidState(
@@ -1417,6 +1426,22 @@ mod tests {
             (9, 10),
         ];
         assert!(mk(gap).is_err());
+        // 空区间：首段 hi==lo，非空不变量按 InvalidState 拒绝。
+        let empty = vec![
+            (2, 2),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+        ];
+        let err = match mk(empty) {
+            Err(e) => e,
+            Ok(_) => panic!("empty interval should reject"),
+        };
+        assert!(matches!(err, FrameError::InvalidState(_)));
     });
 
     crate::rstest!(factory_mimo_block_builds_from_eight_attr_segments, [] {
