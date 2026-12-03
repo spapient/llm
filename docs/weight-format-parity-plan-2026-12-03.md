@@ -3914,6 +3914,34 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **仍未挂 adjoint**：RoPE（五槽角度状态对偶）、Conv1dCausal、SsmScan / MimoScan（反向时间步递推）、MimoGate（四路 SiLU 导数 + 双路秩求和）、Attention、RouteTopK、Quantize / Dequantize、AllReduce / AllGather / ReduceScatter / Broadcast。按数学清晰度排队，下一候选择规则最清晰的一族落地。
 - 本轮仅改 `src/reference.rs` 与本台账；testkit 三文件改动与未跟踪对拍文档属并行在途，提交时排除。
 
+## 19.54 架构对标调研：六类序列建模范式与超越性混流骨架（2026-12-04 round69）
+
+### 19.54.1 性质
+
+纯设计调研切口，**无源码改动、无测试回归**；产出对标与目标架构文档 `docs/architecture-mixer-synthesis-2026-12-04.md`。
+
+### 19.54.2 对标覆盖
+
+纯全注意力（MHA/GQA/MQA/MLA）、层间混合注意力+SSM/线性+MoE（Jamba/Zamba/Samba/Hymba）、
+层内双路混合（HQLT 同步双路）、纯 SSM（S4→Mamba→Mamba-2→Mamba-3）、纯线性注意力
+（向量状态→外积矩阵→delta 规则三代）、脉冲 SNN（LIF/TI-LIF/SpikeLLM/LAS）。逐类给机制、复杂度、
+已实证优点与短板、本仓现状锚点与缺口。
+
+### 19.54.3 目标架构结论
+
+- 统一 `Mixer` 子契约（mixer 族 + 状态槽前置声明 + 可微前向），复用既有 `Layer/Module/LayerSpec/
+  KernelRegistry/adjoint` 轨，不另造参数树或算子契约。
+- 优先级：**P0** 注意力层族 + GQA/MLA 压缩槽位与 oracle/adjoint；**P1** MoE 专家集合（无辅助损失
+  均衡）+ 层间混合蓝图编排 + 统一记忆状态容器；**P2** Gated DeltaNet 式线性混流器 + 层内双路
+  同步混合；SNN 仅作边缘后端可选算子预留，不进主训练轨。
+- 规避要点：固定状态召回碰撞、SSM 状态追踪 TC⁰ 上限、双内核双缓存调度、MoE 路由偏斜、SNN 不可导
+  与规模天花板；新 mixer 落地须随前向同步补 adjoint 对偶对拍。
+
+### 19.54.4 触发条件
+
+P0 切口待反传轨排队到注意力族后启动；MLA 低秩压缩待第二类注意力后端需求；SNN 待边缘 / 神经形态
+后端落地；混合块默认配比待第二套序列蓝图样例固化。
+
 
 
 
