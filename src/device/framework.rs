@@ -148,25 +148,28 @@ pub trait FrameworkAdapter: Send + Sync {
 /// 一条硬件栈的装配单元：适配契约 + 探测 / 驱动 / 固件端口。
 /// 新增栈实现本 trait 并登记一次；端口未落地时回 [`None`]，不阻塞装配。
 pub trait Platform: FrameworkAdapter {
-    /// 设备探测端口；未落地返回 `None`。
+    /// 三端口聚合句柄；实现者持有 [`Ports`]，选核 / 执行端口经默认方法委托聚合。
+    fn ports(&self) -> &Ports;
+
+    /// 设备探测端口；委托聚合端口，未落地为 `None`。
     fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
-        None
+        self.ports().probe()
     }
 
-    /// 原生驱动端口；未落地返回 `None`。
+    /// 原生驱动端口；委托聚合端口，未落地为 `None`。
     fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
-        None
+        self.ports().driver()
     }
 
-    /// 固件上报端口；未落地返回 `None`。
+    /// 固件上报端口；委托聚合端口，未落地为 `None`。
     fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
-        None
+        self.ports().report()
     }
 }
 
 /// 一条栈的三端口聚合；未落地端口为 `None`，落地程度由装配入口按配置注入。
 #[derive(Default)]
-pub(crate) struct Ports {
+pub struct Ports {
     probe: Option<Arc<dyn DeviceProbe>>,
     driver: Option<Arc<dyn NativeDriver>>,
     report: Option<Arc<dyn FirmwareReport>>,
@@ -401,16 +404,8 @@ impl FrameworkAdapter for ReferencePlatform {
 }
 
 impl Platform for ReferencePlatform {
-    fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
-        self.ports.probe()
-    }
-
-    fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
-        self.ports.driver()
-    }
-
-    fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
-        self.ports.report()
+    fn ports(&self) -> &Ports {
+        &self.ports
     }
 }
 
@@ -502,16 +497,8 @@ impl FrameworkAdapter for BundlePlatform {
 }
 
 impl Platform for BundlePlatform {
-    fn probe(&self) -> Option<Arc<dyn DeviceProbe>> {
-        self.ports.probe()
-    }
-
-    fn driver(&self) -> Option<Arc<dyn NativeDriver>> {
-        self.ports.driver()
-    }
-
-    fn report(&self) -> Option<Arc<dyn FirmwareReport>> {
-        self.ports.report()
+    fn ports(&self) -> &Ports {
+        &self.ports
     }
 }
 
