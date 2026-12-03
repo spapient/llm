@@ -984,22 +984,7 @@ impl MimoMixer {
     /// 未入权重包（P2 残余），不在此装配。序列前向接线时由编排调用，当前仅夹具引用。
     #[allow(dead_code)] // D2 权重槽桥；P1-D4 层内序列前向编排装配时调用。
     pub(crate) fn weights_host<E: HostScalar>(&self) -> Result<MimoWeights<E>> {
-        let params = self.parameters();
-        let take = |name: &str| {
-            let slot = params.iter().find(|q| q.name() == name).ok_or_else(|| {
-                FrameError::InvalidState(format!("mimo_mixer: weight slot `{name}` missing"))
-            })?;
-            read_view::<E>(slot.tensor())
-        };
-        Ok(MimoWeights {
-            dt_bias: take("dt_bias")?,
-            d: take("D")?,
-            b_norm_w: take("B_norm.weight")?,
-            c_norm_w: take("C_norm.weight")?,
-            mimo_x: take("mimo_x")?,
-            mimo_z: take("mimo_z")?,
-            mimo_o: take("mimo_o")?,
-        })
+        mimo_weights_host(&self.parameters(), "mimo_mixer: weight")
     }
 }
 
@@ -1390,22 +1375,7 @@ impl MimoBlock {
     /// `B_bias / C_bias` 是上游 bias 前置加法槽，host 编排未入权重包（P2 残余）；权重经
     /// 子树参数树按名取出，不向下 downcast，避免擦除 trait 引入 `Any` 对象边界。
     fn weights_host<E: HostScalar>(&self) -> Result<MimoWeights<E>> {
-        let params = self.mixer.flatten_parameters();
-        let take = |name: &str| -> Result<_> {
-            let slot = params.iter().find(|p| p.name() == name).ok_or_else(|| {
-                FrameError::InvalidState(format!("mimo_block: mixer slot `{name}` missing"))
-            })?;
-            read_view::<E>(slot.tensor())
-        };
-        Ok(MimoWeights {
-            dt_bias: take("dt_bias")?,
-            d: take("D")?,
-            b_norm_w: take("B_norm.weight")?,
-            c_norm_w: take("C_norm.weight")?,
-            mimo_x: take("mimo_x")?,
-            mimo_z: take("mimo_z")?,
-            mimo_o: take("mimo_o")?,
-        })
+        mimo_weights_host(&self.mixer.flatten_parameters(), "mimo_block: mixer")
     }
 }
 
@@ -1880,6 +1850,26 @@ pub fn builtin_registry() -> LayerRegistry {
 }
 
 // ── 内部工具 ────────────────────────────────────────────────────────────
+
+/// MIMO 七槽权重桥：按名从参数树取 host 视图装配 [`MimoWeights`]；`label` 为错误前缀（族: 槽位类）。
+fn mimo_weights_host<E: HostScalar>(params: &[&Parameter], label: &str) -> Result<MimoWeights<E>> {
+    let take = |name: &str| -> Result<_> {
+        let slot = params
+            .iter()
+            .find(|p| p.name() == name)
+            .ok_or_else(|| FrameError::InvalidState(format!("{label} slot `{name}` missing")))?;
+        read_view::<E>(slot.tensor())
+    };
+    Ok(MimoWeights {
+        dt_bias: take("dt_bias")?,
+        d: take("D")?,
+        b_norm_w: take("B_norm.weight")?,
+        c_norm_w: take("C_norm.weight")?,
+        mimo_x: take("mimo_x")?,
+        mimo_z: take("mimo_z")?,
+        mimo_o: take("mimo_o")?,
+    })
+}
 
 /// 校验权重为二维；秩非 2 返回形状错误。维度由访问器按视图形状现取，不在结构体缓存。
 fn ensure_rank2(weight: &Parameter) -> Result<()> {
