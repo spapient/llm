@@ -3,6 +3,7 @@
 //! 错误基座只持中性值类型（字符串 / 整数 / 维度向量），不回引 `shape` / `dtype` 等域模块，
 //! 保持 std 叶子单向分层。
 
+use crate::std::i18n::{locale, render};
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -78,32 +79,79 @@ fn join_dims(dims: &[usize]) -> String {
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lang = locale();
         match self {
-            FrameError::ShapeMismatch { expected, actual } => write!(
-                f,
-                "shape mismatch: expected [{}], actual [{}]",
-                join_dims(expected),
-                join_dims(actual)
-            ),
-            FrameError::Dispatch { op, device, reason } => {
-                write!(f, "dispatch failed for {op} on {device}: {reason}")
+            FrameError::ShapeMismatch { expected, actual } => {
+                let expected = join_dims(expected);
+                let actual = join_dims(actual);
+                write!(
+                    f,
+                    "{}",
+                    render(lang, "error.shape_mismatch", &[
+                        ("expected", &expected),
+                        ("actual", &actual)
+                    ])
+                )
             }
-            FrameError::UnsupportedDtype(d) => write!(f, "unsupported dtype {d}"),
-            FrameError::UnsupportedDevice(d) => write!(f, "unsupported device {d}"),
-            FrameError::Format(m) => write!(f, "format error: {m}"),
+            FrameError::Dispatch { op, device, reason } => write!(
+                f,
+                "{}",
+                render(lang, "error.dispatch", &[
+                    ("op", op.as_str()),
+                    ("device", device.as_str()),
+                    ("reason", reason.as_str())
+                ])
+            ),
+            FrameError::UnsupportedDtype(d) => write!(
+                f,
+                "{}",
+                render(lang, "error.unsupported_dtype", &[("dtype", d)])
+            ),
+            FrameError::UnsupportedDevice(d) => write!(
+                f,
+                "{}",
+                render(lang, "error.unsupported_device", &[("device", d.as_str())])
+            ),
+            FrameError::Format(m) => write!(
+                f,
+                "{}",
+                render(lang, "error.format", &[("message", m.as_str())])
+            ),
             FrameError::OutOfMemory {
                 requested,
                 available,
             } => {
+                let requested = requested.to_string();
+                let available = available.to_string();
                 write!(
                     f,
-                    "out of memory: requested {requested}B, available {available}B"
+                    "{}",
+                    render(lang, "error.out_of_memory", &[
+                        ("requested", &requested),
+                        ("available", &available)
+                    ])
                 )
             }
-            FrameError::NotFound(k) => write!(f, "not found: {k}"),
-            FrameError::InvalidState(m) => write!(f, "invalid state: {m}"),
-            FrameError::NotImplemented(m) => write!(f, "not implemented: {m}"),
-            FrameError::Internal(m) => write!(f, "internal: {m}"),
+            FrameError::NotFound(k) => write!(
+                f,
+                "{}",
+                render(lang, "error.not_found", &[("key", k.as_str())])
+            ),
+            FrameError::InvalidState(m) => write!(
+                f,
+                "{}",
+                render(lang, "error.invalid_state", &[("message", m.as_str())])
+            ),
+            FrameError::NotImplemented(m) => write!(
+                f,
+                "{}",
+                render(lang, "error.not_implemented", &[("feature", m)])
+            ),
+            FrameError::Internal(m) => write!(
+                f,
+                "{}",
+                render(lang, "error.internal", &[("message", m.as_str())])
+            ),
             FrameError::Chained { context, source } => {
                 write!(f, "{context}: {source}")
             }

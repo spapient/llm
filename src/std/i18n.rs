@@ -2,11 +2,11 @@
 //!
 //! 与 [`crate::std::toml`] 装载原语解耦：本模块只负责字典取值与模板替换，不承担档案
 //! 表 → typed 结构的装配导航。目录是编译期静态资产，首次取值读盘解析后整条驻留进程内
-//! 缓存，后续命中只走读锁；环境语言解析与目录配置覆盖留 P2。
+//! 缓存，后续命中只走读锁；语言取环境变量 `LLM_LOCALE`（仅认 `zh`，缺省 `en`），进程内解析一次。
 
 use crate::std::toml::{extract, load_table, Table, Value};
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 /// 文案目录约定锚点；编译期烘焙，避免每次取值重复拼目录段。
 const CATALOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.cargo/i18n");
@@ -14,6 +14,15 @@ const CATALOG_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.cargo/i18n");
 /// 进程内文案字典缓存：语言 → 键 → 文案。写锁仅在首次接入某语言时取一次。
 static CATALOGS: LazyLock<RwLock<HashMap<String, HashMap<String, String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// 进程界面语言：取 `LLM_LOCALE`，仅 `zh` 命中简体中文，其余一律回退 `en`；解析一次缓存。
+pub(crate) fn locale() -> &'static str {
+    static LANG: OnceLock<&'static str> = OnceLock::new();
+    *LANG.get_or_init(|| match std::env::var("LLM_LOCALE") {
+        Ok(v) if v.eq_ignore_ascii_case("zh") => "zh",
+        _ => "en",
+    })
+}
 
 /// 按约定目录取文案：`lang` 取 `en` / `zh`；先读对应目录，缺键回退 `en`；都缺返回 `None`。
 fn lang(lang: &str, key: &str) -> Option<String> {
