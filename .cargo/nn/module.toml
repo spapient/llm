@@ -40,5 +40,9 @@ kind = "gelu"
 enabled = true
 
 [[family]]
+kind = "residual"
+enabled = true
+
+[[family]]
 kind = "softmax"
 enabled = true

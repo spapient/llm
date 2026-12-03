@@ -14,9 +14,11 @@
 [meta]
 schema_version = 1
 
-# 随仓参考前向骨架：单 root 顺序容器 `Embedding → RmsNorm → Linear(unembed)`。
+# 随仓参考前向骨架：单 root 顺序容器
+# `Embedding → RmsNorm → Residual(Gelu) → Linear(unembed)`。
 # 参数只声明规格（秩 / 维度 / 精度 / 可训练标记），权重数值由外部权重袋按点分路径
 # `{parent}.{layer}.{param}` 回填；本档案不绑定内核或设备，几何取最小可对账口径 vocab=4、d_model=3。
+# `op_chain` 为声明式算子链，仅做定义-使用连通对账；前向图编译 / 层间形状推导归后续轨。
 [[layer]]
 kind = "sequential"
 name = "model"
@@ -46,6 +48,19 @@ dims = [3]
 dtype = "f32"
 trainable = true
 
+[[layer.children.op_chain]]
+op = "rms_norm"
+inputs = ["x"]
+output = "y"
+
+[[layer.children]]
+kind = "residual"
+name = "skip"
+
+[[layer.children.children]]
+kind = "gelu"
+name = "act"
+
 [[layer.children]]
 kind = "linear"
 name = "head"
@@ -56,3 +71,8 @@ rank = 2
 dims = [3, 4]
 dtype = "f32"
 trainable = true
+
+[[layer.children.op_chain]]
+op = "matmul"
+inputs = ["x", "weight"]
+output = "y"

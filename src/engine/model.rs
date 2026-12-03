@@ -266,10 +266,22 @@ mod tests {
         assert_eq!(archive.layers.len(), 1);
         let root = &archive.layers[0];
         assert_eq!(root.kind, LayerKind::Sequential);
+        let children = &root.children;
         assert_eq!(
-            root.children.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(),
-            vec![LayerKind::Embedding, LayerKind::RmsNorm, LayerKind::Linear]
+            children.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(),
+            vec![
+                LayerKind::Embedding,
+                LayerKind::RmsNorm,
+                LayerKind::Residual,
+                LayerKind::Linear
+            ]
         );
+
+        // 残差容器内挂无参激活子层；归一化与投影各挂一步声明式算子链（仅连通对账）。
+        let residual = &children[2];
+        assert_eq!(residual.children[0].kind, LayerKind::Gelu);
+        assert_eq!(children[1].op_chain[0].op.as_str(), "rms_norm");
+        assert_eq!(children[3].op_chain[0].op.as_str(), "matmul");
 
         // 族登记回填默认 eps：rms_norm 族条目携带默认属性，条目同键优先、默认仅补缺。
         let norm_family = archive.family(&LayerKind::RmsNorm).expect("rms_norm family");
