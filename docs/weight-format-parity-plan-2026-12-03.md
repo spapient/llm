@@ -3655,5 +3655,58 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - **未落地残余**（沿 §19.47.6）：`FamilySpec.prefix` 权重前缀解析回填、每层 `LayerConfig` 超参结构与校验、`nn_module!` 宏遍历委托、`LayerCore<B,E>` 泛型单态轨、模型级整树蓝图档案 + 架构字符串注册表、物理近重复块合并（#239）。
 
 
+## 19.49 P2 第二批：容器层 `Module` 委托宏收敛（2026-12-04 round64）
+
+### 19.49.1 背景与切口
+
+承接 §19.48 算子链对账，本轮沿 #239 物理近重复块合并与 P1-5 宏委托方向，收敛容器层手写的 [`Module`](crate::prof::module::Module) 遍历样板。盘点：叶子层已由 `leaf_store!` blanket 回收参数遍历；五个固定子层字段的容器（`GatedMlp / Residual / MambaBlock / MimoBlock / MambaLayer`）各自手抄同构三段——`name` 取 `store.name()`、`children` 按字段清单返回只读引用、`children_mut` 返回可变引用。六份结构仅字段清单不同，属可宏收敛的同质壳。
+
+### 19.49.2 锚点与改动
+
+| 切口 | 位置 | 说明 |
+| --- | --- | --- |
+| 容器委托宏 | `nn/store.rs` `container_store!` | 输入结构体名 + 子层字段清单，展开 `name`（取 `store`）/ `children` / `children_mut` 三段；路径全限定 `$crate::prof::module::Module`，不依赖调用方导入。 |
+| 固定字段容器归宏 | `nn/basic.rs` | `GatedMlp [gate,up,down]`、`Residual [inner]` 手写 `impl Module` 替换为一行宏调用。 |
+| 固定字段容器归宏 | `nn/ssm.rs` | `MambaBlock [in_proj,mixer,out_proj]`、`MimoBlock [in_proj,mixer,out_proj]`、`MambaLayer [norm1,block,norm2,mlp]` 替换为宏调用。 |
+| 动态队列容器保留 | `nn/basic.rs` `Sequential` | 子层为运行期 `Vec<Box<dyn Layer>>`，随 `push` 增减，字段清单不固定，仍手写 `children` 迭代，不强行套宏。 |
+
+### 19.49.3 口径与安全审计
+
+- 宏只展开委托遍历，不改前向、不改参数归属；容器自身仍无直接参数，子层参数经 `children` 递归收集，口径与原手写一致。
+- `Residual` 原手写用 `as_ref()/as_mut()` 显式转 trait 对象，宏内 `&*self.inner` 经同一 unsize coercion 收敛，语义等价。
+- 纯 `macro_rules!` 声明宏，无过程宏、无 `unsafe`、无新生产依赖。
+
+### 19.49.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分 | 依据 |
+| --- | ---: | --- |
+| 功能闭环 | 9 | 五容器名 / 只读子层 / 可变子层遍历委托全部等价迁移；既有整树装配名序对拍通过。动态队列容器保留手写，未一刀切。 |
+| 复用 | 10 | 同构三段单点收敛进一份宏定义，新增固定字段容器只列字段清单；与叶子 `leaf_store!` 对称成轨。 |
+| 减码 | 9 | 五份各 13–16 行手抄壳收成五行调用；宏本体 21 行一次定义复用。动态容器与叶子轨不在本宏范围。 |
+| 抽象 / 泛型 | 8 | 字段清单经宏重复展开，无新泛型参数；trait 对象分派口径不变。 |
+| 测试对拍 | 9 | 既有整树装配 / 子层名序 / 参数递归收集用例全部回归通过；未为宏新增独立单测（行为等价由既有容器对拍覆盖）。 |
+
+### 19.49.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | ---: | ---: | ---: |
+| lib（default） | 1086 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1086 | 0 | 7 |
+| bin `llm` | 81 | 0 | 0 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后 `cargo test --workspace` 全 crate 0 failed。
+- `cargo clippy --lib / --bin llm` 0 error；仅余既存 1 条 `src/std/i18n.rs:21` `explicit_auto_deref`（非本轮改动）；`cargo fmt --all --check` clean。
+
+### 19.49.6 本轮诚实边界与残余更新
+
+- **宏覆盖范围**：仅固定子层字段清单的容器；动态 `Vec` 队列容器（`Sequential`）与持参数叶子轨（`leaf_store!`）保持既有实现。
+- **未落地残余**（沿 §19.48.6，`nn_module!` 叶子/容器全量委托部分推进）：`FamilySpec.prefix` 权重前缀解析回填、每层 `LayerConfig` 超参结构与校验、`LayerCore<B,E>` 泛型单态轨、模型级整树蓝图档案 + 架构字符串注册表、其余物理近重复块合并（#239 续）。
+- 工作树另含并行在途的 `engine/model.rs` 档案装配接缝（`AssembledModel::from_archive` 复用既有 `assemble_archive` 门面），本轮提交不含该文件，由其所属轨收口。
+
+
+
 
 

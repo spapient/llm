@@ -4,6 +4,7 @@
 //! 每层只声明族标识、属性表与前向本体。SSM/MIMO 族见 [`super::ssm`]。
 
 use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
+use crate::container_store;
 use crate::leaf_store;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
@@ -450,20 +451,7 @@ impl Layer for GatedMlp {
     }
 }
 
-impl Module for GatedMlp {
-    fn name(&self) -> &str {
-        self.store.name()
-    }
-
-    /// 组合层无直接参数；子线性层参数经 [`children`](Self::children) 递归收集。
-    fn children(&self) -> Vec<&dyn Module> {
-        vec![&*self.gate, &*self.up, &*self.down]
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
-        vec![&mut *self.gate, &mut *self.up, &mut *self.down]
-    }
-}
+container_store!(GatedMlp, [gate, up, down]);
 
 /// 顺序组合容器：把多个层级联成一条单入单出链，前一层输出喂下一层输入。
 ///
@@ -631,20 +619,7 @@ impl Layer for Residual {
     }
 }
 
-impl Module for Residual {
-    fn name(&self) -> &str {
-        self.store.name()
-    }
-
-    /// 包装器无直接参数；内层参数经 [`children`](Self::children) 递归收集。
-    fn children(&self) -> Vec<&dyn Module> {
-        vec![self.inner.as_ref() as &dyn Module]
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
-        vec![self.inner.as_mut() as &mut (dyn Module + '_)]
-    }
-}
+container_store!(Residual, [inner]);
 
 #[cfg(test)]
 mod tests {

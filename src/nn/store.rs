@@ -28,6 +28,27 @@ macro_rules! leaf_store {
     };
 }
 
+/// 为持固定子层字段清单的容器层生成 [`Module`] 委托：名取 `store`，子层按字段清单做
+/// 只读 / 可变遍历。动态子层 `Vec` 的容器（如 `Sequential`）子层随队列增减，仍手写迭代。
+#[macro_export]
+macro_rules! container_store {
+    ($struct:ident, [$($field:ident),+ $(,)?]) => {
+        impl $crate::prof::module::Module for $struct {
+            fn name(&self) -> &str {
+                self.store.name()
+            }
+
+            fn children(&self) -> Vec<&dyn $crate::prof::module::Module> {
+                vec![ $( &*self.$field ),+ ]
+            }
+
+            fn children_mut(&mut self) -> Vec<&mut (dyn $crate::prof::module::Module + '_)> {
+                vec![ $( &mut *self.$field ),+ ]
+            }
+        }
+    };
+}
+
 impl<T: LeafStore + Send + Sync> Module for T {
     fn name(&self) -> &str {
         self.store().name()

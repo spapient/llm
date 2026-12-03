@@ -4,6 +4,7 @@
 //! 构造期一次性形状对账。基础族（线性/嵌入/归一化/激活/容器）见 [`super::basic`]。
 
 use crate::api::{ExecutionContext, KernelRunner};
+use crate::container_store;
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::leaf_store;
@@ -617,19 +618,7 @@ impl Layer for MambaBlock {
     }
 }
 
-impl Module for MambaBlock {
-    fn name(&self) -> &str {
-        self.store.name()
-    }
-
-    fn children(&self) -> Vec<&dyn Module> {
-        vec![&*self.in_proj, &*self.mixer, &*self.out_proj]
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
-        vec![&mut *self.in_proj, &mut *self.mixer, &mut *self.out_proj]
-    }
-}
+container_store!(MambaBlock, [in_proj, mixer, out_proj]);
 
 // ── Mamba-3 MIMO block 容器（八段列切） ──────────────────────────────────
 
@@ -797,19 +786,7 @@ impl Layer for MimoBlock {
     }
 }
 
-impl Module for MimoBlock {
-    fn name(&self) -> &str {
-        self.store.name()
-    }
-
-    fn children(&self) -> Vec<&dyn Module> {
-        vec![&*self.in_proj, &*self.mixer, &*self.out_proj]
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
-        vec![&mut *self.in_proj, &mut *self.mixer, &mut *self.out_proj]
-    }
-}
+container_store!(MimoBlock, [in_proj, mixer, out_proj]);
 
 /// Mamba 顶层块：`x ← x + block(norm1(x))`，再 `x ← x + mlp(norm2(x))`。
 ///
@@ -919,24 +896,7 @@ impl Layer for MambaLayer {
     }
 }
 
-impl Module for MambaLayer {
-    fn name(&self) -> &str {
-        self.store.name()
-    }
-
-    fn children(&self) -> Vec<&dyn Module> {
-        vec![&*self.norm1, &*self.block, &*self.norm2, &*self.mlp]
-    }
-
-    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
-        vec![
-            &mut *self.norm1,
-            &mut *self.block,
-            &mut *self.norm2,
-            &mut *self.mlp,
-        ]
-    }
-}
+container_store!(MambaLayer, [norm1, block, norm2, mlp]);
 
 // ── 内部工具 ────────────────────────────────────────────────────────────
 
