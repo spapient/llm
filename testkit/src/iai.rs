@@ -79,10 +79,12 @@ fn emit(report: &IaiReport) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::cases::{
-        ArchiveParse, CrcAbsorb, FormatDetect, FormatRoundtrip, JsonRoundtrip, RngSample,
+        boundary, ArchiveParse, CrcAbsorb, FormatDetect, FormatRoundtrip, JsonRoundtrip, RngSample,
         SamplerSample, Sha256Digest, ShapeArithmetic,
     };
+    use crate::gate::{CaseArchive, Layer};
 
     iai!(iai_crc32_absorb, CrcAbsorb::new());
     iai!(iai_sha256_digest, Sha256Digest::new());
@@ -93,4 +95,31 @@ mod tests {
     iai!(iai_archive_parse, ArchiveParse::new());
     iai!(iai_format_roundtrip, FormatRoundtrip::new());
     iai!(iai_sampler_sample, SamplerSample::new());
+
+    /// 档案驱动汇总入口：遍历 iai 层全部用例，按执行体名经注册表取夹具；轮次取用例
+    /// 显式声明，否则回退门禁 iai 固定轮次（无暖身）。未注册用例逐条告警并在末尾断言
+    /// 归零，不在运行期静默空跑。
+    #[test]
+    #[ignore = "release archive-driven deterministic benchmark: cargo test --release -- --ignored --nocapture iai"]
+    fn archive_driven() {
+        let archive = CaseArchive::load().expect("case archive loads");
+        let gate = GateConfig::resolved();
+        let mut skipped = 0usize;
+        for spec in archive.layer(Layer::Iai) {
+            let Some(mut case) = boundary(&spec.executor, Some(spec)) else {
+                skipped += 1;
+                eprintln!(
+                    "[skip] {}: executor {:?} unregistered",
+                    spec.name, spec.executor
+                );
+                continue;
+            };
+            let rounds = spec
+                .rounds
+                .or(Some(gate.iai.iterations))
+                .unwrap_or(gate.iai.iterations);
+            run_dyn(&spec.name, case.as_mut(), rounds);
+        }
+        assert_eq!(skipped, 0, "{skipped} iai executor(s) unregistered");
+    }
 }
