@@ -3,14 +3,13 @@
 //! 新层族 = 层结构体 + 前向实现（见 [`super::layers`]）+ 一条构造闭包经
 //! [`LayerRegistry::register`] 加入本注册表，不改派发代码。
 
-use crate::nn::kind::LayerKind;
-use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::basic::{
     Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual, RmsNorm, Sequential, Softmax,
 };
+use crate::nn::kind::LayerKind;
+use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::layers::{
-    MambaBlock, MambaBlockConfig, MambaLayer, MambaMixer, MimoBlock, MimoMixer,
-    MIMO_BLOCK_SEGS,
+    MambaBlock, MambaBlockConfig, MambaLayer, MambaMixer, MimoBlock, MimoMixer, MIMO_BLOCK_SEGS,
 };
 use crate::nn::spec::LayerSpec;
 use crate::prof::parameter::{Parameter, ParameterSet};
