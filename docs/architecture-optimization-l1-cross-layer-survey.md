@@ -384,6 +384,31 @@ H-ctx-b：`context` 层号 0→2（同 `device/engine/pipeline`），trait 与 `
 > 本轮（#126）未改生产代码；H-ctx-b 已落地（R21，cross 5→4）。H-prof 三方案均有结构性阻塞：甲分轮可切值块、
 > 乙波及装配传参链且增接线、丙错层留反向；列 P2/结构负债。`reference` 隔离段不触。
 
+## §14 L2 采集器剩余口径负债测绘（#128，只读，零生产码改动）
+
+冻结基线 `docs/audit/2026-12-04.json` 的 M1–M5 口径不得中途变更（F11）；下列各项仅作近似限制登记，
+正式语义分析留 P2，未在本轮改判定逻辑。
+
+### 14.1 M3 复用率：子串包含判定的寄生与短名误命中
+
+- 现状 `reuse()`：pub 定义名在其他文件全文 `contains(name)`，≥2 文件计入 shared。词面近似，未做标识符解析。
+- 误命中谱（python 复刻 prod 段 code 行，排除注释）：子串口径 shared 492，词边界口径 454，dropped 38。
+  - 寄生子串：`ParallelConfig` 出现在 `CompressParallelConfig`、`Config` 出现在 `*Config`、`Digest`/`Sha256`/`Snapshot` 等同族前缀后缀拼接——词边界可正确排除。
+  - 短名：`i64/u8/f32/has/set/get/run/new/len/key/pos/dim/eps/ops/str/int/ran/k` 等 ≤3 字符名命中内建类型与其他标识符。
+- 收紧方向：引用判定改标识符词边界（前后非字母数字/下划线）+ 排除注释行；`Platform` 类仅 re-export 单文件的定义 refs<2，本不该 shared，词边界判定一致。
+- **阻塞（F11）**：基线 R 比率 0.5604 基于子串口径；改词边界即变更 M3 口径，须另开口径评审轮并重新冻结基线，不得夹带在减码轮。列 P2。
+
+### 14.2 其余近似限制（口径冻结，不改）
+
+- M2 同构：8 行规范化窗口哈希，未做语义 AST 同构；`duplicated_lines` 按跨文件去重规范化行计。
+- M4 职责混杂：`multi_concern` 仅按 `type_count > 1` 判，未区分同概念族与跨概念混杂。
+- M5 红线：字符串字面量内出现 `unwrap(/panic!/unsafe` 仍会计入；词法引号解析属 P2 语义分析。R23 已修注释行与 unsafe 标识符子串。
+- `clippy_warnings`/`coverage_pct` 置 null：采集器不 spawn clippy/cov（F12 禁手填），由对应门禁阶段产出回填。
+
+### 14.3 停机评估
+
+L1 可落地跨层边已清零（H-ctx-b 消 context→device）；残余 cross4：profile→device×2、profile→train（H-prof 结构负债，甲分轮/乙后批/丙否决）、reference→device（隔离另案）。L2 采集器在冻结口径内的正确性项（后缀缺失 L2-1、注释/unsafe 子串 R23）已修；其余均属口径变更或 P2 语义分析。单轮可落地正收益假设已耗尽，后续动 M3 口径须先重冻基线，结构负债随装配链路能力轮处置。
+
 
 
 
