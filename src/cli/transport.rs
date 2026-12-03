@@ -1,0 +1,1155 @@
+//! TCP 传输层：连接生命周期状态机、按 peer 分锁的连接矩阵、信封收发原语与推理服务 TCP 端。
+//!
+//! 状态轴：`Disconnected → Handshaking → Connected → HalfClosed → Closed`，合法转移表显式
+//! 登记，非法转移回 [`FrameError::InvalidState`]。每条 peer 槽独立 [`Mutex`]：同 peer 收发
+//! 串行，不同 peer 槽互不阻塞。本层只装配流与收发信封；通信器后端见 [`super::protocol`]。
+//! 跨进程集合协商握手为后续适配点，不编伪聚合数值。无第三方 RPC / FFI 依赖。
+
+// 连接矩阵与服务端传输件先行对拍覆盖；CLI 生产入口装配接线后移除本豁免。
+#![allow(dead_code)]
+
+use super::wire::{Envelope, MessageKind};
+use llm::api::contract::Result;
+use llm::engine::sampler::SamplingConfig;
+use llm::engine::Engine;
+use llm::profile::Config;
+use llm::std::coord::{lock_mutex, validate_peer, validate_rank_world};
+use llm::std::error::FrameError;
+use llm::std::stream::{read_prefixed, write_prefixed};
+use llm::std::toml::{Table, Value};
+use llm::std::wire::{Cursor, Writer};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Mutex, MutexGuard};
+
+// ── 连接状态机与矩阵 ─────────────────────────────────────────────────────────
+
+/// 单条 peer 连接生命周期状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConnState {
+    /// 未建连。
+    #[default]
+    Disconnected,
+    /// 流已装配，握手进行中。
+    Handshaking,
+    /// 握手完成，可收发信封。
+    Connected,
+    /// 已发起关闭，等待对端收尾。
+    HalfClosed,
+    /// 已关闭，流已释放。
+    Closed,
+}
+
+impl ConnState {
+    /// 合法状态转移表；其余组合一律拒绝，不在运行期隐式回退。
+    fn can_transition(from: Self, to: Self) -> bool {
+        matches!(
+            (from, to),
+            (Self::Disconnected, Self::Handshaking)
+                | (Self::Disconnected, Self::Closed)
+                | (Self::Handshaking, Self::Connected)
+                | (Self::Handshaking, Self::Closed)
+                | (Self::Connected, Self::HalfClosed)
+                | (Self::Connected, Self::Closed)
+                | (Self::HalfClosed, Self::Closed)
+        )
+    }
+}
+
+/// 单条 peer 连接：流、状态与收发序号。
+pub struct PeerConnection {
+    peer: u32,
+    stream: Option<TcpStream>,
+    state: ConnState,
+    send_seq: u64,
+    recv_seq: u64,
+}
+
+impl PeerConnection {
+    fn new(peer: u32) -> Self {
+        Self {
+            peer,
+            stream: None,
+            state: ConnState::Disconnected,
+            send_seq: 0,
+            recv_seq: 0,
+        }
+    }
+
+    fn transition(&mut self, to: ConnState) -> Result<()> {
+        if !ConnState::can_transition(self.state, to) {
+            return Err(FrameError::InvalidState(format!(
+                "connection {}: illegal transition {:?} → {:?}",
+                self.peer, self.state, to
+            )));
+        }
+        self.state = to;
+        Ok(())
+    }
+
+    /// 装配流并进入握手态；仅允许从未建连转入。
+    fn attach(&mut self, stream: TcpStream) -> Result<()> {
+        self.transition(ConnState::Handshaking)?;
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    /// 握手完成进入连通态。
+    fn mark_connected(&mut self) -> Result<()> {
+        self.transition(ConnState::Connected)
+    }
+
+    /// 发起半关闭。
+    fn half_close(&mut self) -> Result<()> {
+        self.transition(ConnState::HalfClosed)
+    }
+
+    /// 收尾关闭并释放流；任意状态可转入 Closed（幂等）。
+    fn close(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        self.state = ConnState::Closed;
+    }
+
+    /// 当前状态。
+    pub fn state(&self) -> ConnState {
+        self.state
+    }
+
+    /// 是否处于可收发的连通态。
+    pub fn is_connected(&self) -> bool {
+        self.state == ConnState::Connected
+    }
+
+    fn advance_send(&mut self) -> u64 {
+        self.send_seq = self.send_seq.wrapping_add(1);
+        self.send_seq
+    }
+
+    fn advance_recv(&mut self) -> u64 {
+        self.recv_seq = self.recv_seq.wrapping_add(1);
+        self.recv_seq
+    }
+}
+
+/// 握手载荷：`rank(u32 LE) · world(u32 LE)`。
+fn hello_payload(rank: u32, world: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    payload.extend(rank.to_le_bytes());
+    payload.extend(world.to_le_bytes());
+    payload
+}
+
+fn parse_hello(payload: &[u8]) -> Result<(u32, u32)> {
+    if payload.len() != 8 {
+        return Err(FrameError::Format("hello payload must be 8 bytes".into()));
+    }
+    let rank = u32::from_le_bytes(payload[..4].try_into().unwrap());
+    let world = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    Ok((rank, world))
+}
+
+/// 连接矩阵：每 peer 一槽、独立锁；坐标一致性在装配与握手期校验。
+pub struct ConnectionTable {
+    rank: u32,
+    world: u32,
+    slots: Vec<Mutex<PeerConnection>>,
+}
+
+impl ConnectionTable {
+    /// 按组内坐标建表；槽位数 = world，本 rank 槽为空位。
+    pub fn new(rank: u32, world: u32) -> Result<Self> {
+        validate_rank_world(rank, world)?;
+        let slots = (0..world)
+            .map(|peer| Mutex::new(PeerConnection::new(peer)))
+            .collect();
+        Ok(Self { rank, world, slots })
+    }
+
+    /// 本进程坐标。
+    pub fn rank(&self) -> u32 {
+        self.rank
+    }
+
+    /// 组内进程总数。
+    pub fn world(&self) -> u32 {
+        self.world
+    }
+
+    fn slot(&self, peer: u32) -> Result<MutexGuard<'_, PeerConnection>> {
+        validate_peer(peer, self.world)?;
+        let guard = lock_mutex(self.slots[peer as usize].lock())?;
+        Ok(guard)
+    }
+
+    /// 校验槽处于连通态并取出可变流；未连通 / 流缺失回不变量错误。
+    fn require_stream(guard: &mut PeerConnection, peer: u32) -> Result<&mut TcpStream> {
+        if !guard.is_connected() {
+            return Err(FrameError::InvalidState(format!(
+                "connection to peer {peer} is not established"
+            )));
+        }
+        guard
+            .stream
+            .as_mut()
+            .ok_or_else(|| FrameError::Internal("connection stream missing".into()))
+    }
+
+    /// 装配一条到 peer 的流并进入握手态；重复建连被状态机拒绝。
+    pub fn establish(&self, peer: u32, stream: TcpStream) -> Result<()> {
+        self.slot(peer)?.attach(stream)
+    }
+
+    /// 握手校验通过后把该槽置为连通态。
+    pub fn complete_handshake(&self, peer: u32) -> Result<()> {
+        self.slot(peer)?.mark_connected()
+    }
+
+    /// 校验对端 Hello 信封：world 一致、rank 不与本进程冲突、路由指向本 rank。
+    pub fn accept_hello(&self, env: &Envelope) -> Result<()> {
+        let (remote_rank, remote_world) = parse_hello(&env.payload)?;
+        if remote_world != self.world {
+            return Err(FrameError::InvalidState(format!(
+                "world mismatch: remote {remote_world} != local {}",
+                self.world
+            )));
+        }
+        if remote_rank == self.rank {
+            return Err(FrameError::InvalidState(
+                "duplicate rank in communication group".into(),
+            ));
+        }
+        if env.dst != self.rank {
+            return Err(FrameError::InvalidState(format!(
+                "hello routed to rank {}, expected {}",
+                env.dst, self.rank
+            )));
+        }
+        Ok(())
+    }
+
+    /// 构造本侧 Hello 信封（序号 0，占位应答槽由上层配对）。
+    pub fn hello_envelope(&self, dst: u32) -> Envelope {
+        Envelope {
+            id: 0,
+            src: self.rank,
+            dst,
+            kind: MessageKind::Hello,
+            payload: hello_payload(self.rank, self.world),
+        }
+    }
+
+    /// 连通态下发信封；长度前缀 + 自描述帧。
+    pub fn send(&self, peer: u32, env: &Envelope) -> Result<()> {
+        let mut guard = self.slot(peer)?;
+        let stream = Self::require_stream(&mut guard, peer)?;
+        let bytes = env.encode()?;
+        write_prefixed(stream, &bytes)?;
+        guard.advance_send();
+        Ok(())
+    }
+
+    /// 连通态收一帧信封。
+    pub fn recv(&self, peer: u32) -> Result<Envelope> {
+        let mut guard = self.slot(peer)?;
+        let stream = Self::require_stream(&mut guard, peer)?;
+        let payload = read_prefixed(stream)?;
+        let (env, _) = Envelope::decode(&payload)?;
+        guard.advance_recv();
+        Ok(env)
+    }
+
+    /// 优雅关闭：半关闭后收尾释放流。
+    pub fn disconnect(&self, peer: u32) -> Result<()> {
+        let mut guard = self.slot(peer)?;
+        if guard.state != ConnState::Closed {
+            let _ = guard.half_close();
+            guard.close();
+        }
+        Ok(())
+    }
+
+    /// 该槽是否连通。
+    pub fn is_connected(&self, peer: u32) -> Result<bool> {
+        Ok(self.slot(peer)?.is_connected())
+    }
+}
+
+// ── 推理服务契约：线帧 DTO · 部署档 · 推理端口 ──────────────────────────────
+
+/// 一次生成请求：prompt 文本 + 采样配置。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenerateRequest {
+    pub prompt: String,
+    pub sampling: SamplingConfig,
+}
+
+/// 流式片段：单步新 token + 解码文本 + 是否结束。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamChunk {
+    pub request_id: u64,
+    pub token: u32,
+    pub text: String,
+    pub finished: bool,
+}
+
+/// 同步生成响应：整段 token 序列 + 聚合文本 + 是否结束。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenerateResponse {
+    pub request_id: u64,
+    pub tokens: Vec<u32>,
+    pub text: String,
+    pub finished: bool,
+}
+
+impl GenerateRequest {
+    /// 序列化为自描述请求帧载荷。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out);
+        w.text_len_u64(&self.prompt)
+            .u32(self.sampling.temperature.to_bits())
+            .u64(self.sampling.top_k as u64)
+            .u32(self.sampling.top_p.to_bits())
+            .u64(self.sampling.max_new_tokens as u64)
+            .u64(self.sampling.stop.len() as u64);
+        for &token in &self.sampling.stop {
+            w.u32(token);
+        }
+        out
+    }
+
+    /// 从字节游标解码请求帧；返回请求与消费字节数。
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
+        let mut cur = Cursor::le(bytes, "serve request");
+        let prompt = cur.text_len_u64()?;
+        let temperature = cur.f32()?;
+        let top_k = cur.usize()?;
+        let top_p = cur.f32()?;
+        let max_new_tokens = cur.usize()?;
+        let stop_len = cur.usize()?;
+        let mut stop = Vec::with_capacity(stop_len);
+        for _ in 0..stop_len {
+            stop.push(cur.u32()?);
+        }
+        let sampling = SamplingConfig {
+            temperature,
+            top_k,
+            top_p,
+            max_new_tokens,
+            stop,
+        };
+        Ok((Self { prompt, sampling }, cur.pos()))
+    }
+}
+
+impl GenerateResponse {
+    /// 序列化为同步响应帧载荷。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out);
+        w.u64(self.request_id).u64(self.tokens.len() as u64);
+        for &token in &self.tokens {
+            w.u32(token);
+        }
+        w.text_len_u64(&self.text).u8(self.finished as u8);
+        out
+    }
+
+    /// 从字节游标解码响应帧；返回响应与消费字节数。
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
+        let mut cur = Cursor::le(bytes, "serve response");
+        let request_id = cur.u64()?;
+        let token_count = cur.usize()?;
+        let mut tokens = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            tokens.push(cur.u32()?);
+        }
+        let text = cur.text_len_u64()?;
+        let finished = cur.u8()? != 0;
+        Ok((
+            Self {
+                request_id,
+                tokens,
+                text,
+                finished,
+            },
+            cur.pos(),
+        ))
+    }
+}
+
+impl StreamChunk {
+    /// 序列化为流式片段帧载荷。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out);
+        w.u64(self.request_id)
+            .u32(self.token)
+            .text_len_u64(&self.text)
+            .u8(self.finished as u8);
+        out
+    }
+
+    /// 从字节游标解码片段帧；返回片段与消费字节数。
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
+        let mut cur = Cursor::le(bytes, "serve chunk");
+        let request_id = cur.u64()?;
+        let token = cur.u32()?;
+        let text = cur.text_len_u64()?;
+        let finished = cur.u8()? != 0;
+        Ok((
+            Self {
+                request_id,
+                token,
+                text,
+                finished,
+            },
+            cur.pos(),
+        ))
+    }
+}
+
+/// 服务部署档：监听主机 / 端口 / 单请求 token 上限 / 默认是否流式下发。
+#[derive(Clone, Debug)]
+pub struct ServeConfig {
+    pub host: String,
+    pub port: u16,
+    pub max_tokens: usize,
+    pub stream: bool,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            max_tokens: 512,
+            stream: true,
+        }
+    }
+}
+
+impl Config for ServeConfig {
+    fn validate(&self) -> Result<()> {
+        if self.host.trim().is_empty() {
+            return Err(FrameError::InvalidState(
+                "serve host must be non-empty".into(),
+            ));
+        }
+        if self.max_tokens == 0 {
+            return Err(FrameError::InvalidState(
+                "serve max_tokens must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+const SERVE_KEYS: &[&str] = &["host", "port", "max_tokens", "stream"];
+
+impl ServeConfig {
+    /// 从档案表装配；白名单外键在解析期拒绝，装配后过不变量校验。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        for key in table.keys() {
+            if !SERVE_KEYS.contains(&key.as_str()) {
+                return Err(FrameError::Format(format!("serve: unknown key '{key}'")));
+            }
+        }
+        let default = Self::default();
+        let host = table
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(default.host);
+        let port = table
+            .get("port")
+            .and_then(Value::as_integer)
+            .unwrap_or(default.port as i64);
+        let port = u16::try_from(port)
+            .map_err(|_| FrameError::InvalidState("serve port out of range".into()))?;
+        let max_tokens = table
+            .get("max_tokens")
+            .and_then(Value::as_integer)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(default.max_tokens);
+        let stream = table
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(default.stream);
+        let config = Self {
+            host,
+            port,
+            max_tokens,
+            stream,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// `host:port` 监听地址串。
+    pub fn bind_addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// 推理服务端口：同步整段生成与逐 token 流式两通道。实现持有可变引擎状态，故只要求
+/// [`Send`]；跨线程共享由上层经互斥锁串行化。
+pub trait InferenceService: Send {
+    /// 同步生成：聚合整段输出一次返回。
+    fn generate(&mut self, req: &GenerateRequest) -> Result<GenerateResponse>;
+
+    /// 流式生成：每产出一个 token 回调一次片段；结束片段携带 `finished` 标记。
+    fn stream(
+        &mut self,
+        req: &GenerateRequest,
+        on_chunk: &mut dyn FnMut(StreamChunk),
+    ) -> Result<()>;
+}
+
+/// 引擎适配层：把 [`Engine`] 的 submit / step 步进回路包成 [`InferenceService`] 端口。
+pub struct EngineService {
+    engine: Engine,
+}
+
+impl EngineService {
+    pub fn new(engine: Engine) -> Self {
+        Self { engine }
+    }
+}
+
+impl InferenceService for EngineService {
+    fn stream(
+        &mut self,
+        req: &GenerateRequest,
+        on_chunk: &mut dyn FnMut(StreamChunk),
+    ) -> Result<()> {
+        let id = self.engine.submit(&req.prompt, req.sampling.clone())?;
+        // 硬上限兜底：引擎按 max_new_tokens 自回收，此处防异常状态下回路失控。
+        let limit = req.sampling.max_new_tokens.max(1);
+        let mut produced = 0usize;
+        let mut steps = 0usize;
+
+        loop {
+            let outputs = self.engine.step()?;
+            steps += 1;
+            for out in outputs {
+                if out.request_id != id {
+                    continue;
+                }
+                produced += 1;
+                let finished = out.finished;
+                on_chunk(StreamChunk {
+                    request_id: id,
+                    token: out.token,
+                    text: out.text,
+                    finished,
+                });
+                if finished {
+                    return Ok(());
+                }
+            }
+            if produced >= limit || steps > limit + 1 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn generate(&mut self, req: &GenerateRequest) -> Result<GenerateResponse> {
+        let mut request_id = 0u64;
+        let mut tokens = Vec::new();
+        let mut text = String::new();
+        let mut finished = false;
+
+        self.stream(req, &mut |chunk: StreamChunk| {
+            request_id = chunk.request_id;
+            tokens.push(chunk.token);
+            text.push_str(&chunk.text);
+            finished = chunk.finished;
+        })?;
+
+        Ok(GenerateResponse {
+            request_id,
+            tokens,
+            text,
+            finished,
+        })
+    }
+}
+
+// ── 推理服务 TCP 端 ───────────────────────────────────────────────────────────
+
+/// 推理服务 TCP 端：绑定监听地址，持有服务端口实例，按连接处理请求。
+pub struct TcpServer<S: InferenceService> {
+    config: ServeConfig,
+    listener: TcpListener,
+    service: S,
+}
+
+impl<S: InferenceService> TcpServer<S> {
+    /// 按部署档绑定监听地址；绑定失败归 [`FrameError::Internal`]。
+    pub fn bind(config: ServeConfig, service: S) -> Result<Self> {
+        let listener = TcpListener::bind(config.bind_addr())
+            .map_err(|e| FrameError::Internal(format!("serve bind: {e}")))?;
+        Ok(Self {
+            config,
+            listener,
+            service,
+        })
+    }
+
+    /// 监听实际地址（端口为 0 时返回系统分配端口）。
+    pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.listener
+            .local_addr()
+            .map_err(|e| FrameError::Internal(format!("serve addr: {e}")))
+    }
+
+    /// 处理一条已建连流：读请求帧 → 服务端口 → 按配置下发同步响应帧或逐片段帧。
+    pub fn handle_stream(&mut self, stream: &mut TcpStream) -> Result<()> {
+        let payload = read_prefixed(stream)?;
+        let (mut req, consumed) = GenerateRequest::decode(&payload)?;
+        if consumed != payload.len() {
+            return Err(FrameError::Format(
+                "serve request frame trailing bytes".into(),
+            ));
+        }
+        // 服务端上限兜底：单请求生成长度不超过部署档 max_tokens，避免失控回路。
+        req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
+
+        if self.config.stream {
+            let mut chunks: Vec<StreamChunk> = Vec::new();
+            self.service.stream(&req, &mut |chunk| chunks.push(chunk))?;
+            for chunk in &chunks {
+                write_prefixed(stream, &chunk.encode())?;
+            }
+        } else {
+            let resp = self.service.generate(&req)?;
+            write_prefixed(stream, &resp.encode())?;
+        }
+        Ok(())
+    }
+
+    /// 接受下一条连接（阻塞）；accept 循环与并发派发留 P2 适配点。
+    pub fn accept(&self) -> Result<TcpStream> {
+        self.listener
+            .accept()
+            .map(|(stream, _)| stream)
+            .map_err(|e| FrameError::Internal(format!("serve accept: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm::device::DeviceId;
+    use llm::dtype::DType;
+    use llm::engine::model::Model;
+    use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
+    use llm::engine::sampler::SamplingConfig;
+    use llm::engine::tokenizer::{Tokenizer, TokenizerConfig};
+    use llm::engine::Engine;
+    use llm::profile::EngineConfig;
+    use llm::shape::Shape;
+    use llm::std::toml::parse;
+    use llm::storage::Storage;
+    use llm::tensor::TensorView;
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    llm::rstest!(state_transition_allows_declared_path_only, [] {
+        let mut conn = PeerConnection::new(0);
+        assert_eq!(conn.state(), ConnState::Disconnected);
+        conn.attach(loopback_pair().0).expect("attach");
+        assert_eq!(conn.state(), ConnState::Handshaking);
+        conn.mark_connected().expect("connected");
+        conn.half_close().expect("half");
+        conn.close();
+        assert_eq!(conn.state(), ConnState::Closed);
+
+        let mut bad = PeerConnection::new(1);
+        // Connected 不能回退到 Handshaking。
+        bad.attach(loopback_pair().0).expect("attach");
+        bad.mark_connected().expect("connected");
+        assert!(bad.mark_connected().is_err());
+    });
+
+    llm::rstest!(table_rejects_unknown_peer_and_bad_coords, [] {
+        let table = ConnectionTable::new(0, 2).expect("table");
+        assert!(table.is_connected(2).is_err());
+        assert!(ConnectionTable::new(2, 2).is_err());
+        assert!(ConnectionTable::new(0, 0).is_err());
+    });
+
+    llm::rstest!(handshake_validates_world_and_rank_then_message_roundtrip, [] {
+        let (a, b) = loopback_pair();
+        let left = ConnectionTable::new(0, 2).expect("left");
+        let right = ConnectionTable::new(1, 2).expect("right");
+        left.establish(1, a).expect("left establish");
+        right.establish(0, b).expect("right establish");
+
+        // 世界坐标不一致的 Hello 被拒。
+        let stale = Envelope {
+            id: 0,
+            src: 1,
+            dst: 0,
+            kind: MessageKind::Hello,
+            payload: hello_payload(1, 3),
+        };
+        assert!(left.accept_hello(&stale).is_err());
+
+        let hello = right.hello_envelope(0);
+        left.accept_hello(&hello).expect("accept hello");
+        left.complete_handshake(1).expect("left connected");
+        right.complete_handshake(0).expect("right connected");
+
+        let msg = Envelope {
+            id: 1,
+            src: 0,
+            dst: 1,
+            kind: MessageKind::Request,
+            payload: vec![1, 2, 3],
+        };
+        let expected = msg.clone();
+        let sc = std::thread::spawn(move || left.send(1, &msg).expect("send"));
+        let received = right.recv(0).expect("recv");
+        sc.join().expect("join");
+        assert_eq!(received, expected);
+    });
+
+    llm::rstest!(send_rejected_before_handshake_and_after_disconnect, [] {
+        let (a, b) = loopback_pair();
+        let left = ConnectionTable::new(0, 2).expect("left");
+        let right = ConnectionTable::new(1, 2).expect("right");
+        left.establish(1, a).expect("left establish");
+        right.establish(0, b).expect("right establish");
+
+        let msg = Envelope {
+            id: 1,
+            src: 0,
+            dst: 1,
+            kind: MessageKind::Request,
+            payload: vec![],
+        };
+        // 未完成握手：拒绝收发。
+        assert!(left.send(1, &msg).is_err());
+
+        left.complete_handshake(1).expect("connected");
+        right.complete_handshake(0).expect("connected");
+        left.disconnect(1).expect("disconnect");
+        assert!(left.send(1, &msg).is_err());
+    });
+
+    llm::rstest!(connection_slots_isolate_concurrent_peers, [] {
+        let (a1, b1) = loopback_pair();
+        let (a2, c2) = loopback_pair();
+        let left = ConnectionTable::new(0, 3).expect("left");
+        let peer1 = ConnectionTable::new(1, 3).expect("peer1");
+        let peer2 = ConnectionTable::new(2, 3).expect("peer2");
+        left.establish(1, a1).expect("est 1");
+        peer1.establish(0, b1).expect("est p1");
+        left.establish(2, a2).expect("est 2");
+        peer2.establish(0, c2).expect("est p2");
+        left.complete_handshake(1).expect("hs 1");
+        peer1.complete_handshake(0).expect("hs p1");
+        left.complete_handshake(2).expect("hs 2");
+        peer2.complete_handshake(0).expect("hs p2");
+
+        let m1 = Envelope {
+            id: 1,
+            src: 0,
+            dst: 1,
+            kind: MessageKind::Request,
+            payload: vec![11],
+        };
+        let m2 = Envelope {
+            id: 2,
+            src: 0,
+            dst: 2,
+            kind: MessageKind::Request,
+            payload: vec![22],
+        };
+
+        // 同表两 peer 槽并发发送：每槽独立锁，互不阻塞；各自对端独立收帧。
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| left.send(1, &m1));
+            let h2 = s.spawn(|| left.send(2, &m2));
+            let r1 = peer1.recv(0).expect("recv p1");
+            let r2 = peer2.recv(0).expect("recv p2");
+            h1.join().expect("j1").expect("send1");
+            h2.join().expect("j2").expect("send2");
+            assert_eq!(r1, m1);
+            assert_eq!(r2, m2);
+        });
+    });
+
+    // TCP 回环测试串行化：并发 bind 回环端口在 macOS 偶发 EADDRINUSE。
+    static NET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct FixedModel {
+        pick: u32,
+    }
+
+    impl Model for FixedModel {
+        fn forward(&self, _ids: &[u32], vocab: usize) -> Result<TensorView> {
+            let mut logits = vec![-1.0f32; vocab];
+            let pick = self.pick as usize % vocab;
+            logits[pick] = 1.0;
+            let storage = Storage::from_host_f32(logits, DeviceId::cpu());
+            TensorView::contiguous(storage, Shape::new(&[vocab]))
+        }
+    }
+
+    fn test_engine() -> Engine {
+        let tokenizer = TokenizerConfig {
+            pieces: vec!["<unk>".into(), "the".into(), "dog".into(), "<eos>".into()],
+            eos: Some(3),
+            unk: Some(0),
+        }
+        .build()
+        .expect("tokenizer");
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FixedModel { pick: 1 }),
+            Box::new(tokenizer),
+        )
+    }
+
+    llm::rstest!(tcp_stream_reports_sync_response_over_frame, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+
+        let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
+            write_prefixed(&mut client, &payload)?;
+            let resp_payload = read_prefixed(&mut client)?;
+            let (resp, consumed) = GenerateResponse::decode(&resp_payload)?;
+            assert_eq!(consumed, resp_payload.len());
+            Ok(resp)
+        });
+        server.handle_stream(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.tokens, vec![1, 1]);
+        assert!(resp.finished);
+    });
+
+    llm::rstest!(tcp_stream_emits_one_frame_per_stream_chunk, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: true,
+            port: 0,
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+
+        let handle = std::thread::spawn(move || -> Result<Vec<StreamChunk>> {
+            write_prefixed(&mut client, &payload)?;
+            let mut chunks = Vec::new();
+            for _ in 0..2 {
+                let frame = read_prefixed(&mut client)?;
+                let (chunk, consumed) = StreamChunk::decode(&frame)?;
+                assert_eq!(consumed, frame.len());
+                chunks.push(chunk);
+            }
+            Ok(chunks)
+        });
+        server.handle_stream(&mut server_stream).expect("handle");
+        let chunks = handle.join().expect("join").expect("client");
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[1].finished);
+    });
+
+    llm::rstest!(server_clamps_request_to_config_max_tokens, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            max_tokens: 1,
+            port: 0,
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 3,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+
+        let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
+            write_prefixed(&mut client, &payload)?;
+            let resp_payload = read_prefixed(&mut client)?;
+            let (resp, _) = GenerateResponse::decode(&resp_payload)?;
+            Ok(resp)
+        });
+        server.handle_stream(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert!(resp.tokens.len() <= 1, "服务端 max_tokens 钳制生效");
+    });
+
+    llm::rstest!(tcp_rejects_request_frame_with_trailing_bytes, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "x".into(),
+            sampling: Default::default(),
+        };
+        let mut payload = req.encode();
+        payload.push(0u8); // 尾随字节：帧长度与载荷消费不一致
+
+        let handle = std::thread::spawn(move || {
+            write_prefixed(&mut client, &payload).expect("write");
+            // 服务端格式错误直接拒绝、不回写；对端不阻塞在读上，线程随写结束收尾。
+        });
+        let result = server.handle_stream(&mut server_stream);
+        handle.join().expect("join");
+        assert!(result.is_err(), "trailing bytes rejected");
+    });
+
+    // ── 线帧 DTO 往返 ──────────────────────────────────────────────────────
+
+    llm::rstest!(request_roundtrip_preserves_prompt_and_sampling, [] {
+        let sampling = SamplingConfig {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            max_new_tokens: 12,
+            stop: vec![1, 2, 3],
+        };
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling,
+        };
+        let bytes = req.encode();
+        let (decoded, consumed) = GenerateRequest::decode(&bytes).expect("decode");
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, req);
+    });
+
+    llm::rstest!(response_roundtrip_preserves_tokens_and_text, [] {
+        let resp = GenerateResponse {
+            request_id: 9,
+            tokens: vec![4, 5, 6],
+            text: "hello".into(),
+            finished: true,
+        };
+        let bytes = resp.encode();
+        let (decoded, consumed) = GenerateResponse::decode(&bytes).expect("decode");
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, resp);
+    });
+
+    llm::rstest!(chunk_roundtrip_preserves_token_and_finished, [] {
+        let chunk = StreamChunk {
+            request_id: 3,
+            token: 7,
+            text: "the".into(),
+            finished: false,
+        };
+        let bytes = chunk.encode();
+        let (decoded, consumed) = StreamChunk::decode(&bytes).expect("decode");
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, chunk);
+    });
+
+    llm::rstest!(decode_rejects_truncated_frame, [] {
+        let req = GenerateRequest {
+            prompt: "x".into(),
+            sampling: SamplingConfig::default(),
+        };
+        let bytes = req.encode();
+        assert!(GenerateRequest::decode(&bytes[..bytes.len() - 3]).is_err());
+    });
+
+    llm::rstest!(decode_rejects_non_utf8_text, [] {
+        let mut bytes = 2u64.to_le_bytes().to_vec();
+        bytes.extend([0xFFu8, 0xFE]);
+        assert!(Cursor::le(&bytes, "serve").text_len_u64().is_err());
+    });
+
+    // ── 部署档装配与不变量 ───────────────────────────────────────────────────
+
+    llm::rstest!(serve_config_parses_known_keys_and_defaults, [] {
+        let table = parse(
+            r#"
+            port = 9090
+            max_tokens = 256
+            stream = false
+            "#,
+        )
+        .expect("toml");
+        let config = ServeConfig::from_table(&table).expect("config");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 9090);
+        assert_eq!(config.max_tokens, 256);
+        assert!(!config.stream);
+        assert_eq!(config.bind_addr(), "127.0.0.1:9090");
+    });
+
+    llm::rstest!(serve_config_rejects_unknown_key, [] {
+        let table = parse(
+            r#"
+            port = 8080
+            workers = 4
+            "#,
+        )
+        .expect("toml");
+        assert!(ServeConfig::from_table(&table).is_err());
+    });
+
+    llm::rstest!(serve_config_rejects_empty_host_and_zero_tokens, [] {
+        let empty_host = ServeConfig {
+            host: "   ".into(),
+            ..Default::default()
+        };
+        assert!(empty_host.validate().is_err());
+        let zero_tokens = ServeConfig {
+            max_tokens: 0,
+            ..Default::default()
+        };
+        assert!(zero_tokens.validate().is_err());
+    });
+
+    llm::rstest!(serve_config_rejects_port_out_of_range, [] {
+        let table = parse(r#"port = 70000"#).expect("toml");
+        assert!(ServeConfig::from_table(&table).is_err());
+    });
+
+    // ── 引擎服务适配 ────────────────────────────────────────────────────────
+
+    llm::rstest!(service_generate_aggregates_streamed_tokens, [] {
+        let engine = test_engine();
+        let mut service = EngineService::new(engine);
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 3,
+                ..Default::default()
+            },
+        };
+        let resp = service.generate(&req).expect("generate");
+        assert_eq!(resp.tokens, vec![1, 1, 1]);
+        assert_eq!(resp.text, "thethethe");
+        assert!(resp.finished);
+        assert!(resp.request_id > 0);
+    });
+
+    llm::rstest!(service_stream_emits_one_chunk_per_step, [] {
+        let engine = test_engine();
+        let mut service = EngineService::new(engine);
+        let req = GenerateRequest {
+            prompt: "the".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let mut chunks = Vec::new();
+        service
+            .stream(&req, &mut |c| chunks.push(c))
+            .expect("stream");
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.token == 1));
+        assert!(chunks[1].finished);
+    });
+
+    llm::rstest!(service_propagates_tokenizer_encode_error, [] {
+        struct FailTokenizer;
+        impl Tokenizer for FailTokenizer {
+            fn encode(&self, _text: &str) -> Result<Vec<u32>> {
+                Err(FrameError::InvalidState("encode boom".into()))
+            }
+            fn decode(&self, _tokens: &[u32]) -> Result<String> {
+                Ok(String::new())
+            }
+            fn vocab_size(&self) -> usize {
+                16
+            }
+            fn eos_token(&self) -> Option<u32> {
+                None
+            }
+        }
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        let engine = Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FixedModel { pick: 0 }),
+            Box::new(FailTokenizer),
+        );
+        let mut service = EngineService::new(engine);
+        let req = GenerateRequest {
+            prompt: "x".into(),
+            sampling: Default::default(),
+        };
+        assert!(service.generate(&req).is_err());
+    });
+
+    llm::rstest!(service_is_send, [] {
+        fn assert_send<T: Send>() {}
+        let engine = test_engine();
+        let service = EngineService::new(engine);
+        assert_send::<EngineService>();
+        let _ = service;
+    });
+}

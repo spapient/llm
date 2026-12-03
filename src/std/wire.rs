@@ -85,14 +85,14 @@ pub(crate) fn prefixed_text<'a>(
 /// 定宽原语读取：每个方法按当前字节序解码并推进游标。
 macro_rules! cursor_prims {
     ($($name:ident -> $t:ty),* $(,)?) => {
-        $(pub(crate) fn $name(&mut self) -> Result<$t> {
+        $(pub fn $name(&mut self) -> Result<$t> {
             self.decode(<$t>::from_le_bytes, <$t>::from_be_bytes)
         })*
     };
 }
 
 /// 顺序读取游标：按 [`Endian`] 解码多字节整数，越界归格式错误并带上 `what` 标签。
-pub(crate) struct Cursor<'a> {
+pub struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
     endian: Endian,
@@ -101,7 +101,7 @@ pub(crate) struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     /// 小端游标；`what` 作为全部越界错误的格式标签。
-    pub(crate) fn le(bytes: &'a [u8], what: &'static str) -> Self {
+    pub fn le(bytes: &'a [u8], what: &'static str) -> Self {
         Self {
             bytes,
             pos: 0,
@@ -114,11 +114,11 @@ impl<'a> Cursor<'a> {
         self.endian = endian;
     }
 
-    pub(crate) fn pos(&self) -> usize {
+    pub fn pos(&self) -> usize {
         self.pos
     }
 
-    pub(crate) fn seek(&mut self, pos: usize) -> Result<()> {
+    pub fn seek(&mut self, pos: usize) -> Result<()> {
         if pos > self.bytes.len() {
             return Err(self.fail("seek beyond end"));
         }
@@ -126,15 +126,19 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
-    pub(crate) fn rest(&self) -> &'a [u8] {
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn rest(&self) -> &'a [u8] {
         &self.bytes[self.pos..]
     }
 
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
             .checked_add(n)
@@ -145,7 +149,7 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
-    pub(crate) fn u8(&mut self) -> Result<u8> {
+    pub fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
 
@@ -169,7 +173,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// 任意宽度（0..=8 字节）整数：按当前字节序解码，`signed` 时按符号位向高位扩展。
-    pub(crate) fn int(&mut self, width: usize, signed: bool) -> Result<i64> {
+    pub fn int(&mut self, width: usize, signed: bool) -> Result<i64> {
         if width > 8 {
             return Err(self.fail("integer width"));
         }
@@ -185,35 +189,35 @@ impl<'a> Cursor<'a> {
     }
 
     /// 取 `len` 字节 UTF-8 文本并推进；非 UTF-8 归格式错误。
-    pub(crate) fn text(&mut self, len: usize) -> Result<String> {
+    pub fn text(&mut self, len: usize) -> Result<String> {
         std::str::from_utf8(self.take(len)?)
             .map(str::to_string)
             .map_err(|_| self.fail("string not utf-8"))
     }
 
     /// `u64` 长度前缀 + UTF-8 文本（与 [`Writer::text_len_u64`] 同一线序）。
-    pub(crate) fn text_len_u64(&mut self) -> Result<String> {
+    pub fn text_len_u64(&mut self) -> Result<String> {
         let len = self.usize()?;
         self.text(len)
     }
 
     /// `u64` → `usize`；超出平台宽度归格式错误。
-    pub(crate) fn usize(&mut self) -> Result<usize> {
+    pub fn usize(&mut self) -> Result<usize> {
         usize::try_from(self.u64()?).map_err(|_| self.fail("length overflow"))
     }
 
     /// `u32` → `usize`；与 [`Self::usize`] 同一判据，用于 32 位长度字段。
-    pub(crate) fn usize32(&mut self) -> Result<usize> {
+    pub fn usize32(&mut self) -> Result<usize> {
         usize::try_from(self.u32()?).map_err(|_| self.fail("length overflow"))
     }
 
     /// `rank` 个 `u64` 维度（GGUF / L2MF 形状线序；与 [`Writer::dims`] 对称）。
-    pub(crate) fn dims(&mut self, rank: usize) -> Result<Vec<usize>> {
+    pub fn dims(&mut self, rank: usize) -> Result<Vec<usize>> {
         (0..rank).map(|_| self.usize()).collect()
     }
 
     /// 读到下一处换行（含换行）为止的文本；无换行归格式错误。
-    pub(crate) fn line(&mut self) -> Result<String> {
+    pub fn line(&mut self) -> Result<String> {
         let len = self
             .rest()
             .iter()
@@ -232,7 +236,7 @@ impl<'a> Cursor<'a> {
 /// 定宽小端写出：与 [`Cursor`] 的定宽读取对称。
 macro_rules! writer_prims {
     ($($name:ident -> $t:ty),* $(,)?) => {
-        $(pub(crate) fn $name(&mut self, value: $t) -> &mut Self {
+        $(pub fn $name(&mut self, value: $t) -> &mut Self {
             self.out.extend_from_slice(&value.to_le_bytes());
             self
         })*
@@ -240,39 +244,39 @@ macro_rules! writer_prims {
 }
 
 /// 小端写出器：把整数 / 字节段 / 文本按线序追加进目标缓冲，支持链式调用与对齐填充。
-pub(crate) struct Writer<'a> {
+pub struct Writer<'a> {
     out: &'a mut Vec<u8>,
 }
 
 impl<'a> Writer<'a> {
-    pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
+    pub fn new(out: &'a mut Vec<u8>) -> Self {
         Self { out }
     }
 
-    pub(crate) fn u8(&mut self, value: u8) -> &mut Self {
+    pub fn u8(&mut self, value: u8) -> &mut Self {
         self.out.push(value);
         self
     }
 
     writer_prims! { u32 -> u32, u64 -> u64 }
 
-    pub(crate) fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
+    pub fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
         self.out.extend_from_slice(bytes);
         self
     }
 
     /// UTF-8 文本原样写出（不带长度前缀）。
-    pub(crate) fn text(&mut self, text: &str) -> &mut Self {
+    pub fn text(&mut self, text: &str) -> &mut Self {
         self.bytes(text.as_bytes())
     }
 
     /// `u64` 长度前缀 + UTF-8 文本（GGUF / L2MF 字符串线序）。
-    pub(crate) fn text_len_u64(&mut self, text: &str) -> &mut Self {
+    pub fn text_len_u64(&mut self, text: &str) -> &mut Self {
         self.u64(text.len() as u64).text(text)
     }
 
     /// 形状各维按 `u64` 写出（与 [`Cursor::dims`] 对称）；秩由调用方按各自线序先写。
-    pub(crate) fn dims(&mut self, shape: &[usize]) -> &mut Self {
+    pub fn dims(&mut self, shape: &[usize]) -> &mut Self {
         for dim in shape {
             self.u64(*dim as u64);
         }

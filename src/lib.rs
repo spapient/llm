@@ -44,7 +44,6 @@
 
 pub mod alloc;
 pub mod api;
-pub mod comm;
 pub mod compress;
 pub mod context;
 pub mod data;
@@ -60,7 +59,6 @@ pub mod prof;
 pub mod profile;
 pub mod reference;
 pub mod registry;
-pub mod serve;
 pub mod shape;
 pub mod std;
 pub mod storage;
@@ -79,9 +77,6 @@ pub mod prelude {
     pub use crate::api::{
         CollectiveCommunicator, Communicator, ExecutableKernel, ExecutionContext, Kernel,
         KernelRegistry, KernelRunner, KernelSelector, OpKey, Operator, P2PCommunicator, ReduceOp,
-    };
-    pub use crate::comm::{
-        CommBackend, CommConfig, LocalCommunicator, RpcCommunicator, TensorFrame,
     };
     pub use crate::context::Context;
     pub use crate::data::{
@@ -103,10 +98,6 @@ pub mod prelude {
     pub use crate::prof::store::ParamStore;
     pub use crate::profile::parse_operators;
     pub use crate::profile::*;
-    pub use crate::serve::{
-        EngineService, GenerateRequest, GenerateResponse, InferenceService, ServeConfig,
-        StreamChunk, TcpServer,
-    };
     pub use crate::shape::{MemoryLayout, Rank, RankClass, Shape, Strides};
     pub use crate::std::scalar::{Arithmetic, Comparable, Float, Numeric, One, Scalar, Zero};
     pub use crate::storage::Storage;

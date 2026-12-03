@@ -12,6 +12,9 @@ pub mod app;
 #[allow(clippy::module_inception)]
 pub mod cli;
 pub mod cmd;
+pub mod protocol;
+pub mod transport;
+pub mod wire;
 
 /// 进程入口薄再导出：`main.rs` 经此调用编排层 [`cli::run`]。
 pub use cli::run;

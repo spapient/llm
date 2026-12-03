@@ -5,6 +5,7 @@
 //! 形状 / 步长 / 布局几何见平级域模块 [`crate::shape`]；无损编解码见
 //! 平级域模块 [`crate::compress`]；分配计量见平级域模块 [`crate::alloc`]。
 
+pub mod coord;
 pub mod crc;
 pub mod error;
 pub mod i18n;
@@ -14,6 +15,7 @@ pub mod remote;
 pub mod rng;
 pub mod scalar;
 pub mod sha2;
+pub mod stream;
 pub mod toml;
 pub mod wire;
 pub mod zip;

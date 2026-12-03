@@ -17,8 +17,11 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
  └─► lib.rs   CLI 单元根：子模块声明 + 入口薄再导出，本身不含编排 / 解析 / 处理器逻辑
        ├─► cli.rs   编排根：目录自检 → 解析 → 按表装载画像 → 动作绑定 → 退出码
        ├─► cmd.rs   纯解析：命令目录表 + 封闭动作轴 + 选择结果 + 失败分流 + 健康自检
-       └─► app.rs   处理器：Ctx 上下文 + 各检视 Action 渲染
- └─► llm lib       app 只依赖 lib 公开 API（profile / meta / FrameError）
+       ├─► app.rs   处理器：Ctx 上下文 + 各检视 Action 渲染
+       ├─► wire.rs        线协议：信封 / 张量帧 / HTTP 自描述字节帧编解码，不绑流类型
+       ├─► transport.rs   TCP 传输：连接状态机、按 peer 分锁连接矩阵、信封收发与服务端 TCP 端
+       └─► protocol.rs  通信后端装配：进程内集合 / P2P、TCP RPC 后端，按配置装配 concrete 通信器
+ └─► llm lib       通信 / 传输件只依赖 lib 公开端口（api::protocol、engine 服务端口与 DTO）
 ```
 
 `cmd.rs` 不依赖 `app.rs` 与档案装载；`app.rs` 不做参数解析与退出码编排；进程边界只在 `main.rs`。
@@ -32,6 +35,9 @@ main.rs   进程边界：收集 argv，经 #[path] 挂载 lib.rs，转交 cli::r
 | `cli.rs` | `run`、`ExitCode`、`execute`、`run_action`、`handler_for`、`fail`、`command_list`、`print_help`、`print_command_help` | 编排：健康自检、解析分流、按 `needs_profile` 装载画像、绑定动作、退出码映射 |
 | `cmd.rs` | `Command`、`Handler`、`COMMANDS`、`Selection`、`ParseFailure`、`parse`、`health` | 命令目录事实源与参数解析；选择层纯函数，不触档案、不启进程 |
 | `app.rs` | `Ctx`、`Action`、`version`、`list_devices`、`list_profile`、`list_operators`、`list_frameworks`、`list_drivers`、`list_firmwares`、`list_kernels`、`list_compress` | 检视处理器：从上下文取画像并格式化写屏；返回 `Result<()>` |
+| `wire.rs` | `MessageKind`、`Envelope`、`TensorFrame`、`HttpMethod`、`HttpRequest`、`HttpResponse` | 线协议：自描述字节帧序列化 / 反序列化，不绑流类型、不持连接状态；游标复用 lib `std::wire` |
+| `transport.rs` | `ConnState`、`PeerConnection`、`ConnectionTable`、`TcpServer` | TCP 传输：连接生命周期状态机、按 peer 分锁连接矩阵、信封收发原语与推理服务 TCP 端 |
+| `protocol.rs` | `LocalCommunicator`、`RpcCommunicator`、`CommBackend`、`CommConfig` | 通信后端装配：进程内集合 / P2P 与 TCP RPC 后端 concrete 实现及配置工厂；端口契约在 lib `api::protocol` |
 
 ## 3. 命令目录（与 `cmd::COMMANDS` 一一对应）
 
