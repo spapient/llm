@@ -342,6 +342,13 @@ lib 1116/7/0，testkit 172/22/0，xtask 45，clippy 0，fmt 净。
   `Platform`/`Ports` 及 `DeviceProbe/NativeDriver/FirmwareReport` 三端口留 L2，`Platform` 改 L2 继承 L0 根 trait（合法）。
 - 证伪条件：下沉后 `Platform/Ports` 链出现循环依赖；或 `NativeHandle` 隐含装配耦合无法独立下沉。
 
+**复核后倾向 H-ctx-b（层号修正，优先于 trait 下沉）**：生产段 `Context` 仅被 `pipeline.rs:21/26/30/123/125/159`
+与 `engine/model.rs:52`（均 L2）持有装配；`Context` 是装配上下文壳，`ExecutionContext` 才是 L0 端口
+（标准“端口 L0 / 实现 L2”分层）。当前 `layer_of` 把 `context` 误归 L0，致其持有 L2 `FrameworkAdapter` 被判反向边。
+H-ctx-b：`context` 层号 0→2（同 `device/engine/pipeline`），trait 与 `NativeHandle` 留 L2，`Context` 作为 L2 实现持有 L2 trait 同层合法。
+依赖复核：`context.rs` use `api(L0)/capability(L0)/identity(L0)/device(L2)`，上调后 L2→L0 合法、L2→L2 同层；
+`registry/train/optimizer` 的 Context 引用均在测试段，不计生产边。H-ctx-a（trait 下沉）作为 H-ctx-b 不成立时的备选。
+
 ### 13.2 profile → device：装配产物与档案条目聚合混入画像层
 
 - `profile.rs:20` `FrameworkRegistry`：`ProfileConfig::registry()`（:1007–1008）构造装配注册表。

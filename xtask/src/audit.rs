@@ -15,10 +15,10 @@ const ROOTS: &[&str] = &["src", "xtask/src", "testkit/src", "agent/src"];
 fn layer_of(module: &str) -> i32 {
     match module {
         "api" | "std" | "tensor" | "dtype" | "shape" | "alloc" | "compress" | "data" | "meta"
-        | "prof" | "tile" | "storage" | "registry" | "graph" | "context" | "strategy"
-        | "profile" | "identity" | "capability" => 0,
+        | "prof" | "tile" | "storage" | "registry" | "graph" | "strategy" | "profile"
+        | "identity" | "capability" => 0,
         "nn" | "weight" | "format" | "reference" | "train" => 1,
-        "device" | "engine" | "pipeline" => 2,
+        "device" | "engine" | "pipeline" | "context" => 2,
         "cli" => 3,
         _ => -1,
     }
