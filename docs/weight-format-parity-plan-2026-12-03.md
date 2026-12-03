@@ -4260,3 +4260,39 @@ SNN 仅后置边缘后端算子槽。
   token 状态槽，跨 token 接续由上层状态回环处理；首版 adjoint 密度以 R=1 单例覆盖十一槽主通道。
 - 层间混合编排与统一状态回环避让 nn 在途改动后接入；SNN / EP / 融合内核后置。
 
+## 19.64 P0-A Conv1dCausal 因果卷积反传对拍（2026-12-04 round79）
+
+### 19.64.1 落地内容
+
+- **host `conv1d_causal_grad`**：对齐前向 `conv1d_causal` 几何（x `[seq,cin]`，
+  w `[cout,cin,k]`，bias 可选 `[cout]` → out `[seq,cout]`）。`src=t−(k−1−kk)≥0` 在
+  dx/dw 两侧一致跳过，对齐前向因果左 pad 掩码。
+- **三槽复合偏导**：`dx[src,c] += gout[t,o]·w[o,c,kk]`；
+  `dw[o,c,kk] += gout[t,o]·x[src,c]`；`db[o] = Σ_t gout[t,o]`。三元组返回收束为
+  别名 `ConvGrads<E> = (dx, dw, Option<db>)`，`db` 仅前向带 bias 时返回。
+- **参考内核 adjoint 接线**：`RefConv1dCausal` 挂 `Conv1dCausalAdjoint`；saved
+  `[x, w, bias?]`、梯度一槽 `gout`，按 `gout.dtype()` 下钻 F32/F64，其余
+  `UnsupportedDtype`；`conv1d_causal_grad_typed` 物化读取后回写，形状沿用各入边视图，
+  bias 槽随前向可选。
+- **对拍用例**：`conv1d_causal_adjoint_backpropagates_causal_mask_and_weights`
+  （seq=2、cin=cout=1、k=2，gout=[1,1]；t=0 左项 src=−1 因果跳过，逐槽对账 dx/dw
+  解析分量）；`conv1d_causal_adjoint_reduces_bias_over_sequence`（带 bias 第三槽，
+  db=Σ_t gout=2）。
+- **登记**：Conv1dCausal 前向 oracle 早已在内核登记，本轮仅补 adjoint，不新增条目，
+  registry 计数维持 40 / 33 / 30 / 3。
+
+### 19.64.2 回归回执
+
+- `cargo clean` 后：lib default 1114 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1114 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；agent 18 / 0；
+  xtask 40 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error / 0 warning；`cargo fmt --all --check` clean。
+
+### 19.64.3 边界与后置
+
+- 首版覆盖 f32/f64 host adjoint；fp8/量化窄化精度在边界显式拒绝。因果左 pad 槽不回传
+  梯度；bias 可选槽的有无与前向输入严格对齐。
+- 剩余可落地族为 P0-B `MimoGate` 门控秩压缩反传；层间混合编排与统一状态回环避让 nn
+  在途改动后接入；SNN / EP / 融合内核后置。
+
+

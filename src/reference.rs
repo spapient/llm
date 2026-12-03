@@ -1910,6 +1910,54 @@ pub(crate) mod host {
         Ok((vec![seq, cout], out))
     }
 
+    /// Conv1dCausal 反向三槽梯度：`[dx, dw, db?]`，形状沿用各入边视图。
+    /// `db` 仅前向带 bias 时返回（`has_bias` 判定）。
+    pub(crate) type ConvGrads<E> = (Vec<E>, Vec<E>, Option<Vec<E>>);
+
+    /// 因果卷积反传：`dx[src,c] += gout[t,o]·w[o,c,kk]`；
+    /// `dw[o,c,kk] += gout[t,o]·x[src,c]`；`db[o] = Σ_t gout[t,o]`。
+    /// `src=t−(k−1−kk)≥0` 在 dx/dw 两侧一致跳过，对齐前向因果掩码。
+    pub(crate) fn conv1d_causal_grad<E: HostScalar>(
+        gout: &Slice<E>,
+        x: &Slice<E>,
+        w: &Slice<E>,
+        has_bias: bool,
+    ) -> Result<ConvGrads<E>> {
+        let (seq, cin) = (x.dims[0], x.dims[1]);
+        let (cout, cin_w, k) = (w.dims[0], w.dims[1], w.dims[2]);
+        if cin != cin_w {
+            return Err(mismatch(&[cin], &[cin_w]));
+        }
+        if gout.dims != vec![seq, cout] {
+            return Err(mismatch(&[seq, cout], &gout.dims));
+        }
+        let mut dx = vec![E::zero(); seq * cin];
+        let mut dw = vec![E::zero(); cout * cin * k];
+        let mut db = has_bias.then(|| vec![E::zero(); cout]);
+        for t in 0..seq {
+            for o in 0..cout {
+                let g = gout.elems[t * cout + o];
+                if let Some(db) = db.as_mut() {
+                    db[o] = db[o] + g;
+                }
+                for c in 0..cin {
+                    for kk in 0..k {
+                        let src = t as isize - (k as isize - 1 - kk as isize);
+                        if src < 0 {
+                            continue;
+                        }
+                        let s = src as usize;
+                        let wi = w.elems[(o * cin + c) * k + kk];
+                        dx[s * cin + c] = dx[s * cin + c] + g * wi;
+                        dw[(o * cin + c) * k + kk] =
+                            dw[(o * cin + c) * k + kk] + g * x.elems[s * cin + c];
+                    }
+                }
+            }
+        }
+        Ok((dx, dw, db))
+    }
+
     /// 选择性状态空间扫描参考档（Mamba 递归，秩可分解子集）：
     /// `x/delta [L, H, D]`（或二维 `[L, D]` 单头退化）、`a/d [H, D]`、
     /// `b/c [L, H, D, R]`（秩维 `R`；缺末维视为 `R=1`）→ `[L, H, D]`。
@@ -2691,14 +2739,14 @@ mod kernels {
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
-        arity, attention, attention_grad, binary, conv1d_causal, embedding, embedding_grad, gelu,
-        gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm,
-        layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj,
-        mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, read_ids, read_view, recip_grad, reduce_to,
-        rms_norm, rms_norm_grad, rope, rope_grad, route_topk, route_topk_grad, sigmoid,
-        sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus, softplus_grad,
-        split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix, unary,
-        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        arity, attention, attention_grad, binary, conv1d_causal, conv1d_causal_grad, embedding,
+        embedding_grad, gelu, gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail,
+        heavy_tail_grad, layer_norm, layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b,
+        mimo_gate, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, read_ids,
+        read_view, recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, rope_grad, route_topk,
+        route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus,
+        softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix,
+        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -4145,6 +4193,58 @@ mod kernels {
             let (dims, out) = conv1d_causal(&x, &w, bias.as_ref())?;
             Ok(vec![write_view(&dims, &out, ctx.device())?])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(Conv1dCausalAdjoint))
+        }
+    }
+
+    /// Conv1dCausal 反向：saved `[x, w, bias?]`；梯度 `[gout]`；
+    /// 返回同序 `[dx, dw, db?]`，bias 槽随前向可选。
+    pub(crate) struct Conv1dCausalAdjoint;
+
+    impl Adjoint for Conv1dCausalAdjoint {
+        fn name(&self) -> &str {
+            "conv1d_causal"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let [gout] = grad_out else {
+                return Err(arity("conv1d_causal adjoint grad", 1, grad_out.len()));
+            };
+            let [x, w, bias @ ..] = saved else {
+                return Err(arity("conv1d_causal adjoint saved", 2, saved.len()));
+            };
+            let bias = bias.first();
+            let grads = match gout.dtype() {
+                DType::F32 => conv1d_causal_grad_typed::<f32>(x, w, bias, gout)?,
+                DType::F64 => conv1d_causal_grad_typed::<f64>(x, w, bias, gout)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(grads)
+        }
+    }
+
+    fn conv1d_causal_grad_typed<E: HostScalar>(
+        x: &TensorView,
+        w: &TensorView,
+        bias: Option<&TensorView>,
+        gout: &TensorView,
+    ) -> Result<Vec<TensorView>> {
+        let xs = read_view::<E>(x)?;
+        let ws = read_view::<E>(w)?;
+        let bs = bias.map(read_view::<E>).transpose()?;
+        let gs = read_view::<E>(gout)?;
+        let has_bias = bs.is_some();
+        let (dx, dw, db) = conv1d_causal_grad(&gs, &xs, &ws, has_bias)?;
+        let mut out = vec![
+            write_view(&xs.dims, &dx, gout.device())?,
+            write_view(&ws.dims, &dw, gout.device())?,
+        ];
+        if let (Some(db), Some(bs)) = (db, bs) {
+            out.push(write_view(&bs.dims, &db, gout.device())?);
+        }
+        Ok(out)
     }
 
     /// 选择性状态空间扫描参考内核：六槽 `[x, delta, a, b, c, d]`，形状见 [`ssm_scan`]。
@@ -5115,16 +5215,16 @@ mod tests {
     };
     use super::kernels::ReferenceKernel;
     use super::kernels::{
-        AddAdjoint, AttentionAdjoint, ClampMaxAdjoint, EmbeddingAdjoint, GateAdjoint, GemvAdjoint,
-        HeavyTailAdjoint, LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MimoRankProjAdjoint,
-        MimoScanAdjoint, MulAdjoint, RecipAdjoint, RefAdd, RefAttention, RefClampMax,
-        RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv, RefHeavyTail,
-        RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul,
-        RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise, RefRouteTopK,
-        RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
-        RefSub, RefTrapMix, RmsNormAdjoint, RopeAdjoint, RouteTopKAdjoint, SigmoidAdjoint,
-        SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SsmScanAdjoint, SubAdjoint,
-        TrapMixAdjoint,
+        AddAdjoint, AttentionAdjoint, ClampMaxAdjoint, Conv1dCausalAdjoint, EmbeddingAdjoint,
+        GateAdjoint, GemvAdjoint, HeavyTailAdjoint, LayerNormAdjoint, MatmulAdjoint,
+        MaximumAdjoint, MimoRankProjAdjoint, MimoScanAdjoint, MulAdjoint, RecipAdjoint, RefAdd,
+        RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu,
+        RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
+        RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
+        RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt,
+        RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint, RopeAdjoint, RouteTopKAdjoint,
+        SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SsmScanAdjoint,
+        SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -5724,6 +5824,39 @@ mod tests {
             .run_typed::<f32>(&[x, w], &ctx)
             .expect("conv1d_causal runs");
         assert_eq!(read_f32(&out[0]), &[2.0, 5.0]);
+    });
+
+    crate::rstest!(conv1d_causal_adjoint_backpropagates_causal_mask_and_weights, [] {
+        // seq=2, cin=1, cout=1, k=2；kk=0 为左项 src=t−1，kk=1 为当前项 src=t。
+        // x=[2,3]，w=[4,5]，gout=[1,1]。t=0 左项 src=−1 因果跳过；
+        // dx[0]=g0·w_kk1 + g1·w_kk0=5+4=9，dx[1]=g1·w_kk1=5；
+        // dw[kk0]=g1·x[0]=2，dw[kk1]=g0·x[0]+g1·x[1]=2+3=5。
+        let x = view_f32(&[2, 1], &[2.0, 3.0]);
+        let w = view_f32(&[1, 1, 2], &[4.0, 5.0]);
+        let gout = view_f32(&[2, 1], &[1.0, 1.0]);
+        let grads = Conv1dCausalAdjoint
+            .apply(&[gout], &[x, w])
+            .expect("conv1d_causal adjoint applies");
+        assert_eq!(grads.len(), 2);
+        assert_close(&read_f32(&grads[0]), &[9.0, 5.0], 1e-6);
+        assert_close(&read_f32(&grads[1]), &[2.0, 5.0], 1e-6);
+        for slot in &grads {
+            let g = read_f32(slot);
+            assert!(g.iter().all(|v| v.is_finite()));
+        }
+    });
+
+    crate::rstest!(conv1d_causal_adjoint_reduces_bias_over_sequence, [] {
+        // 带 bias 第三槽：db[o]=Σ_t gout[t,o]=1+1=2；dx/dw 与无 bias 例一致。
+        let x = view_f32(&[2, 1], &[2.0, 3.0]);
+        let w = view_f32(&[1, 1, 2], &[4.0, 5.0]);
+        let bias = view_f32(&[1], &[0.0]);
+        let gout = view_f32(&[2, 1], &[1.0, 1.0]);
+        let grads = Conv1dCausalAdjoint
+            .apply(&[gout], &[x, w, bias])
+            .expect("conv1d_causal adjoint bias applies");
+        assert_eq!(grads.len(), 3);
+        assert_close(&read_f32(&grads[2]), &[2.0], 1e-6);
     });
 
     crate::rstest!(reference_ssm_scan_recurses_state_without_lookahead, [] {
