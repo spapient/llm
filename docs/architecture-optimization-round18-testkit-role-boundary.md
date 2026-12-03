@@ -368,7 +368,7 @@ llm lib 用例 495 → 525（+30）；全 workspace 668 → 698 passed / 0 faile
 |  |  | `parallel_tensor_rank_out_of_range_rejected` | 张量并行 rank ≥ world（含 world=1 边界）拒绝 |
 |  |  | `parallel_pipeline_stage_out_of_range_rejected` | 流水 stage ≥ world 拒绝 |
 |  |  | `parallel_layer_parses_six_coordinate_fields` | TOML 六字段（data/tensor/pipeline rank+world）全解析往返并过校验 |
-| `api/communicator.rs` | 纯 trait 端口定义，无内置实现 | `reduce_op_variants_are_distinct_and_copy` | Sum/Mean/Max/Min 四变体判别、相等性与 Copy |
+| `api/protocol.rs` | 纯 trait 端口定义，无内置实现 | `reduce_op_variants_are_distinct_and_copy` | Sum/Mean/Max/Min 四变体判别、相等性与 Copy |
 |  |  | `stub_satisfies_combined_communicator_port` | 内存桩同时满足 `Communicator` 组合别名与 `Port`（Send+Sync）；dyn 分发读坐标、调屏障、发送走通、接收无对端回占位错误 |
 |  |  | `stub_collective_echoes_view_on_seam` | 集合族 dyn 接缝回显视图，形状往返一致 |
 
