@@ -34,6 +34,11 @@ pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
 
 /// 按显式口径跑一个确定性基准：用例名与轮次由调用方（用例档案）给定；恒不暖身。
 pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64) -> IaiReport {
+    run_dyn(name, case, rounds)
+}
+
+/// 对象安全入口：档案注册表产出 `Box<dyn BoundaryOp>` 后经此分发；与泛型同一套固定样本采样。
+pub fn run_dyn(name: &str, case: &mut dyn BoundaryOp, rounds: u64) -> IaiReport {
     let iterations = rounds.max(1) as usize;
     let (summary, _) = measure::sample_summary(|iter| case.step(iter), iterations, 0);
     let report = IaiReport {

@@ -42,6 +42,11 @@ pub fn run<B: Boundary>(case: &mut B) -> BenchReport {
 
 /// 按显式口径跑一个基准：用例名、轮次与暖身由调用方（用例档案）给定。
 pub fn run_named<B: BoundaryOp>(name: &str, case: &mut B, rounds: u64, warmup: u64) -> BenchReport {
+    run_dyn(name, case, rounds, warmup)
+}
+
+/// 对象安全入口：档案注册表产出 `Box<dyn BoundaryOp>` 后经此分发；与泛型单态化同一套采样与报告。
+pub fn run_dyn(name: &str, case: &mut dyn BoundaryOp, rounds: u64, warmup: u64) -> BenchReport {
     let iterations = rounds.max(1) as usize;
     let warmup = warmup as usize;
     let (summary, samples) = measure::sample_summary(|iter| case.step(iter), iterations, warmup);

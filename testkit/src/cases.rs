@@ -58,6 +58,7 @@ impl<T: Boundary> BoundaryOp for T {
 use std::collections::HashMap;
 use std::hint::black_box;
 
+use crate::gate::CaseSpec;
 use llm::std::rng::Rng;
 
 /// 单轮输入字节规模（4 KiB）：保证 release 下单轮耗时可测，又不撑大采样预算。
@@ -397,4 +398,72 @@ impl Boundary for FormatRoundtrip {
     fn ops_per_iter(&self) -> u64 {
         1
     }
+}
+
+/// 档案驱动注册表：按执行体名构造边界夹具为对象安全的 [`BoundaryOp`]。
+///
+/// 档案 `executor` 名在此 match 一次；未落地 / 未知名返回 `None`，由调用方区分
+/// 「预期缺口」与「拼写漂移」。参数化口径（格式 / 形状 / 工作量）经 [`CaseSpec`]
+/// 传入，预留后续夹具按档案覆盖自报口径；本轮已落地夹具取内置默认构造。
+pub fn boundary(name: &str, _spec: Option<&CaseSpec>) -> Option<Box<dyn BoundaryOp>> {
+    let case: Box<dyn BoundaryOp> = match name {
+        "shape_arithmetic" => Box::new(ShapeArithmetic::new()),
+        "archive_parse" => Box::new(ArchiveParse::new()),
+        "weight_shard" => Box::new(WeightShard::new()),
+        "format_detect" => Box::new(FormatDetect::new()),
+        "format_roundtrip" => Box::new(FormatRoundtrip::new()),
+        _ => return None,
+    };
+    Some(case)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boundary;
+    use crate::gate::{CaseArchive, Layer};
+    use llm::rstest;
+
+    /// 尚未落地的基准执行体：依赖 tensor / device / engine 在途域，待对应域稳定后补夹具。
+    /// 白名单外出现未注册名即视为拼写漂移或漏注册，测试失败，不静默空跑。
+    const BENCH_GAPS: &[&str] = &[
+        "dispatch_select",
+        "paged_kv_cycle",
+        "sampler_sample",
+        "optimizer_step",
+    ];
+    const IAI_GAPS: &[&str] = &["dispatch_select", "sampler_sample"];
+
+    /// 返回档案该层是否声明用例，以及注册表未命中的执行体名。
+    fn missing(layer: Layer) -> (bool, Vec<String>) {
+        let archive = CaseArchive::load().expect("case archive loads");
+        let specs = archive.layer(layer);
+        let missing = specs
+            .iter()
+            .map(|spec| spec.executor.clone())
+            .filter(|exec| boundary(exec, None).is_none())
+            .collect();
+        (!specs.is_empty(), missing)
+    }
+
+    rstest!(bench_registry_matches_expected_gaps, [] {
+        let (non_empty, missing) = missing(Layer::Bench);
+        assert!(non_empty, "bench layer declares cases");
+        for exec in &missing {
+            assert!(
+                BENCH_GAPS.contains(&exec.as_str()),
+                "unregistered bench executor {exec:?}: register it or fix the archive typo"
+            );
+        }
+    });
+
+    rstest!(iai_registry_matches_expected_gaps, [] {
+        let (non_empty, missing) = missing(Layer::Iai);
+        assert!(non_empty, "iai layer declares cases");
+        for exec in &missing {
+            assert!(
+                IAI_GAPS.contains(&exec.as_str()),
+                "unregistered iai executor {exec:?}: register it or fix the archive typo"
+            );
+        }
+    });
 }
