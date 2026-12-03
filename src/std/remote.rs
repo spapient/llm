@@ -31,6 +31,30 @@ pub trait RemoteTransport: Send + Sync {
     fn read_range(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()>;
 }
 
+/// 校验读取区间：输出容量相符、起点+长度未溢出、未越过载体总长；返回半开终点 `end`。
+/// `label` 进错误信息区分 remote / cache / shard 簇。各端口 `read_range` 共用此口径。
+pub(crate) fn check_range(
+    total: usize,
+    offset: usize,
+    len: usize,
+    out: &[u8],
+    label: &str,
+) -> Result<usize> {
+    if out.len() != len {
+        return Err(FrameError::Format(format!(
+            "{label}: capacity {} != {len}",
+            out.len()
+        )));
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| FrameError::Format(format!("{label}: range overflow")))?;
+    if end > total {
+        return Err(FrameError::Format(format!("{label}: range out of bounds")));
+    }
+    Ok(end)
+}
+
 /// 内存回退端口：服务器不支持 Range（探测返回 200）时，探测响应体整包缓存于此，按区间切片，
 /// 避免后续每次物化都整包重下。
 pub struct RemoteOwned(Vec<u8>);
@@ -48,20 +72,8 @@ impl RemoteTransport for RemoteOwned {
     }
 
     fn read_range(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("remote: range overflow".into()))?;
-        let chunk = self
-            .0
-            .get(offset..end)
-            .ok_or_else(|| FrameError::Format("remote: range out of bounds".into()))?;
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "remote: capacity {} != {len}",
-                out.len()
-            )));
-        }
-        out.copy_from_slice(chunk);
+        let end = check_range(self.0.len(), offset, len, out, "remote")?;
+        out.copy_from_slice(&self.0[offset..end]);
         Ok(())
     }
 }

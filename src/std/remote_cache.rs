@@ -440,23 +440,10 @@ impl super::RemoteTransport for CachedRemote {
     }
 
     fn read_range(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "remote cache: capacity {} != {len}",
-                out.len()
-            )));
-        }
         if len == 0 {
             return Ok(());
         }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("remote cache: range overflow".into()))?;
-        if end > self.total {
-            return Err(FrameError::Format(
-                "remote cache: range out of bounds".into(),
-            ));
-        }
+        let end = super::check_range(self.total, offset, len, out, "remote cache")?;
 
         // 计算内存缺段 → 先尝试磁盘回填 → 剩余段扩窗合并回源。
         let missing = {
@@ -569,23 +556,10 @@ impl RemoteTransport for RemoteShardSet {
     }
 
     fn read_range(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "remote shard: capacity {} != {len}",
-                out.len()
-            )));
-        }
         if len == 0 {
             return Ok(());
         }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("remote shard: range overflow".into()))?;
-        if end > self.total {
-            return Err(FrameError::Format(
-                "remote shard: range out of bounds".into(),
-            ));
-        }
+        let end = super::check_range(self.total, offset, len, out, "remote shard")?;
 
         let mut written = 0usize;
         for shard in &self.shards {
