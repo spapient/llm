@@ -140,6 +140,30 @@ impl MambaMixer {
     pub fn channels(&self) -> usize {
         self.head * self.dim
     }
+
+    /// 因果卷积：`[L,H,D]` 压平 `[L,C]` 过 `Conv1dCausal`，再还原回 `[L,H,D]` 喂状态扫描。
+    fn causal_conv(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        x: &TensorView,
+        seq: usize,
+        channels: usize,
+    ) -> Result<TensorView> {
+        let x_flat = x.view(Shape::new(&[seq, channels]))?;
+        let mut conv_inputs = vec![x_flat, self.conv_w().tensor().clone()];
+        if let Some(bias) = self.conv_b() {
+            conv_inputs.push(bias.tensor().clone());
+        }
+        let z_flat = run_one(
+            ctx,
+            registry,
+            OpKind::Conv1dCausal,
+            &conv_inputs,
+            "mamba conv",
+        )?;
+        z_flat.view(Shape::new(&[seq, self.head, self.dim]))
+    }
 }
 
 impl Layer for MambaMixer {
@@ -173,22 +197,9 @@ impl Layer for MambaMixer {
                 x_shape.dims(),
             ));
         }
-        let channels = self.head * self.dim;
+        let channels = head * dim;
+        let z = self.causal_conv(ctx, registry, x, seq, channels)?;
 
-        // 卷积沿通道维：`[L, H, D]` 压平为 `[L, C]` 卷积，再还原回 `[L, H, D]` 喂状态扫描。
-        let x_flat = x.view(Shape::new(&[seq, channels]))?;
-        let mut conv_inputs = vec![x_flat, self.conv_w().tensor().clone()];
-        if let Some(bias) = self.conv_b() {
-            conv_inputs.push(bias.tensor().clone());
-        }
-        let z_flat = run_one(
-            ctx,
-            registry,
-            OpKind::Conv1dCausal,
-            &conv_inputs,
-            "mamba conv",
-        )?;
-        let z = z_flat.view(Shape::new(&[seq, self.head, self.dim]))?;
         let a = self.a().tensor();
         if a.shape().dim(0) != self.head || a.shape().dim(1) != self.state {
             return Err(FrameError::shape_mismatch(
