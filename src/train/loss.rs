@@ -857,11 +857,7 @@ pub fn kl_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Resu
     let q = annealed_softmax(student, temp);
     let p = annealed_softmax(teacher, temp);
     let n = student.len() as f64;
-    let kl: f64 = q
-        .iter()
-        .zip(&p)
-        .map(|(&qi, &pi)| kl_term(qi, pi))
-        .sum();
+    let kl: f64 = q.iter().zip(&p).map(|(&qi, &pi)| kl_term(qi, pi)).sum();
     let t2 = (temp * temp) as f64;
     Ok((t2 * kl / n) as f32)
 }
@@ -883,11 +879,7 @@ pub fn kl_div_grad_student(
     }
     let q = annealed_softmax(student, temp);
     let p = annealed_softmax(teacher, temp);
-    let kl: f64 = q
-        .iter()
-        .zip(&p)
-        .map(|(&qi, &pi)| kl_term(qi, pi))
-        .sum();
+    let kl: f64 = q.iter().zip(&p).map(|(&qi, &pi)| kl_term(qi, pi)).sum();
     let scale = temp / n as f32;
     Ok(q.iter()
         .zip(&p)
@@ -914,12 +906,8 @@ pub fn js_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Resu
     let p = annealed_softmax(teacher, temp);
     let m: Vec<f32> = q.iter().zip(&p).map(|(&qi, &pi)| 0.5 * (qi + pi)).collect();
     let n = student.len() as f64;
-    let kl = |a: &[f32], b: &[f32]| -> f64 {
-        a.iter()
-            .zip(b)
-            .map(|(&ai, &bi)| kl_term(ai, bi))
-            .sum()
-    };
+    let kl =
+        |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(&ai, &bi)| kl_term(ai, bi)).sum() };
     let value = 0.5 * kl(&q, &m) + 0.5 * kl(&p, &m);
     Ok((value / n) as f32)
 }
