@@ -8,13 +8,14 @@ use crate::context::Context;
 use crate::device::framework::Framework;
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::nn::Layer;
+use crate::nn::{assemble_archive, builtin_registry, Layer, NnArchive};
 use crate::reference::register_reference;
 use crate::registry::Dispatcher;
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::storage::Storage;
 use crate::tensor::{first_view, TensorView};
+use crate::weight::WeightBag;
 
 /// 前向端口：已编码 token 序列 → 词表长度的一维 logits 视图。
 pub trait Model: Send + Sync {
@@ -47,6 +48,45 @@ impl AssembledModel {
         register_reference(&mut runner, DeviceId::cpu());
         let ctx = Context::new(DeviceId::cpu(), Framework::native());
         Self { root, runner, ctx }
+    }
+
+    /// 档案装配接缝：经内置注册表把蓝图档案 + 权重袋装配为单根层，包进给定调度器与上下文。
+    ///
+    /// 调度器 / 设备上下文由上层画像装配后注入；本函数不选后端、不回退硬编码设备档。
+    /// 蓝图须声明单个顶层层——多顶层应在蓝图内用 [`crate::nn::Sequential`] 嵌套，不在此臆造串联顺序。
+    pub fn from_archive(
+        archive: &NnArchive,
+        bag: &WeightBag,
+        runner: Dispatcher,
+        ctx: Context,
+    ) -> Result<Self> {
+        let mut registry = builtin_registry();
+        let mut roots = assemble_archive(&mut registry, archive, bag)?;
+        let root = match roots.len() {
+            0 => {
+                return Err(FrameError::InvalidState(
+                    "assembled model: archive declares no top-level layer".into(),
+                ))
+            }
+            1 => roots
+                .pop()
+                .ok_or_else(|| FrameError::InvalidState("assembled model: missing root".into()))?,
+            n => {
+                return Err(FrameError::InvalidState(format!(
+                    "assembled model: {n} top-level layers; model expects one root \
+                     (nest a Sequential in the blueprint)"
+                )))
+            }
+        };
+        Ok(Self { root, runner, ctx })
+    }
+
+    /// 参考轨便利装配：档案 + 权重袋 → 登记参考内核的 CPU native 上下文；供测试与本机参考对拍。
+    pub fn host_reference_archive(archive: &NnArchive, bag: &WeightBag) -> Result<Self> {
+        let mut runner = Dispatcher::new();
+        register_reference(&mut runner, DeviceId::cpu());
+        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        Self::from_archive(archive, bag, runner, ctx)
     }
 
     /// 把整段 token id 编码为 I32 索引视图（嵌入查表读取口径，小端）。
@@ -112,12 +152,28 @@ impl Model for AssembledModel {
 mod tests {
     use super::*;
     use crate::dtype::DType;
-    use crate::nn::{Embedding, Linear, Sequential};
+    use crate::nn::{Embedding, LayerKind, LayerSpec, Linear, Sequential};
+    use crate::prof::operator::AttrMap;
     use crate::prof::parameter::Parameter;
+    use crate::weight::FormatKind;
 
     fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
         let storage = Storage::from_host_f32(elems.to_vec(), DeviceId::cpu());
         TensorView::contiguous(storage, Shape::new(dims)).expect("view")
+    }
+
+    /// 无参叶子蓝图夹具：空权重袋即可装箱。
+    fn leaf(kind: LayerKind, name: &str) -> LayerSpec {
+        LayerSpec {
+            kind,
+            name: name.into(),
+            inputs: 1,
+            outputs: 1,
+            attrs: AttrMap::default(),
+            params: vec![],
+            children: vec![],
+            op_chain: vec![],
+        }
     }
 
     crate::rstest!(assembled_model_forward_returns_last_row_vocab_logits, [] {
@@ -146,5 +202,29 @@ mod tests {
         assert_eq!(logits.numel_checked().expect("numel"), V);
         assert_eq!(logits.dtype(), DType::F32);
         assert!(logits.is_contiguous());
+    });
+
+    crate::rstest!(archive_assembles_single_top_level_leaf, [] {
+        // 单顶层无参叶子蓝图 + 空权重袋：档案装配接缝经内置注册表装箱为参考轨模型。
+        let archive = NnArchive {
+            layers: vec![leaf(LayerKind::Softmax, "prob")],
+            families: vec![],
+        };
+        let bag = WeightBag::new(FormatKind::Torch);
+        AssembledModel::host_reference_archive(&archive, &bag)
+            .expect("archive assembles single root");
+    });
+
+    crate::rstest!(archive_rejects_multiple_top_level_layers, [] {
+        // 多顶层不在此臆造串联顺序；蓝图应内嵌 Sequential，装配层回明确错误。
+        let archive = NnArchive {
+            layers: vec![
+                leaf(LayerKind::Gelu, "act"),
+                leaf(LayerKind::Softmax, "prob"),
+            ],
+            families: vec![],
+        };
+        let bag = WeightBag::new(FormatKind::Torch);
+        assert!(AssembledModel::host_reference_archive(&archive, &bag).is_err());
     });
 }
