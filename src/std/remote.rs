@@ -15,7 +15,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[path = "cache"]
+#[path = "cache.rs"]
 mod cache;
 
 pub use cache::{CachePolicy, CachedRemote, RemoteShardSet, RemoteShardSource, ShardEntry};
