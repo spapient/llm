@@ -12,13 +12,15 @@ pub mod assembly;
 pub mod kind;
 pub mod layer;
 pub mod layers;
+pub mod registry;
 pub mod spec;
 
 pub use assembly::{assemble, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit};
 pub use kind::LayerKind;
 pub use layer::{Layer, LayerCore, LayerFactory, LayerRegistry};
 pub use layers::{
-    builtin_registry, subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, MimoState,
-    Residual, RmsNorm, Sequential, Softmax,
+    subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, MimoState, Residual, RmsNorm,
+    Sequential, Softmax,
 };
+pub use registry::builtin_registry;
 pub use spec::{LayerSpec, OpStep, ParamSpec};
