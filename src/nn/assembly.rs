@@ -14,7 +14,7 @@ use crate::prof::operator::{AttrMap, AttrValue};
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
-use crate::std::toml::{extract, extract_or, reject_unknown, Table};
+use crate::std::toml::{extract, extract_or, load_table, reject_unknown, Table};
 use crate::weight::WeightBag;
 
 use super::layer::{Layer, LayerRegistry};
@@ -318,6 +318,18 @@ pub fn arch_from_table(table: &Table) -> Result<Option<MambaArch>> {
         Some(model) => Ok(Some(MambaArch::from_table(model)?)),
         None => Ok(None),
     }
+}
+
+/// 装载随仓层蓝图档案顶层可选 `[model]` 栈超参段；档案缺失 / 无段返回 `None`。
+///
+/// 有段时整树由 [`stack_spec`] 按超参生成（档案轨）；无段时回退手写 `[[layer]]` 蓝图条目轨。
+pub fn load_shipped_model_arch() -> Result<Option<MambaArch>> {
+    let path = crate::meta::archive_paths()
+        .nn
+        .to_string_lossy()
+        .into_owned();
+    let table = load_table(&path)?;
+    arch_from_table(&table)
 }
 
 /// 档案必需非负整数字段；缺失 / 非整数 / 负值归到配置错误。
@@ -1876,5 +1888,35 @@ mod tests {
             .expect("mamba layer assembles from archive");
         let layer = roots.pop().expect("root");
         assert_eq!(layer.kind(), LayerKind::MambaLayer);
+    });
+
+    crate::rstest!(archive_residual_inner_gelu_from_toml, [] {
+        // 手写蓝图轨参考范例：Residual 容器内嵌无参 Gelu 子层；与档案生成轨并列保留。
+        let text = r#"
+        [[layer]]
+        kind = "residual"
+        name = "skip"
+
+        [[layer.children]]
+        kind = "gelu"
+        name = "act"
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let entries = crate::std::toml::table_array(&table, "layer");
+        let entry = entries.first().expect("one layer");
+        let spec = LayerSpec::from_table(entry).expect("spec parses");
+        spec.validate().expect("spec valid");
+
+        let bag = bag_from_spec(&spec);
+        let mut registry = builtin_registry();
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let mut roots = assemble_archive(&mut registry, &archive, &bag)
+            .expect("residual assembles from archive");
+        let residual = roots.pop().expect("root");
+        assert_eq!(residual.kind(), LayerKind::Residual);
+        assert_eq!(residual.children()[0].name(), "act");
     });
 }

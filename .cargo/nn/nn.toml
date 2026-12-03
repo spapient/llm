@@ -1,78 +1,28 @@
 # 层蓝图档案（标准 TOML，toml crate 解析）。
 #
-# 每条 `[[layer]]` 声明一个蓝图条目：族 / 名 / IO 弧 / 属性 / 参数规格 / 子层引用 / 算子链。
-# 配置只声明事实，不绑内核、不绑后端设备；解析口径见 `nn::spec::LayerSpec::from_table`。
+# 双轨组织：
+# - `[model]` 栈超参段（档案生成轨）：声明模型规模与 SSM 几何，整树由代码按超参经
+#   `stack_spec` 生成（Embedding → N×MambaLayer → RmsNorm → Linear），不在档案里重复抄
+#   层条目；几何只填可对账事实值，推导头数 / 内宽 / 角度数由代码计算。
+# - `[[layer]]` 手写蓝图条目轨（可选）：叶子 / 容器参考骨架逐条声明族 / 名 / IO / attrs /
+#   params / children / op_chain；无 `[model]` 段时装配链回退此轨。
 #
-# 条目字段：
-# - `kind` 层族（规范蛇形名，未命中内置族回退 `custom`）；`name` 同级唯一点分路径段；
-# - `inputs` / `outputs` IO 弧数（缺省 1）；
-# - `[layer.attrs]` 超参标量（i64 / f32 / bool / str / 整型数组）；
-# - `[[layer.params]]` 参数规格：`name` / `rank` / `dims` / `dtype` / `trainable`；
-# - `[[layer.children]]` 子层引用（容器层填写，叶子层省略）；
-# - `[[layer.op_chain]]` 声明式算子链：`op` / `inputs` / `output`（纯函数层可省略）。
+# 条目字段口径见 `nn::spec::LayerSpec::from_table`；档案只声明事实，不绑内核 / 后端设备。
 
 [meta]
 schema_version = 1
 
-# 随仓参考前向骨架：单 root 顺序容器
-# `Embedding → RmsNorm → Residual(Gelu) → Linear(unembed)`。
-# 参数只声明规格（秩 / 维度 / 精度 / 可训练标记），权重数值由外部权重袋按点分路径
-# `{parent}.{layer}.{param}` 回填；本档案不绑定内核或设备，几何取最小可对账口径 vocab=4、d_model=3。
-# `op_chain` 为声明式算子链，仅做定义-使用连通对账；前向图编译 / 层间形状推导归后续轨。
-[[layer]]
-kind = "sequential"
-name = "model"
-
-[[layer.children]]
-kind = "embedding"
-name = "embed"
-
-[[layer.children.params]]
-name = "weight"
+# 随仓参考栈小几何（可对账最小口径）：1 层 Mamba-3 MIMO 栈，词表 16、模型维 8。
+# 参数只声明栈级事实超参；叶子参数规格由 `stack_spec` 按几何推导，权重数值由外部权重袋
+# 按点分路径 `{parent}.{layer}.{param}` 回填。真实后端 / 设备由上层画像装配注入。
+[model]
+d_model = 8
+vocab = 16
+layers = 1
+intermediate = 12
+d_state = 4
+expand = 1
+headdim = 4
+ngroups = 1
 rank = 2
-dims = [4, 3]
-dtype = "f32"
-trainable = false
-
-[[layer.children]]
-kind = "rms_norm"
-name = "norm"
-
-[layer.children.attrs]
-eps = 1e-5
-
-[[layer.children.params]]
-name = "weight"
-rank = 1
-dims = [3]
-dtype = "f32"
-trainable = true
-
-[[layer.children.op_chain]]
-op = "rms_norm"
-inputs = ["x"]
-output = "y"
-
-[[layer.children]]
-kind = "residual"
-name = "skip"
-
-[[layer.children.children]]
-kind = "gelu"
-name = "act"
-
-[[layer.children]]
-kind = "linear"
-name = "head"
-
-[[layer.children.params]]
-name = "weight"
-rank = 2
-dims = [3, 4]
-dtype = "f32"
-trainable = true
-
-[[layer.children.op_chain]]
-op = "matmul"
-inputs = ["x", "weight"]
-output = "y"
+rope_fraction = 0.5

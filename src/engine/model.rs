@@ -8,7 +8,10 @@ use crate::context::Context;
 use crate::device::framework::Framework;
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::nn::{assemble_archive, builtin_registry, Layer, NnArchive};
+use crate::nn::{
+    assemble, assemble_archive, builtin_registry, load_shipped_model_arch, stack_spec, Layer,
+    NnArchive,
+};
 use crate::reference::register_reference;
 use crate::registry::Dispatcher;
 use crate::shape::Shape;
@@ -90,10 +93,23 @@ impl AssembledModel {
     }
 
     /// 随仓档案装配：装载 `.cargo/nn/nn.toml` 蓝图与 `module.toml` 族登记，参考轨装箱单根模型。
-    /// 调度器 / 设备上下文取本机 CPU native 参考轨；真实后端由上层画像装配后经 [`from_archive`] 注入。
+    ///
+    /// 档案声明 `[model]` 栈超参时，整树由 [`stack_spec`] 按超参生成（档案生成轨）；无该段时
+    /// 回退手写 `[[layer]]` 蓝图条目轨。调度器 / 设备上下文取本机 CPU native 参考轨；真实后端
+    /// 由上层画像装配后经 [`from_archive`] 注入。
     pub fn from_shipped_archive(bag: &WeightBag) -> Result<Self> {
-        let archive = NnArchive::load()?;
-        Self::host_reference_archive(&archive, bag)
+        match load_shipped_model_arch()? {
+            Some(arch) => {
+                let spec = stack_spec(&arch);
+                let registry = builtin_registry();
+                let root = assemble(&registry, &spec, bag)?;
+                Ok(Self::host_reference(root))
+            }
+            None => {
+                let archive = NnArchive::load()?;
+                Self::host_reference_archive(&archive, bag)
+            }
+        }
     }
 
     /// 把整段 token id 编码为 I32 索引视图（嵌入查表读取口径，小端）。
@@ -260,35 +276,32 @@ mod tests {
     });
 
     crate::rstest!(shipped_archive_assembles_single_root, [] {
-        // 随仓 nn.toml + module.toml 经装载 → 校验 → 装配闭环；按蓝图参数规格填参考袋，
-        // 装出单 root 参考轨模型。
-        let archive = NnArchive::load().expect("shipped archive loads");
-        assert_eq!(archive.layers.len(), 1);
-        let root = &archive.layers[0];
-        assert_eq!(root.kind, LayerKind::Sequential);
-        let children = &root.children;
+        // 随仓 `[model]` 栈超参 → `stack_spec` 生成整树 → 校验 → 填参考袋 → 参考轨装箱单根模型。
+        let arch = load_shipped_model_arch()
+            .expect("model loads")
+            .expect("model section present");
+        let spec = stack_spec(&arch);
+        spec.validate().expect("stack spec valid");
+
+        // 顶层族序：embedding / mamba_layer / final_norm / unembed。
+        let root_kinds: Vec<_> = spec.children.iter().map(|c| c.kind.clone()).collect();
         assert_eq!(
-            children.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(),
+            root_kinds,
             vec![
                 LayerKind::Embedding,
+                LayerKind::MambaLayer,
                 LayerKind::RmsNorm,
-                LayerKind::Residual,
                 LayerKind::Linear
             ]
         );
 
-        // 残差容器内挂无参激活子层；归一化与投影各挂一步声明式算子链（仅连通对账）。
-        let residual = &children[2];
-        assert_eq!(residual.children[0].kind, LayerKind::Gelu);
-        assert_eq!(children[1].op_chain[0].op.as_str(), "rms_norm");
-        assert_eq!(children[3].op_chain[0].op.as_str(), "matmul");
-
-        // 族登记回填默认 eps：rms_norm 族条目携带默认属性，条目同键优先、默认仅补缺。
+        // 族登记仍回填默认 eps：rms_norm 族条目携带默认属性，条目同键优先、默认仅补缺。
+        let archive = NnArchive::load().expect("shipped archive loads");
         let norm_family = archive.family(&LayerKind::RmsNorm).expect("rms_norm family");
         assert_eq!(norm_family.attrs.f32("eps"), Some(1e-5));
 
         let mut bag = WeightBag::new(FormatKind::Torch);
-        fill_spec_bag(&mut bag, root, "");
+        fill_spec_bag(&mut bag, &spec, "");
         AssembledModel::from_shipped_archive(&bag).expect("shipped archive assembles");
     });
 }
