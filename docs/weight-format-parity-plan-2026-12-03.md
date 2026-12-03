@@ -3531,3 +3531,74 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - 改动全部留在工作树，未 git commit。
 
 
+## 19.47 nn 档案装载归 P1：聚合档案门面 / 族登记回灌 / 默认属性合并闭环（2026-12-04 round62）
+
+### 19.47.1 背景与对标
+
+承接 §19.46 探查，本轮按既定分级把 **nn 档案装载归 P1**，更深的反思迭代归 P2。盘点结论：`LayerSpec / FamilySpec / ParamSpec / OpStep` 的 TOML 解析、键白名单、`validate` 不变量与四个裸装载函数已在内存侧实现，但装载结果只在 `spec.rs` 自测里被调用，**主装配链未接线**——顶层蓝图仍全部由 `MambaArch` 经 `stack_spec` 编程式构造，族登记条目（`enabled` 开关 / `prefix` / 默认 attrs）装载后无消费方。
+
+范式对标既有档案链：
+- [`DriverArchive`](crate::device::registry::DriverArchive)：聚合结构 `from_table` + `validate` + `load(paths)` 门面，分列装载后整体对账；
+- [`FrameworkRegistry::from_archive`](crate::device::framework)：档案只登记归属 / 门控事实，工厂常驻注册表，解析路径无按族 `match`；
+- device overlay 合并口径：同键整条覆盖、新条目并入。
+
+### 19.47.2 锚点与改动
+
+| 切口 | 改动 | 说明 |
+| --- | --- | --- |
+| 聚合档案 `NnArchive` | `nn/spec.rs` | `{ layers: Vec<LayerSpec>, families: Vec<FamilySpec> }`；`from_paths(&ArchivePaths)` 分列装载两层 TOML（缺档回退空清单）、`load()` 随仓门面、`family(&LayerKind)` 查找、`validate()` 族标识唯一 + 顶层层名唯一 + 每条蓝图递归对账。 |
+| 默认属性合并 | `prof/operator.rs` | `AttrMap::merge_defaults(&AttrMap)`：条目同键优先，默认表仅补条目缺失键（`entry.or_insert`），不覆盖条目已登记值。 |
+| 族门控剔除 | `nn/layer.rs` | `LayerRegistry::disable(&LayerKind)`：档案 `enabled = false` 的族剔除工厂；装配到该族回缺失工厂错误，不静默构造空层。 |
+| 档案装配门面 | `nn/assembly.rs` | `assemble_archive(&mut LayerRegistry, &NnArchive, &WeightBag) -> Result<Vec<Box<dyn Layer>>>`：`apply_families` 门控 → `archive.validate()` → 逐条顶层蓝图克隆、`merge_family_defaults` 递归并入族默认 attrs → `validate` → 复用既有 `assemble` 递归装箱。私有 `apply_families` / `merge_family_defaults`。 |
+| 导出 | `nn/mod.rs` | 再导出 `NnArchive / FamilySpec / assemble_archive`。 |
+| 文档漂移 | `.cargo/nn/module.toml` | 注释内注册表路径 `nn::layers::builtin_registry` 更正为 `nn::registry::builtin_registry`。 |
+
+### 19.47.3 口径与安全审计
+
+- **档案只声明事实**：门面不绑内核 / 后端 / 设备；族工厂闭包仍常驻 `builtin_registry`，档案 `enabled` 只做注册表门控，不在档案绑定实现。
+- **核心无按族分支**：派发仍走 `LayerRegistry::resolve`；新增层族 = 工厂登记 + 一条档案条目，不改装配核心。
+- **校验前置**：档案层先过 `NnArchive::validate`（族 / 顶层名唯一），合并默认 attrs 后再过 `LayerSpec::validate`（IO 弧 / eps>0 / 参数与子层名唯一 / 算子链槽位名非空 / 子树递归），未知键仍由 `reject_unknown` 解析期拒绝。
+- **缺档容错**：两层 TOML 缺失回退空清单（沿用算子 / 驱动档案口径），随仓空档案不抛错。
+- 纯 std 生产依赖（`toml` / `sha2`），无过程宏、无 `unsafe`；lib 不反向引用 bin。
+
+### 19.47.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分 | 依据 |
+| --- | ---: | --- |
+| 功能闭环 | 9 | 档案装载 → 族门控剔除 → 族默认 attrs 递归回填 → 顶层蓝图递归装箱链路闭合；随仓空档案回退空清单。`prefix` 前缀路径回填未接权重解析（归 P2 VarBuilder），故未满。 |
+| 配置化 | 10 | 层拓扑 / 超参 / 族默认与开关全部可由 TOML 声明；新增同族架构不改 Rust 配置结构体。 |
+| 复用 | 10 | 复用既有 `assemble` / `WeightBag` / `validate` / `AttrMap` / 注册表派发；门面为薄聚合壳，未重写装配或权重解析。 |
+| 抽象 / 泛型 | 9 | 沿用 `LayerKind` 开放族 + `dyn Layer` 擦除 + 工厂注册表；本轮未引入新泛型轨（`LayerCore` 仍 P2 预留）。 |
+| 校验完备 | 10 | 族名唯一、顶层名唯一、子树递归不变量、未知键白名单、eps/IO/参数秩对账全在装配期拒绝。 |
+| 测试对拍 | 9 | 6 例新单测：顶层叶子装箱、停用族剔除工厂、默认 eps 回填、条目同键优先、随仓档案装载对账、重复族 / 重复顶层名拒绝。端到端档案整树对拍沿用既有 `stack_spec` 轨，档案整树样例仍待 P2 模型级蓝图。 |
+
+### 19.47.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | ---: | ---: | ---: |
+| lib（default） | 1078 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1078 | 0 | 7 |
+| bin `llm` | 81 | 0 | 0 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后 `cargo test --workspace` 全 crate 0 failed。
+- `cargo clippy --lib / --bin llm` 0 error；仅余既存 1 条 `src/std/i18n.rs:21` `explicit_auto_deref`（非本轮 nn / operator 改动）；`cargo fmt --all --check` clean。
+- 本轮新增 nn 单测 6 例全部通过。
+
+### 19.47.6 本轮诚实边界与 P2 残余
+
+- **P2 残余（本轮不实现，列台账）**：
+  - `FamilySpec.prefix` 参数树前缀回填：按名权重前缀路径（candle `VarBuilder` 式点分前缀）接入 `resolve_params`，本轮字段仅登记；
+  - 每层 `LayerConfig` 超参结构与 `Config::validate`（P1-3 残余）；
+  - 声明式 `op_chain` 图编译 / 形状推导从蓝图（P1-4 残余）；
+  - `nn_module!` 宏展开参数 / 子层遍历委托（P1-5 残余）；
+  - `LayerCore<B, E>` 泛型单态轨对接擦除适配器（P2-1）；
+  - 模型级蓝图档案 + 架构字符串注册表（HF `architectures` 映射，P2-4）；
+  - 物理近重复块合并（#239 待落地）。
+- **双轨并存期**：主栈 Mamba 整树仍走 `stack_spec` 编程式蓝图；档案门面已可装载 / 门控 / 装箱独立条目，整树档案样例待模型级蓝图（P2-4）落地后切换。
+- 工作树另含并行在途的层文件迁移（`layers.rs` 拆分并入 `basic.rs / ssm.rs`、`stub.rs` 测试桩），当前工作树整体编译与全量测试自洽；本轮档案闭环改动集中在 `operator.rs / spec.rs / layer.rs / assembly.rs / mod.rs`。
+
+
+
