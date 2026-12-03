@@ -4,8 +4,8 @@
 //! broadcast 的跨 rank 同步握手）随后端内核与 NCCL/MPI 适配一并落地，本后端集合族返回
 //! [`FrameError::NotImplemented`]，不编伪聚合数值。无第三方 RPC / FFI 依赖。
 
-use crate::api::communicator::{CollectiveCommunicator, Communicator, P2PCommunicator, ReduceOp};
-use crate::api::contract::{Port, Result, TensorView};
+use crate::api::communicator::{CollectiveCommunicator, P2PCommunicator, ReduceOp};
+use crate::api::contract::{Result, TensorView};
 use crate::comm::frame::TensorFrame;
 use crate::device::DeviceId;
 use crate::std::error::FrameError;
@@ -71,7 +71,10 @@ impl RpcCommunicator {
             )));
         }
         if streams.len() != world as usize {
-            return Err(FrameError::shape_mismatch(&[world as usize], &[streams.len()]));
+            return Err(FrameError::shape_mismatch(
+                &[world as usize],
+                &[streams.len()],
+            ));
         }
         Ok(Self {
             rank,
@@ -108,19 +111,27 @@ impl CollectiveCommunicator for RpcCommunicator {
     }
 
     fn all_reduce(&self, _x: &TensorView, _op: ReduceOp) -> Result<TensorView> {
-        Err(FrameError::NotImplemented("rpc all_reduce cross-process handshake"))
+        Err(FrameError::NotImplemented(
+            "rpc all_reduce cross-process handshake",
+        ))
     }
 
     fn all_gather(&self, _x: &TensorView, _dim: usize) -> Result<TensorView> {
-        Err(FrameError::NotImplemented("rpc all_gather cross-process handshake"))
+        Err(FrameError::NotImplemented(
+            "rpc all_gather cross-process handshake",
+        ))
     }
 
     fn reduce_scatter(&self, _x: &TensorView, _dim: usize) -> Result<TensorView> {
-        Err(FrameError::NotImplemented("rpc reduce_scatter cross-process handshake"))
+        Err(FrameError::NotImplemented(
+            "rpc reduce_scatter cross-process handshake",
+        ))
     }
 
     fn broadcast(&self, _x: &mut TensorView, _root: u32) -> Result<()> {
-        Err(FrameError::NotImplemented("rpc broadcast cross-process handshake"))
+        Err(FrameError::NotImplemented(
+            "rpc broadcast cross-process handshake",
+        ))
     }
 }
 
@@ -138,12 +149,11 @@ impl P2PCommunicator for RpcCommunicator {
     }
 
     fn barrier(&self) -> Result<()> {
-        Err(FrameError::NotImplemented("rpc barrier cross-process handshake"))
+        Err(FrameError::NotImplemented(
+            "rpc barrier cross-process handshake",
+        ))
     }
 }
-
-impl Communicator for RpcCommunicator {}
-impl Port for RpcCommunicator {}
 
 #[cfg(test)]
 mod tests {

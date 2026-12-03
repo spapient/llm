@@ -10,4 +10,7 @@ pub mod frame;
 pub mod local;
 pub mod rpc;
 
+pub use factory::{CommBackend, CommConfig};
+pub use frame::TensorFrame;
 pub use local::LocalCommunicator;
+pub use rpc::RpcCommunicator;

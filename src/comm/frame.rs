@@ -50,15 +50,23 @@ fn dtype_of(tag: u32) -> Result<DType> {
 }
 
 fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
-    let end = at.checked_add(4).ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
-    let chunk = bytes.get(*at..end).ok_or_else(|| FrameError::Format("wire frame truncated".into()))?;
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
+    let chunk = bytes
+        .get(*at..end)
+        .ok_or_else(|| FrameError::Format("wire frame truncated".into()))?;
     *at = end;
     Ok(u32::from_le_bytes(chunk.try_into().unwrap()))
 }
 
 fn read_u64(bytes: &[u8], at: &mut usize) -> Result<u64> {
-    let end = at.checked_add(8).ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
-    let chunk = bytes.get(*at..end).ok_or_else(|| FrameError::Format("wire frame truncated".into()))?;
+    let end = at
+        .checked_add(8)
+        .ok_or_else(|| FrameError::Format("wire frame overflow".into()))?;
+    let chunk = bytes
+        .get(*at..end)
+        .ok_or_else(|| FrameError::Format("wire frame truncated".into()))?;
     *at = end;
     Ok(u64::from_le_bytes(chunk.try_into().unwrap()))
 }
@@ -85,8 +93,7 @@ impl TensorFrame {
 
     /// 序列化为自描述字节帧。
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let tag = tag_of(self.dtype)
-            .ok_or_else(|| FrameError::UnsupportedDtype("wire dtype"))?;
+        let tag = tag_of(self.dtype).ok_or(FrameError::UnsupportedDtype("wire dtype"))?;
         let mut out = Vec::with_capacity(16 + self.dims.len() * 4 + self.bytes.len());
         out.extend(tag.to_le_bytes());
         out.extend((self.dims.len() as u32).to_le_bytes());

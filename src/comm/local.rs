@@ -6,10 +6,8 @@
 //! 边界：首版聚合 / 收集 / 散列仅接受主机连续 F32 视图；窄浮点（F16/BF16）、设备侧句柄与
 //! 非 0 维拼接显式拒绝，后续后端内核落地时再扩展。NCCL / MPI 跨节点实现见 [`crate::comm`] 工厂槽位。
 
-use crate::api::communicator::{
-    CollectiveCommunicator, Communicator, P2PCommunicator, ReduceOp,
-};
-use crate::api::contract::{Port, Result, TensorView};
+use crate::api::communicator::{CollectiveCommunicator, P2PCommunicator, ReduceOp};
+use crate::api::contract::{Result, TensorView};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::shape::Shape;
@@ -132,16 +130,18 @@ impl LocalCommunicator {
 
         if guard.arrived == world {
             let out = f(&guard.inputs, world)?;
-            guard.result = Some(Arc::new(out));
+            let arc = Arc::new(out);
+            let reply = arc.as_ref().clone();
+            guard.result = Some(arc);
             guard.done = true;
             cv.notify_all();
-            return Ok(guard.result.as_ref().expect("result set").as_ref().clone());
+            return Ok(reply);
         }
 
         loop {
             let waited = lock(cv.wait(guard))?;
-            if waited.result.is_some() {
-                return Ok(waited.result.as_ref().expect("result set").as_ref().clone());
+            if let Some(ref result) = waited.result {
+                return Ok(result.as_ref().clone());
             }
             guard = waited;
         }
@@ -163,9 +163,12 @@ fn read_f32(view: &TensorView) -> Result<Vec<f32>> {
     if bytes.len() != numel * 4 {
         return Err(FrameError::shape_mismatch(&[numel * 4], &[bytes.len()]));
     }
-    Ok((0..numel)
-        .map(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())))
-        .collect())
+    let mut elems = Vec::with_capacity(numel);
+    for i in 0..numel {
+        let word = bytes[i * 4..i * 4 + 4].try_into().unwrap();
+        elems.push(f32::from_le_bytes(word));
+    }
+    Ok(elems)
 }
 
 fn f32_view(elems: Vec<f32>, dims: &[usize], device: &DeviceId) -> Result<TensorView> {
@@ -189,7 +192,7 @@ fn shape_check(inputs: &[Option<Arc<TensorView>>], world: u32) -> Result<Vec<usi
 }
 
 fn reduce_accum(inputs: &[Option<Arc<TensorView>>], world: u32, op: ReduceOp) -> Result<Vec<f32>> {
-    let _ = shape_check(inputs, world)?;
+    shape_check(inputs, world)?;
     let mut acc = read_f32(input_view(inputs, 0))?;
     for r in 1..world as usize {
         let v = read_f32(input_view(inputs, r))?;
@@ -206,8 +209,6 @@ fn reduce_accum(inputs: &[Option<Arc<TensorView>>], world: u32, op: ReduceOp) ->
         let w = world as f32;
         acc.iter_mut().for_each(|a| *a /= w);
     }
-    // 形状仅用于上抛对账，元素向量已与 base_dims 同长。
-    let _ = base_dims;
     Ok(acc)
 }
 
@@ -221,55 +222,70 @@ impl CollectiveCommunicator for LocalCommunicator {
     }
 
     fn all_reduce(&self, x: &TensorView, op: ReduceOp) -> Result<TensorView> {
-        self.rendezvous(&self.shared.reduce, &self.shared.barrier_cv, x, |inputs, world| {
-            let dims = shape_check(inputs, world)?;
-            let device = input_view(inputs, 0).device();
-            let acc = reduce_accum(inputs, world, op)?;
-            f32_view(acc, &dims, &device)
-        })
+        self.rendezvous(
+            &self.shared.reduce,
+            &self.shared.barrier_cv,
+            x,
+            |inputs, world| {
+                let dims = shape_check(inputs, world)?;
+                let device = input_view(inputs, 0).device();
+                let acc = reduce_accum(inputs, world, op)?;
+                f32_view(acc, &dims, &device)
+            },
+        )
     }
 
     fn all_gather(&self, x: &TensorView, dim: usize) -> Result<TensorView> {
         if dim != 0 {
             return Err(FrameError::NotImplemented("all_gather dim != 0"));
         }
-        self.rendezvous(&self.shared.gather, &self.shared.barrier_cv, x, |inputs, world| {
-            let base_dims = shape_check(inputs, world)?;
-            let device = input_view(inputs, 0).device();
-            let mut gathered: Vec<f32> = Vec::new();
-            for r in 0..world as usize {
-                gathered.extend(read_f32(input_view(inputs, r))?);
-            }
-            let mut out_dims = base_dims;
-            out_dims[0] *= world as usize;
-            f32_view(gathered, &out_dims, &device)
-        })
+        self.rendezvous(
+            &self.shared.gather,
+            &self.shared.barrier_cv,
+            x,
+            |inputs, world| {
+                let base_dims = shape_check(inputs, world)?;
+                let device = input_view(inputs, 0).device();
+                let mut gathered: Vec<f32> = Vec::new();
+                for r in 0..world as usize {
+                    gathered.extend(read_f32(input_view(inputs, r))?);
+                }
+                let mut out_dims = base_dims;
+                out_dims[0] *= world as usize;
+                f32_view(gathered, &out_dims, &device)
+            },
+        )
     }
 
     fn reduce_scatter(&self, x: &TensorView, dim: usize) -> Result<TensorView> {
         if dim != 0 {
             return Err(FrameError::NotImplemented("reduce_scatter dim != 0"));
         }
-        self.rendezvous(&self.shared.scatter, &self.shared.barrier_cv, x, |inputs, world| {
-            let base_dims = shape_check(inputs, world)?;
-            let device = input_view(inputs, 0).device();
-            let acc = reduce_accum(inputs, world, ReduceOp::Sum)?;
-            let rows = base_dims[0];
-            if rows % world as usize != 0 {
-                return Err(FrameError::shape_mismatch(
-                    &[rows],
-                    &[rows / world as usize],
-                ));
-            }
-            let block = rows / world as usize;
-            let per = acc.len() / rows * block;
-            let rank = self.rank as usize;
-            let start = rank * per;
-            let end = start + per;
-            let mut out_dims = base_dims;
-            out_dims[0] = block;
-            f32_view(acc[start..end].to_vec(), &out_dims, &device)
-        })
+        let full = self.rendezvous(
+            &self.shared.scatter,
+            &self.shared.barrier_cv,
+            x,
+            |inputs, world| {
+                let dims = shape_check(inputs, world)?;
+                let device = input_view(inputs, 0).device();
+                let acc = reduce_accum(inputs, world, ReduceOp::Sum)?;
+                f32_view(acc, &dims, &device)
+            },
+        )?;
+        let rows = full.shape().dims()[0];
+        let world = self.shared.world as usize;
+        if rows % world != 0 {
+            return Err(FrameError::shape_mismatch(&[rows], &[rows / world]));
+        }
+        let block = rows / world;
+        let rank = self.rank as usize;
+        let acc = read_f32(&full)?;
+        let per = acc.len() / rows * block;
+        let start = rank * per;
+        let end = start + per;
+        let mut out_dims = full.shape().dims().to_vec();
+        out_dims[0] = block;
+        f32_view(acc[start..end].to_vec(), &out_dims, &full.device())
     }
 
     fn broadcast(&self, x: &mut TensorView, root: u32) -> Result<()> {
@@ -323,9 +339,6 @@ impl P2PCommunicator for LocalCommunicator {
     }
 }
 
-impl Communicator for LocalCommunicator {}
-impl Port for LocalCommunicator {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +350,7 @@ mod tests {
         f: impl Fn(u32, &LocalCommunicator) -> T + Send + Sync,
     ) -> Vec<T> {
         let comms = LocalCommunicator::world(world).expect("world");
+        let f = &f;
         std::thread::scope(|s| {
             comms
                 .iter()

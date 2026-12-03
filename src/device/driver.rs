@@ -1049,6 +1049,7 @@ mod native {
         feature = "vulkan"
     ))]
     pub(crate) mod vendor {
+        use super::native::{Bridge, FnDownload, FnFree, FnUpload};
         use super::{ctx, Ctx};
         use crate::api::{ExecutionContext, Kernel, OpKey, Operator};
         use crate::device::registry::KernelEntry;
@@ -1105,7 +1106,92 @@ mod native {
                 .collect()
         }
 
-        /// 厂商预置内核：持 native 上下文 + 操作档位；前向经统一 C ABI。
+        /// 桥内登记表索引句柄：单次内核调用内分配的设备缓冲。
+///
+/// 首版不挂 `Drop` 回收（契约 6.3：悬挂 / 重复 free 风险），由内核路径在各出口显式
+/// [`release`](Self::release)；`release` 幂等，置负句柄防重复释放。句柄独占、不派生
+/// `Clone`，避免两处持有同一登记表索引。
+struct DevBuf {
+    index: i64,
+    bytes: usize,
+    free: Option<FnFree>,
+    upload: Option<FnUpload>,
+    download: Option<FnDownload>,
+}
+
+impl DevBuf {
+    /// 经桥分配 `bytes` 字节的 Shared 缓冲；缺 `alloc`/上下行符号返回 `Ok(None)` 走主机降级
+    /// 路径，桥返回负索引记 `Err`，不标设备缓冲已接通。
+    fn alloc(bridge: &Bridge, bytes: usize) -> Result<Option<Self>> {
+        let (Some(alloc), Some(upload), Some(download)) =
+            (bridge.alloc, bridge.upload, bridge.download)
+        else {
+            return Ok(None);
+        };
+        // SAFETY: C ABI；`bytes` 按元素精度派生，dtype 标签首版保留 0。
+        let index = unsafe { alloc(bytes, 0) };
+        if index < 0 {
+            return Err(FrameError::InvalidState("device alloc failed".into()));
+        }
+        Ok(Some(Self {
+            index,
+            bytes,
+            free: bridge.free,
+            upload: Some(upload),
+            download: Some(download),
+        }))
+    }
+
+    /// host → device；源字节数须与分配长度一致，否则记形状错误。
+    fn upload(&self, src: &[u8]) -> Result<()> {
+        let Some(upload) = self.upload else {
+            return Err(FrameError::InvalidState("native: llm_upload absent".into()));
+        };
+        if src.len() != self.bytes {
+            return Err(FrameError::shape_mismatch(&[self.bytes], &[src.len()]));
+        }
+        // SAFETY: 源区间长度经对校等于分配字节数；索引为桥登记表有效句柄。
+        let rc = unsafe { upload(self.index, src.as_ptr(), self.bytes) };
+        if rc != 0 {
+            return Err(FrameError::InvalidState(format!("native upload rc={rc}")));
+        }
+        Ok(())
+    }
+
+    /// device → host；目标字节数须与分配长度一致。
+    fn download(&self, dst: &mut [u8]) -> Result<()> {
+        let Some(download) = self.download else {
+            return Err(FrameError::InvalidState("native: llm_download absent".into()));
+        };
+        if dst.len() != self.bytes {
+            return Err(FrameError::shape_mismatch(&[self.bytes], &[dst.len()]));
+        }
+        // SAFETY: 目标区间长度经对校等于分配字节数；索引为桥登记表有效句柄。
+        let rc = unsafe { download(self.index, dst.as_mut_ptr(), self.bytes) };
+        if rc != 0 {
+            return Err(FrameError::InvalidState(format!("native download rc={rc}")));
+        }
+        Ok(())
+    }
+
+    /// 登记表索引（供索引内核按句柄取设备缓冲）。
+    fn index(&self) -> i64 {
+        self.index
+    }
+
+    /// 幂等回收：仅释放非负句柄，随后置 `-1` 防重复 free。
+    fn release(&mut self) {
+        if self.index >= 0 {
+            if let Some(free) = self.free {
+                // SAFETY: 索引为本句柄 alloc 得到且非负，每个出口至多回收一次。
+                let _ = unsafe { free(self.index) };
+            }
+            self.index = -1;
+        }
+    }
+}
+
+/// 厂商预置内核：持 native 上下文 + 操作档位；前向经统一 C ABI。
         pub(crate) struct VendorKernel {
             def: OpDef,
             key: OpKey,

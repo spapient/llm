@@ -79,8 +79,10 @@ pub mod prelude {
         CollectiveCommunicator, Communicator, ExecutableKernel, ExecutionContext, Kernel,
         KernelRegistry, KernelRunner, KernelSelector, OpKey, Operator, P2PCommunicator, ReduceOp,
     };
+    pub use crate::comm::{
+        CommBackend, CommConfig, LocalCommunicator, RpcCommunicator, TensorFrame,
+    };
     pub use crate::context::Context;
-    pub use crate::comm::{CommBackend, CommConfig, LocalCommunicator, RpcCommunicator, TensorFrame};
     pub use crate::data::{
         Batch, BatchConfig, DataLoader, Dataset, DistributedSampler, VecDataset,
     };
