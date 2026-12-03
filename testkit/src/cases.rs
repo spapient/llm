@@ -4,6 +4,10 @@
 //! harness 经泛型 `B: Boundary` 装配报告，不为每个夹具各写一套实现；夹具一律落在主机
 //! CPU 参考路径，不触设备侧句柄。
 
+// 夹具由注册表 `boundary(..)` 经 `new()` / `from_spec(..)` 构造，无任何 `Default` 消费方；
+// 为每个夹具补委托 `Default` 只会新增零调用 trait 样板，故豁免该 lint。
+#![allow(clippy::new_without_default)]
+
 /// 基准边界契约：待测操作 + 标签 + 归属区域 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
 pub trait Boundary {
     /// 用例标签（报告行 / 归档记录定位用）。
