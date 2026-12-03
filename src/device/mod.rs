@@ -5,7 +5,6 @@
 
 pub mod framework;
 pub mod registry;
-pub mod shader;
 
 #[allow(clippy::module_inception)]
 pub mod device;
@@ -21,9 +20,8 @@ pub use framework::{
 };
 pub use hardware::{CpuProbe, DetectedDevice, DeviceProbe};
 pub use registry::{
-    ArchFlag, AttributeRef, CapabilityProbe, DeviceArchive, DeviceConfig, DeviceEntry,
-    DriverArchive, DriverBinding, DriverEntry, FirmwareArchive, FirmwareEntry, FrameworkArchive,
-    FrameworkDep, FrameworkEntry, FrameworkStatus, HandleKind, KernelArchive, KernelEntry,
-    LibraryPath, LinkMode, TargetPlatform,
+    ArchFlag, ArtifactKind, AttributeRef, CapabilityProbe, DeviceArchive, DeviceConfig,
+    DeviceEntry, DriverArchive, DriverBinding, DriverEntry, FirmwareArchive, FirmwareEntry,
+    FrameworkArchive, FrameworkDep, FrameworkEntry, FrameworkStatus, HandleKind, KernelArchive,
+    KernelEntry, KernelLanguage, LibraryPath, LinkMode, TargetPlatform,
 };
-pub use shader::{ArtifactKind, KernelLanguage, KernelSpec};

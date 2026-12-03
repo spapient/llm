@@ -1135,6 +1135,96 @@ fn parse_arch_flag(table: &Table) -> Result<ArchFlag> {
     Ok(ArchFlag { min, flags })
 }
 
+// ── 内核实现形态轴：源语言 / 指令集 + 产物编译形态 ──────────────────────────
+
+/// 内核源语言 / 指令集形态。封闭轴：名表只在此处登记一份。
+///
+/// 既有七栈按挂载路径分三类：厂商 BLAS / 预编译框架（`cuda`/`musa`/`sycl`/`metal`）
+/// 不自编内核；`opencl` 运行时 JIT；`vulkan` 离线 SPIR-V 内嵌；其余变体为后续自定义
+/// 内核预留槽位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum KernelLanguage {
+    /// 主机参考计算，无厂商内核。
+    #[default]
+    Native,
+    /// 厂商 BLAS / 预编译框架调用，无自有内核源码。
+    BlasLibrary,
+    /// OpenCL C 程序（运行时 JIT 编译进上下文）。
+    OpenClC,
+    /// GLSL → SPIR-V（Vulkan compute shader，离线字节内嵌）。
+    GlslSpirV,
+    /// CUDA C / NVRTC（预留槽位）。
+    CudaC,
+    /// MUSA C（预留槽位）。
+    MusaC,
+    /// SYCL C++（预留槽位）。
+    SyclCpp,
+    /// Metal Shading Language（预留槽位）。
+    MetalShader,
+    /// HIP C++（ROCm 预留槽位）。
+    HipC,
+}
+
+crate::name_enum!(KernelLanguage {
+    Native => "native",
+    BlasLibrary => "blas_library",
+    OpenClC => "opencl_c",
+    GlslSpirV => "glsl_spirv",
+    CudaC => "cuda_c",
+    MusaC => "musa_c",
+    SyclCpp => "sycl_cpp",
+    MetalShader => "metal_shader",
+    HipC => "hip_c",
+});
+
+impl KernelLanguage {
+    /// 按栈名取既有实现的内核语言形态；未知 / 未登记栈返回 `None`，由档案校验拦截漂移。
+    pub fn for_stack(stack: &str) -> Option<Self> {
+        Some(match stack.trim() {
+            "native" => Self::Native,
+            "cuda" | "musa" | "sycl" => Self::BlasLibrary,
+            "metal" | "metal-mps" | "metal-mpsgraph" => Self::BlasLibrary,
+            "opencl" => Self::OpenClC,
+            "vulkan" => Self::GlslSpirV,
+            "rocm" => Self::HipC,
+            _ => return None,
+        })
+    }
+}
+
+/// 内核产物 / 编译形态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ArtifactKind {
+    /// 主机参考计算，无产物。
+    #[default]
+    Native,
+    /// 链接 / 动态加载厂商 BLAS 或预编译框架，不产出自有内核。
+    Blas,
+    /// 运行时源码 JIT。
+    SourceJit,
+    /// 离线编译二进制内嵌（SPIR-V / cubin / ptx / metallib）。
+    OfflineBinary,
+}
+
+crate::name_enum!(ArtifactKind {
+    Native => "native",
+    Blas => "blas",
+    SourceJit => "source_jit",
+    OfflineBinary => "offline_binary",
+});
+
+impl ArtifactKind {
+    /// 由语言形态派生默认产物形态；后续接自定义内核时产物口径随此派生。
+    pub fn for_language(language: KernelLanguage) -> Self {
+        match language {
+            KernelLanguage::Native => Self::Native,
+            KernelLanguage::BlasLibrary => Self::Blas,
+            KernelLanguage::GlslSpirV => Self::OfflineBinary,
+            _ => Self::SourceJit,
+        }
+    }
+}
+
 // ── 内核注册表（L4）：内核实现与算子族 / 后端 / 策略的绑定 ────────────────
 
 /// 内核登记条目：工厂键 + 算子族 + 策略档位 + 后端 + 兜底标记 + 精度。
@@ -1840,7 +1930,6 @@ mod tests {
     });
 
     crate::rstest!(vendor_kernels_match_shader_language_and_artifact, [] {
-        use crate::device::shader::{ArtifactKind, KernelLanguage};
         let (_, _, kernels) = shipped_port_archives();
         for entry in kernels.kernels.iter().filter(|e| e.backend != "native") {
             let language = KernelLanguage::for_stack(&entry.backend)
@@ -1869,6 +1958,71 @@ mod tests {
                 // 预留自定义内核语言槽：既有档案暂无精确键，不强制槽位。
                 _ => {}
             }
+        }
+    });
+
+    crate::rstest!(kernel_language_maps_known_stacks, [] {
+        let cases = [
+            ("native", KernelLanguage::Native),
+            ("cuda", KernelLanguage::BlasLibrary),
+            ("musa", KernelLanguage::BlasLibrary),
+            ("sycl", KernelLanguage::BlasLibrary),
+            ("metal", KernelLanguage::BlasLibrary),
+            ("metal-mps", KernelLanguage::BlasLibrary),
+            ("opencl", KernelLanguage::OpenClC),
+            ("vulkan", KernelLanguage::GlslSpirV),
+            ("rocm", KernelLanguage::HipC),
+        ];
+        for (stack, want) in cases {
+            assert_eq!(KernelLanguage::for_stack(stack), Some(want), "stack {stack}");
+        }
+    });
+
+    crate::rstest!(kernel_language_rejects_unknown_stack, [] {
+        assert!(KernelLanguage::for_stack("tpu-vendor").is_none());
+        assert!(KernelLanguage::for_stack("").is_none());
+    });
+
+    crate::rstest!(artifact_follows_language, [] {
+        assert_eq!(
+            ArtifactKind::for_language(KernelLanguage::GlslSpirV),
+            ArtifactKind::OfflineBinary
+        );
+        assert_eq!(
+            ArtifactKind::for_language(KernelLanguage::BlasLibrary),
+            ArtifactKind::Blas
+        );
+        assert_eq!(
+            ArtifactKind::for_language(KernelLanguage::OpenClC),
+            ArtifactKind::SourceJit
+        );
+        assert_eq!(
+            ArtifactKind::for_language(KernelLanguage::Native),
+            ArtifactKind::Native
+        );
+    });
+
+    crate::rstest!(kernel_language_name_roundtrip, [] {
+        for lang in [
+            KernelLanguage::Native,
+            KernelLanguage::BlasLibrary,
+            KernelLanguage::OpenClC,
+            KernelLanguage::GlslSpirV,
+            KernelLanguage::CudaC,
+            KernelLanguage::MusaC,
+            KernelLanguage::SyclCpp,
+            KernelLanguage::MetalShader,
+            KernelLanguage::HipC,
+        ] {
+            assert_eq!(KernelLanguage::from_name(lang.as_str()), Some(lang));
+        }
+        for artifact in [
+            ArtifactKind::Native,
+            ArtifactKind::Blas,
+            ArtifactKind::SourceJit,
+            ArtifactKind::OfflineBinary,
+        ] {
+            assert_eq!(ArtifactKind::from_name(artifact.as_str()), Some(artifact));
         }
     });
 
