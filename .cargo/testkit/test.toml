@@ -24,33 +24,33 @@ samples = 24
 # ── bench：wall-clock 基准（报告名沿用既有基线主键，保持建档连续） ──
 
 [[cases]]
-name = "shape_numel_strides"
+name = "shape_arithmetic"
 area = "shape"
 layer = "bench"
 executor = "shape_arithmetic"
 ops = 1
 
 [[cases]]
-name = "operators_archive_parse"
+name = "archive_parse"
 area = "archive"
 layer = "bench"
 executor = "archive_parse"
 
 [[cases]]
-name = "dispatch_select_by_name"
+name = "dispatch_select"
 area = "dispatch"
 layer = "bench"
 executor = "dispatch_select"
 op = "matmul"
 
 [[cases]]
-name = "weight_shard_split"
+name = "weight_shard"
 area = "weight"
 layer = "bench"
 executor = "weight_shard"
 
 [[cases]]
-name = "paged_kv_alloc_free"
+name = "paged_kv_cycle"
 area = "kv"
 layer = "bench"
 executor = "paged_kv_cycle"
@@ -134,20 +134,20 @@ rounds = 32
 # ── iai：确定性基准（固定轮次、不暖身） ──
 
 [[cases]]
-name = "iai_shape_numel_strides"
+name = "iai_shape_arithmetic"
 area = "shape"
 layer = "iai"
 executor = "shape_arithmetic"
 ops = 1
 
 [[cases]]
-name = "iai_operators_archive_parse"
+name = "iai_archive_parse"
 area = "archive"
 layer = "iai"
 executor = "archive_parse"
 
 [[cases]]
-name = "iai_dispatch_select_by_name"
+name = "iai_dispatch_select"
 area = "dispatch"
 layer = "iai"
 executor = "dispatch_select"

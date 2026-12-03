@@ -715,4 +715,33 @@ mod tests {
         assert!(matches!(super::op_kind(Some("add")), OpKind::Add));
         assert!(matches!(super::op_kind(Some("ssm_scan")), OpKind::Custom(_)));
     });
+
+    // 基准基线主键约定：未按格式 / 形状派生的 bench 基础实例，报告名即执行体 LABEL，
+    // 与宏直连路径同一主键，归档 upsert 合并为一行，不出现双轨分裂。
+    rstest!(bench_base_case_name_matches_executor, [] {
+        let archive = CaseArchive::load().expect("case archive loads");
+        for spec in archive.layer(Layer::Bench) {
+            let derived = spec.format.is_some() || spec.shape.is_some();
+            if !derived {
+                assert_eq!(
+                    spec.name, spec.executor,
+                    "bench 基础实例主键须对齐执行体 LABEL: {}",
+                    spec.name
+                );
+            }
+        }
+    });
+
+    // iaí 基础实例主键统一为 `iai_<executor>`，与 bench 基线行隔离，确定性样本不覆盖 wall-clock 基线。
+    rstest!(iai_base_case_name_prefixed_with_executor, [] {
+        let archive = CaseArchive::load().expect("case archive loads");
+        for spec in archive.layer(Layer::Iai) {
+            assert_eq!(
+                spec.name,
+                format!("iai_{}", spec.executor),
+                "iai 主键须为 iai_<executor>: {}",
+                spec.name
+            );
+        }
+    });
 }

@@ -26,10 +26,13 @@ pub struct IaiReport {
 }
 
 /// 跑一个基准：固定轮次逐轮防优化计时（不做暖身），汇总分布档位并把报告打到 stderr。
+///
+/// 报告主键取 `iai_<LABEL>`，与档案 iaí 实例名同约定，避免确定性样本与 bench
+/// wall-clock 基线在同一归档行互相覆盖。
 pub fn run<B: Boundary>(case: &mut B) -> IaiReport {
     let gate = GateConfig::resolved();
     let iterations = measure::rounds("LLM_IAI_ITERS", gate.iai.iterations);
-    run_named(B::LABEL, case, iterations)
+    run_named(&format!("iai_{}", B::LABEL), case, iterations)
 }
 
 /// 按显式口径跑一个确定性基准：用例名与轮次由调用方（用例档案）给定；恒不暖身。
