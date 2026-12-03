@@ -432,7 +432,6 @@ impl MimoState {
     ///
     /// 形状由 [`MimoState::zero`] 契约锚定；读出的 Slice 供 `mimo_step` /
     /// `mimo_step_seq` 编排读取。序列前向接线时由编排调用，当前仅夹具引用。
-    #[allow(dead_code)] // D1 状态桥；P1-D4 层内序列前向接线时由编排装配。
     pub(crate) fn to_host<E: HostScalar>(&self) -> Result<MimoStateHost<E>> {
         Ok(MimoStateHost {
             angle: read_view::<E>(self.angle())?,
