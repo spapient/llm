@@ -228,14 +228,6 @@ impl NativeDriver for ConfigDriver {
         owned(&self.ownership, device)
     }
 
-    fn open(&self, device: &DeviceId) -> Result<()> {
-        if self.supports(device) {
-            Ok(())
-        } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
-        }
-    }
-
     fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
         placeholder_handle(device, self.supports(device))
     }

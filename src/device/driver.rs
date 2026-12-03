@@ -131,7 +131,15 @@ pub trait NativeDriver: Send + Sync {
     fn supports(&self, device: &DeviceId) -> bool;
 
     /// 装载 / 懒初始化原生上下文；重复打开应幂等。
-    fn open(&self, device: &DeviceId) -> Result<()>;
+    /// 默认实现按 [`Self::supports`] 门控：归属内占位成功，归属外回 `UnsupportedDevice`；
+    /// 真机后端在接通批次覆写为上下文初始化回调。
+    fn open(&self, device: &DeviceId) -> Result<()> {
+        if self.supports(device) {
+            Ok(())
+        } else {
+            Err(FrameError::UnsupportedDevice(device.to_string()))
+        }
+    }
 
     /// 获取（或懒初始化）原生句柄；未开放或不支持时返回设备错误。
     fn handle(&self, device: &DeviceId) -> Result<NativeHandle>;
@@ -265,14 +273,6 @@ pub(crate) struct VendorDriver<C> {
 impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     fn supports(&self, device: &DeviceId) -> bool {
         owned(&self.ownership, device) && self.ctx.is_some()
-    }
-
-    fn open(&self, device: &DeviceId) -> Result<()> {
-        if self.supports(device) {
-            Ok(())
-        } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
-        }
     }
 
     fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
