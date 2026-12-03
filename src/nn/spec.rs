@@ -199,13 +199,18 @@ impl LayerSpec {
     }
 }
 
-/// 从层蓝图档案装载全部 `[[layer]]` 条目；档案缺失回退空清单（对标算子档案口径）。
-pub fn load_layer_specs(path: &str) -> Result<Vec<LayerSpec>> {
-    let table = load_table(path)?;
-    table_array(&table, "layer")
+/// 表级纯解析：一份层蓝图表 → 全部 `[[layer]]` 条目；文件装载与内存档案共用此路径。
+pub fn specs_from_table(table: &Table) -> Result<Vec<LayerSpec>> {
+    table_array(table, "layer")
         .iter()
         .map(|t| LayerSpec::from_table(t))
         .collect()
+}
+
+/// 从层蓝图档案装载全部 `[[layer]]` 条目；档案缺失回退空清单（对标算子档案口径）。
+pub fn load_layer_specs(path: &str) -> Result<Vec<LayerSpec>> {
+    let table = load_table(path)?;
+    specs_from_table(&table)
 }
 
 /// 经档案布局锚点装载随仓层蓝图档案；档案无条目时返回空清单。
@@ -246,13 +251,18 @@ impl FamilySpec {
     }
 }
 
-/// 从族登记档案装载全部 `[[family]]` 条目；档案缺失回退空清单。
-pub fn load_module_families(path: &str) -> Result<Vec<FamilySpec>> {
-    let table = load_table(path)?;
-    table_array(&table, "family")
+/// 表级纯解析：一份族登记表 → 全部 `[[family]]` 条目；文件装载与内存档案共用此路径。
+pub fn families_from_table(table: &Table) -> Result<Vec<FamilySpec>> {
+    table_array(table, "family")
         .iter()
         .map(|t| FamilySpec::from_table(t))
         .collect()
+}
+
+/// 从族登记档案装载全部 `[[family]]` 条目；档案缺失回退空清单。
+pub fn load_module_families(path: &str) -> Result<Vec<FamilySpec>> {
+    let table = load_table(path)?;
+    families_from_table(&table)
 }
 
 /// 经档案布局锚点装载随仓族登记档案；无条目时返回空清单。
@@ -276,13 +286,23 @@ pub struct NnArchive {
 }
 
 impl NnArchive {
+    /// 由两份内存表组合：层蓝图表 + 族登记表；不读文件，供内嵌档案 / 测试 / 上游 config
+    /// 归一化后直接装配。表级解析与文件装载走同一 [`specs_from_table`] /
+    /// [`families_from_table`] 路径。
+    pub fn from_tables(layers: &Table, families: &Table) -> Result<Self> {
+        Ok(Self {
+            layers: specs_from_table(layers)?,
+            families: families_from_table(families)?,
+        })
+    }
+
     /// 按布局锚点分列装载两层档案；档案缺失回退空清单（不抛错）。
     pub fn from_paths(paths: &crate::meta::ArchivePaths) -> Result<Self> {
         let nn_path = paths.nn.to_string_lossy().into_owned();
         let module_path = paths.module.to_string_lossy().into_owned();
-        let layers = load_layer_specs(&nn_path)?;
-        let families = load_module_families(&module_path)?;
-        Ok(Self { layers, families })
+        let layer_table = load_table(&nn_path)?;
+        let family_table = load_table(&module_path)?;
+        Self::from_tables(&layer_table, &family_table)
     }
 
     /// 装载随仓 nn 蓝图档案与族登记档案。
@@ -813,6 +833,46 @@ mod tests {
     crate::rstest!(shipped_nn_archive_loads_and_validates, [] {
         let archive = NnArchive::load().expect("shipped nn archive loads");
         archive.validate().expect("shipped archive invariants hold");
+    });
+
+    crate::rstest!(archive_composes_two_memory_tables, [] {
+        // 两份内存表（蓝图 + 族登记）组合成档案：不经文件 IO，表级解析与文件装载同路径；
+        // 上游 config 归一化后可直接构造档案进装配门面。
+        let layer_table = parse(
+            r#"
+            [[layer]]
+            kind = "linear"
+            name = "head"
+
+            [[layer.params]]
+            name = "weight"
+            dims = [3, 4]
+            "#,
+        )
+        .expect("layer toml");
+        let family_table = parse(
+            r#"
+            [[family]]
+            kind = "linear"
+            enabled = true
+
+            [family.attrs]
+            eps = 1e-5
+            "#,
+        )
+        .expect("family toml");
+
+        let archive = NnArchive::from_tables(&layer_table, &family_table)
+            .expect("two tables compose into archive");
+        archive.validate().expect("composed archive valid");
+
+        assert_eq!(archive.layers.len(), 1);
+        assert_eq!(archive.layers[0].kind, LayerKind::Linear);
+        assert_eq!(archive.layers[0].params[0].dims, vec![3, 4]);
+        assert_eq!(archive.families.len(), 1);
+        assert_eq!(archive.families[0].kind, LayerKind::Linear);
+        assert!(archive.families[0].enabled);
+        assert_eq!(archive.families[0].attrs.f32("eps"), Some(1e-5));
     });
 
     crate::rstest!(archive_rejects_duplicate_family_kind, [] {
