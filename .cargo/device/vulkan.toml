@@ -5,7 +5,8 @@
 #      属性枚举），库名 / 符号见 driver.toml 档案，全平台可用。
 #   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
 #      运行期 dlopen 按统一契约 dlsym（llm_dev_count / llm_dev_name / llm_dev_handle /
-#      llm_cap_flags / llm_sgemm / llm_hgemm）。标准 Vulkan 生态无厂商 BLAS C ABI，GEMM 为手写
+#      llm_cap_flags / llm_sgemm / llm_hgemm / 缓冲族 alloc/free/upload/download/destroy /
+#      llm_sgemm_idx）。标准 Vulkan 生态无厂商 BLAS C ABI，GEMM 为手写
 #      compute shader：GLSL 离线编成 SPIR-V 字节内嵌，运行期 vkCreateShaderModule 装载；
 #      桥仅依赖 vulkan-1 loader，不链接 shaderc / glslang 运行期库。f16 经桥内 fp32 物化适配。
 #
@@ -384,22 +385,21 @@ static void buf_release(VkDevice dev, Buf *buf) {
     buf->cap = 0;
 }
 
-static int buf_ensure(Engine *e, Buf *buf, size_t elems) {
-    if (elems <= buf->cap) return 0;
-    buf_release(e->dev, buf);
+// 按字节创建 host visible coherent storage buffer；cap 记 float 元素口径。失败返独立负码。
+static int buf_create_bytes(Engine *e, Buf *buf, VkDeviceSize bytes) {
     VkBufferCreateInfo bci;
     memset(&bci, 0, sizeof(bci));
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = (VkDeviceSize)elems * 4;
+    bci.size = bytes;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkResult cr = vkCreateBuffer(e->dev, &bci, nullptr, &buf->buf);
-    if (cr != VK_SUCCESS) { VK_DBG("create_buffer elems=%zu bytes=%zu rc=%d", elems, elems * 4, cr); return -10; }
+    if (cr != VK_SUCCESS) { VK_DBG("create_buffer bytes=%llu rc=%d", (unsigned long long)bytes, cr); return -10; }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(e->dev, buf->buf, &mr);
     uint32_t mt = mem_type(e->phys, mr,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mt == UINT32_MAX) { buf_release(e->dev, buf); VK_DBG("mem_type none elems=%zu", elems); return -11; }
+    if (mt == UINT32_MAX) { buf_release(e->dev, buf); VK_DBG("mem_type none bytes=%llu", (unsigned long long)bytes); return -11; }
     VkMemoryAllocateInfo mai;
     memset(&mai, 0, sizeof(mai));
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -408,30 +408,46 @@ static int buf_ensure(Engine *e, Buf *buf, size_t elems) {
     VkResult ar = vkAllocateMemory(e->dev, &mai, nullptr, &buf->mem);
     if (ar != VK_SUCCESS) {
         buf_release(e->dev, buf);
-        VK_DBG("alloc_memory elems=%zu bytes=%zu memType=%u rc=%d", elems, (size_t)mr.size, mt, ar);
+        VK_DBG("alloc_memory bytes=%llu memType=%u rc=%d", (unsigned long long)mr.size, mt, ar);
         return -12;
     }
     VkResult br = vkBindBufferMemory(e->dev, buf->buf, buf->mem, 0);
     if (br != VK_SUCCESS) { buf_release(e->dev, buf); VK_DBG("bind_memory rc=%d", br); return -13; }
-    buf->cap = elems;
+    buf->cap = (size_t)(bytes / 4);
     return 0;
 }
 
+static int buf_ensure(Engine *e, Buf *buf, size_t elems) {
+    if (elems <= buf->cap) return 0;
+    buf_release(e->dev, buf);
+    return buf_create_bytes(e, buf, elems * 4);
+}
+
+// 映射前 bytes 字节；失败 / 空指针返 -20。调用方用完须配 buf_unmap。
+static int buf_map(VkDevice dev, Buf *buf, size_t bytes, void **out) {
+    *out = nullptr;
+    VkResult mr = vkMapMemory(dev, buf->mem, 0, bytes, 0, out);
+    if (mr != VK_SUCCESS || !*out) { VK_DBG("map bytes=%zu rc=%d", bytes, mr); return -20; }
+    return 0;
+}
+
+static void buf_unmap(VkDevice dev, Buf *buf) { vkUnmapMemory(dev, buf->mem); }
+
 static int buf_write(VkDevice dev, Buf *buf, const float *data, size_t elems) {
     void *p = nullptr;
-    VkResult mr = vkMapMemory(dev, buf->mem, 0, elems * 4, 0, &p);
-    if (mr != VK_SUCCESS || !p) { VK_DBG("write_map elems=%zu rc=%d", elems, mr); return -20; }
+    int mr = buf_map(dev, buf, elems * 4, &p);
+    if (mr != 0) return mr;
     memcpy(p, data, elems * 4);
-    vkUnmapMemory(dev, buf->mem);
+    buf_unmap(dev, buf);
     return 0;
 }
 
 static int buf_read(VkDevice dev, Buf *buf, float *data, size_t elems) {
     void *p = nullptr;
-    VkResult mr = vkMapMemory(dev, buf->mem, 0, elems * 4, 0, &p);
-    if (mr != VK_SUCCESS || !p) { VK_DBG("read_map elems=%zu rc=%d", elems, mr); return -30; }
+    int mr = buf_map(dev, buf, elems * 4, &p);
+    if (mr != 0) return -30;
     memcpy(data, p, elems * 4);
-    vkUnmapMemory(dev, buf->mem);
+    buf_unmap(dev, buf);
     return 0;
 }
 
@@ -665,56 +681,10 @@ static Engine *get_engine() {
     return g_engine;
 }
 
-LLM_EXPORT int llm_dev_count() {
-    static std::mutex mtx;
-    std::lock_guard<std::mutex> lock(mtx);
-    std::lock_guard<std::mutex> lock2(g_engine_mtx);
-    return get_engine() ? 1 : 0;
-}
-
-LLM_EXPORT int llm_dev_name(int idx, char *out, int cap) {
-    if (idx != 0 || cap <= 0) return -1;
-    std::lock_guard<std::mutex> lock(g_engine_mtx);
-    Engine *e = get_engine();
-    if (!e) return -1;
-    strncpy(out, e->name, (size_t)cap);
-    out[cap - 1] = '\0';
-    return 0;
-}
-
-LLM_EXPORT uint64_t llm_dev_handle(int idx) {
-    if (idx != 0) return 0;
-    std::lock_guard<std::mutex> lock(g_engine_mtx);
-    Engine *e = get_engine();
-    if (!e) return 0;
-    return (uint64_t)(uintptr_t)e->phys;
-}
-
-LLM_EXPORT int llm_cap_flags(int idx) {
-    (void)idx;
-    return 0; // 仅 f32，无 fp16 能力位
-}
-
-LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, float *c) {
-    if (m <= 0 || n <= 0 || k <= 0) return 0;
-    std::lock_guard<std::mutex> lock(g_engine_mtx);
-    Engine *e = get_engine();
-    if (!e) return -1;
-
-    size_t na = (size_t)m * (size_t)k;
-    size_t nb = (size_t)k * (size_t)n;
-    size_t nc = (size_t)m * (size_t)n;
-    VK_DBG("sgemm m=%d n=%d k=%d elems a=%zu b=%zu c=%zu", m, n, k, na, nb, nc);
-    int ra = buf_ensure(e, &e->a, na); if (ra != 0) return ra;
-    int rb = buf_ensure(e, &e->b, nb); if (rb != 0) return rb;
-    int rc_ = buf_ensure(e, &e->c, nc); if (rc_ != 0) return rc_;
-    int wa = buf_write(e->dev, &e->a, a, na); if (wa != 0) return wa;
-    int wb = buf_write(e->dev, &e->b, b, nb); if (wb != 0) return wb;
-
+// 把三枚 storage buffer 写入唯一 descriptor set（binding 0=A / 1=B / 2=C）。
+static void bind_descriptors(Engine *e, const VkBuffer bufs[3], const VkDeviceSize ranges[3]) {
     VkDescriptorBufferInfo bi[3];
     VkWriteDescriptorSet w[3];
-    VkBuffer bufs[3] = { e->a.buf, e->b.buf, e->c.buf };
-    VkDeviceSize ranges[3] = { na * 4, nb * 4, nc * 4 };
     for (int i = 0; i < 3; i++) {
         memset(&bi[i], 0, sizeof(bi[i]));
         bi[i].buffer = bufs[i];
@@ -729,9 +699,11 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, fl
         w[i].pBufferInfo = &bi[i];
     }
     vkUpdateDescriptorSets(e->dev, 3, w, 0, nullptr);
+}
 
-    // 按行带分片提交：核显单分派过长会触 Windows TDR 看门狗被复位（DEVICE_LOST），
-    // 每带一次 submit+waitIdle，带间队列空闲让看门狗计时复位；带高 1024 行。
+// 分片提交 GEMM：核显单分派过长会触 Windows TDR 看门狗被复位（DEVICE_LOST），
+// 每带一次 submit+waitIdle，带间队列空闲让看门狗计时复位；带高 1024 行。
+static int commit_gemm(Engine *e, int m, int n, int k) {
     const int BH = 1024;
     for (int r0 = 0; r0 < m; r0 += BH) {
         int bh = m - r0; if (bh > BH) bh = BH;
@@ -769,14 +741,173 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, fl
         if (sr != VK_SUCCESS) { VK_DBG("submit rc=%d band=%d", sr, r0); vkFreeCommandBuffers(e->dev, e->cp, 1, &cb); return -43; }
         VkResult wr = vkQueueWaitIdle(e->queue);
         auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        VK_DBG("band r0=%d bh=%d submit rc=%d wait rc=%d wait_ms=%.1f", r0, bh, sr, wr, ms);
+        VK_DBG("band r0=%d bh=%d submit rc=%d wait rc=%d wait_ms=%.1f", r0, bh, sr, wr,
+               std::chrono::duration<double, std::milli>(t1 - t0).count());
         vkFreeCommandBuffers(e->dev, e->cp, 1, &cb);
-        if (wr != VK_SUCCESS) { return -44; }
+        if (wr != VK_SUCCESS) return -44;
     }
+    return 0;
+}
 
-    int rc = buf_read(e->dev, &e->c, c, nc);
-    return rc;
+LLM_EXPORT int llm_dev_count() {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    std::lock_guard<std::mutex> lock2(g_engine_mtx);
+    return get_engine() ? 1 : 0;
+}
+
+LLM_EXPORT int llm_dev_name(int idx, char *out, int cap) {
+    if (idx != 0 || cap <= 0) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+    strncpy(out, e->name, (size_t)cap);
+    out[cap - 1] = '\0';
+    return 0;
+}
+
+LLM_EXPORT uint64_t llm_dev_handle(int idx) {
+    if (idx != 0) return 0;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return 0;
+    return (uint64_t)(uintptr_t)e->phys;
+}
+
+LLM_EXPORT int llm_cap_flags(int idx) {
+    (void)idx;
+    return 0; // 仅 f32，无 fp16 能力位
+}
+
+// 设备缓冲登记表：Rust 侧只存索引（i64），不解引用 VkBuffer / 设备内存；索引复用空槽。
+// 缓冲为 host visible coherent，上下行经 map/unmap 直通；单引擎单队列，与登记表同护 g_engine_mtx。
+struct LlmEntry { Buf buf; size_t bytes; bool alive; };
+static std::vector<LlmEntry> buf_reg;
+
+// 按字节创建设备缓冲并登记，返回索引；引擎 / 零字节 / 创建失败返 -1。dtype 标签首版保留。
+LLM_EXPORT long long llm_alloc(size_t bytes, int dtype) {
+    (void)dtype;
+    if (bytes == 0) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+    LlmEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    if (buf_create_bytes(e, &entry.buf, (VkDeviceSize)bytes) != 0) return -1;
+    entry.bytes = bytes;
+    entry.alive = true;
+    for (size_t i = 0; i < buf_reg.size(); ++i) {
+        if (!buf_reg[i].alive) { buf_reg[i] = entry; return (long long)i; }
+    }
+    buf_reg.push_back(entry);
+    return (long long)(buf_reg.size() - 1);
+}
+
+// 释放登记表索引；未知 / 已释放项幂等返 -1，成功返 0。
+LLM_EXPORT int llm_free(long long index) {
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    if (index < 0 || (size_t)index >= buf_reg.size()) return -1;
+    LlmEntry &en = buf_reg[(size_t)index];
+    if (!en.alive) return -1;
+    Engine *e = get_engine();
+    if (e) buf_release(e->dev, &en.buf);
+    en.alive = false;
+    en.bytes = 0;
+    return 0;
+}
+
+// host → device：dst 索引、host 指针、字节数；越界 / 空指针 / 长度不足 / 映射失败返 -1/-2。
+LLM_EXPORT int llm_upload(long long dst, const void *host, size_t bytes) {
+    if (dst < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    if ((size_t)dst >= buf_reg.size() || !buf_reg[(size_t)dst].alive) return -1;
+    LlmEntry &en = buf_reg[(size_t)dst];
+    if (en.bytes < bytes) return -1;
+    Engine *e = get_engine();
+    if (!e) return -1;
+    void *p = nullptr;
+    if (buf_map(e->dev, &en.buf, bytes, &p) != 0) return -2;
+    memcpy(p, host, bytes);
+    buf_unmap(e->dev, &en.buf);
+    return 0;
+}
+
+// device → host：src 索引、host 输出指针、字节数；越界 / 空指针 / 长度不足 / 映射失败返 -1/-2。
+LLM_EXPORT int llm_download(long long src, void *host, size_t bytes) {
+    if (src < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    if ((size_t)src >= buf_reg.size() || !buf_reg[(size_t)src].alive) return -1;
+    LlmEntry &en = buf_reg[(size_t)src];
+    if (en.bytes < bytes) return -1;
+    Engine *e = get_engine();
+    if (!e) return -1;
+    void *p = nullptr;
+    if (buf_map(e->dev, &en.buf, bytes, &p) != 0) return -2;
+    memcpy(host, p, bytes);
+    buf_unmap(e->dev, &en.buf);
+    return 0;
+}
+
+// 复位登记表；引擎资源保留至进程退出析构；幂等返 0。
+LLM_EXPORT int llm_destroy() {
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    for (auto &en : buf_reg) {
+        if (en.alive && e) buf_release(e->dev, &en.buf);
+        en.alive = false;
+        en.bytes = 0;
+    }
+    buf_reg.clear();
+    return 0;
+}
+
+// 设备索引版 GEMM：a/b/c 为登记表索引；数据已在设备缓冲内，桥内不再上传输入，
+// 结果留在 c 缓冲由 Rust download 回主机。descriptor 按三枚登记缓冲动态绑定后分片提交。
+LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
+                             long long a_idx, long long b_idx, long long c_idx) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+    if (a_idx < 0 || b_idx < 0 || c_idx < 0) return -1;
+    size_t ai = (size_t)a_idx, bi = (size_t)b_idx, ci = (size_t)c_idx;
+    if (ai >= buf_reg.size() || bi >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+    LlmEntry &ea = buf_reg[ai];
+    LlmEntry &eb = buf_reg[bi];
+    LlmEntry &ec = buf_reg[ci];
+    if (!ea.alive || !eb.alive || !ec.alive) return -1;
+    size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
+    if (ea.bytes < na * 4 || eb.bytes < nb * 4 || ec.bytes < nc * 4) return -1;
+
+    VkBuffer bufs[3] = { ea.buf.buf, eb.buf.buf, ec.buf.buf };
+    VkDeviceSize ranges[3] = { na * 4, nb * 4, nc * 4 };
+    bind_descriptors(e, bufs, ranges);
+    return commit_gemm(e, m, n, k);
+}
+
+LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, float *c) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+
+    size_t na = (size_t)m * (size_t)k;
+    size_t nb = (size_t)k * (size_t)n;
+    size_t nc = (size_t)m * (size_t)n;
+    VK_DBG("sgemm m=%d n=%d k=%d elems a=%zu b=%zu c=%zu", m, n, k, na, nb, nc);
+    int ra = buf_ensure(e, &e->a, na); if (ra != 0) return ra;
+    int rb = buf_ensure(e, &e->b, nb); if (rb != 0) return rb;
+    int rc_ = buf_ensure(e, &e->c, nc); if (rc_ != 0) return rc_;
+    int wa = buf_write(e->dev, &e->a, a, na); if (wa != 0) return wa;
+    int wb = buf_write(e->dev, &e->b, b, nb); if (wb != 0) return wb;
+
+    VkBuffer bufs[3] = { e->a.buf, e->b.buf, e->c.buf };
+    VkDeviceSize ranges[3] = { na * 4, nb * 4, nc * 4 };
+    bind_descriptors(e, bufs, ranges);
+
+    int rc = commit_gemm(e, m, n, k);
+    if (rc != 0) return rc;
+    return buf_read(e->dev, &e->c, c, nc);
 }
 
 // FP16 GEMM：主机侧转 fp32 复用 sgemm compute shader，结果再转回 half。锁在 llm_sgemm
