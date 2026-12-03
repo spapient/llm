@@ -10,8 +10,8 @@
 //! dispatch 只接收通过审计的内核。
 
 use super::desc::{MemLevel, ScheduleAnnot, TileBinding, TileDim};
-use crate::device::framework::Framework;
 use crate::dtype::DType;
+use crate::identity::Framework;
 use crate::prof::operator::OpKind;
 use crate::std::error::{FrameError, Result};
 use std::collections::HashSet;

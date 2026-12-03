@@ -83,11 +83,11 @@ pub mod prelude {
     pub use crate::data::{
         Batch, BatchConfig, DataLoader, Dataset, DistributedSampler, VecDataset,
     };
-    pub use crate::device::framework::{Framework, FrameworkRegistry};
+    pub use crate::device::framework::FrameworkRegistry;
     pub use crate::device::{DeviceArchive, DeviceEntry, FrameworkArchive, FrameworkEntry};
     pub use crate::dtype::{DType, FloatInfo};
     pub use crate::graph::{Graph, VMExecutor};
-    pub use crate::identity::{DeviceId, DeviceKind, Vendor};
+    pub use crate::identity::{DeviceId, DeviceKind, Framework, Vendor};
     pub use crate::nn::{
         Embedding, GatedMlp, Gelu, Layer, LayerKind, LayerNorm, LayerRegistry, Linear, Residual,
         RmsNorm, Sequential, Softmax,

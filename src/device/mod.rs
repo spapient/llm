@@ -11,9 +11,7 @@ pub mod registry;
 
 pub use driver::{CpuDriver, NativeDriver};
 pub use firmware::{CpuFirmware, FirmwareInfo, FirmwareReport, Health};
-pub use framework::{
-    Capability, Framework, FrameworkAdapter, FrameworkRegistry, NativeHandle, Platform,
-};
+pub use framework::{Capability, FrameworkAdapter, FrameworkRegistry, NativeHandle, Platform};
 pub use hardware::{CpuProbe, DetectedDevice, DeviceProbe};
 pub use registry::{
     ArchFlag, ArtifactKind, AttributeRef, CapabilityProbe, DeviceArchive, DeviceConfig,

@@ -13,9 +13,9 @@
 //! 不在条目里重复存字段。登记表只承载装配期元数据；真实句柄、运行时能力画像与内核注册
 //! 属后续阶段。
 
-use crate::device::framework::{CapabilityFlag, Framework};
+use crate::device::framework::CapabilityFlag;
 use crate::dtype::DType;
-use crate::identity::{DeviceId, DeviceKind, IsaPreference};
+use crate::identity::{DeviceId, DeviceKind, Framework, IsaPreference};
 use crate::prof::operator::OpKind;
 use crate::std::error::{FrameError, Result};
 use crate::std::toml::{self, extract, extract_array, table_array, Table, Value};

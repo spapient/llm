@@ -64,11 +64,11 @@ use std::hint::black_box;
 
 use crate::gate::CaseSpec;
 use llm::context::Context;
-use llm::device::framework::Framework;
 use llm::dtype::DType;
 use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use llm::engine::sampler::{Sampler, SamplingConfig, TopPSampler};
 use llm::identity::DeviceId;
+use llm::identity::Framework;
 use llm::prof::operator::OpKind;
 use llm::prof::parameter::{Parameter, ParameterSet};
 use llm::reference::register_reference;

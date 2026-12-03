@@ -1209,7 +1209,7 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::framework::Framework;
+    use crate::identity::Framework;
     use crate::identity::IsaPreference;
     use crate::shape::MemoryLayout;
     use crate::std::toml::parse;

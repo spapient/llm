@@ -516,9 +516,8 @@ mod tests {
     use super::*;
     use crate::api::ExecutionContext;
     use crate::api::Operator;
-    use crate::device::framework::{
-        Capability, CapabilityFlag, Framework, FrameworkAdapter, NativeHandle,
-    };
+    use crate::device::framework::{Capability, CapabilityFlag, FrameworkAdapter, NativeHandle};
+    use crate::identity::Framework;
     use crate::prof::operator::OpDef;
 
     /// 编译期守卫：`T: Send + Sync`；调用即把跨线程共享上界绑定进编译产物。

@@ -5,9 +5,9 @@
 //! 参数源，避免权重与前向状态双向漂移。
 
 use crate::context::Context;
-use crate::device::framework::Framework;
 use crate::dtype::DType;
 use crate::identity::DeviceId;
+use crate::identity::Framework;
 use crate::nn::{
     assemble, assemble_archive, builtin_registry, load_shipped_model_arch, stack_spec, Layer,
     NnArchive,

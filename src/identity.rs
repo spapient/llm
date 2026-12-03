@@ -74,6 +74,29 @@ impl Vendor {
     }
 }
 
+crate::open_label! {
+    /// 原生框架栈标识。
+    ///
+    /// 开放字符串：栈归属（哪台设备走哪条栈）与能力画像由设备档案登记，代码不维护具名栈枚举；
+    /// 新增栈在 `device.toml` 登记即可。代码只保留编译期 feature 门控这一与构建相关的结构轴。
+    Framework
+}
+
+impl Framework {
+    /// 纯 Rust 参考回退路径（无第三方库时的参考实现）。
+    pub const NATIVE: &'static str = "native";
+
+    /// 主机参考路径栈。
+    pub fn native() -> Self {
+        Self(Box::from(Self::NATIVE))
+    }
+
+    /// 从规范名解析：空串 / 纯空白返回 `None`；其余小写归一为开放栈名。
+    pub fn from_name(name: &str) -> Option<Self> {
+        crate::std::name::parse_open_label(name).map(Self)
+    }
+}
+
 /// 全局设备句柄标识，可作为 dispatch / 缓存键。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId {
