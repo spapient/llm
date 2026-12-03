@@ -85,7 +85,7 @@ fn seg_interval(attrs: &AttrMap, key: &str, owner: &str) -> Result<(usize, usize
     Ok((span[0], span[1]))
 }
 
-/// 内置层族注册表：九族工厂常驻；新层族写一条构造闭包经 [`LayerRegistry::register`]
+/// 内置层族注册表：十四族工厂常驻（基础九族 + SSM/MIMO 五族）；新层族写一条构造闭包经 [`LayerRegistry::register`]
 /// 加入，不改本函数以外的派发代码。
 pub fn builtin_registry() -> LayerRegistry {
     let mut registry = LayerRegistry::new();

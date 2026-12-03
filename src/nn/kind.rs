@@ -3,7 +3,7 @@
 //! 对标 [`OpKind`](crate::prof::operator::OpKind)：名表双向同源，档案 / 日志 / 注册表键
 //! 统一用规范蛇形名；新增稳定层族只在枚举与两张名表同步一行。
 
-/// 层族：内置九族 + 开放自定义名。
+/// 层族：内置十四族（基础九族 + SSM/MIMO 五族）+ 开放自定义名。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LayerKind {
     Linear,
