@@ -359,22 +359,28 @@ impl HttpRemote {
     }
 }
 
-/// 读响应头与 body：有 `Content-Length` 按长度精确读（keep-alive 可复用）；
-/// 无长度则读到 EOF，连接不可复用。返回完整字节与是否可归还池。
-fn read_response(conn: &mut dyn Conn) -> Result<(Vec<u8>, bool)> {
+/// 逐字节读到头结束标记 `\r\n\r\n`；超 `limit` 字节拒绝。`label` 进 IO / 超限错误前缀。
+fn read_head(read: &mut dyn Read, limit: usize, label: &str) -> Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        Read::read_exact(conn, &mut byte)
-            .map_err(|err| FrameError::Format(format!("remote: read head {err}")))?;
+        Read::read_exact(read, &mut byte)
+            .map_err(|err| FrameError::Format(format!("{label}: read head {err}")))?;
         head.push(byte[0]);
         if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
             break;
         }
-        if head.len() > 16 * 1024 {
-            return Err(FrameError::Format("remote: head too large".into()));
+        if head.len() > limit {
+            return Err(FrameError::Format(format!("{label}: head too large")));
         }
     }
+    Ok(head)
+}
+
+/// 读响应头与 body：有 `Content-Length` 按长度精确读（keep-alive 可复用）；
+/// 无长度则读到 EOF，连接不可复用。返回完整字节与是否可归还池。
+fn read_response(conn: &mut dyn Conn) -> Result<(Vec<u8>, bool)> {
+    let mut head = read_head(conn, 16 * 1024, "remote")?;
 
     let length = head_content_length(&head);
     let mut body = Vec::new();
@@ -593,19 +599,7 @@ fn connect_via_proxy(
 
 /// 读 CONNECT 响应头（无 body），返回状态码。
 fn read_connect_status(stream: &mut TcpStream) -> Result<u16> {
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        Read::read_exact(stream, &mut byte)
-            .map_err(|err| FrameError::Format(format!("remote: proxy read {err}")))?;
-        head.push(byte[0]);
-        if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
-            break;
-        }
-        if head.len() > 16 * 1024 {
-            return Err(FrameError::Format("remote: proxy head too large".into()));
-        }
-    }
+    let head = read_head(stream, 16 * 1024, "proxy")?;
     let text = std::str::from_utf8(&head)
         .map_err(|_| FrameError::Format("remote: non-utf8 proxy head".into()))?;
     let status_line = text
