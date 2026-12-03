@@ -22,6 +22,13 @@ impl Default for Sha256 {
     }
 }
 
+/// 摘要输出定长化为 [`Digest`]。
+fn into_digest(out: impl AsRef<[u8]>) -> Digest {
+    let mut buf = [0u8; DIGEST_LEN];
+    buf.copy_from_slice(out.as_ref());
+    buf
+}
+
 impl Sha256 {
     /// 新建哈希上下文。
     #[must_use]
@@ -37,20 +44,14 @@ impl Sha256 {
     /// 结束并产出摘要（消耗 self）。
     #[must_use]
     pub fn finish(self) -> Digest {
-        let out = self.0.finalize();
-        let mut buf = [0u8; DIGEST_LEN];
-        buf.copy_from_slice(out.as_slice());
-        buf
+        into_digest(self.0.finalize())
     }
 }
 
 /// 一次性摘要：喂入整段字节直接产出摘要。
 #[must_use]
 pub fn digest(bytes: &[u8]) -> Digest {
-    let out = Inner::digest(bytes);
-    let mut buf = [0u8; DIGEST_LEN];
-    buf.copy_from_slice(out.as_slice());
-    buf
+    into_digest(Inner::digest(bytes))
 }
 
 #[cfg(test)]
