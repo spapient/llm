@@ -148,6 +148,14 @@ fallback = true
 dtypes = ["f32"]
 
 [[kernels]]
+name = "ref-attention"
+kind = "attention"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
 name = "ref-gelu"
 kind = "gelu"
 strategy = "reference"

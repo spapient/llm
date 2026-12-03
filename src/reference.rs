@@ -1352,6 +1352,150 @@ pub(crate) mod host {
         Ok(out)
     }
 
+    /// 注意力三输入几何对账：`q/k/v` 同形 `[L,H,Dh]`，2 维退化为单头 `[L,Dh]`。
+    fn attn_geometry<E: HostScalar>(
+        q: &Slice<E>,
+        k: &Slice<E>,
+        v: &Slice<E>,
+    ) -> Result<(usize, usize, usize)> {
+        if q.dims != k.dims || q.dims != v.dims {
+            return Err(mismatch(&q.dims, &k.dims));
+        }
+        match q.dims.len() {
+            2 => Ok((q.dims[0], 1, q.dims[1])),
+            3 => Ok((q.dims[0], q.dims[1], q.dims[2])),
+            other => Err(mismatch(&[2, 3], &[other])),
+        }
+    }
+
+    /// 多头因果注意力参考前向：`q/k/v` 同形 `[L,H,Dh]`（2 维退化为单头 `[L,Dh]`）。
+    ///
+    /// `scores[t,i,h] = inv_sqrt_dh · Σ_d q[t,h,d]·k[i,h,d]`；`i>t` 因果屏蔽；沿键维 `i`
+    /// softmax；`out[t,h,d] = Σ_i a[t,i,h]·v[i,h,d]`。投影权重梯度由上层 Matmul 反传覆盖，
+    /// 本算子只产出注意力融合结果。
+    pub(crate) fn attention<E: HostScalar>(
+        q: &Slice<E>,
+        k: &Slice<E>,
+        v: &Slice<E>,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        let (seq, head, dh) = attn_geometry(q, k, v)?;
+        let zero = E::zero();
+        let neg = E::from_f64(-1e9);
+        let inv_sqrt = E::from_f64(1.0 / (dh as f64).sqrt());
+        let flat = |t: usize, h: usize, d: usize| (t * head + h) * dh + d;
+        let mut out = vec![zero; seq * head * dh];
+        for hh in 0..head {
+            for t in 0..seq {
+                let mut logits = vec![neg; seq];
+                let mut max = neg;
+                for i in 0..=t {
+                    let mut s = zero;
+                    for d in 0..dh {
+                        s = s + q.elems[flat(t, hh, d)] * k.elems[flat(i, hh, d)];
+                    }
+                    s = s * inv_sqrt;
+                    logits[i] = s;
+                    if s > max {
+                        max = s;
+                    }
+                }
+                let mut sum = zero;
+                let mut attn = vec![zero; seq];
+                for i in 0..=t {
+                    let e = (logits[i] - max).exp();
+                    attn[i] = e;
+                    sum = sum + e;
+                }
+                for a in attn[..=t].iter_mut() {
+                    *a = *a / sum;
+                }
+                for d in 0..dh {
+                    let mut o = zero;
+                    for i in 0..=t {
+                        o = o + attn[i] * v.elems[flat(i, hh, d)];
+                    }
+                    out[flat(t, hh, d)] = o;
+                }
+            }
+        }
+        Ok((q.dims.clone(), out))
+    }
+
+    /// 注意力反向：由 saved `q/k/v` 确定性重放注意力权重，回 `dq/dk/dv` 三槽。
+    ///
+    /// `dv[i,h,d] = Σ_{t≥i} a[t,i,h]·gout[t,h,d]`；`da[t,i,h] = Σ_d gout[t,h,d]·v[i,h,d]`；
+    /// softmax 残差 `ds = a·(da − Σ_j a·da)`；`dq[t,h,d] = inv_sqrt Σ_i ds·k[i,h,d]`；
+    /// `dk[i,h,d] = inv_sqrt Σ_{t≥i} ds·q[t,h,d]`。因果位 `i>t` 梯度置零。
+    pub(crate) fn attention_grad<E: HostScalar>(
+        q: &Slice<E>,
+        k: &Slice<E>,
+        v: &Slice<E>,
+        gout: &Slice<E>,
+    ) -> Result<(Vec<E>, Vec<E>, Vec<E>)> {
+        let (seq, head, dh) = attn_geometry(q, k, v)?;
+        if gout.dims != q.dims {
+            return Err(mismatch(&q.dims, &gout.dims));
+        }
+        let zero = E::zero();
+        let neg = E::from_f64(-1e9);
+        let inv_sqrt = E::from_f64(1.0 / (dh as f64).sqrt());
+        let flat = |t: usize, h: usize, d: usize| (t * head + h) * dh + d;
+        let mut dq = vec![zero; seq * head * dh];
+        let mut dk = vec![zero; seq * head * dh];
+        let mut dv = vec![zero; seq * head * dh];
+        for hh in 0..head {
+            let mut attn = vec![vec![zero; seq]; seq];
+            for t in 0..seq {
+                let mut logits = vec![neg; seq];
+                let mut max = neg;
+                for i in 0..=t {
+                    let mut s = zero;
+                    for d in 0..dh {
+                        s = s + q.elems[flat(t, hh, d)] * k.elems[flat(i, hh, d)];
+                    }
+                    s = s * inv_sqrt;
+                    logits[i] = s;
+                    if s > max {
+                        max = s;
+                    }
+                }
+                let mut sum = zero;
+                for i in 0..=t {
+                    let e = (logits[i] - max).exp();
+                    attn[t][i] = e;
+                    sum = sum + e;
+                }
+                for a in attn[t][..=t].iter_mut() {
+                    *a = *a / sum;
+                }
+            }
+            for t in 0..seq {
+                let mut da = vec![zero; seq];
+                let mut row_sum = zero;
+                for i in 0..=t {
+                    let mut a_d = zero;
+                    for d in 0..dh {
+                        a_d = a_d + gout.elems[flat(t, hh, d)] * v.elems[flat(i, hh, d)];
+                    }
+                    da[i] = a_d;
+                    row_sum = row_sum + attn[t][i] * a_d;
+                }
+                for i in 0..=t {
+                    let ds = attn[t][i] * (da[i] - row_sum);
+                    for d in 0..dh {
+                        dq[flat(t, hh, d)] =
+                            dq[flat(t, hh, d)] + ds * k.elems[flat(i, hh, d)] * inv_sqrt;
+                        dk[flat(i, hh, d)] =
+                            dk[flat(i, hh, d)] + ds * q.elems[flat(t, hh, d)] * inv_sqrt;
+                        dv[flat(i, hh, d)] =
+                            dv[flat(i, hh, d)] + attn[t][i] * gout.elems[flat(t, hh, d)];
+                    }
+                }
+            }
+        }
+        Ok((dq, dk, dv))
+    }
+
     /// GELU（erf 精确口径）：`0.5 · x · (1 + erf(x / √2))`。
     pub(crate) fn gelu<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
         let half = E::from_f64(0.5);
@@ -2001,13 +2145,13 @@ mod kernels {
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
-        arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv,
-        gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm, layer_norm_grad, matmul,
-        matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan,
-        read_ids, read_view, recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, sigmoid,
-        sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus, softplus_grad,
-        split_grad_put, split_slice, sqrt_grad, ssm_scan, trap_mix, unary, write_view, HostScalar,
-        Slice, DEFAULT_NORM_EPS,
+        arity, attention, attention_grad, binary, conv1d_causal, embedding, embedding_grad, gelu,
+        gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm,
+        layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj,
+        mimo_rank_proj_grad, mimo_scan, read_ids, read_view, recip_grad, reduce_to, rms_norm,
+        rms_norm_grad, rope, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad,
+        softplus, softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, trap_mix, unary,
+        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3191,6 +3335,70 @@ mod kernels {
         write_view(&yv.dims, &out, gout.device())
     }
 
+    pub(crate) struct RefAttention;
+
+    impl ReferenceKernel for RefAttention {
+        fn kind(&self) -> OpKind {
+            OpKind::Attention
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [q, k, v] = inputs else {
+                return Err(arity("attention", 3, inputs.len()));
+            };
+            let qs = read_view::<E>(q)?;
+            let ks = read_view::<E>(k)?;
+            let vs = read_view::<E>(v)?;
+            let (dims, out) = attention(&qs, &ks, &vs)?;
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(AttentionAdjoint))
+        }
+    }
+
+    /// 注意力反向：saved 为前向 `[q, k, v]`；返回同序 `[dq, dk, dv]`。
+    pub(crate) struct AttentionAdjoint;
+
+    impl Adjoint for AttentionAdjoint {
+        fn name(&self) -> &str {
+            "attention"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("attention adjoint", grad_out)?;
+            let (q, k, v) = saved_three("attention adjoint saved", saved)?;
+            let grads = match gout.dtype() {
+                DType::F32 => attention_grad_typed::<f32>(gout, q, k, v)?,
+                DType::F64 => attention_grad_typed::<f64>(gout, q, k, v)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(grads)
+        }
+    }
+
+    fn attention_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        q: &TensorView,
+        k: &TensorView,
+        v: &TensorView,
+    ) -> Result<Vec<TensorView>> {
+        let g = read_view::<E>(gout)?;
+        let qs = read_view::<E>(q)?;
+        let ks = read_view::<E>(k)?;
+        let vs = read_view::<E>(v)?;
+        let (dq, dk, dv) = attention_grad(&qs, &ks, &vs, &g)?;
+        let dq_v = write_view(&qs.dims, &dq, gout.device())?;
+        let dk_v = write_view(&ks.dims, &dk, gout.device())?;
+        let dv_v = write_view(&vs.dims, &dv, gout.device())?;
+        Ok(vec![dq_v, dk_v, dv_v])
+    }
+
     pub(crate) struct RefGelu;
 
     impl ReferenceKernel for RefGelu {
@@ -3606,11 +3814,11 @@ mod bridge {
     //! 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表，并登记参考档回退实现。
 
     use super::kernels::{
-        RefAdd, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu,
-        RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
-        RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
-        RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
-        RefSub, RefTrapMix, ReferenceKernel,
+        RefAdd, RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate,
+        RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate,
+        RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved,
+        RefRopePairwise, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt,
+        RefSsmScan, RefSub, RefTrapMix, ReferenceKernel,
     };
     use crate::api::ExecutionContext;
     use crate::api::{Kernel, OpKey, Operator};
@@ -3728,6 +3936,7 @@ mod bridge {
             ("ref-rms-norm", RefRmsNorm),
             ("ref-layer-norm", RefLayerNorm),
             ("ref-softmax", RefSoftmax),
+            ("ref-attention", RefAttention),
             ("ref-gelu", RefGelu),
             ("ref-embedding", RefEmbedding),
             ("ref-conv1d-causal", RefConv1dCausal),
@@ -4089,14 +4298,14 @@ mod tests {
     };
     use super::kernels::ReferenceKernel;
     use super::kernels::{
-        AddAdjoint, ClampMaxAdjoint, EmbeddingAdjoint, GateAdjoint, GemvAdjoint, HeavyTailAdjoint,
-        LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MimoRankProjAdjoint, MulAdjoint,
-        RecipAdjoint, RefAdd, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate,
-        RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate,
-        RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved,
-        RefRopePairwise, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt,
-        RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint, SigmoidAdjoint, SoftmaxAdjoint,
-        SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
+        AddAdjoint, AttentionAdjoint, ClampMaxAdjoint, EmbeddingAdjoint, GateAdjoint, GemvAdjoint,
+        HeavyTailAdjoint, LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MimoRankProjAdjoint,
+        MulAdjoint, RecipAdjoint, RefAdd, RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding,
+        RefFp8Matmul, RefGate, RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum,
+        RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
+        RefRopeHalved, RefRopePairwise, RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus,
+        RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint, SigmoidAdjoint,
+        SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -4207,6 +4416,7 @@ mod tests {
             OpKind::RmsNorm,
             OpKind::LayerNorm,
             OpKind::Softmax,
+            OpKind::Attention,
             OpKind::Gelu,
             OpKind::Embedding,
             OpKind::RoPE,
@@ -4232,7 +4442,6 @@ mod tests {
         }
 
         let unimplemented = [
-            OpKind::Attention,
             OpKind::RouteTopK,
             OpKind::Quantize,
             OpKind::Dequantize,
@@ -4626,6 +4835,25 @@ mod tests {
             assert!((v - e).abs() < 1e-5);
         }
         assert!(values.iter().sum::<f32>() - 1.0 < 1e-5);
+    });
+
+    crate::rstest!(reference_attention_causal_masks_future_keys, [] {
+        // L=2, Dh=2, 单头 2 维几何 `[L,Dh]`；inv_sqrt(2)。
+        // q0=[1,0], q1=[0,1]；k0=[1,0], k1=[0,1]；v0=[1,2], v1=[3,4]。
+        let q = view_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let k = view_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let v = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefAttention
+            .run_typed::<f32>(&[q, k, v], &ctx)
+            .expect("attention runs");
+        let values = read_f32(&out[0]);
+        // t=0 只 attend v0。
+        assert!((values[0] - 1.0).abs() < 1e-5);
+        assert!((values[1] - 2.0).abs() < 1e-5);
+        // t=1：softmax([0, 1/√2])，a0≈0.33024, a1≈0.66976。
+        assert!((values[2] - 2.3396).abs() < 1e-3);
+        assert!((values[3] - 3.3395).abs() < 1e-3);
     });
 
     crate::rstest!(reference_gelu_matches_erf_formula, [] {
@@ -5657,6 +5885,27 @@ mod tests {
         let grad = read_f32(&grads[0]);
         assert!((grad[0] - 0.1875).abs() < 1e-6);
         assert!((grad[1] + 0.1875).abs() < 1e-6);
+    });
+
+    crate::rstest!(attention_adjoint_backpropagates_q_k_v, [] {
+        // 同前向几何：L=2, Dh=2 单头；gout 仅 t=1 第 0 维为 1。
+        let q = view_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let k = view_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let v = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let gout = view_f32(&[2, 2], &[0.0, 0.0, 1.0, 0.0]);
+        let grads = AttentionAdjoint
+            .apply(&[gout], &[q, k, v])
+            .expect("attention adjoint applies");
+        assert_eq!(grads.len(), 3);
+        let dv = read_f32(&grads[2]);
+        // dv[i,0] = a[1,i]·gout1[0]：a0≈0.33024, a1≈0.66976。
+        assert!((dv[0] - 0.33024).abs() < 1e-3);
+        assert!((dv[2] - 0.66976).abs() < 1e-3);
+        for slot in &grads {
+            let g = read_f32(slot);
+            assert_eq!(g.len(), 4);
+            assert!(g.iter().all(|x| x.is_finite()));
+        }
     });
 
     crate::rstest!(rms_norm_adjoint_weight_grad, [] {

@@ -4076,3 +4076,39 @@ SNN 仅后置边缘后端算子槽。
 
 - `docs/architecture-mixer-iteration-round9-12-2026-12-04.md`（R9–R12 契约/梯度流/TOML 样例/
   验证矩阵）。
+
+## 19.59 P0 注意力参考轨前向 oracle + q/k/v adjoint 对拍（2026-12-04 round74）
+
+### 19.59.1 落地内容
+
+- **host 前向 `attention`**：`q/k/v` 同形 `[L,H,Dh]`，2 维退化为单头 `[L,Dh]`；
+  `scores = inv_sqrt_dh·Σ_d q·k`，`i>t` 因果屏蔽，沿键维 softmax，`out = Σ_i a·v`；
+  输出维同 q。投影（w_q/w_k/w_v/w_o）梯度仍归上层 `Matmul` adjoint，本算子边界只到输入
+  `[q,k,v] → out`。
+- **host 反向 `attention_grad`**：saved `[q,k,v]` 内确定性重放注意力权重（不扩展 tape saved
+  槽位；中间量快照缺口仍登记独立项）；`dv = Σ_t a·gout`，`da = Σ_d gout·v`，softmax 残差
+  `ds = a·(da − Σ_j a·da)`，`dq/dk = inv_sqrt Σ ds·k/q`；因果位 `i>t` 置零；返回同序
+  `[dq,dk,dv]`。
+- **参考内核 `RefAttention` + `AttentionAdjoint`**：照 `ReferenceKernel` 三方法范式；精度下钻
+  F32/F64，其余 dtype `UnsupportedDtype`；adjoint 经 `saved_three` 解包三输入。
+- **接线**：factory 键 `ref-attention`；`.cargo/device/registry.toml` 新增 native fallback
+  条目；选核覆盖清单 `implemented` 收 Attention、`unimplemented` 移除；registry 计数断言
+  39 / native 32 / fallback 29 / exact 3。
+- **对拍用例**：`reference_attention_causal_masks_future_keys`（L=2,Dh=2 单头，t=0 只 attend
+  v0，t=1 softmax 后加权 V）；`attention_adjoint_backpropagates_q_k_v`（gout 仅 t=1 第 0 维
+  为 1，解析校验 dv 两槽注意力权重分量，dq/dk 形状对齐且有限）。
+
+### 19.59.2 回归回执
+
+- `cargo clean` 后：lib default 1106 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1106 / 0 / 7；bin `llm` 81 / 0；testkit 169 / 0 / 22；agent 18 / 0；
+  xtask 40 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error，仅既有 `src/std/i18n.rs` 一条 `explicit_auto_deref` warning（非本轮引入）；
+  `cargo fmt --all --check` clean。
+
+### 19.59.3 边界与后置
+
+- 首版单批、2/3 维兼容（H=1 退化）；批量化、多头 benchmark 形状集后置。
+- 注意力权重未存前向快照，反向重放；批量/状态/路由分数的 saved 槽扩展仍为独立缺口（§28.6）。
+- 落地顺序：P0 注意力（本轮）→ P1 MoE/层间编排/统一状态 → P2 delta 线性/层内双路；SNN/EP/
+  融合内核后置。
