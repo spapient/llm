@@ -683,6 +683,11 @@ mod native {
     //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
     //                                    const float* x,float* y);
     //   int                  llm_host_unregister(void* p,size_t n); // 可选，持久 pin 释放联动
+    //   long long           llm_alloc(size_t bytes,int dtype);    // 可选，分配设备缓冲，返回登记表索引，-1 失败
+    //   int                  llm_free(long long index);           // 可选，释放登记表索引，未知项幂等返 -1
+    //   int                  llm_upload(long long dst,const void* host,size_t bytes); // 可选，host→device
+    //   int                  llm_download(long long src,void* host,size_t bytes);     // 可选，device→host
+    //   int                  llm_destroy();                       // 可选，复位静态登记表缓存，幂等
 
     use super::*;
     use crate::alloc::cache::LazyCache;
@@ -3866,6 +3871,35 @@ mod tests {
         assert!(!driver.supports(&gpu));
         assert!(driver.open(&gpu).is_err());
         assert!(driver.handle(&gpu).is_err());
+    });
+
+    // 桥档案符号契约回归网：纯文本解析 native 四族 `<stack>.toml` 内嵌 source，
+    // 不触发编译 / 真机；设备族 + 缓冲族符号在位即通过，锁住回填不回退。
+    crate::rstest!(native_bridge_buffer_symbols_present, [] {
+        use crate::meta::archive_paths;
+        use crate::std::toml::{extract, parse};
+
+        const DEVICE: [&str; 3] = ["llm_dev_count", "llm_dev_name", "llm_dev_handle"];
+        const BUFFER: [&str; 5] = [
+            "llm_alloc",
+            "llm_free",
+            "llm_upload",
+            "llm_download",
+            "llm_destroy",
+        ];
+        let dir = archive_paths().driver.parent().expect("driver archive parent");
+        for stack in ["metal", "cuda", "musa", "sycl"] {
+            let text = std::fs::read_to_string(dir.join(format!("{stack}.toml")))
+                .expect("bridge archive");
+            let table = parse(&text).expect("valid toml");
+            let src: String = extract(&table, "source").expect("embedded source");
+            for sym in DEVICE {
+                assert!(src.contains(sym), "{stack} 缺设备符号 {sym}");
+            }
+            for sym in BUFFER {
+                assert!(src.contains(sym), "{stack} 缺缓冲符号 {sym}");
+            }
+        }
     });
 
     #[cfg(any(
