@@ -162,7 +162,31 @@ mod tests {
     use crate::nn::{Embedding, LayerKind, LayerSpec, Linear, Sequential};
     use crate::prof::operator::AttrMap;
     use crate::prof::parameter::Parameter;
-    use crate::weight::FormatKind;
+    use crate::test::fixture_f32;
+    use crate::weight::{FormatKind, WeightEntry};
+
+    /// 按蓝图参数规格递归生成全 1 参考权重袋：条目键为点分路径，维度取规格 dims（任意轴置 1）。
+    fn fill_spec_bag(bag: &mut WeightBag, spec: &LayerSpec, parent: &str) {
+        let path = if parent.is_empty() {
+            spec.name.clone()
+        } else {
+            format!("{parent}.{}", spec.name)
+        };
+        for ps in &spec.params {
+            let dims: Vec<usize> = ps.dims.iter().map(|&d| d.max(1)).collect();
+            let numel = dims.iter().product::<usize>().max(1);
+            let key = if path.is_empty() {
+                ps.name.clone()
+            } else {
+                format!("{path}.{}", ps.name)
+            };
+            let view = fixture_f32(&dims, &vec![1.0; numel]);
+            bag.insert(key, WeightEntry::new(view)).expect("bag insert");
+        }
+        for child in &spec.children {
+            fill_spec_bag(bag, child, &path);
+        }
+    }
 
     fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
         let storage = Storage::from_host_f32(elems.to_vec(), DeviceId::cpu());
@@ -236,11 +260,23 @@ mod tests {
     });
 
     crate::rstest!(shipped_archive_assembles_single_root, [] {
-        // 随仓 nn.toml + module.toml 经装载 → 校验 → 装配闭环，空袋装出单 root 参考轨模型。
+        // 随仓 nn.toml + module.toml 经装载 → 校验 → 装配闭环；按蓝图参数规格填参考袋，
+        // 装出单 root 参考轨模型。
         let archive = NnArchive::load().expect("shipped archive loads");
         assert_eq!(archive.layers.len(), 1);
-        assert_eq!(archive.layers[0].kind, LayerKind::Sequential);
-        let bag = WeightBag::new(FormatKind::Torch);
+        let root = &archive.layers[0];
+        assert_eq!(root.kind, LayerKind::Sequential);
+        assert_eq!(
+            root.children.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(),
+            vec![LayerKind::Embedding, LayerKind::RmsNorm, LayerKind::Linear]
+        );
+
+        // 族登记回填默认 eps：rms_norm 族条目携带默认属性，条目同键优先、默认仅补缺。
+        let norm_family = archive.family(&LayerKind::RmsNorm).expect("rms_norm family");
+        assert_eq!(norm_family.attrs.f32("eps"), Some(1e-5));
+
+        let mut bag = WeightBag::new(FormatKind::Torch);
+        fill_spec_bag(&mut bag, root, "");
         AssembledModel::from_shipped_archive(&bag).expect("shipped archive assembles");
     });
 }

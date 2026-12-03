@@ -2,14 +2,38 @@
 #
 # 族名 ↔ 注册表键、enabled 开关、默认属性与参数树前缀；新增同类架构在此追加登记条目，
 # 不必为每族在 Rust 侧写配置结构体。族工厂闭包仍经注册表登记（见 `nn::registry::builtin_registry`）。
+#
+# `attrs` 为族默认属性：装配期只回填蓝图条目未声明的同键，条目同键优先；`prefix` 为参数树
+# 路径前缀（本轮仅登记，按名权重前缀回填归 VarBuilder 轨）。
 
 [meta]
 schema_version = 1
 
-# 随仓蓝图用到的三族：enabled 常驻注册表；无参叶子无默认超参，`attrs` 留待带参数族回填。
 [[family]]
 kind = "sequential"
 enabled = true
+
+[[family]]
+kind = "embedding"
+enabled = true
+
+[[family]]
+kind = "linear"
+enabled = true
+
+[[family]]
+kind = "rms_norm"
+enabled = true
+
+[family.attrs]
+eps = 1e-5
+
+[[family]]
+kind = "layer_norm"
+enabled = true
+
+[family.attrs]
+eps = 1e-5
 
 [[family]]
 kind = "gelu"
