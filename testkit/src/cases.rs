@@ -652,6 +652,7 @@ mod tests {
     use llm::registry::Dispatcher;
     use llm::rstest;
     use llm::shape::MemoryLayout;
+    use std::collections::HashSet;
 
     /// 尚未落地的基准执行体：依赖内核注册表 / 执行上下文装配链，待接线后补夹具。
     /// 白名单外出现未注册名即视为拼写漂移或漏注册，测试失败，不静默空跑。
@@ -733,6 +734,23 @@ mod tests {
                     spec.name
                 );
             }
+        }
+    });
+
+    // 反向闭集：白名单内每个 bench 执行体都被档案声明，防注册项漏挂档案入口形成游离。
+    // iaí 为 bench 子集（仅确定性小算子），不做反向覆盖要求。
+    rstest!(bench_registry_all_declared_in_archive, [] {
+        let archive = CaseArchive::load().expect("case archive loads");
+        let declared: HashSet<&str> = archive
+            .layer(Layer::Bench)
+            .iter()
+            .map(|spec| spec.executor.as_str())
+            .collect();
+        for exec in Layer::Bench.executors() {
+            assert!(
+                declared.contains(exec),
+                "bench 执行体 {exec:?} 未在档案声明，档案入口无法覆盖"
+            );
         }
     });
 
