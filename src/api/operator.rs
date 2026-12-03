@@ -2,7 +2,7 @@
 //!
 //! 继承链：[`ExecutionContext`] → [`Operator`] → [`Kernel`]；[`OpKey`] 为注册精确键，
 //! [`ExecutableKernel`] 是图编译产物持有的前向句柄。选核 / 执行族见 [`crate::api::dispatch`]，
-//! 通信族见 [`crate::api::communicator`]。
+//! 通信族见 [`crate::api::protocol`]。
 
 use crate::api::contract::{Inputs, Outputs, Port, Result};
 use crate::device::framework::Capability;

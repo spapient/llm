@@ -5,15 +5,15 @@
 //! [`crate::context`]、[`crate::registry`]、[`crate::reference`]。
 //!
 //! [`contract`] 集中存放跨端口复用的公共基座；[`operator`] 为算子 / 内核族，
-//! [`dispatch`] 为选核 / 执行族，[`communicator`] 为集合通信族。所有端口方法吃擦除
+//! [`dispatch`] 为选核 / 执行族，[`protocol`] 为集合通信族。所有端口方法吃擦除
 //! [`TensorView`]，类型化（`E`-typed）通道待真实后端与类型化缓冲落地后再进泛型核心层。
 
-pub mod communicator;
 pub mod contract;
 pub mod dispatch;
 pub mod operator;
+pub mod protocol;
 
-pub use communicator::{CollectiveCommunicator, Communicator, P2PCommunicator, ReduceOp};
 pub use contract::{Inputs, Outputs, Port};
 pub use dispatch::{KernelRegistry, KernelRunner, KernelSelector};
 pub use operator::{ExecutableKernel, ExecutionContext, Kernel, OpKey, Operator};
+pub use protocol::{CollectiveCommunicator, Communicator, P2PCommunicator, ReduceOp};
