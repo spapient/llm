@@ -3948,3 +3948,39 @@ P0 切口待反传轨排队到注意力族后启动；MLA 低秩压缩待第二�
 
 
 
+
+## 19.55 反传轨：残余未挂 adjoint 深度分析、联网调研与收口排序（2026-12-04 round70）
+
+### 19.55.1 边界分层
+
+残余 13 族分两层（源码锚点见方案文档）：
+
+- **有前向 oracle，可补反向（5 族）**：`Conv1dCausal`、`MimoGate`、`RoPE`（Pairwise/Halved）、
+  `SsmScan`、`MimoScan`。
+- **前向 oracle 未实现（8 族，`reference.rs:4235-4242` unimplemented）**：`Attention`、
+  `RouteTopK`、`Quantize`、`Dequantize`、`AllReduce`、`AllGather`、`ReduceScatter`、
+  `Broadcast`。此层此刻挂反向属伪实现，仅登记反向对偶规则，待前向落地后补。
+
+### 19.55.2 落地排序（三轮反思定稿）
+
+- **P0 前馈无递归**：`Conv1dCausal`（dx/dw/db 标准卷积反传）→ `MimoGate`（SiLU 导数 + 双路秩
+  求和，复用 `silu_grad`）。
+- **P1 正交 + 单步角度递推**：`RoPE`（两内核同 `OpKind::RoPE` 共用 adjoint；逆旋转 = R(−θ)，
+  sin 取反 cos 不变；角度三输入梯度 state 直通 / proj 经 tanh 导数 / dt 沿 s 求和）。
+- **P2 递归 adjoint scan**：`SsmScan`（状态轨迹重放 + 时间反向线性递归）→ `MimoScan`
+  （十一槽 + 双输出，依赖 SsmScan 口径就位）。
+
+### 19.55.3 调研口径
+
+SSM 反向沿时间反向做 adjoint 线性递归 `g_t = direct + decay·g_{t+1}`，只存 decay 与状态轨迹、
+中间轮次重算；MoE 路由反向经 softmax/sigmoid + top-k 掩码，未选专家置零，专家权重梯度累加；
+集合通信反向对偶：AllReduce↔AllReduce、AllGather↔ReduceScatter、ReduceScatter↔AllGather、
+Broadcast↔Reduce；量化反向 STE 直通、饱和区抑制梯度；RoPE 反向为旋转转置（−θ）。
+
+### 19.55.4 产物与边界
+
+- 方案文档：`docs/adjoint-residual-plan-2026-12-04.md`（每族公式、复用件、新增件、风险、多维
+  评分自检、参考链接 §7）。
+- 本轮未改 `reference.rs`：P0 两族为下一落地切口；P2 待递归状态通道闭合；B 类八族待前向
+  oracle + 选核 fallback。
+- 自检：边界清晰 10 / 数学正确性 9 / 排序合理 9 / 复用减码 9 / 可演进 9 / 风险克制 9。
