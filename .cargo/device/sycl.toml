@@ -23,6 +23,77 @@ source = '''
 #include <cstring>
 #include <string>
 #include <mutex>
+#include <vector>
+
+// ---- 设备缓冲登记表：索引复用空槽，Rust 侧只存 i64 索引，不解引用裸指针 ----
+struct LlmEntry { void* ptr; size_t len; };
+static std::mutex buf_mtx;
+static std::vector<LlmEntry> buf_reg;
+
+static sycl::queue& buf_queue() {
+    static sycl::queue q(sycl::gpu_selector_v);
+    return q;
+}
+
+// 按字节数分配 shared USM 缓冲，登记到表并返回索引；零字节 / 分配失败返 -1。dtype 标签首版保留。
+LLM_EXPORT long long llm_alloc(size_t bytes, int dtype) {
+    (void)dtype;
+    if (bytes == 0) return -1;
+    sycl::queue& q = buf_queue();
+    void* p = sycl::malloc_shared(bytes, q);
+    if (!p) return -1;
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    for (size_t i = 0; i < buf_reg.size(); ++i) {
+        if (!buf_reg[i].ptr) { buf_reg[i] = LlmEntry{p, bytes}; return (long long)i; }
+    }
+    buf_reg.push_back(LlmEntry{p, bytes});
+    return (long long)(buf_reg.size() - 1);
+}
+
+// 释放登记表索引；未知 / 已释放项幂等返 -1，成功返 0。
+LLM_EXPORT int llm_free(long long index) {
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    if (index < 0 || (size_t)index >= buf_reg.size()) return -1;
+    LlmEntry& e = buf_reg[(size_t)index];
+    if (!e.ptr) return -1;
+    sycl::free(e.ptr, buf_queue());
+    e.ptr = nullptr;
+    e.len = 0;
+    return 0;
+}
+
+// host → device：dst 索引、host 指针、字节数；越界 / 空指针 / 长度不足返 -1。shared USM 主机直访。
+LLM_EXPORT int llm_upload(long long dst, const void* host, size_t bytes) {
+    if (dst < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    if ((size_t)dst >= buf_reg.size() || !buf_reg[(size_t)dst].ptr) return -1;
+    if (buf_reg[(size_t)dst].len < bytes) return -1;
+    std::memcpy(buf_reg[(size_t)dst].ptr, host, bytes);
+    return 0;
+}
+
+// device → host：src 索引、host 输出指针、字节数；越界 / 空指针 / 长度不足返 -1。
+LLM_EXPORT int llm_download(long long src, void* host, size_t bytes) {
+    if (src < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    if ((size_t)src >= buf_reg.size() || !buf_reg[(size_t)src].ptr) return -1;
+    if (buf_reg[(size_t)src].len < bytes) return -1;
+    std::memcpy(host, buf_reg[(size_t)src].ptr, bytes);
+    return 0;
+}
+
+// 复位登记表；queue 保留至进程退出析构；幂等返 0。
+LLM_EXPORT int llm_destroy() {
+    std::lock_guard<std::mutex> lock(buf_mtx);
+    sycl::queue& q = buf_queue();
+    for (auto& e : buf_reg) {
+        if (e.ptr) sycl::free(e.ptr, q);
+        e.ptr = nullptr;
+        e.len = 0;
+    }
+    buf_reg.clear();
+    return 0;
+}
 
 LLM_EXPORT int llm_dev_count() {
     try {
