@@ -2,6 +2,7 @@
 
 > 状态：动工前拆解，**未写生产码**。本文只做字段级改动点、接缝与待裁决盘点，供 S3a 定稿后落码。
 > 落地注记（2026-12-04，本机 Metal 模板）：未走 `VendorDriver` 注入槽，分配/上下行经内核 `Ctx/bridge` 收口为 `DevBuf` 句柄（定稿 A）；`alloc/free/upload/download` 槽在 `Bridge` 解析，native  VendorKernel 读取，libloading 族仍 `None` 降级。句柄显式 `release`、幂等置 `-1`，首版不挂 `Drop`（裁决 6.4）。`Storage::alloc` 设备分支未接通，设备缓冲由内核侧产出（定稿 A）。
+> 回填进展（2026-12-04）：native 四族 metal/cuda/musa/sycl 缓冲族 `alloc/free/upload/download/destroy` 五符号已在各自 `.cargo/device/<stack>.toml` 内嵌源码齐备；Rust 侧 `Bridge` 五槽通用 dlsym 承接、`DevBuf` 既有消费，零 Rust 改动。`driver.rs` 顶层文本级契约回归用例 `native_bridge_buffer_symbols_present` 免编译免真机锁定四族回填不回退（default features 下可跑）。仍缺：`sgemm_idx` 设备端 GEMM 与 `softmax` 仅 metal 接通，cuda/musa/sycl 待远端批次；opencl/vulkan/rocm libloading 族 Ctx 只持设备快照不持库，缓冲/算子槽 `None` 降级（裁决 6.3）。桥 C++ 编译与真机数值对拍留 region41(CUDA)/sha1(MUSA)/Win(SYCL) 远端批次，本机无 nvcc/mcc/icpx 不自检。
 > 关联：`phase2-a1-s1s3-ffi-contract.md`（FFI 契约定稿）、`phase2-a1-x2-metal-gap.md`（G1–G9 缺口）。
 > 基线：NCLOC 24993 / 82，633 passed / 8 skipped / 0 failed。
 

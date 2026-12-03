@@ -35,6 +35,8 @@
 
 类型别名命名沿用 `Fn*` 惯例；设备缓冲索引走 `i64`（非负为有效登记项，`-1` 失败），跨边界后转 `usize` 存入 `NativeHandle.raw` / `Foreign.opaque`（64 位平台，与现有 `raw: usize` 口径一致，不裸指针逃逸）；队列句柄位仍为 `u64`。
 
+> 实现状态（2026-12-04）：`destroy/alloc/free/upload/download` 五槽已在 `Bridge` 解析并由 `DevBuf`/`native::destroy` 消费；`queue`（`FnQueue`/`llm_queue`）为首版预留契约，实现侧未预埋无消费槽，待常驻队列复用批再接。
+
 ### 3.2 `NativeDriver` 补 `close`（`driver.rs:84-93`）
 
 ```rust
