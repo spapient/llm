@@ -2522,6 +2522,63 @@ mod musa {
             }
         });
 
+        // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
+        crate::rstest!(musa_buffer_roundtrip, [] {
+            let _ = context();
+            let b = native::bridge("musa").expect("native bridge");
+            let alloc = b.alloc.expect("llm_alloc");
+            let free = b.free.expect("llm_free");
+            let upload = b.upload.expect("llm_upload");
+            let download = b.download.expect("llm_download");
+            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+            let bytes = src.len() * 4;
+            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
+            let idx = unsafe { alloc(bytes, 0) };
+            assert!(idx >= 0, "device alloc failed");
+            let mut back = vec![0f32; src.len()];
+            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
+            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
+            assert_eq!(rc1, 0);
+            assert_eq!(rc2, 0);
+            assert_eq!(back, src);
+            let _ = unsafe { free(idx) };
+        });
+
+        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
+        crate::rstest!(musa_sgemm_idx_matches_reference, [] {
+            let _ = context();
+            let b = native::bridge("musa").expect("native bridge");
+            let alloc = b.alloc.expect("llm_alloc");
+            let free = b.free.expect("llm_free");
+            let upload = b.upload.expect("llm_upload");
+            let download = b.download.expect("llm_download");
+            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
+            let (m, k, n) = (3usize, 4, 2);
+            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
+            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
+            let a_bytes = m * k * 4;
+            let b_bytes = k * n * 4;
+            let c_bytes = m * n * 4;
+            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
+            let ai = unsafe { alloc(a_bytes, 0) };
+            let bi = unsafe { alloc(b_bytes, 0) };
+            let ci = unsafe { alloc(c_bytes, 0) };
+            assert!(ai >= 0 && bi >= 0 && ci >= 0);
+            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
+            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
+            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
+            assert_eq!(rc, 0, "indexed GEMM failed");
+            let mut out = vec![0f32; m * n];
+            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
+            for i in [ai, bi, ci] {
+                let _ = unsafe { free(i) };
+            }
+            let av = f32_view(&[m, k], &a);
+            let bv = f32_view(&[k, n], &bb);
+            let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
+            assert_close(&out, &expected);
+        });
+
         // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
         crate::rstest!(musa_production_assembly_wires_gpu_and_cpu, [] {
             if context().is_none() {
