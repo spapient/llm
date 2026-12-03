@@ -1,7 +1,8 @@
-//! 基准边界契约：bench / iai 两个 harness 共用的待测操作面与工作量口径。
+//! 基准边界契约：bench / iai 两个 harness 共用的待测操作面与工作量口径，连同主机 CPU
+//! 纯逻辑夹具。
 //!
-//! 本层只定义抽象契约，不承载具体夹具；harness 经泛型 `B: Boundary` 装配报告，
-//! 不为每个夹具各写一套实现。夹具一律落在主机 CPU 参考路径，不触设备侧句柄。
+//! harness 经泛型 `B: Boundary` 装配报告，不为每个夹具各写一套实现；夹具一律落在主机
+//! CPU 参考路径，不触设备侧句柄。
 
 /// 基准边界契约：待测操作 + 标签 + 归属区域 + 每轮工作量，与具体 harness（wall-clock / 确定性）解耦。
 pub trait Boundary {
@@ -49,5 +50,156 @@ impl<T: Boundary> BoundaryOp for T {
 
     fn ops_per_iter(&self) -> u64 {
         Boundary::ops_per_iter(self)
+    }
+}
+
+// ── 主机 CPU 纯逻辑夹具：std 叶子热路径，无后端句柄依赖 ──────────────────────
+
+use std::collections::HashMap;
+use std::hint::black_box;
+
+use llm::std::rng::Rng;
+
+/// 单轮输入字节规模（4 KiB）：保证 release 下单轮耗时可测，又不撑大采样预算。
+const BENCH_BYTES: usize = 4096;
+
+/// 确定性模式填充的输入缓冲；不依赖 PRNG，避免夹具自身采样干扰被测耗时。
+fn fixture_bytes() -> Vec<u8> {
+    (0..BENCH_BYTES).map(|i| (i % 251) as u8).collect()
+}
+
+/// CRC-32 流式吸收：每轮对 4 KiB 缓冲续算并取末态。
+pub struct CrcAbsorb {
+    bytes: Vec<u8>,
+}
+
+impl CrcAbsorb {
+    pub fn new() -> Self {
+        Self {
+            bytes: fixture_bytes(),
+        }
+    }
+}
+
+impl Boundary for CrcAbsorb {
+    const LABEL: &'static str = "std_crc32_absorb";
+    const AREA: &'static str = "std";
+
+    fn step(&mut self, _iter: u64) {
+        let mut crc = llm::std::crc::Crc32::new();
+        crc.update(&self.bytes);
+        black_box(crc.finish());
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        BENCH_BYTES
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        BENCH_BYTES as u64
+    }
+}
+
+/// SHA-256 一次性摘要：每轮对 4 KiB 缓冲产出定长摘要。
+pub struct Sha256Digest {
+    bytes: Vec<u8>,
+}
+
+impl Sha256Digest {
+    pub fn new() -> Self {
+        Self {
+            bytes: fixture_bytes(),
+        }
+    }
+}
+
+impl Boundary for Sha256Digest {
+    const LABEL: &'static str = "std_sha256_digest";
+    const AREA: &'static str = "std";
+
+    fn step(&mut self, _iter: u64) {
+        black_box(llm::std::sha2::digest(&self.bytes));
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        BENCH_BYTES
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        BENCH_BYTES as u64
+    }
+}
+
+/// 确定性 PRNG 采样：每轮抽取 16 个 64 位值并跨轮累加，防止序列被消除。
+pub struct RngSample {
+    rng: llm::std::rng::XorShift64,
+    accum: u64,
+}
+
+impl RngSample {
+    pub fn new() -> Self {
+        Self {
+            rng: llm::std::rng::XorShift64::new(24_301),
+            accum: 0,
+        }
+    }
+}
+
+impl Boundary for RngSample {
+    const LABEL: &'static str = "std_rng_sample";
+    const AREA: &'static str = "std";
+
+    fn step(&mut self, _iter: u64) {
+        let mut acc = self.accum;
+        for _ in 0..16 {
+            acc = acc.wrapping_add(self.rng.next_u64());
+        }
+        self.accum = acc;
+        black_box(acc);
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        16
+    }
+}
+
+/// JSON 编解码往返：固定小对象序列化后再解析，产物一并黑盒防消除。
+pub struct JsonRoundtrip {
+    value: llm::std::json::Json,
+    encoded: String,
+}
+
+impl JsonRoundtrip {
+    pub fn new() -> Self {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "name".to_owned(),
+            llm::std::json::Json::Str("attention".to_owned()),
+        );
+        entries.insert("heads".to_owned(), llm::std::json::Json::Num(8.0));
+        entries.insert("active".to_owned(), llm::std::json::Json::Bool(true));
+        entries.insert("scale".to_owned(), llm::std::json::Json::Num(0.125));
+        let value = llm::std::json::Json::Obj(entries);
+        let encoded = llm::std::json::encode(&value);
+        Self { value, encoded }
+    }
+}
+
+impl Boundary for JsonRoundtrip {
+    const LABEL: &'static str = "std_json_roundtrip";
+    const AREA: &'static str = "std";
+
+    fn step(&mut self, _iter: u64) {
+        let text = llm::std::json::encode(&self.value);
+        let parsed = llm::std::json::parse(&text);
+        black_box((text, parsed.is_ok()));
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        self.encoded.len()
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
     }
 }

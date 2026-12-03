@@ -71,3 +71,13 @@ fn emit(report: &IaiReport) {
         fmt_duration(report.summary.max),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::cases::{CrcAbsorb, JsonRoundtrip, RngSample, Sha256Digest};
+
+    iai!(iai_crc32_absorb, CrcAbsorb::new());
+    iai!(iai_sha256_digest, Sha256Digest::new());
+    iai!(iai_rng_sample, RngSample::new());
+    iai!(iai_json_roundtrip, JsonRoundtrip::new());
+}

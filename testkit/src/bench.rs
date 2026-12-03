@@ -101,3 +101,13 @@ fn emit(report: &BenchReport) {
         eprintln!("{line}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::cases::{CrcAbsorb, JsonRoundtrip, RngSample, Sha256Digest};
+
+    bench!(crc32_absorb, CrcAbsorb::new());
+    bench!(sha256_digest, Sha256Digest::new());
+    bench!(rng_sample, RngSample::new());
+    bench!(json_roundtrip, JsonRoundtrip::new());
+}
