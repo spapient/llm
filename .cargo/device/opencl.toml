@@ -5,8 +5,9 @@
 #      系统 OpenCL ICD（无编译桥，全平台可用，含 macOS OpenCL 1.2）。
 #   2) L4 算子：native 引擎把下方 source 编译为动态库（无 build.rs、无后端专属加载码），
 #      运行期 dlopen 并按统一契约 dlsym（llm_dev_count / llm_dev_name /
-#      llm_dev_handle / llm_cap_flags / llm_sgemm / llm_hgemm）。桥内再动态解析 OpenCL 符号，
-#      因此编译只需要 C++ 编译器，不需要 OpenCL SDK / 头文件 / OpenCL.lib。
+#      llm_dev_handle / llm_cap_flags / llm_sgemm / llm_hgemm / llm_sgemm_idx，
+#      缓冲族 llm_alloc / llm_free / llm_upload / llm_download / llm_destroy）。桥内再动态
+#      解析 OpenCL 符号，因此编译只需要 C++ 编译器，不需要 OpenCL SDK / 头文件 / OpenCL.lib。
 #
 # 内核选型与调优结论见 src/device/README.md 的 OpenCL 段：Intel 核显大矩阵
 # sgemm_xe（128×64 tile / 8×8 每线程 / BK=16 / SG8 / 1D N-fastest swizzle）是
@@ -40,6 +41,7 @@ source = '''
 #include <stdlib.h>
 #include <string.h>
 #include <mutex>
+#include <vector>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -648,8 +650,9 @@ struct Engine {
     Buf ha, hb, hc; // fp16 驻留（容量按字节计）
 };
 
-// sgemm/hgemm 共用一个引擎与一把锁（进程级单例）。
+// sgemm/hgemm/缓冲族共用一个引擎与一把锁（进程级单例）。
 static std::mutex g_engine_mtx;
+static Engine *g_engine = NULL;
 
 static Engine *engine_create() {
     int idx = compute_index();
@@ -705,10 +708,23 @@ static Engine *engine_create() {
     return e;
 }
 
+// 懒初始化引擎单例；创建失败保持 NULL，调用方按 -1 回退主机参考。
+static Engine *get_engine() {
+    if (!g_engine) g_engine = engine_create();
+    return g_engine;
+}
+
+static void buf_release(Engine *e, Buf *buf) {
+    (void)e;
+    if (buf->dev) clReleaseMemObject(buf->dev);
+    buf->dev = nullptr;
+    buf->cap = 0;
+}
+
 static int ensure_dev(Engine *e, Buf *buf, size_t bytes) {
     const size_t need = bytes;
     if (need <= buf->cap) return 0;
-    if (buf->dev) clReleaseMemObject(buf->dev);
+    buf_release(e, buf);
     cl_int rc = 0;
     buf->dev = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, need, NULL, &rc);
     if (rc != 0 || !buf->dev) {
@@ -717,6 +733,155 @@ static int ensure_dev(Engine *e, Buf *buf, size_t bytes) {
     }
     buf->cap = need;
     return 0;
+}
+
+// 按形状选内核并填 global / local work size：Intel 大矩阵 sgemm_xe，其余大矩阵
+// sgemm_block，小矩阵 16×16 baseline。
+static cl_kernel select_kernel(Engine *e, int m, int n, int k,
+                               size_t gws[2], size_t lws[2]) {
+    const int64_t tiles = (int64_t)m * (int64_t)n;
+    if (m >= 64 && n >= 64 && k >= 16 && tiles >= 8192) {
+        if (e->intel) {
+            gws[0] = ((size_t)m + 127) / 128 * (((size_t)n + 63) / 64) * 8;
+            gws[1] = 16;
+            lws[0] = 8;
+            lws[1] = 16;
+            return e->xe;
+        }
+        gws[0] = (((size_t)m + 63) / 64) * 16;
+        gws[1] = (((size_t)n + 63) / 64) * 16;
+        lws[0] = 16;
+        lws[1] = 16;
+        return e->block;
+    }
+    gws[0] = (((size_t)m + 15) / 16) * 16;
+    gws[1] = (((size_t)n + 15) / 16) * 16;
+    lws[0] = 16;
+    lws[1] = 16;
+    return e->base;
+}
+
+// 绑定三枚缓冲（arg 0/1/2）与形状（arg 3/4/5 = m/n/k）。
+static int set_gemm_args(cl_kernel kern, cl_mem a, cl_mem b, cl_mem c,
+                         int m, int n, int k) {
+    if (clSetKernelArg(kern, 0, sizeof(cl_mem), &a) != 0 ||
+        clSetKernelArg(kern, 1, sizeof(cl_mem), &b) != 0 ||
+        clSetKernelArg(kern, 2, sizeof(cl_mem), &c) != 0)
+        return -3;
+    if (clSetKernelArg(kern, 3, sizeof(int), &m) != 0 ||
+        clSetKernelArg(kern, 4, sizeof(int), &n) != 0 ||
+        clSetKernelArg(kern, 5, sizeof(int), &k) != 0)
+        return -3;
+    return 0;
+}
+
+// 提交 NDRange 并阻塞等待队列完成；分派失败 -4，队列同步失败 -5。
+static int launch_gemm(Engine *e, cl_kernel kern, size_t gws[2], size_t lws[2]) {
+    cl_int rc = clEnqueueNDRangeKernel(e->queue, kern, 2, NULL, gws, lws, 0, NULL, NULL);
+    if (rc != 0) return -4;
+    return clFinish(e->queue) == 0 ? 0 : -5;
+}
+
+// ── 登记表缓冲族：alloc 返回登记索引，上下行经阻塞 DMA；索引版 GEMM 直取三枚登记缓冲 ──
+struct LlmEntry { Buf buf; size_t bytes; bool alive; };
+static std::vector<LlmEntry> buf_reg;
+
+// 按字节创建设备缓冲并登记，返回索引；引擎 / 零字节 / 创建失败返 -1。dtype 标签首版保留。
+LLM_EXPORT long long llm_alloc(size_t bytes, int dtype) {
+    (void)dtype;
+    if (bytes == 0) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+    LlmEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    if (ensure_dev(e, &entry.buf, bytes) != 0) return -1;
+    entry.bytes = bytes;
+    entry.alive = true;
+    for (size_t i = 0; i < buf_reg.size(); ++i) {
+        if (!buf_reg[i].alive) { buf_reg[i] = entry; return (long long)i; }
+    }
+    buf_reg.push_back(entry);
+    return (long long)(buf_reg.size() - 1);
+}
+
+// 释放登记表索引；未知 / 已释放项幂等返 -1，成功返 0。
+LLM_EXPORT int llm_free(long long index) {
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    if (index < 0 || (size_t)index >= buf_reg.size()) return -1;
+    LlmEntry &en = buf_reg[(size_t)index];
+    if (!en.alive) return -1;
+    Engine *e = get_engine();
+    if (e) buf_release(e, &en.buf);
+    en.alive = false;
+    en.bytes = 0;
+    return 0;
+}
+
+// host → device：dst 索引、host 指针、字节数；越界 / 空指针 / 长度不足 / 拷贝失败返 -1/-2。
+LLM_EXPORT int llm_upload(long long dst, const void *host, size_t bytes) {
+    if (dst < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    if ((size_t)dst >= buf_reg.size() || !buf_reg[(size_t)dst].alive) return -1;
+    LlmEntry &en = buf_reg[(size_t)dst];
+    if (en.bytes < bytes) return -1;
+    Engine *e = get_engine();
+    if (!e) return -1;
+    return clEnqueueWriteBuffer(e->queue, en.buf.dev, CL_TRUE, 0, bytes, host, 0, NULL,
+                                NULL) == 0
+               ? 0
+               : -2;
+}
+
+// device → host：src 索引、host 输出指针、字节数；越界 / 空指针 / 长度不足 / 拷贝失败返 -1/-2。
+LLM_EXPORT int llm_download(long long src, void *host, size_t bytes) {
+    if (src < 0 || host == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    if ((size_t)src >= buf_reg.size() || !buf_reg[(size_t)src].alive) return -1;
+    LlmEntry &en = buf_reg[(size_t)src];
+    if (en.bytes < bytes) return -1;
+    Engine *e = get_engine();
+    if (!e) return -1;
+    return clEnqueueReadBuffer(e->queue, en.buf.dev, CL_TRUE, 0, bytes, host, 0, NULL,
+                               NULL) == 0
+               ? 0
+               : -2;
+}
+
+// 复位登记表；引擎资源保留至进程退出析构；幂等返 0。
+LLM_EXPORT int llm_destroy() {
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    for (auto &en : buf_reg) {
+        if (en.alive && e) buf_release(e, &en.buf);
+        en.alive = false;
+        en.bytes = 0;
+    }
+    buf_reg.clear();
+    return 0;
+}
+
+// 设备索引版 GEMM：a/b/c 为登记表索引；数据已在设备缓冲内，桥内不再上传输入，
+// 结果留在 c 缓冲由 Rust download 回主机。选核 / 绑参 / 提交复用 sgemm 同一辅助。
+LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
+                             long long a_idx, long long b_idx, long long c_idx) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_engine_mtx);
+    Engine *e = get_engine();
+    if (!e) return -1;
+    if (a_idx < 0 || b_idx < 0 || c_idx < 0) return -1;
+    size_t ai = (size_t)a_idx, bi = (size_t)b_idx, ci = (size_t)c_idx;
+    if (ai >= buf_reg.size() || bi >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+    LlmEntry &ea = buf_reg[ai];
+    LlmEntry &eb = buf_reg[bi];
+    LlmEntry &ec = buf_reg[ci];
+    if (!ea.alive || !eb.alive || !ec.alive) return -1;
+    size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
+    if (ea.bytes < na * 4 || eb.bytes < nb * 4 || ec.bytes < nc * 4) return -1;
+    size_t gws[2], lws[2];
+    cl_kernel kern = select_kernel(e, m, n, k, gws, lws);
+    if (set_gemm_args(kern, ea.buf.dev, eb.buf.dev, ec.buf.dev, m, n, k) != 0) return -3;
+    return launch_gemm(e, kern, gws, lws);
 }
 
 LLM_EXPORT int llm_dev_count() {
@@ -747,40 +912,11 @@ LLM_EXPORT int llm_cap_flags(int idx) {
 LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, float *c) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
     std::lock_guard<std::mutex> lock(g_engine_mtx);
-    static Engine *e = engine_create();
+    Engine *e = get_engine();
     if (!e) return -1;
     const size_t na = (size_t)m * (size_t)k;
     const size_t nb = (size_t)k * (size_t)n;
     const size_t nc = (size_t)m * (size_t)n;
-
-    // 内核与 launch 形状：Intel 大矩阵走 sgemm_xe，其余大矩阵 sgemm_block，
-    // 小矩阵 16x16 baseline（避免整块 tile 的浪费）。
-    const int64_t tiles = (int64_t)m * (int64_t)n;
-    cl_kernel kern;
-    size_t gws[2], lws[2];
-    if (m >= 64 && n >= 64 && k >= 16 && tiles >= 8192) {
-        if (e->intel) {
-            kern = e->xe; // BM=128 BN=64，lws=(XE_LN=8, XE_LM=16)，1D N-fastest grid
-            const size_t mt = ((size_t)m + 127) / 128;
-            const size_t nt = ((size_t)n + 63) / 64;
-            gws[0] = mt * nt * 8;
-            gws[1] = 16;
-            lws[0] = 8;
-            lws[1] = 16;
-        } else {
-            kern = e->block; // BM=BN=64，lws=16x16
-            gws[0] = (((size_t)m + 63) / 64) * 16;
-            gws[1] = (((size_t)n + 63) / 64) * 16;
-            lws[0] = 16;
-            lws[1] = 16;
-        }
-    } else {
-        kern = e->base; // TILE=16
-        gws[0] = (((size_t)m + 15) / 16) * 16;
-        gws[1] = (((size_t)n + 15) / 16) * 16;
-        lws[0] = 16;
-        lws[1] = 16;
-    }
 
     // 统一设备缓冲 + 阻塞 DMA 拷贝：UHD750 上实测与 USE_HOST_PTR / SVM 零拷贝
     // 同档（核显共享内存，差异被时钟噪声淹没），且语义严格正确——USE_HOST_PTR
@@ -794,21 +930,16 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float *a, const float *b, fl
         clEnqueueWriteBuffer(e->queue, e->b.dev, CL_TRUE, 0, nb * sizeof(float), b, 0, NULL,
                              NULL) != 0)
         return -3;
-    if (clSetKernelArg(kern, 0, sizeof(cl_mem), &e->a.dev) != 0 ||
-        clSetKernelArg(kern, 1, sizeof(cl_mem), &e->b.dev) != 0 ||
-        clSetKernelArg(kern, 2, sizeof(cl_mem), &e->c.dev) != 0)
-        return -3;
-    cl_int rc = 0;
-    if (clSetKernelArg(kern, 3, sizeof(int), &m) != 0 ||
-        clSetKernelArg(kern, 4, sizeof(int), &n) != 0 ||
-        clSetKernelArg(kern, 5, sizeof(int), &k) != 0)
-        return -3;
-    rc = clEnqueueNDRangeKernel(e->queue, kern, 2, NULL, gws, lws, 0, NULL, NULL);
-    if (rc != 0) return -4;
+
+    size_t gws[2], lws[2];
+    cl_kernel kern = select_kernel(e, m, n, k, gws, lws);
+    if (set_gemm_args(kern, e->a.dev, e->b.dev, e->c.dev, m, n, k) != 0) return -3;
+    int launch = launch_gemm(e, kern, gws, lws);
+    if (launch != 0) return launch;
     if (clEnqueueReadBuffer(e->queue, e->c.dev, CL_TRUE, 0, nc * sizeof(float), c, 0, NULL,
                             NULL) != 0)
         return -6;
-    return clFinish(e->queue) == 0 ? 0 : -5;
+    return 0;
 }
 
 // ── FP16 GEMM ───────────────────────────────────────────────────────────────
@@ -865,7 +996,7 @@ LLM_EXPORT int llm_hgemm(int m, int n, int k, const uint16_t *a, const uint16_t 
     if (m <= 0 || n <= 0 || k <= 0) return 0;
     {
         std::lock_guard<std::mutex> lock(g_engine_mtx);
-        static Engine *e = engine_create();
+        Engine *e = get_engine();
         if (!e) return -1;
         // 与 f16 内核 tile 对齐：BM=128、BN=32、BK=16；不满足则走下方 fp32 回退。
         if (e->k16 && e->intel && m % 128 == 0 && n % 32 == 0 && k % 16 == 0) {
