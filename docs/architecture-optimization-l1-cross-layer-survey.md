@@ -356,17 +356,33 @@ H-ctx-b：`context` 层号 0→2（同 `device/engine/pipeline`），trait 与 `
   FrameworkArchive/DriverArchive/FirmwareArchive/KernelArchive/DriverBinding/LinkMode`。
 - 共性：`ProfileConfig` 单 struct 混三层概念——L0 中立画像（`precision/parallel/quant/engine/operators`）、
   L2 档案聚合、L1 训练配置（:808 `TrainConfig` 族），属职责混杂（M4 单文件多变化原因），非纯值类型错位。
-- 候选 **H-prof**：拆分 profile（纯画像判定留 L0 / 档案装配聚合上调 L2），或将 Archive 条目类型下沉 L0
-  中立档案定义；落地前需核 Archive 类型自包含度与 `merge`（:813）三层合并对拍。
-- 证伪条件：拆分破坏 `ProfileConfig::merge` 三层合并语义；或 Archive 条目隐含装配耦合无法下沉。
+
+**#126 复核（只读测绘，零生产码改动）三方案阻塞定性：**
+
+- **甲 Archive 条目族下沉 L0**：条目值类型依赖已核全为 L0——`capability::CapabilityFlag`、`dtype::DType`、
+  `identity::{DeviceId,DeviceKind,Framework,IsaPreference}`、`prof::operator::OpKind`、`strategy::KernelStrategy`、`std`；
+  `registry.rs` 内无 `Platform/FrameworkAdapter/Arc<dyn>` 装配回环。阻塞点：`registry.rs` 2114 行，值条目 / TOML
+  `parse_*` / `validate` / `merge_by_key` / 测试全交织；`framework.rs` 装配实现把 Archive 条目作为入参深度消费
+  （`all(archive)`、`from_archives(...)`、`compiled(frameworks)`）。单轮切值块 diff 超限，需先分离解析/校验辅助归属，列 P2 分轮结构负债。
+- **乙 拆分 `ProfileConfig`（画像 / 档案聚合 / train 三结构体）**：波及 `merge`（:813）三层合并、`resolve`（:832）校验、
+  `load_device_file` 装载链路；持有/传参方含 `registry::from_profile`、`pipeline::assemble_dispatcher`、
+  `context::from_profile`、`cli/app.rs` 六字段直读、`driver.rs` 七处 `load_shipped`。拆分会增跨结构体接线代码，
+  违反 C5 净增为负；属装配链路结构重构，列后批结构负债，本轮不落地。
+- **丙 `profile` 模块层号上调 L2**：可使 `profile→device` 同层合法，但残留 `profile→train`（L1）反向边，且把
+  `precision/parallel/quant/engine/operators` 纯中立画像字段抬错层，违反职责单一（C2）；不采纳。
+
+- 证伪条件（落地轮）：拆分破坏 `ProfileConfig::merge` 三层合并语义；或 Archive 条目隐含装配耦合无法下沉；
+  或下沉后条目族反向引用 `device`/`strategy` 装配实现产生新环。
 
 ### 13.3 profile → train：训练配置跨层混入
 
 - `profile.rs:35/:808` `TrainConfig/LossConfig/LossSet/LrSchedulerConfig/OptimizerConfig`，
   `ProfileConfig.train` 聚 L1 训练配置。归属同上 H-prof 拆分边界。
+- **#126 复核**：`train` 字段生产段零外部消费方（grep 除 `train/` 段与 `profile.rs` 自身无命中），属预留能力，
+  按 C1 不得删；根因是 `ProfileConfig` 作为配置根聚三层概念。随乙方案拆分一并处置，本轮保留，不单独动 `train`。
 
-> 本轮（#124）未改生产代码；H-ctx 面小、依赖清晰，可先行；H-prof 牵涉 profile 拆分与 Archive 自包含度复核，
-> 列后一批。`reference` 隔离段不触。
+> 本轮（#126）未改生产代码；H-ctx-b 已落地（R21，cross 5→4）。H-prof 三方案均有结构性阻塞：甲分轮可切值块、
+> 乙波及装配传参链且增接线、丙错层留反向；列 P2/结构负债。`reference` 隔离段不触。
 
 
 
