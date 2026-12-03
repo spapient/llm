@@ -175,7 +175,10 @@ fn read_bytes<const N: usize>(block: &[u8], at: usize) -> Result<[u8; N]> {
     let raw = block
         .get(at..at + N)
         .ok_or_else(|| FrameError::Format("quant block scale truncated".into()))?;
-    Ok(raw.try_into().unwrap())
+    let arr: [u8; N] = raw
+        .try_into()
+        .map_err(|_| FrameError::Format("quant block bytes length mismatch".into()))?;
+    Ok(arr)
 }
 
 /// 读块内 2 字节小端 f16 标量。
@@ -190,8 +193,11 @@ fn read_f32(block: &[u8], at: usize) -> Result<f32> {
 
 /// 读 4 字节小端 u32（5-bit 高位平面）；越界按 0 处理（调用方切片已预检）。
 fn read_u32(block: &[u8], at: usize) -> u32 {
-    let raw = block.get(at..at + 4).unwrap_or(&[0; 4]);
-    u32::from_le_bytes(raw.try_into().unwrap())
+    let mut arr = [0u8; 4];
+    if let Some(slice) = block.get(at..at + 4) {
+        arr.copy_from_slice(slice);
+    }
+    u32::from_le_bytes(arr)
 }
 
 /// 块内最小值 / 最大值；空块调用方已由 `check_sizes` 排除。
@@ -697,10 +703,13 @@ fn make_q3_quants(x: &[f32], l: &mut [i8], do_rmse: bool) -> f32 {
 }
 
 /// Q3_K 12 字节 6-bit 尺度解包为 16 个有符号 8-bit 尺度（对齐 ggml `aux` 重排）。
-fn unpack_q3_scales(raw: &[u8]) -> [i8; 16] {
+fn unpack_q3_scales(raw: &[u8]) -> Result<[i8; 16]> {
     let mut aux = [0u32; 4];
     for k in 0..3 {
-        aux[k] = u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
+        let seg = raw[k * 4..k * 4 + 4]
+            .try_into()
+            .map_err(|_| FrameError::Format("q3 scales length mismatch".into()))?;
+        aux[k] = u32::from_le_bytes(seg);
     }
     let tmp = aux[2];
     aux[2] = ((aux[0] >> 4) & 0x0f0f_0f0f) | (((tmp >> 4) & 0x0303_0303) << 4);
@@ -711,7 +720,7 @@ fn unpack_q3_scales(raw: &[u8]) -> [i8; 16] {
     for (i, slot) in scales.iter_mut().enumerate() {
         *slot = (aux[i / 4] >> (8 * (i % 4))) as i8;
     }
-    scales
+    Ok(scales)
 }
 
 /// 四路 2-bit 码打包进 32 字节：每字节合入 `l` 相隔 64 的四个槽位，低位在前。
@@ -885,7 +894,7 @@ fn de_q3_k(block: &[u8], out: &mut [f32]) -> Result<()> {
     let hm = slice_at(block, 0, 32, "q3_K hmask")?;
     let q = slice_at(block, 32, 64, "q3_K quants")?;
     let raw = slice_at(block, 96, 12, "q3_K scales")?;
-    let aux = unpack_q3_scales(raw);
+    let aux = unpack_q3_scales(raw)?;
     let mut is = 0;
     let mut mask = 1u8;
     for window in 0..2 {
