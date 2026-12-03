@@ -5,7 +5,7 @@
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::remote::RemoteTransport;
+use crate::std::remote::{check_range, RemoteTransport};
 use crate::std::wire::RangeSource;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -92,20 +92,8 @@ impl LazySource for LazyOwned {
     }
 
     fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("lazy source: range overflow".into()))?;
-        let chunk = self
-            .0
-            .get(offset..end)
-            .ok_or_else(|| FrameError::Format("lazy source: range out of bounds".into()))?;
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "lazy source: capacity {} != {len}",
-                out.len()
-            )));
-        }
-        out.copy_from_slice(chunk);
+        let end = check_range(self.0.len(), offset, len, out, "lazy source")?;
+        out.copy_from_slice(&self.0[offset..end]);
         Ok(())
     }
 }
@@ -145,18 +133,7 @@ impl LazySource for LazyFile {
     }
 
     fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("lazy file: range overflow".into()))?;
-        if end > self.len {
-            return Err(FrameError::Format("lazy file: range out of bounds".into()));
-        }
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "lazy file: capacity {} != {len}",
-                out.len()
-            )));
-        }
+        check_range(self.len, offset, len, out, "lazy file")?;
         let mut guard = self
             .file
             .lock()
@@ -277,23 +254,8 @@ impl LazySource for LazyMmap {
     }
 
     fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("lazy mmap: range overflow".into()))?;
-        if end > self.block.len() {
-            return Err(FrameError::Format("lazy mmap: range out of bounds".into()));
-        }
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "lazy mmap: capacity {} != {len}",
-                out.len()
-            )));
-        }
-        let chunk = self
-            .block
-            .bytes()
-            .get(offset..end)
-            .ok_or_else(|| FrameError::Format("lazy mmap: range out of bounds".into()))?;
+        let end = check_range(self.block.len(), offset, len, out, "lazy mmap")?;
+        let chunk = &self.block.bytes()[offset..end];
         out.copy_from_slice(chunk);
         Ok(())
     }
@@ -320,20 +282,7 @@ impl LazySource for LazyRemote {
     }
 
     fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("lazy remote: range overflow".into()))?;
-        if end > self.len {
-            return Err(FrameError::Format(
-                "lazy remote: range out of bounds".into(),
-            ));
-        }
-        if out.len() != len {
-            return Err(FrameError::Format(format!(
-                "lazy remote: capacity {} != {len}",
-                out.len()
-            )));
-        }
+        check_range(self.len, offset, len, out, "lazy remote")?;
         self.transport.read_range(offset, len, out)
     }
 }
