@@ -86,16 +86,16 @@ fn write_value(value: &Json, out: &mut String) {
             out.push(']');
         }
         Json::Obj(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
+            let mut entries: Vec<(&String, &Json)> = map.iter().collect();
+            entries.sort_by_key(|(key, _)| *key);
             out.push('{');
-            for (i, key) in keys.iter().enumerate() {
+            for (i, (key, value)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 write_str(key, out);
                 out.push(':');
-                write_value(map.get(*key).expect("key present"), out);
+                write_value(value, out);
             }
             out.push('}');
         }
