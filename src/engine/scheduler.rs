@@ -80,9 +80,16 @@ impl Scheduler {
 
     /// 执行一步调度：混合 running decode 与 waiting prefill。
     pub fn schedule(&mut self, kv: &PagedKvManager) -> Batch {
-        // ① running 续算；已完成的移出（KV 由引擎释放）。
+        let decode = self.recycle_running();
+        self.sort_waiting();
+        let prefill = self.admit_waiting(kv, decode.len());
+        Batch { prefill, decode }
+    }
+
+    /// ① running 续算分拣：已完成的移入 finished（KV 由引擎回收），其余留在 running 进 decode。
+    fn recycle_running(&mut self) -> Vec<u64> {
         let mut decode = Vec::new();
-        let mut kept_running = Vec::new();
+        let mut kept = Vec::new();
         for mut req in self.running.drain(..) {
             if req.is_finished() {
                 req.state = RequestState::Finished;
@@ -90,12 +97,15 @@ impl Scheduler {
             } else {
                 req.state = RequestState::Running;
                 decode.push(req.id);
-                kept_running.push(req);
+                kept.push(req);
             }
         }
-        self.running = kept_running;
+        self.running = kept;
+        decode
+    }
 
-        // ② 候选 waiting 按策略排序。
+    /// ② 候选 waiting 按调度策略排序。
+    fn sort_waiting(&mut self) {
         match self.config.policy {
             SchedulePolicy::Fcfs => {}
             SchedulePolicy::Priority => {
@@ -110,12 +120,15 @@ impl Scheduler {
                     .sort_by_key(|r| std::cmp::Reverse(r.prefix_match_len));
             }
         }
+    }
 
-        // ③ 预算约束：批大小 + 新 token 数。
+    /// ③ 预算准入：按批大小 + token 预算 + KV 余量把 waiting 准入进 prefill；
+    /// 入队即完成的直接交接回收，未准入的留回 waiting。
+    fn admit_waiting(&mut self, kv: &PagedKvManager, decode_len: usize) -> Vec<u64> {
         let mut prefill = Vec::new();
-        let mut used_tokens = decode.len();
         let mut admitted = Vec::new();
-        let mut remaining_waiting = Vec::new();
+        let mut remaining = Vec::new();
+        let mut used_tokens = decode_len;
 
         for mut req in self.waiting.drain(..) {
             // 入队即达完成条件（如 max_new = 0）的请求不进批次，直接交接回收。
@@ -131,14 +144,13 @@ impl Scheduler {
                 prefill.push(req.id);
                 admitted.push(req);
             } else {
-                remaining_waiting.push(req);
+                remaining.push(req);
             }
         }
 
-        self.waiting = remaining_waiting;
+        self.waiting = remaining;
         self.running.extend(admitted);
-
-        Batch { prefill, decode }
+        prefill
     }
 
     /// 状态快照（调试 / 监控用）。

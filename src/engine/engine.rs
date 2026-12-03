@@ -138,13 +138,7 @@ impl Engine {
     /// 执行一步：调度 → 分配 KV → 模型前向 → 采样 → 解码 → 回收结束请求。
     pub fn step(&mut self) -> Result<Vec<EngineOutput>> {
         let batch = self.scheduler.schedule(&self.kv);
-
-        // prefill 阶段按 prompt 长度分配 KV 块。
-        for &id in &batch.prefill {
-            if let Some(req) = self.scheduler.get_mut(id) {
-                self.kv.alloc(id, req.prompt.len())?;
-            }
-        }
+        self.alloc_prefill(&batch.prefill)?;
 
         // 本步活跃请求 = prefill ∪ decode；先快照序列与采样配置，避免在持有调度器
         // 可变借用期间跨模型 / 采样器 / 分词器调用，借用边界清晰、无别名泄漏。
@@ -188,11 +182,25 @@ impl Engine {
             });
         }
 
-        // 回收调度器判定结束的请求块。
+        self.recycle_finished();
+        Ok(outputs)
+    }
+
+    /// prefill 阶段按 prompt 长度分配 KV 块。
+    fn alloc_prefill(&mut self, prefill: &[u64]) -> Result<()> {
+        for &id in prefill {
+            if let Some(req) = self.scheduler.get_mut(id) {
+                self.kv.alloc(id, req.prompt.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 回收调度器判定结束的请求块。
+    fn recycle_finished(&mut self) {
         for finished in self.scheduler.take_finished() {
             self.kv.free(finished.id);
         }
-        Ok(outputs)
     }
 
     pub fn config(&self) -> &EngineConfig {

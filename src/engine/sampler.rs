@@ -100,7 +100,10 @@ impl Sampler for TopPSampler {
             *p /= mass;
         }
 
-        let last = alive.last().expect("nucleus non-empty").0;
+        let last = alive
+            .last()
+            .map(|(id, _)| *id)
+            .ok_or_else(|| FrameError::InvalidState("nucleus alive empty after mask".into()))?;
         let u = self.rng.next_f32();
         let mut cum = 0.0;
         for (id, p) in alive {
