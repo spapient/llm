@@ -14,6 +14,7 @@ use crate::prof::operator::{AttrMap, AttrValue};
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
+use crate::std::toml::{extract, extract_or, reject_unknown, Table};
 use crate::weight::WeightBag;
 
 use super::layer::{Layer, LayerRegistry};
@@ -231,11 +232,7 @@ impl MambaArch {
         let rank = opt_usize(ssm, "mimo_rank", 1)?;
         let rope_fraction = opt_f64(ssm, "rope_fraction", 0.5) as f32;
 
-        let d_inner = expand * d_model;
-        if headdim == 0 || d_inner % headdim != 0 {
-            return Err(FrameError::shape_mismatch(&[d_inner], &[headdim]));
-        }
-        let heads = d_inner / headdim;
+        let heads = checked_heads(expand, d_model, headdim)?;
 
         Ok(Self {
             d_model,
@@ -252,6 +249,84 @@ impl MambaArch {
             rope_fraction,
         })
     }
+
+    /// 从档案 `[model]` 表装载栈级超参（档案轨，与 [`from_json`] 上游 config.json 轨并列）。
+    ///
+    /// 必需 `d_model / vocab / layers`；其余 SSM 口径缺省对齐 Mamba-3 出厂值。`heads` 等
+    /// 推导字段不由档案直读，经 [`checked_heads`] 对账；拼写漂移 / 类型不符 / 不可整除拒绝。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        reject_unknown(table, MODEL_ARCH_KEYS, "model")?;
+        let d_model = req_toml_usize(table, "d_model")?;
+        let vocab = req_toml_usize(table, "vocab")?;
+        let layers = req_toml_usize(table, "layers")?;
+        let intermediate = extract_or(table, "intermediate", d_model);
+        let d_state = extract_or(table, "d_state", 128);
+        let expand = extract_or(table, "expand", 2);
+        let headdim = extract_or(table, "headdim", 64);
+        let ngroups = extract_or(table, "ngroups", 1);
+        let rank = extract_or(table, "rank", 1);
+        let rope_fraction = extract_or::<f32>(table, "rope_fraction", 0.5);
+        let kernel = extract_or(table, "kernel", 0);
+        let heads = checked_heads(expand, d_model, headdim)?;
+        Ok(Self {
+            d_model,
+            d_state,
+            heads,
+            rank,
+            kernel,
+            vocab,
+            layers,
+            intermediate,
+            expand,
+            headdim,
+            ngroups,
+            rope_fraction,
+        })
+    }
+}
+
+/// 档案 `[model]` 段键白名单：只声明事实数值；`heads / d_inner / nheads / rope_angles`
+/// 为推导字段，不在档案直读。
+const MODEL_ARCH_KEYS: &[&str] = &[
+    "d_model",
+    "vocab",
+    "layers",
+    "intermediate",
+    "d_state",
+    "expand",
+    "headdim",
+    "ngroups",
+    "rank",
+    "rope_fraction",
+    "kernel",
+];
+
+/// 头数对账：内宽 `expand · d_model` 须可按 `headdim` 整除；溢出 / 除零 / 不可整除拒绝。
+fn checked_heads(expand: usize, d_model: usize, headdim: usize) -> Result<usize> {
+    let d_inner = expand
+        .checked_mul(d_model)
+        .ok_or_else(|| FrameError::InvalidState("model: d_inner overflow".into()))?;
+    if headdim == 0 || d_inner % headdim != 0 {
+        return Err(FrameError::shape_mismatch(&[d_inner], &[headdim]));
+    }
+    Ok(d_inner / headdim)
+}
+
+/// 从档案顶层表取可选 `[model]` 栈超参段；无该段返回 `None`（基础族蓝图不带栈配置）。
+pub fn arch_from_table(table: &Table) -> Result<Option<MambaArch>> {
+    match extract::<&Table>(table, "model") {
+        Some(model) => Ok(Some(MambaArch::from_table(model)?)),
+        None => Ok(None),
+    }
+}
+
+/// 档案必需非负整数字段；缺失 / 非整数 / 负值归到配置错误。
+fn req_toml_usize(table: &Table, key: &str) -> Result<usize> {
+    extract::<usize>(table, key).ok_or_else(|| {
+        FrameError::InvalidState(format!(
+            "model: `{key}` missing or not a non-negative integer"
+        ))
+    })
 }
 
 /// `in_proj` 单段列切片：段名、左闭右开列区间与段宽。
@@ -1015,6 +1090,112 @@ mod tests {
         let text = r#"{ "vocab_size": 32, "n_layer": 2, "ssm_cfg": {} }"#;
         let value = parse(text).expect("json parses");
         assert!(MambaArch::from_json(&value).is_err());
+    });
+
+    crate::rstest!(model_arch_parses_from_toml, [] {
+        // 档案轨 `[model]` 全字段装载；推导口径（d_inner / nheads / rope_angles / 段表总宽）
+        // 与上游 config.json 轨对齐，不重复写推导分支。
+        let text = r#"
+        [model]
+        d_model = 2048
+        vocab = 128256
+        layers = 24
+        intermediate = 3824
+        d_state = 128
+        expand = 2
+        headdim = 64
+        ngroups = 1
+        rank = 4
+        rope_fraction = 0.5
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let arch = arch_from_table(&table)
+            .expect("model loads")
+            .expect("model section present");
+
+        assert_eq!(arch.d_model, 2048);
+        assert_eq!(arch.vocab, 128256);
+        assert_eq!(arch.layers, 24);
+        assert_eq!(arch.intermediate, 3824);
+        assert_eq!(arch.d_state, 128);
+        assert_eq!(arch.expand, 2);
+        assert_eq!(arch.headdim, 64);
+        assert_eq!(arch.ngroups, 1);
+        assert_eq!(arch.rank, 4);
+        assert_eq!(arch.rope_fraction, 0.5);
+        assert_eq!(arch.d_inner(), 4096);
+        assert_eq!(arch.heads, 64);
+        assert_eq!(arch.nheads(), 64);
+        assert_eq!(arch.rope_angles(), 32);
+        assert_eq!(in_proj_width(&arch), 9440);
+    });
+
+    crate::rstest!(model_arch_fills_defaults_from_toml, [] {
+        // 最小 `[model]` 段：仅必需字段 + 显式 headdim；其余 SSM 口径缺省回填出厂值。
+        let text = r#"
+        [model]
+        d_model = 8
+        vocab = 32
+        layers = 2
+        headdim = 4
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let arch = arch_from_table(&table)
+            .expect("model loads")
+            .expect("model section present");
+
+        assert_eq!(arch.expand, 2);
+        assert_eq!(arch.headdim, 4);
+        assert_eq!(arch.ngroups, 1);
+        assert_eq!(arch.rank, 1);
+        assert_eq!(arch.rope_fraction, 0.5);
+        assert_eq!(arch.d_inner(), 16);
+        assert_eq!(arch.heads, 4);
+    });
+
+    crate::rstest!(model_arch_rejects_missing_required_field, [] {
+        let text = "[model]\nvocab = 32\nlayers = 2\n";
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        assert!(arch_from_table(&table).is_err());
+    });
+
+    crate::rstest!(arch_from_table_absent_model_returns_none, [] {
+        // 基础族蓝图档案不带 `[model]` 段：栈超参轨返回 None，不臆造默认栈。
+        let table = crate::std::toml::parse("[meta]\nschema_version = 1\n")
+            .expect("toml parses");
+        assert!(arch_from_table(&table).expect("no model section").is_none());
+    });
+
+    crate::rstest!(stack_spec_from_model_table_assembles_full_tree, [] {
+        // 档案 `[model]` → 栈超参 → 整树蓝图 → 递归填袋装配闭环；与程序式 stack_spec 轨同口径。
+        let text = r#"
+        [model]
+        d_model = 8
+        vocab = 16
+        layers = 1
+        intermediate = 12
+        d_state = 4
+        expand = 1
+        headdim = 4
+        ngroups = 1
+        rank = 2
+        rope_fraction = 0.5
+        "#;
+        let table = crate::std::toml::parse(text).expect("toml parses");
+        let arch = arch_from_table(&table)
+            .expect("model loads")
+            .expect("model section present");
+
+        let spec = stack_spec(&arch);
+        spec.validate().expect("stack spec valid");
+        let bag = bag_from_spec(&spec);
+        let registry = builtin_registry();
+        let model = assemble(&registry, &spec, &bag)
+            .expect("full tree assembles from model archive");
+
+        assert_eq!(model.children().len(), 1 + arch.layers + 2);
+        let names: Vec<&str> = model.children().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["embedding", "layer.0", "final_norm", "unembed"]);
     });
 
     fn mimo_1_5b_arch() -> MambaArch {

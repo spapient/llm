@@ -21,7 +21,8 @@ mod store;
 mod stub;
 
 pub use assembly::{
-    assemble, assemble_archive, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit,
+    arch_from_table, assemble, assemble_archive, in_proj_width, proj_splits, stack_spec, MambaArch,
+    ProjSplit,
 };
 pub use basic::{
     Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual, RmsNorm, Sequential, Softmax,
