@@ -1,6 +1,39 @@
 # ROCm 后端：libloading 直读 HIP 运行库（C ABI），无自编译桥源码 / 编译配方。
 # 驱动探测档案（库名双厂商分支、探测 / 驱动原语、符号表、句柄类别）统一登记在
-# `driver.toml` 的 `[[drivers]]` 条目内；本文件仅作后端占位锚点。
+# `driver.toml` 的 `[[drivers]]` 条目内；固件 / 能力画像见 `firmware.toml`，
+# 框架门控见 `framework.toml`。本文件仅作后端占位锚点与 L4 接口契约预留。
+#
+# ── 现状（L3，已接通枚举层；无 AMD 设备，真机对拍待 Linux + ROCm 环境）──────────
+# - Rust `driver.rs::rocm` 经 libloading 解析 `hipGetDeviceCount` / `hipDeviceGetName`
+#   枚举 GPU 型号；运行库缺失 / 无设备时 `context()` 安全返回 `None`，回退主机参考。
+# - L4 不接算子：当前机器无 ROCm / AMD GPU，不编译桥、不导出未验证算子符号（不伪接通）。
+#
+# ── L4 预留契约（接桥时对齐 CUDA / SYCL 同构模板，证据未到前不落代码）──────────
+# 统一 C ABI 符号（与其余 native 桥同口径，缺省符号由 Rust 侧降级主机指针路径）：
+#   设备族  llm_dev_count / llm_dev_name / llm_dev_handle / llm_cap_flags
+#   算子族  llm_sgemm / llm_hgemm / llm_sgemm_idx
+#   缓冲族  llm_alloc(bytes, dtype) -> i64 / llm_free(i64) -> i32
+#           llm_upload(i64, *const u8, usize) -> i32
+#           llm_download(i64, *mut u8, usize) -> i32 / llm_destroy() -> i32
+#
+# HIP 运行时映射（HIP 与 CUDA 绑定结构同构，C ABI 口径见 ROCm HIP 运行时手册）：
+#   alloc    ↔ hipMalloc(void** ptr, size_t size)
+#   free     ↔ hipFree(void* ptr)
+#   upload   ↔ hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice)
+#   download ↔ hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost)
+#   句柄     ↔ rocblas_create_handle(rocblas_handle*) / rocblas_destroy_handle(handle)
+#
+# rocBLAS GEMM 口径（C99 thin API，列主序 + 1-based，与 cuBLAS 同口径）：
+#   rocblasSgemm(handle, transA, transB, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc)。
+#   仓内为行主序 C = A·B：接桥时按列主序等价式对换 a=B、b=A、m/n 互换（不转置矩阵），
+#   与 cuBLAS 桥既先行主序转置等价式一致；half 路径接 `rocblasHgemm`。
+#
+# ── 验证前置条件（缺一不可，满足前不得回填算子符号 / 自写 HIP kernel）────────────
+#   1) Linux + AMD GPU（CDNA gfx9xx / RDNA gfx11xx）或海光 DCU；
+#   2) ROCm/HIP 运行库在位（`libamdhip64.so` / `libhygonhip64.so`，driver.toml 已列双分支）；
+#   3) rocBLAS 库在位；BLAS 路径无需 HIP 编译器，仅自写自定义 kernel 时才需 hipcc；
+#   4) 真机对拍：设备枚举 / 缓冲回环 / sgemm 与 host::matmul 容差一致 / 索引链路 GEMM。
+# 边界：softmax 不接桥（rocBLAS 不覆盖、无 DNN C ABI，红线不手写 kernel），走 reference 兜底。
 
 [meta]
 schema_version = 1
