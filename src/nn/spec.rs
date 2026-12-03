@@ -7,7 +7,8 @@ use crate::nn::kind::LayerKind;
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::std::error::{FrameError, Result};
 use crate::std::toml::{
-    enum_opt, extract, extract_array, extract_or, reject_unknown, required_str, table_array, Table,
+    enum_opt, extract, extract_array, extract_or, load_table, reject_unknown, required_str,
+    table_array, Table,
 };
 
 /// 单条参数规格：秩 / 维度画像 / 精度 / 可训练标记。`dims` 空表表示整层任意；
@@ -167,6 +168,24 @@ impl LayerSpec {
     }
 }
 
+/// 从层蓝图档案装载全部 `[[layer]]` 条目；档案缺失回退空清单（对标算子档案口径）。
+pub fn load_layer_specs(path: &str) -> Result<Vec<LayerSpec>> {
+    let table = load_table(path)?;
+    table_array(&table, "layer")
+        .iter()
+        .map(|t| LayerSpec::from_table(t))
+        .collect()
+}
+
+/// 经档案布局锚点装载随仓层蓝图档案；档案无条目时返回空清单。
+pub fn load_shipped_layer_specs() -> Result<Vec<LayerSpec>> {
+    let path = crate::meta::archive_paths()
+        .nn
+        .to_string_lossy()
+        .into_owned();
+    load_layer_specs(&path)
+}
+
 /// 层条目允许键；拼写漂移在解析期经 [`reject_unknown`] 暴露。
 const LAYER_KEYS: &[&str] = &[
     "kind", "name", "inputs", "outputs", "attrs", "params", "children", "op_chain",
@@ -311,6 +330,41 @@ mod tests {
         let entries = table_array(&table, "layer");
         let entry = &entries[0];
         assert!(LayerSpec::from_table(entry).is_err());
+    });
+
+    crate::rstest!(missing_archive_yields_empty_specs, [] {
+        let specs = load_layer_specs("/nonexistent/llm/nn-missing.toml")
+            .expect("missing archive falls back to empty");
+        assert!(specs.is_empty());
+    });
+
+    crate::rstest!(archive_collects_all_layer_entries, [] {
+        let table = parse(
+            r#"
+            [[layer]]
+            kind = "linear"
+            name = "a"
+
+            [[layer]]
+            kind = "rms_norm"
+            name = "b"
+            "#,
+        )
+        .expect("toml parses");
+        let entries = table_array(&table, "layer");
+        let specs = entries
+            .iter()
+            .map(|t| LayerSpec::from_table(t))
+            .collect::<Result<Vec<_>>>()
+            .expect("entries parse");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "a");
+        assert_eq!(specs[1].name, "b");
+    });
+
+    crate::rstest!(shipped_archive_loads_without_error, [] {
+        let specs = load_shipped_layer_specs().expect("shipped archive loads");
+        let _ = specs;
     });
 
     crate::rstest!(valid_spec_passes_invariants, [] {

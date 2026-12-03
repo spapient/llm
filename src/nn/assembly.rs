@@ -259,6 +259,21 @@ pub fn in_proj_width(arch: &MambaArch) -> usize {
     proj_splits(arch).last().map(|s| s.hi).unwrap_or(0)
 }
 
+/// SSM 两族（mixer / block）共享的几何 attrs：头数 / 头维 / 状态 / 秩 / 卷积核 / 分组 / 旋转角度。
+/// block 在此之上补残差、内宽与八段段表；mixer 直接复用。
+fn ssm_geom_attrs(arch: &MambaArch) -> AttrMap {
+    let mut attrs = AttrMap::default();
+    attrs.set("head", AttrValue::I64(arch.nheads() as i64));
+    attrs.set("dim", AttrValue::I64(arch.headdim as i64));
+    attrs.set("state", AttrValue::I64(arch.d_state as i64));
+    attrs.set("rank", AttrValue::I64(arch.rank as i64));
+    attrs.set("kernel", AttrValue::I64(arch.kernel as i64));
+    attrs.set("headdim", AttrValue::I64(arch.headdim as i64));
+    attrs.set("ngroups", AttrValue::I64(arch.ngroups as i64));
+    attrs.set("rope_angles", AttrValue::I64(arch.rope_angles() as i64));
+    attrs
+}
+
 /// 由架构超参生成顶层串联蓝图：`Embedding → N×MambaLayer → RmsNorm → Linear(unembed)`。
 ///
 /// 叶子参数规格只填可由超参直接确定的维度（嵌入 / 归一化 / 投影）；SSM 子层的段边界与
@@ -359,17 +374,9 @@ fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
     let mixer = mamba_mixer_spec("mixer", arch);
     let out_proj = linear_spec("out_proj", inner, arch.d_model, false);
 
-    let mut attrs = AttrMap::default();
-    attrs.set("head", AttrValue::I64(arch.nheads() as i64));
-    attrs.set("dim", AttrValue::I64(arch.headdim as i64));
-    attrs.set("state", AttrValue::I64(arch.d_state as i64));
-    attrs.set("rank", AttrValue::I64(arch.rank as i64));
-    attrs.set("kernel", AttrValue::I64(arch.kernel as i64));
+    let mut attrs = ssm_geom_attrs(arch);
     attrs.set("residual", AttrValue::Bool(true));
     attrs.set("inner", AttrValue::I64(inner as i64));
-    attrs.set("headdim", AttrValue::I64(arch.headdim as i64));
-    attrs.set("ngroups", AttrValue::I64(arch.ngroups as i64));
-    attrs.set("rope_angles", AttrValue::I64(arch.rope_angles() as i64));
     for split in proj_splits(arch) {
         attrs.set(
             format!("seg_{}", split.name),
@@ -394,15 +401,7 @@ fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
 }
 
 fn mamba_mixer_spec(name: &str, arch: &MambaArch) -> LayerSpec {
-    let mut attrs = AttrMap::default();
-    attrs.set("head", AttrValue::I64(arch.nheads() as i64));
-    attrs.set("dim", AttrValue::I64(arch.headdim as i64));
-    attrs.set("state", AttrValue::I64(arch.d_state as i64));
-    attrs.set("rank", AttrValue::I64(arch.rank as i64));
-    attrs.set("kernel", AttrValue::I64(arch.kernel as i64));
-    attrs.set("headdim", AttrValue::I64(arch.headdim as i64));
-    attrs.set("ngroups", AttrValue::I64(arch.ngroups as i64));
-    attrs.set("rope_angles", AttrValue::I64(arch.rope_angles() as i64));
+    let attrs = ssm_geom_attrs(arch);
     LayerSpec {
         kind: super::kind::LayerKind::MimoMixer,
         name: name.to_string(),
