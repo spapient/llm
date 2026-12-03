@@ -307,4 +307,24 @@ xtask 44/0，clippy 0 warning，fmt 净。`capability.rs` 唯一 crate 引用为
 - ΔL +6 为层级纠正必要接线（mod 声明、混合 use 拆分、七栈 cfg 内 L0/L2 分组），搬迁块 code 35=35 等量；
   无冗余抽象，列代码量残余负债备查。
 
+## 12. L2-1 采集器后缀修复与复测边清单（#123，快照 r9）
+
+`module_of`（audit.rs:65）后缀缺陷已修复：直挂 `src/` 的单文件模块名剥离 `.rs`，`layer_of` 正确归类；
+补 `module_of_strips_root_file_suffix` 断言。此为采集器正确性修复（实现注释既定语义），未改 M1–M5 定义；
+r8 cross=0 系旧口径漏判，r9 cross=5 为修正后真实值，非代码回退。
+
+修复后复测暴露 5 条真实边（cycles 0），性质待下一轮架构测绘裁决，本轮不改装配逻辑：
+
+| # | 边 | 行号 | 引用形式 | 待裁性质 |
+| --- | --- | --- | --- | --- |
+| 1 | profile → device | `profile.rs:20` | `FrameworkRegistry`（装配注册表） | 端口持有 / 非法反向待裁 |
+| 2 | profile → device | `profile.rs:21–24` | `DeviceArchive/DeviceConfig/DriverArchive/DriverBinding/FirmwareArchive/FrameworkAdapter/FrameworkArchive/KernelArchive/LinkMode` | 档案条目族跨层引用 |
+| 3 | profile → train | `profile.rs:35` | `LossConfig/LossSet/LrSchedulerConfig/OptimizerConfig/TrainConfig` | 层级归属（profile 是否应含训练配置族） |
+| 4 | reference → device | `reference.rs:4847`（`mod bridge`） | `FrameworkArchive/KernelArchive` | reference 隔离段，另案 |
+| 5 | context → device | `context.rs:8` | `FrameworkAdapter`（装配契约 trait） | 端口持有 vs 非法反向待裁 |
+
+r9 五数：L 35504/154，D 2065/44/0.0012，R 594/1060=0.5604，A cycles 0 / cross 5 / pub 1060，Q 60/7/70/1；
+lib 1116/7/0，testkit 172/22/0，xtask 45，clippy 0，fmt 净。
+
+
 

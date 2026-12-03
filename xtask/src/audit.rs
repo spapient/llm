@@ -69,13 +69,14 @@ fn module_of(path: &Path) -> String {
         .or_else(|_| path.strip_prefix("xtask/src"))
         .or_else(|_| path.strip_prefix("testkit/src"))
         .or_else(|_| path.strip_prefix("agent/src"));
-    match rel.ok().and_then(|r| r.components().next()) {
+    let name = match rel.ok().and_then(|r| r.components().next()) {
         Some(first) => first.as_os_str().to_string_lossy().into_owned(),
         None => parts
             .last()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-    }
+    };
+    name.strip_suffix(".rs").unwrap_or(&name).to_owned()
 }
 
 /// 切出生产段：首个 `#[cfg(test)]` 或 `mod tests` 之前的行。
@@ -493,6 +494,12 @@ mod tests {
     rstest!(production_lines_cut_at_test_module, [] {
         let lines = vec!["let a = 1;".into(), "#[cfg(test)]".into(), "mod tests {".into()];
         assert_eq!(production_lines(&lines).len(), 1);
+    });
+
+    rstest!(module_of_strips_root_file_suffix, [] {
+        assert_eq!(module_of(Path::new("src/strategy.rs")), "strategy");
+        assert_eq!(module_of(Path::new("src/identity.rs")), "identity");
+        assert_eq!(module_of(Path::new("src/api/operator.rs")), "api");
     });
 
     rstest!(pub_names_extract_definition, [] {
