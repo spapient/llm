@@ -105,7 +105,8 @@ fn emit(report: &BenchReport) {
 #[cfg(test)]
 mod tests {
     use crate::cases::{
-        CrcAbsorb, FormatDetect, JsonRoundtrip, RngSample, Sha256Digest, ShapeArithmetic,
+        ArchiveParse, CrcAbsorb, FormatDetect, JsonRoundtrip, RngSample, Sha256Digest,
+        ShapeArithmetic, WeightShard,
     };
 
     bench!(crc32_absorb, CrcAbsorb::new());
@@ -114,4 +115,6 @@ mod tests {
     bench!(json_roundtrip, JsonRoundtrip::new());
     bench!(shape_arithmetic, ShapeArithmetic::new());
     bench!(format_detect, FormatDetect::new());
+    bench!(archive_parse, ArchiveParse::new());
+    bench!(weight_shard, WeightShard::new());
 }

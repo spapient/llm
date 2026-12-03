@@ -286,3 +286,71 @@ impl Boundary for FormatDetect {
         self.heads.len() as u64
     }
 }
+
+/// 算子档案解析：随仓 operators.toml 文本逐轮解析为算子集；纯 CPU 配置装载，不触设备。
+pub struct ArchiveParse {
+    text: String,
+}
+
+impl ArchiveParse {
+    pub fn new() -> Self {
+        Self {
+            text: crate::unit::fixture_operators_text(),
+        }
+    }
+}
+
+impl Boundary for ArchiveParse {
+    const LABEL: &'static str = "archive_parse";
+    const AREA: &'static str = "archive";
+
+    fn step(&mut self, _iter: u64) {
+        let parsed = llm::profile::parse_operators(&self.text);
+        let ops = parsed.as_ref().map(|set| set.ops.len()).unwrap_or(0);
+        black_box((ops, parsed.is_ok()));
+    }
+
+    fn bytes_per_iter(&self) -> usize {
+        self.text.len()
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
+/// 权重分片：基准袋沿首维切两档；纯内存视图切分，不触设备侧句柄。
+pub struct WeightShard {
+    bag: llm::weight::WeightBag,
+}
+
+impl WeightShard {
+    pub fn new() -> Self {
+        let bag = match crate::unit::fixture_view(&[64, 64]) {
+            Ok(view) => {
+                let mut bag = llm::weight::WeightBag::new(llm::weight::FormatKind::L2m);
+                let _ = bag.insert("w", llm::weight::WeightEntry::new(view));
+                bag
+            }
+            Err(_) => llm::weight::WeightBag::new(llm::weight::FormatKind::L2m),
+        };
+        Self { bag }
+    }
+}
+
+impl Boundary for WeightShard {
+    const LABEL: &'static str = "weight_shard";
+    const AREA: &'static str = "weight";
+
+    fn step(&mut self, _iter: u64) {
+        let rank0 = self.bag.slice_shard(0, 0, 2);
+        let rank1 = self.bag.slice_shard(0, 1, 2);
+        let count0 = rank0.as_ref().map(|b| b.entry_count()).unwrap_or(0);
+        let count1 = rank1.as_ref().map(|b| b.entry_count()).unwrap_or(0);
+        black_box((count0, count1));
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        2
+    }
+}
