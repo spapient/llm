@@ -622,6 +622,10 @@ impl Boundary for DispatchSelect {
 /// 夹具取内置默认构造。
 pub fn boundary(name: &str, spec: Option<&CaseSpec>) -> Option<Box<dyn BoundaryOp>> {
     let case: Box<dyn BoundaryOp> = match name {
+        "std_crc32_absorb" => Box::new(CrcAbsorb::new()),
+        "std_sha256_digest" => Box::new(Sha256Digest::new()),
+        "std_rng_sample" => Box::new(RngSample::new()),
+        "std_json_roundtrip" => Box::new(JsonRoundtrip::new()),
         "shape_arithmetic" => Box::new(ShapeArithmetic::from_spec(spec)),
         "archive_parse" => Box::new(ArchiveParse::new()),
         "weight_shard" => Box::new(WeightShard::from_spec(spec)),

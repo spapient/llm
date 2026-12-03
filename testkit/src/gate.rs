@@ -86,6 +86,10 @@ impl Layer {
     pub fn executors(self) -> &'static [&'static str] {
         match self {
             Self::Bench | Self::Iai => &[
+                "std_crc32_absorb",
+                "std_sha256_digest",
+                "std_rng_sample",
+                "std_json_roundtrip",
                 "shape_arithmetic",
                 "archive_parse",
                 "dispatch_select",

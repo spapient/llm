@@ -24,6 +24,30 @@ samples = 24
 # ── bench：wall-clock 基准（报告名沿用既有基线主键，保持建档连续） ──
 
 [[cases]]
+name = "std_crc32_absorb"
+area = "std"
+layer = "bench"
+executor = "std_crc32_absorb"
+
+[[cases]]
+name = "std_sha256_digest"
+area = "std"
+layer = "bench"
+executor = "std_sha256_digest"
+
+[[cases]]
+name = "std_rng_sample"
+area = "std"
+layer = "bench"
+executor = "std_rng_sample"
+
+[[cases]]
+name = "std_json_roundtrip"
+area = "std"
+layer = "bench"
+executor = "std_json_roundtrip"
+
+[[cases]]
 name = "shape_arithmetic"
 area = "shape"
 layer = "bench"
@@ -132,6 +156,30 @@ shape = [1024, 256]
 rounds = 32
 
 # ── iai：确定性基准（固定轮次、不暖身） ──
+
+[[cases]]
+name = "iai_std_crc32_absorb"
+area = "std"
+layer = "iai"
+executor = "std_crc32_absorb"
+
+[[cases]]
+name = "iai_std_sha256_digest"
+area = "std"
+layer = "iai"
+executor = "std_sha256_digest"
+
+[[cases]]
+name = "iai_std_rng_sample"
+area = "std"
+layer = "iai"
+executor = "std_rng_sample"
+
+[[cases]]
+name = "iai_std_json_roundtrip"
+area = "std"
+layer = "iai"
+executor = "std_json_roundtrip"
 
 [[cases]]
 name = "iai_shape_arithmetic"
