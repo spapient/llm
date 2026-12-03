@@ -3,7 +3,7 @@
 //! [`RemoteTransport`] 端口隔离真实网络实现与内存测试夹具；[`HttpRemote`] 经 TCP /
 //! CONNECT 代理隧道（可选 rustls TLS，`remote-tls` feature）发 `Range` 请求，按
 //! `206 Partial Content` + `Content-Range` 校验区间归属。连接池、区间合并 / 预取、
-//! 磁盘稀疏缓存、跨片路由分别见连接池 / 缓存装饰簇（[`remote_cache`]）。
+//! 磁盘稀疏缓存、跨片路由分别见连接池 / 缓存装饰簇（[`cache`]）。
 //!
 //! 分层口径：本模块为 std 叶子，不回引 storage / weight / dtype；远程后端适配见
 //! [`crate::storage::LazyRemote`]。
@@ -15,10 +15,10 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[path = "remote_cache.rs"]
-mod remote_cache;
+#[path = "cache"]
+mod cache;
 
-pub use remote_cache::{CachePolicy, CachedRemote, RemoteShardSet, RemoteShardSource, ShardEntry};
+pub use cache::{CachePolicy, CachedRemote, RemoteShardSet, RemoteShardSource, ShardEntry};
 
 /// 由实现内部串行化（与 [`crate::storage::LazyFile`] 句柄锁同口径）。
 pub trait RemoteTransport: Send + Sync {

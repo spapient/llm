@@ -5,7 +5,7 @@
 
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
-use crate::nn::nn::{
+use crate::nn::basic::{
     Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual, RmsNorm, Sequential, Softmax,
 };
 use crate::nn::layers::{
