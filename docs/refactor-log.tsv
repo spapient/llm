@@ -1,0 +1,2 @@
+轮次	假设	预测Δ	实测Δ	偏差	S类	结论	触及文件	回滚命令
+R20-P0	采集器落地前不冻结正式基线；重复候选先按 S1–S4 定位锚点	L/D/R/A/Q 待命令采集，不手填	本轮零代码改动，五数未实测	—	S2-1/2/3, S4-1~5	保留测绘清单；冻结基线被 audit 命令缺失阻塞，列 P0.5 批准项	docs/architecture-optimization-round20-p0-survey.md	git checkout -- docs/architecture-optimization-round20-p0-survey.md docs/refactor-log.tsv
