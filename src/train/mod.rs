@@ -5,11 +5,49 @@
 
 pub mod autodiff;
 pub mod checkpoint;
+pub mod loss;
+pub mod metric;
 pub mod optimizer;
+pub mod scheduler;
+pub mod trainer;
 
 pub use autodiff::{GradEdge, GradFn, GradGraph};
 pub use checkpoint::{Checkpoint, CheckpointIo};
-pub use optimizer::{
-    AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerParamState, OptimizerSnapshot, Sgd,
-    SgdConfig,
+pub use loss::{
+    clip_grad_norm, cross_entropy, cross_entropy_grad, huber_grad, huber_loss, js_div, kl_div,
+    kl_div_grad_student, lp_grad, lp_loss, mae, mae_grad, mse, mse_grad, perplexity, sequence_ce,
+    sequence_ce_grad, LossConfig, LossKind, LossOutput, LossSet, Reduction,
 };
+pub use metric::{accuracy, top_k_accuracy};
+pub use optimizer::{
+    AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerConfig, OptimizerKind, OptimizerParamState,
+    OptimizerSnapshot, Sgd, SgdConfig,
+};
+pub use scheduler::{CombineOp, LrScheduleKind, LrScheduler, LrSchedulerConfig, SegmentConfig};
+pub use trainer::{TrainStep, Trainer};
+
+/// 训练子系统配置：损失（单族 + 可选组合器）、优化器档案与可选学习率调度器。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrainConfig {
+    pub loss: LossConfig,
+    /// 多分量组合清单；`None` 时仅用 [`loss`](Self::loss)。
+    pub set: Option<LossSet>,
+    pub optimizer: OptimizerConfig,
+    /// 学习率调度档案；`None` 时优化器基线 lr 恒定。
+    pub scheduler: Option<LrSchedulerConfig>,
+}
+
+impl TrainConfig {
+    /// 逐子配置不变量校验。
+    pub fn validate(&self) -> crate::std::error::Result<()> {
+        self.loss.validate()?;
+        if let Some(set) = &self.set {
+            set.validate()?;
+        }
+        self.optimizer.validate()?;
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.validate()?;
+        }
+        Ok(())
+    }
+}

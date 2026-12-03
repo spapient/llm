@@ -8,11 +8,13 @@
 //!
 //! 参数存储复用 `prof::ParamStore`，nn 不自造参数容器。
 
+pub mod assembly;
 pub mod kind;
 pub mod layer;
 pub mod layers;
 pub mod spec;
 
+pub use assembly::{assemble, stack_spec, MambaArch};
 pub use kind::LayerKind;
 pub use layer::{Layer, LayerCore, LayerFactory, LayerRegistry};
 pub use layers::{

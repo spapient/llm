@@ -66,11 +66,9 @@ impl WeightCodec for PickleContainer {
         }
         let mut bag = WeightBag::new(FormatKind::Torch);
         for tensor in tensors {
-            // 不同写出方对存储成员是否带归档根前缀不一致，两种都接受。
+            // 不同写出方对存储成员是否带归档根前缀不一致，按后缀定位（忽略任意根目录段）。
             let member = format!("{}{}", declared.member_prefix, tensor.storage_key);
-            let rooted = format!("/{member}");
-            let entry =
-                archive.entry_where(&member, |e| e.name() == member || e.name() == rooted)?;
+            let entry = archive.entry_where(&member, |e| e.name().ends_with(&member))?;
             let record = Record::at(tensor.name, tensor.dtype, tensor.shape, tensor.offset)?;
             // 区间先按成员长度校验（不能越进相邻成员），再按绝对起点装配。
             payload(archive.data(entry)?, &record)?;
@@ -98,10 +96,9 @@ impl WeightCodec for PickleContainer {
         let mut bag = WeightBag::new(FormatKind::Torch);
         let body = Body::Lazy(source);
         for tensor in tensors {
-            // 不同写出方对存储成员是否带归档根前缀不一致，两种都接受。
+            // 不同写出方对存储成员是否带归档根前缀不一致，按后缀定位（忽略任意根目录段）。
             let member = format!("{}{}", declared.member_prefix, tensor.storage_key);
-            let rooted = format!("/{member}");
-            let entry = arch.entry_where(&member, |e| e.name() == member || e.name() == rooted)?;
+            let entry = arch.entry_where(&member, |e| e.name().ends_with(&member))?;
             let record = Record::at(tensor.name, tensor.dtype, tensor.shape, tensor.offset)?;
             let [_, end] = record.range;
             if end > entry.len() {
@@ -134,10 +131,9 @@ impl WeightCodec for PickleContainer {
         }
         let mut entries = Vec::with_capacity(tensors.len());
         for tensor in tensors {
-            // 扫描阶段仍核对存储成员可定位，但不出借其字节、不挂载存储。
+            // 扫描阶段仍核对存储成员可定位（后缀匹配兼容归档根前缀），但不出借其字节、不挂载存储。
             let member = format!("{}{}", declared.member_prefix, tensor.storage_key);
-            let rooted = format!("/{member}");
-            arch.entry_where(&member, |e| e.name() == member || e.name() == rooted)?;
+            arch.entry_where(&member, |e| e.name().ends_with(&member))?;
             entries.push(meta_of(tensor.name, tensor.dtype, tensor.shape)?);
         }
         Ok(InspectedFile {
@@ -558,9 +554,16 @@ mod stackvm {
         Tuple(Vec<Value>),
         List(Vec<Value>),
         Dict(Vec<(Value, Value)>),
-        Global { module: String, name: String },
-        Storage { key: String, dtype: DType },
-        Tensor,
+        Global {
+            module: String,
+            name: String,
+        },
+        Storage {
+            key: String,
+            dtype: DType,
+        },
+        /// 携带对应重建条目下标；memo 复用时据此克隆共享存储视图。
+        Tensor(usize),
         Marker,
     }
 
@@ -607,9 +610,8 @@ mod stackvm {
     fn handler(op: u8) -> Option<Handler> {
         Some(match op {
             b'\x80' | b'\x95' | b'G' => opaque,
-            b'(' | b'}' | b']' | b')' | b'N' => placeholder,
-            b'\x88' => discard,
-            b'\x89' => discard_to_marker,
+            b'(' | b'}' | b']' => placeholder,
+            b')' | b'N' | b'\x88' | b'\x89' => placeholder,
             b'\x81' => newobj,
             b'X' | b'\x8c' => string,
             b'c' | b'\x93' => global,
@@ -681,10 +683,21 @@ mod stackvm {
             }
         }
 
-        /// OrderedDict 键值对回写最近一条重建张量的名字（值侧为重建占位）。
-        fn rename_last(&mut self, name: &str) {
-            if let Some(last) = self.rebuilt.last_mut() {
-                last.name = name.to_string();
+        /// 条目名回写：占位名直接命名；memo 复用的共享视图（已占用为另一名字）克隆一条并挂新名。
+        fn attach_name(&mut self, name: &str, idx: usize) {
+            let Some(source) = self.rebuilt.get(idx) else {
+                return;
+            };
+            if source.name == name {
+                return;
+            }
+            let placeholder = source.name.is_empty() || source.name.parse::<usize>().is_ok();
+            if placeholder {
+                self.rebuilt[idx].name = name.to_string();
+            } else {
+                let mut cloned = source.clone();
+                cloned.name = name.to_string();
+                self.rebuilt.push(cloned);
             }
         }
 
@@ -718,16 +731,21 @@ mod stackvm {
             let items = as_tuple(args)?;
             let mut tensor = rebuilt_of(&items)?;
             tensor.name = self.tensor_name();
+            let idx = self.rebuilt.len();
             self.rebuilt.push(tensor);
-            self.stack.push(Value::Tensor);
+            self.stack.push(Value::Tensor(idx));
             Ok(())
         }
 
         fn tensor_name(&self) -> String {
-            match self.stack.last() {
-                Some(Value::Str(name)) => name.clone(),
-                _ => self.rebuilt.len().to_string(),
-            }
+            self.stack
+                .iter()
+                .rev()
+                .find_map(|v| match v {
+                    Value::Str(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.rebuilt.len().to_string())
         }
     }
 
@@ -757,6 +775,7 @@ mod stackvm {
             b'}' => Value::Dict(Vec::new()),
             b']' => Value::List(Vec::new()),
             b'(' => Value::Marker,
+            b')' => Value::Tuple(Vec::new()),
             _ => Value::Scalar,
         };
         vm.stack.push(value);
@@ -819,10 +838,6 @@ mod stackvm {
         vm.pop().map(drop)
     }
 
-    fn discard_to_marker(vm: &mut Vm<'_>, _op: u8) -> Result<()> {
-        vm.pop_until_marker().map(drop)
-    }
-
     fn memo_op(vm: &mut Vm<'_>, op: u8) -> Result<()> {
         let idx =
             match op {
@@ -847,17 +862,52 @@ mod stackvm {
     }
 
     fn reduce(vm: &mut Vm<'_>, _op: u8) -> Result<()> {
-        let args = vm.pop()?;
-        let Value::Global { module, name } = vm.pop()? else {
-            return Err(bad!("pickle: reduce not a global"));
-        };
-        match (module.as_str(), name.as_str()) {
-            ("torch._utils", "_rebuild_tensor_v2") => vm.rebuild_tensor(args),
-            ("collections", "OrderedDict") => {
-                vm.stack.push(Value::Dict(Vec::new()));
+        /// 分派全局 callable：重建张量 / 构造空 OrderedDict，其余全局显式拒绝。
+        fn call(vm: &mut Vm<'_>, args: Value, global: Value) -> Result<()> {
+            let Value::Global { module, name } = global else {
+                return Err(bad!("pickle: reduce not a global"));
+            };
+            match (module.as_str(), name.as_str()) {
+                ("torch._utils", "_rebuild_tensor_v2") => vm.rebuild_tensor(args),
+                ("collections", "OrderedDict") => {
+                    vm.stack.push(Value::Dict(Vec::new()));
+                    Ok(())
+                }
+                (module, name) => Err(bad!("unsupported: pickle global {module}.{name}")),
+            }
+        }
+
+        let mark = vm.stack.iter().rposition(|v| matches!(v, Value::Marker));
+        let global_under = mark
+            .and_then(|at| at.checked_sub(1))
+            .map(|i| &vm.stack[i])
+            .is_some_and(|v| matches!(v, Value::Global { .. }));
+        match mark {
+            // 参数裸压到最近 MARK，callable 为 MARK 之下紧邻全局；MARK 保留供后续 TUPLE 闭合。
+            Some(at) if global_under => {
+                let args = Value::Tuple(vm.stack.split_off(at + 1));
+                let global = vm.stack.remove(at - 1);
+                call(vm, args, global)
+            }
+            // 二次条目包装：无全局 callable，args 原样回栈，保留 MARK 供批量 SETITEMS。
+            Some(_) => {
+                let args = vm.pop()?;
+                vm.stack.push(args);
                 Ok(())
             }
-            (module, name) => Err(bad!("unsupported: pickle global {module}.{name}")),
+            // 无 MARK：栈顶为已打包参数元组，其下为全局 callable；非全局则为条目包装，原样回栈。
+            None => {
+                let args = vm.pop()?;
+                let callable = vm.pop()?;
+                match callable {
+                    Value::Global { .. } => call(vm, args, callable),
+                    other => {
+                        vm.stack.push(other);
+                        vm.stack.push(args);
+                        Ok(())
+                    }
+                }
+            }
         }
     }
 
@@ -867,17 +917,41 @@ mod stackvm {
             vec![(vm.pop()?, value)]
         } else {
             let items = vm.pop_until_marker()?;
-            if !items.len().is_multiple_of(2) {
-                return Err(bad!("pickle: setitems odd count"));
+            // 批量条目可为逐条 `(key, value)` 二元组，也可为交替压栈的键值对，两种形态都接受。
+            if items
+                .iter()
+                .all(|item| matches!(item, Value::Tuple(pair) if pair.len() == 2))
+            {
+                items
+                    .into_iter()
+                    .map(|item| {
+                        let Value::Tuple(pair) = item else {
+                            unreachable!("guarded above")
+                        };
+                        (pair[0].clone(), pair[1].clone())
+                    })
+                    .collect()
+            } else {
+                if !items.len().is_multiple_of(2) {
+                    return Err(bad!("pickle: setitems odd count"));
+                }
+                items
+                    .chunks(2)
+                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                    .collect()
             }
-            items
-                .chunks(2)
-                .map(|pair| (pair[0].clone(), pair[1].clone()))
-                .collect()
         };
         for (key, value) in &pairs {
-            if let (Value::Str(name), Value::Tensor) = (key, value) {
-                vm.rename_last(name);
+            let tensor_idx = match value {
+                Value::Tensor(idx) => Some(*idx),
+                Value::Tuple(fields) => fields.iter().find_map(|v| match v {
+                    Value::Tensor(idx) => Some(*idx),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            if let (Value::Str(name), Some(idx)) = (key, tensor_idx) {
+                vm.attach_name(name, idx);
             }
         }
         match vm.stack.last_mut() {
@@ -1177,6 +1251,69 @@ mod tests {
 
         let archive = stored(&[("data.pkl", &torch_pkl("w", 0, &[4])), ("data/0", &[0u8; 4])]);
         assert!(PickleContainer.read(&archive).is_err(), "存储成员截断");
+    });
+
+    /// 复刻真实上游 checkpoint 的裸参数线序：参数压到 MARK 后由 REDUCE 收集、`NEWFALSE` 占位、
+    /// 二次 REDUCE 包装条目、批量 `SETITEMS` 收口；第二条经 memo 复用共享存储视图（tie embedding）。
+    fn real_style_pkl() -> Vec<u8> {
+        fn global(out: &mut Vec<u8>, module: &[u8], name: &[u8]) {
+            out.push(b'c');
+            out.extend_from_slice(module);
+            out.push(b'\n');
+            out.extend_from_slice(name);
+            out.push(b'\n');
+        }
+        fn short_str(out: &mut Vec<u8>, text: &str) {
+            out.push(b'\x8c');
+            out.push(text.len() as u8);
+            out.extend_from_slice(text.as_bytes());
+        }
+        fn int(out: &mut Vec<u8>, value: usize) {
+            out.push(b'J');
+            out.extend_from_slice(&(value as i32).to_le_bytes());
+        }
+
+        let mut out = vec![0x80, 2];
+        // OrderedDict()：全局 + 空元组 + REDUCE，memo 0 存全局、memo 1 存字典实例。
+        global(&mut out, b"collections", b"OrderedDict");
+        out.extend_from_slice(b"q\x00)Rq\x01(");
+        // 条目 `a`：裸参数到 MARK，NEWFALSE 占位，二次 reduce 包装后入 memo 4。
+        short_str(&mut out, "a");
+        out.extend_from_slice(b"q\x02");
+        global(&mut out, b"torch._utils", b"_rebuild_tensor_v2");
+        out.extend_from_slice(b"q\x03(");
+        out.push(b'(');
+        short_str(&mut out, "storage");
+        global(&mut out, b"torch", b"FloatStorage");
+        short_str(&mut out, "0");
+        short_str(&mut out, "cpu");
+        int(&mut out, 8);
+        out.extend_from_slice(b"tQ");
+        out.push(b'K');
+        out.push(0); // 偏移 0
+        int(&mut out, 2);
+        out.push(b'\x85'); // shape [2]
+        int(&mut out, 1);
+        out.push(b'\x85'); // stride [1]
+        out.extend_from_slice(b"\x89h\x00)RtRq\x04");
+        // 条目 `b`：memo 4 复用 `a` 的共享视图。
+        short_str(&mut out, "b");
+        out.extend_from_slice(b"h\x04u.");
+        out
+    }
+
+    crate::rstest!(torch_reads_real_style_bare_reduce_and_tie_reuse, [] {
+        let rebuilt = super::stackvm::rebuild(&real_style_pkl()).expect("rebuild index");
+        assert_eq!(rebuilt.len(), 2, "独立条目 + memo 复用视图");
+        let a = &rebuilt[0];
+        assert_eq!(a.name, "a");
+        assert_eq!(a.shape, &[2]);
+        assert_eq!(a.storage_key, "0");
+        assert_eq!(a.dtype, DType::F32);
+        let b = &rebuilt[1];
+        assert_eq!(b.name, "b");
+        assert_eq!(b.shape, &[2]);
+        assert_eq!(b.storage_key, "0", "tie 复用同一存储成员");
     });
 
     /// 手构协议 2 pickle（与写出线序不同：带 memo 操作），验证读取侧能力清单： OrderedDict { key: rebuild_tensor_v2(storage(id,

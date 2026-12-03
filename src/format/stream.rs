@@ -788,6 +788,21 @@ mod tests {
         bag
     }
 
+    fn quant_weight(dtype: DType, w_f32: &[f32], dims: &[usize]) -> crate::tensor::TensorView {
+        let codec = crate::dtype::codec::codec(dtype).expect("quant codec registered");
+        let mut block = vec![0u8; codec.block_bytes() * (w_f32.len() / codec.block_len())];
+        for (values, chunk) in w_f32
+            .chunks(codec.block_len())
+            .zip(block.chunks_mut(codec.block_bytes()))
+        {
+            codec.quantize_block(values, chunk).expect("quantize block");
+        }
+        let storage =
+            crate::storage::Storage::from_host(block, dtype, crate::device::DeviceId::cpu());
+        crate::tensor::TensorView::contiguous(storage, crate::shape::Shape::new(dims))
+            .expect("quant weight view")
+    }
+
     fn read_bytes<I: StreamIndex>(bytes: &[u8]) -> Result<WeightBag> {
         read::<I>(&Body::Bytes(bytes))
     }
@@ -922,6 +937,23 @@ mod tests {
         out
     }
 
+    /// 手构仅含 KV 的 GGUF 头：每条 `(key, 类型码, 载荷字节)`；无张量、无数据段。
+    fn kv_header(kvs: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&gguf_spec().magic);
+        out.extend_from_slice(&gguf_spec().version.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (key, kind, payload) in kvs {
+            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out.resize(align_up(out.len(), 32), 0);
+        out
+    }
+
     crate::rstest!(gguf_parses_kv_and_scalar_tensor, [] {
         let payload: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let bag = read_bytes::<KvIndex>(&kv_build(2, &payload)).expect("parse valid gguf");
@@ -1010,6 +1042,27 @@ mod tests {
         assert_eq!(value(&back, "blk.weight"), vec![1.0, 2.0]);
     });
 
+    crate::rstest!(gguf_quantized_entry_roundtrips_block_bytes, [] {
+        // 量化权重打包字节经 gguf 往返原样保留：dtype / 形状 / 块字节一致，解码值对账。
+        let dtype = DType::Q8_0;
+        let w_f32: Vec<f32> = (0..32).map(|i| (i % 5) as f32 * 0.2 - 0.4).collect();
+        let view = quant_weight(dtype, &w_f32, &[32, 1]);
+        let packed = view.storage().host_bytes().expect("host bytes").to_vec();
+        let mut bag = WeightBag::new(FormatKind::Gguf);
+        bag.insert("blk.weight", WeightEntry::new(view)).expect("valid name");
+        let back = roundtrip::<KvIndex>(&bag);
+        let entry = back.get("blk.weight").expect("entry");
+        assert_eq!(entry.tensor.dtype(), dtype);
+        assert_eq!(entry.tensor.shape().dims(), &[32, 1]);
+        let bytes = entry.tensor.storage().host_bytes().expect("host bytes").to_vec();
+        assert_eq!(bytes, packed, "quant block bytes round-trip intact");
+        let mut decoded = vec![0.0f32; 32];
+        crate::dtype::codec::dequant(dtype, &bytes, &mut decoded).expect("dequant");
+        for (orig, back) in w_f32.iter().zip(decoded.iter()) {
+            assert!((orig - back).abs() < 0.25, "{orig} -> {back}");
+        }
+    });
+
     crate::rstest!(gguf_reads_big_endian_header, [] {
         let mut out = b"GGUF".to_vec();
         out.extend_from_slice(&gguf_spec().version.to_be_bytes());
@@ -1025,6 +1078,78 @@ mod tests {
         out.extend_from_slice(&[1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
         let bag = read_bytes::<KvIndex>(&out).expect("BE gguf");
         assert_eq!(value(&bag, "w"), vec![1.0, 2.0]);
+    });
+
+    crate::rstest!(gguf_scalar_kv_type_codes_roundtrip, [] {
+        // 标量类型码矩阵：宽度 / 有无符号 / 浮点分支逐码解码，展平为元数据字符串。
+        let kvs = [
+            ("u8", 0u32, vec![5u8]),
+            ("i8", 1u32, (-2i8).to_le_bytes().to_vec()),
+            ("u16", 2u32, 100u16.to_le_bytes().to_vec()),
+            ("i16", 3u32, (-200i16).to_le_bytes().to_vec()),
+            ("u32", 4u32, 300u32.to_le_bytes().to_vec()),
+            ("i32", 5u32, (-400i32).to_le_bytes().to_vec()),
+            ("f32", 6u32, 1.5f32.to_le_bytes().to_vec()),
+            ("bool", 7u32, vec![1u8]),
+            ("u64", 10u32, 500u64.to_le_bytes().to_vec()),
+            ("i64", 11u32, (-600i64).to_le_bytes().to_vec()),
+            ("f64", 12u32, 2.5f64.to_le_bytes().to_vec()),
+        ];
+        let bag = read_bytes::<KvIndex>(&kv_header(&kvs)).expect("parse scalar kv");
+        assert_eq!(bag.metadata("u8"), Some("5"));
+        assert_eq!(bag.metadata("i8"), Some("-2"));
+        assert_eq!(bag.metadata("u16"), Some("100"));
+        assert_eq!(bag.metadata("i16"), Some("-200"));
+        assert_eq!(bag.metadata("u32"), Some("300"));
+        assert_eq!(bag.metadata("i32"), Some("-400"));
+        assert_eq!(bag.metadata("f32"), Some("1.5"));
+        assert_eq!(bag.metadata("bool"), Some("true"));
+        assert_eq!(bag.metadata("u64"), Some("500"));
+        assert_eq!(bag.metadata("i64"), Some("-600"));
+        assert_eq!(bag.metadata("f64"), Some("2.5"));
+    });
+
+    crate::rstest!(gguf_string_array_kv_joins_with_comma, [] {
+        // 字符串数组（元素 kind 8）逐元素解码，以 `,` 连接为单条元数据。
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&8u32.to_le_bytes());
+        payload.extend_from_slice(&2u64.to_le_bytes());
+        for word in ["a", "b"] {
+            payload.extend_from_slice(&(word.len() as u64).to_le_bytes());
+            payload.extend_from_slice(word.as_bytes());
+        }
+        let bag = read_bytes::<KvIndex>(&kv_header(&[("words", 9, payload)])).expect("parse str array");
+        assert_eq!(bag.metadata("words"), Some("a,b"));
+    });
+
+    crate::rstest!(gguf_numeric_array_kv_is_skipped_not_flattened, [] {
+        // 数值数组无可展平字符串：跳过收录，不报错、不伪造文本元数据。
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&4u32.to_le_bytes());
+        payload.extend_from_slice(&2u64.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        let bag = read_bytes::<KvIndex>(&kv_header(&[("nums", 9, payload)])).expect("parse numeric array");
+        assert!(bag.metadata("nums").is_none());
+    });
+
+    /// 递归构造深度 `depth` 的嵌套数组载荷（最内层为 bool 元素），供深度上限负向用例。
+    fn nested_array_body(depth: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        if depth == 0 {
+            body.push(1u8);
+        } else {
+            body.extend_from_slice(&9u32.to_le_bytes());
+            body.extend_from_slice(&1u64.to_le_bytes());
+            body.extend(nested_array_body(depth - 1));
+        }
+        body
+    }
+
+    crate::rstest!(gguf_rejects_array_nesting_too_deep, [] {
+        // 嵌套层数越过生产上限（8）：游标推进到上限层即报格式错误，不无限递归。
+        let payload = nested_array_body(9);
+        assert!(read_bytes::<KvIndex>(&kv_header(&[("deep", 9, payload)])).is_err());
     });
 
     // ── Manifest 条目表索引 ──

@@ -559,6 +559,16 @@ mod tests {
         assert!(Record::at("bad", DType::F32, vec![usize::MAX, 2], 0).is_err());
     });
 
+    crate::rstest!(explicit_extent_matches_quant_block_layout, [] {
+        // Q8_0 32 元素 = 一块 34B；声明区间跨度按块字节对账，谎报宽度显式拒绝。
+        check_explicit_extent("gguf", "w", DType::Q8_0, &[32], [0, 34]).expect("block extent");
+        assert!(check_explicit_extent("gguf", "w", DType::Q8_0, &[32], [0, 33]).is_err());
+        assert!(check_explicit_extent("gguf", "w", DType::Q8_0, &[32], [0, 35]).is_err());
+        // K 族 256 元素一块 176B。
+        check_explicit_extent("gguf", "k", DType::Q5_K, &[256], [0, 176]).expect("k block extent");
+        assert!(check_explicit_extent("gguf", "k", DType::Q5_K, &[256], [0, 175]).is_err());
+    });
+
     crate::rstest!(layout_packed_places_contiguously, [] {
         let items = [planned("a", &[0xAB; 3]), planned("b", &[0xAB; 5])];
         let layout = Layout::of(1, false);

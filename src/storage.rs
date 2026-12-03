@@ -5,6 +5,7 @@
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
+use crate::std::remote::RemoteTransport;
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(unix)]
@@ -283,6 +284,45 @@ impl LazySource for LazyMmap {
             .ok_or_else(|| FrameError::Format("lazy mmap: range out of bounds".into()))?;
         out.copy_from_slice(chunk);
         Ok(())
+    }
+}
+
+/// 远程按需读入后端：条目未物化时经 [`RemoteTransport`] 按 Range 取字节；端口隔离真实
+/// HTTP 客户端与内存夹具。边界 / 容量校验与本地后端同口径，物化走同一 Lazy 缓存 / 复核回路。
+pub struct LazyRemote {
+    transport: Arc<dyn RemoteTransport>,
+    len: usize,
+}
+
+impl LazyRemote {
+    /// 绑定远程传输端口并登记总长；总长由端口探测取得，探测失败随端口错误上抛。
+    pub fn open(transport: Arc<dyn RemoteTransport>) -> Result<Arc<dyn LazySource>> {
+        let len = transport.content_len()?;
+        Ok(Arc::new(Self { transport, len }))
+    }
+}
+
+impl LazySource for LazyRemote {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn read_into(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| FrameError::Format("lazy remote: range overflow".into()))?;
+        if end > self.len {
+            return Err(FrameError::Format(
+                "lazy remote: range out of bounds".into(),
+            ));
+        }
+        if out.len() != len {
+            return Err(FrameError::Format(format!(
+                "lazy remote: capacity {} != {len}",
+                out.len()
+            )));
+        }
+        self.transport.read_range(offset, len, out)
     }
 }
 
@@ -1115,5 +1155,64 @@ mod tests {
         assert_eq!(&*mmap_storage.materialized().expect("mmap mat"), &[1, 2, 3, 4]);
         assert_eq!(&*file_storage.materialized().expect("file mat"), &[1, 2, 3, 4]);
         let _ = std::fs::remove_file(&path);
+    });
+
+    /// 内存远程夹具：持有整包字节，按区间切片；验证 [`LazyRemote`] 端口契约不触网。
+    struct MemRemote {
+        bytes: Vec<u8>,
+    }
+
+    impl RemoteTransport for MemRemote {
+        fn content_len(&self) -> Result<usize> {
+            Ok(self.bytes.len())
+        }
+
+        fn read_range(&self, offset: usize, len: usize, out: &mut [u8]) -> Result<()> {
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| FrameError::Format("remote: range overflow".into()))?;
+            let chunk = self
+                .bytes
+                .get(offset..end)
+                .ok_or_else(|| FrameError::Format("remote: range out of bounds".into()))?;
+            if out.len() != len {
+                return Err(FrameError::Format(format!(
+                    "remote: capacity {} != {len}",
+                    out.len()
+                )));
+            }
+            out.copy_from_slice(chunk);
+            Ok(())
+        }
+    }
+
+    crate::rstest!(lazy_remote_reads_interval_and_rejects_bounds, [] {
+        let source = LazyRemote::open(Arc::new(MemRemote {
+            bytes: vec![10, 20, 30, 40, 50, 60],
+        }))
+        .expect("open remote");
+        assert_eq!(source.len(), 6);
+        let mut out = [0u8; 3];
+        source.read_into(1, 3, &mut out).expect("read");
+        assert_eq!(out, [20, 30, 40]);
+        let mut bad = [0u8; 3];
+        assert!(source.read_into(5, 3, &mut bad).is_err());
+        let mut short = [0u8; 2];
+        assert!(source.read_into(0, 3, &mut short).is_err());
+    });
+
+    crate::rstest!(lazy_remote_is_send_sync, [] {
+        assert_send_sync::<LazyRemote>();
+    });
+
+    crate::rstest!(lazy_remote_materializes_via_storage, [] {
+        let source = LazyRemote::open(Arc::new(MemRemote {
+            bytes: vec![1, 2, 3, 4],
+        }))
+        .expect("open remote");
+        let storage =
+            Storage::from_lazy(source, 0, 4, DType::U8, DeviceId::cpu(), None).expect("lazy");
+        assert!(!storage.is_resident());
+        assert_eq!(&*storage.materialized().expect("materialize"), &[1, 2, 3, 4]);
     });
 }

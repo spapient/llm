@@ -598,4 +598,46 @@ mod tests {
         assert!(msg.contains("REGRESSED"), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     });
+
+    rstest!(combo_decode_zero_total_rejects_index, [] {
+        assert!(super::combo_decode(&[0, 2], 0).is_none());
+        assert!(super::combo_decode(&[], 0).is_none());
+    });
+
+    rstest!(combo_run_respects_cap_on_enumeration, [] {
+        let visited = std::cell::RefCell::new(0usize);
+        let check = |_combo: &super::Combo| -> PropResult {
+            *visited.borrow_mut() += 1;
+            Ok(())
+        };
+        let failures = super::combo_run(&[2, 2], 2, None, &check);
+        assert!(failures.is_empty());
+        // count=4，cap=2：只枚举前两个组合，不越界遍历全表。
+        assert_eq!(*visited.borrow(), 2);
+    });
+
+    rstest!(combo_replay_skips_out_of_range_saved_index, [] {
+        use crate::corpus::Corpus;
+        let dir = std::env::temp_dir().join(format!("llm-combo-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let corpus = Corpus::at(dir.join("combos.txt"));
+        // 99 越界 [2,2]（总数 4）：解码 None，回放跳过而非 panic。
+        corpus.record_seed(99);
+        super::combo_replay(&corpus, &[2, 2], &|_combo: &super::Combo| Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    rstest!(combo_fields_roundtrip, [] {
+        let combo = super::Combo {
+            index: 3,
+            picks: vec![1, 1],
+        };
+        assert_eq!(combo.index, 3);
+        assert_eq!(combo.picks, vec![1, 1]);
+        let same = super::Combo {
+            index: 3,
+            picks: vec![1, 1],
+        };
+        assert_eq!(combo, same);
+    });
 }

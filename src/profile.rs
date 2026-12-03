@@ -32,6 +32,7 @@ use crate::device::IsaPreference;
 use crate::dtype::DType;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::shape::MemoryLayout;
+use crate::train::{LossConfig, LossSet, LrSchedulerConfig, OptimizerConfig, TrainConfig};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -654,7 +655,7 @@ fn parse_compress(table: &Table) -> Result<CodecConfig> {
 // ── 画像段（引擎 / 精度 / 并行 / 量化）TOML 装配 ─────────────────────────────
 
 /// 画像档案顶层允许的段；其余段拒绝，避免拼写漂移被静默吞掉。
-const PROFILE_ROOT_KEYS: &[&str] = &["engine", "precision", "parallel", "quant"];
+const PROFILE_ROOT_KEYS: &[&str] = &["engine", "precision", "parallel", "quant", "train"];
 /// 引擎预算段允许的键。
 const ENGINE_KEYS: &[&str] = &[
     "max_batch_size",
@@ -677,6 +678,8 @@ const PARALLEL_KEYS: &[&str] = &[
 ];
 /// 量化段允许的键。
 const QUANT_KEYS: &[&str] = &["scheme", "group_size"];
+/// 训练段允许的键；损失子段 / 组合器条目 / 优化器键白名单归 [`LossConfig`] / [`LossSet`] / [`OptimizerConfig`]。
+const TRAIN_KEYS: &[&str] = &["loss", "losses", "optimizer", "scheduler"];
 
 fn parse_engine(table: &Table) -> Result<EngineConfig> {
     crate::std::toml::reject_unknown(table, ENGINE_KEYS, "engine")?;
@@ -732,6 +735,32 @@ fn parse_quant(table: &Table) -> Result<QuantConfig> {
     Ok(QuantConfig { scheme, group_size })
 }
 
+fn parse_train(table: &Table) -> Result<TrainConfig> {
+    toml::reject_unknown(table, TRAIN_KEYS, "train")?;
+    let loss = match extract::<&Table>(table, "loss") {
+        Some(entry) => LossConfig::from_table(entry, "train.loss")?,
+        None => LossConfig::default(),
+    };
+    let set = match extract::<&Table>(table, "losses") {
+        Some(entry) => Some(LossSet::from_table(entry, "train.losses")?),
+        None => None,
+    };
+    let optimizer = match extract::<&Table>(table, "optimizer") {
+        Some(entry) => OptimizerConfig::from_table(entry, "train.optimizer")?,
+        None => OptimizerConfig::default(),
+    };
+    let scheduler = match extract::<&Table>(table, "scheduler") {
+        Some(entry) => Some(LrSchedulerConfig::from_table(entry, "train.scheduler")?),
+        None => None,
+    };
+    Ok(TrainConfig {
+        loss,
+        set,
+        optimizer,
+        scheduler,
+    })
+}
+
 /// 把一层画像档案叠到基线：段存在才覆盖对应子配置，段缺失保留上一层值；
 /// 顶层段名过白名单。`layer` 仅用于错误信息前缀。
 fn apply_profile_layer(base: &mut ProfileConfig, table: &Table, layer: &str) -> Result<()> {
@@ -747,6 +776,9 @@ fn apply_profile_layer(base: &mut ProfileConfig, table: &Table, layer: &str) -> 
     }
     if let Some(entry) = extract::<&Table>(table, "quant") {
         base.quant = parse_quant(entry)?;
+    }
+    if let Some(entry) = extract::<&Table>(table, "train") {
+        base.train = parse_train(entry)?;
     }
     Ok(())
 }
@@ -772,6 +804,8 @@ pub struct ProfileConfig {
     /// L4 内核注册表：内核实现与算子族 / 后端 / 策略的绑定关系。
     pub kernels: KernelArchive,
     pub compress: CodecConfig,
+    /// 训练子系统配置：损失族 / 归约 / 权重档案。
+    pub train: TrainConfig,
 }
 
 impl ProfileConfig {
@@ -790,6 +824,7 @@ impl ProfileConfig {
             firmwares: FirmwareArchive::merge(&base.firmwares, &overlay.firmwares),
             kernels: KernelArchive::merge(&base.kernels, &overlay.kernels),
             compress: overlay.compress,
+            train: overlay.train.clone(),
         }
     }
 
@@ -799,6 +834,7 @@ impl ProfileConfig {
         self.parallel.validate()?;
         self.quant.validate()?;
         self.engine.validate()?;
+        self.train.validate()?;
         if !self.quant.storage_matches(self.precision.storage) {
             return Err(FrameError::InvalidState(format!(
                 "quant scheme {:?} incompatible with storage dtype {}",
@@ -954,6 +990,7 @@ impl ProfileConfig {
             firmwares,
             kernels,
             compress: parse_compress(&device_table)?,
+            train: TrainConfig::default(),
         };
         apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
         apply_profile_layer(&mut profile, &llm_table, "llm archive")?;
@@ -1207,6 +1244,10 @@ mod tests {
     use crate::device::IsaPreference;
     use crate::shape::MemoryLayout;
     use crate::std::toml::parse;
+    use crate::train::CombineOp;
+    use crate::train::LrScheduleKind;
+    use crate::train::LrSchedulerConfig;
+    use crate::train::OptimizerKind;
 
     // ── 跨档案引用完整性对账（配置契约）：随仓档案正例 + 逐规则负例 ──────────
 
@@ -1397,7 +1438,7 @@ mod tests {
     crate::rstest!(shipped_operator_loader_loads, [] {
         let profile = ProfileConfig::load_shipped()
             .expect("shipped device + operator archives load and validate");
-        assert_eq!(profile.operators.ops.len(), 25);
+        assert_eq!(profile.operators.ops.len(), 27);
 
         let matmul = profile.operators.get("matmul").expect("matmul present");
         assert!(matmul.enabled);
@@ -1904,6 +1945,110 @@ name = "x"
         assert_eq!(base.quant, QuantConfig::default());
     });
 
+    crate::rstest!(train_layer_parses_loss_config, [] {
+        let table: Table = parse(
+            "[train.loss]\nkind = \"cross_entropy\"\nreduction = \"sum\"\nweight = 0.5\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        let loss = &base.train.loss;
+        assert_eq!(loss.kind.as_str(), "cross_entropy");
+        assert_eq!(loss.reduction.as_str(), "sum");
+        assert_eq!(loss.weight, 0.5);
+        loss.validate().expect("parsed loss inside range");
+    });
+
+    crate::rstest!(train_layer_rejects_unknown_loss_kind, [] {
+        let table: Table = parse("[train.loss]\nkind = \"bogus\"\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(train_layer_parses_loss_set, [] {
+        let table: Table = parse(
+            "[train.losses]\nreduction = \"sum\"\n[[train.losses.items]]\nkind = \"kl_div\"\ntemperature = 2.0\nweight = 0.25\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        let set = base.train.set.expect("loss set present");
+        assert_eq!(set.reduction.as_str(), "sum");
+        assert_eq!(set.items.len(), 1);
+        assert_eq!(set.items[0].kind.as_str(), "kl_div");
+        assert_eq!(set.items[0].temperature, Some(2.0));
+        set.validate().expect("set inside range");
+    });
+
+    crate::rstest!(train_layer_parses_optimizer, [] {
+        let table: Table = parse(
+            "[train.optimizer]\nkind = \"sgd\"\nlr = 0.01\nmomentum = 0.9\nnesterov = true\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        let opt = &base.train.optimizer;
+        assert_eq!(opt.kind(), OptimizerKind::Sgd);
+        match opt {
+            OptimizerConfig::Sgd(sgd) => {
+                assert_eq!(sgd.lr, 0.01);
+                assert_eq!(sgd.momentum, 0.9);
+                assert!(sgd.nesterov);
+            }
+            OptimizerConfig::AdamW(_) => panic!("expected sgd optimizer"),
+        }
+        opt.validate().expect("optimizer inside range");
+    });
+
+    crate::rstest!(train_layer_rejects_unknown_optimizer_kind, [] {
+        let table: Table = parse("[train.optimizer]\nkind = \"bogus\"\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(train_layer_parses_scheduler, [] {
+        let table: Table = parse(
+            "[train.scheduler]\nkind = \"linear\"\nstart = 0.0\nend = 1.0\ntotal = 100\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        let Some(scheduler) = &base.train.scheduler else {
+            panic!("scheduler present");
+        };
+        assert_eq!(scheduler.kind(), LrScheduleKind::Linear);
+        scheduler.validate().expect("scheduler inside range");
+    });
+
+    crate::rstest!(train_layer_parses_composed_scheduler, [] {
+        let table: Table = parse(
+            r#"
+[train.scheduler]
+op = "mean"
+[[train.scheduler.children]]
+kind = "warmup"
+steps = 2
+[[train.scheduler.children]]
+kind = "constant"
+"#,
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        let Some(scheduler) = &base.train.scheduler else {
+            panic!("scheduler present");
+        };
+        assert_eq!(scheduler.kind(), LrScheduleKind::Composed);
+        match scheduler {
+            LrSchedulerConfig::Composed { inner, op } => {
+                assert_eq!(inner.len(), 2);
+                assert_eq!(*op, CombineOp::Mean);
+            }
+            other => panic!("expected composed, got {other:?}"),
+        }
+        scheduler.validate().expect("scheduler inside range");
+    });
+
     crate::rstest!(profile_layer_rejects_unknown_section, [] {
         let table: Table = parse("[bogus]\nx = 1\n").expect("toml valid");
         let mut base = ProfileConfig::default();
@@ -1956,6 +2101,26 @@ name = "x"
         assert_eq!(profile.precision.storage, DType::F32);
         assert_eq!(profile.quant.scheme, QuantScheme::None);
         profile.resolve().expect("baseline profile validates");
+    });
+
+    crate::rstest!(tolerance_baseline_graded_by_quant_and_fp8, [] {
+        // 量化族走块尺度宽限基线，FP8 独立档；未登记精度不回落到 f32 收紧值。
+        for q in [DType::Q8_0, DType::Q4_0, DType::Q5_K, DType::Q8_K] {
+            let t = ToleranceSpec::for_dtype(q);
+            assert!(t.atol > 1e-3 && t.rtol > 1e-6, "{q:?} quant baseline");
+        }
+        let f8 = ToleranceSpec::for_dtype(DType::F8E4M3);
+        assert!(f8.atol >= 1e-2);
+    });
+
+    crate::rstest!(shipped_profile_matmul_carries_quant_tolerance, [] {
+        let profile = ProfileConfig::load_shipped().expect("profile archives load");
+        let matmul = profile.operators.get("matmul").expect("matmul profile");
+        let q8 = matmul
+            .tolerances
+            .get(&DType::Q8_0)
+            .expect("q8_0 tolerance registered");
+        assert!(q8.atol > 0.0);
     });
 
     // ── 三维并行坐标：维度判定 + rank/world 越界校验 ──────────────────────────

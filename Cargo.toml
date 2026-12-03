@@ -15,6 +15,16 @@ license = "MIT"
 [dependencies]
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 sha2 = { version = "0.11" }
+# TLS 为可选网络能力：仅 `remote-tls` feature 开启时编译 rustls（ring provider）+ Mozilla 根证书；
+# default 关闭，离线骨架与零后端构建不参与链接。未开 feature 时 https:// 显式拒绝。
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1.0", optional = true }
+# 自签证书仅 TLS loopback 对拍夹具使用，随 `remote-tls` feature 参与编译；ring provider 与生产
+# 客户端一致，不拉 aws-lc-rs / x509-parser 验签路径。生产路径不引用其符号。
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["ring"] }
+# 磁盘洞回收：仅 Linux + `remote-hole` feature 下经 libc fallocate PUNCH_HOLE 回收块；
+# 其余平台 / 未开启退化为 no-op，稀疏文件逻辑口径不变。
+libc = { version = "0.2", optional = true }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "runtime", "cublas", "cublaslt", "curand", "nvrtc", "fallback-dynamic-loading", "f16", "cuda-13000"] }
 libloading = { version = "0.9.1", optional = true }
 
@@ -44,6 +54,12 @@ lto = "thin"
 # 表达子能力位的增量 feature。档案为栈→构建关系单一事实源，对账测试防漂移。
 [features]
 default = []
+
+# 远程 HTTPS/TLS：开启后 rustls 同步客户端经 webpki-roots 校验证书；关闭时仅 http 直连。
+remote-tls = ["dep:rustls", "dep:webpki-roots", "dep:rcgen"]
+
+# 磁盘稀疏缓存主动洞回收：Linux 下经 libc fallocate PUNCH_HOLE 回收已写块；其余平台 no-op。
+remote-hole = ["dep:libc"]
 
 # ── 后端存在轴：一条栈一个 feature；default 零后端，参考路径 native 常驻编译。 ──
 cuda = ["dep:cudarc", "dep:libloading"]
@@ -86,6 +102,8 @@ llm_archive = ".cargo/llm.toml"
 gate_archive = ".cargo/testkit/gate.toml"
 # 用例编排档案：`[[cases]]` 声明 bench / iai / prop / fuzz 四层用例，加一条配置即加一个测试。
 test_archive = ".cargo/testkit/test.toml"
+# fuzz 阶段口径档案：逐靶有界轮次 / 墙钟上限 / 项目目录 / 产物前缀，独立于门禁口径。
+fuzz_archive = ".cargo/testkit/fuzz.toml"
 
 # 骨架期预留的原生绑定 crate：Rust 侧暂经 libloading 自编译 native 桥接通，未直连 crate；
 # 真实 FFI 属 P2。machete 据此不把它们当未用依赖误删。

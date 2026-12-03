@@ -6,8 +6,8 @@
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
+use crate::std::rng::{Rng, XorShift64};
 use crate::tensor::TensorView;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 温度低于该阈值视同贪心（对齐 vLLM `_SAMPLING_EPS`），不再除法缩放。
 const TEMP_EPS: f32 = 1e-5;
@@ -50,31 +50,15 @@ impl Sampler for GreedySampler {
 
 /// top-p（nucleus）采样；内部持确定性 xorshift64 状态，种子可复现。
 pub struct TopPSampler {
-    state: AtomicU64,
+    rng: XorShift64,
 }
 
 impl TopPSampler {
     /// `seed = 0` 时取固定非零初值，避免 xorshift 落入全零死状态。
     pub fn new(seed: u64) -> Self {
-        let state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
         Self {
-            state: AtomicU64::new(state),
+            rng: XorShift64::new(seed),
         }
-    }
-
-    fn next_u64(&self) -> u64 {
-        let mut x = self.state.load(Ordering::Relaxed);
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state.store(x, Ordering::Relaxed);
-        x
-    }
-
-    /// 返回 `[0, 1)` 均匀浮点（53 位尾数）。
-    fn next_f32(&self) -> f32 {
-        let bits = self.next_u64() >> 11;
-        bits as f32 / (1u64 << 53) as f32
     }
 }
 
@@ -117,7 +101,7 @@ impl Sampler for TopPSampler {
         }
 
         let last = alive.last().expect("nucleus non-empty").0;
-        let u = self.next_f32();
+        let u = self.rng.next_f32();
         let mut cum = 0.0;
         for (id, p) in alive {
             cum += p;

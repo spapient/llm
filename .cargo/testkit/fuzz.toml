@@ -1,0 +1,69 @@
+# fuzz 阶段口径：外部 libFuzzer 有界运行 + 离线 harness 变异 / 夹具全量配置化。
+#
+# testkit `FuzzGate` 从本档案装配为 typed 结构：缺键回退内置默认，装载即校验不变量
+# （轮次 / 墙钟 / 变异轮数 / 缩减预算 / 叠加算子 ≥ 1，目录非空，算子名落在实现闭集，
+# 有趣值 / 字典非空）。与同目录 `gate.toml`（门禁口径）、`test.toml`（用例编排）共用
+# 同一套解析纪律：键白名单、缺省回退、启动期校验。`LLM_FUZZ_ARCHIVE` 可指向外部档案。
+#
+# 二进制夹具以小写 hex 串表达：`seeds` / `dictionary` 为 hex 串数组，`interesting` 为
+# 单个 hex 串；空串解码为空字节列表（合法种子）。靶注册表与算子实现分支仍在代码侧。
+
+# ── 外部 libFuzzer 进程口径 ──
+
+# 每靶 `-runs=N`：有界执行轮次；≥ 1。
+runs = 2000
+# 每靶 `-max_total_time=T`：墙钟上限秒数；≥ 1。
+max_total_time = 30
+# fuzz 项目目录（cargo-fuzz `--fuzz-dir`，相对工作区根）：含靶源码与 `Cargo.toml`。
+fuzz_dir = "fuzz"
+# 种子 / 反馈语料目录（cargo-fuzz 位置参数，相对工作区根）；每靶子目录 `<corpus_dir>/<target>`。
+corpus_dir = "fuzz/corpus"
+# 崩溃产物归档前缀（libFuzzer `-artifact_prefix`，相对工作区根）；目录随 fuzz_dir 派生。
+artifact_dir = "fuzz/artifacts"
+
+# ── 离线 harness 全局口径 ──
+
+# 每种子默认变异轮数；逐靶 `test.toml` 的 `mutations` 覆盖本值。
+mutations = 8
+# Rng 基础种子；逐种子叠加下标，保证离线序列可复现。
+seed = 61453
+# 崩溃输入贪心缩减预算步数；≥ 1。
+shrink_budget = 256
+# 每条变异体叠加算子数上限：区间 `1..=stack_ops`；≥ 1。
+stack_ops = 3
+
+# 离线种子字节列表（hex）：空串是合法种子。
+seeds = [
+  "",
+  "0000000000000000",
+  "47475546",
+  "4c324d46",
+  "7361666574656e736f7273",
+  "0102030405060708090a0b0c",
+]
+
+# 「有趣值」字节（hex）：有符号边界、ASCII 边界、常见 magic 低字节。
+interesting = "00017f80fffe3039417a2d0a"
+
+# 格式字典 token 列表（hex）：各解析器最容易分叉的 magic / 关键字。
+dictionary = [
+  "47475546",
+  "4c324d46",
+  "7361666574656e736f7273",
+  "504b0304",
+  "8004",
+  "5b",
+  "22",
+  "3d",
+]
+
+# 算子权重表：名字须落在代码实现闭集内（bitflip / byte_overwrite / truncate / append /
+# insert_interesting / dictionary / repeat_block）；权重 ≥ 1，按权重随机抽取。
+[operators]
+bitflip = 5
+byte_overwrite = 5
+truncate = 3
+append = 3
+insert_interesting = 4
+dictionary = 3
+repeat_block = 2

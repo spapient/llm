@@ -34,7 +34,7 @@ pub use wire::{le_u32, le_u64};
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::storage::{lazy_source, LazySource};
+use crate::storage::{lazy_source, LazyRemote, LazySource};
 use crate::weight::manifest::{merge_shards, ShardManifest};
 use crate::weight::WeightBag;
 use std::collections::HashMap;
@@ -251,6 +251,82 @@ pub fn read_lazy_shard_pack(index_path: &std::path::Path) -> Result<WeightBag> {
     load_shards(&manifest, &base, read_lazy_file)
 }
 
+/// 惰性装载远程 HTTP 权重包：经 Range 端口探测总长，套一层缓存装饰器（区间合并 / 预取 /
+/// 可选磁盘稀疏缓存）后挂 [`LazyRemote`] 来源；头段经端口读入，数据段不整包下载，
+/// 条目首次访问时按区间物化。`https://` 需 `remote-tls` feature，否则由传输端口拒绝。
+pub fn read_lazy_remote(url: &str) -> Result<WeightBag> {
+    let config = crate::weight::config::remote_config().clone();
+    let raw = crate::std::remote::HttpRemote::open(url, config.clone())?;
+    let transport =
+        crate::std::remote::CachedRemote::wrap(raw, config.cache_policy(), &cache_key_for(url))?;
+    let source = LazyRemote::open(transport)?;
+    assemble_lazy(source, url_ext(url))
+}
+
+/// 惰性装载多分片远程权重包：每片 URL 经 Range 端口探测并套缓存装饰器，按全局区间组
+/// [`RemoteShardSet`] 路由；跨片读取自动切片转发拼接。片总长须与声明区间一致。
+pub fn read_lazy_remote_shards(
+    shards: &[crate::std::remote::RemoteShardSource],
+) -> Result<WeightBag> {
+    let config = crate::weight::config::remote_config().clone();
+    let mut entries = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let raw = crate::std::remote::HttpRemote::open(&shard.url, config.clone())?;
+        let transport = crate::std::remote::CachedRemote::wrap(
+            raw,
+            config.cache_policy(),
+            &cache_key_for(&shard.url),
+        )?;
+        let span = shard.end.checked_sub(shard.start).ok_or_else(|| {
+            FrameError::Format(format!(
+                "remote shard: invalid range {}..{}",
+                shard.start, shard.end
+            ))
+        })?;
+        let length = transport.content_len()?;
+        if length != span {
+            return Err(FrameError::Format(format!(
+                "remote shard: url {} length {length} != declared span {span}",
+                shard.url
+            )));
+        }
+        entries.push(crate::std::remote::ShardEntry {
+            start: shard.start,
+            end: shard.end,
+            transport,
+        });
+    }
+    let transport = crate::std::remote::RemoteShardSet::wrap(entries)?;
+    let source = LazyRemote::open(transport)?;
+    let ext = shards.first().and_then(|shard| url_ext(&shard.url));
+    assemble_lazy(source, ext)
+}
+
+/// 以 URL 的 SHA-256 前 16 位 hex 作为磁盘缓存对象键，避免路径分隔符与非法字符。
+fn cache_key_for(url: &str) -> String {
+    let digest = crate::std::sha2::digest(url.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+    hex.chars().take(16).collect()
+}
+
+/// 惰性装配收口：经来源读头段 → 识别格式 → codec 挂来源装配；头段读取走 [`LazySource`] 契约，
+/// 本地 / 远程来源同构，便于用内存夹具对拍装配回路。
+fn assemble_lazy(source: Arc<dyn LazySource>, ext: Option<&str>) -> Result<WeightBag> {
+    let file_len = source.len();
+    let head = read_head_from_source(&source, file_len)?;
+    let codec = codec_of(detect(&head, ext)?)?;
+    after_load(codec.read_lazy(source, &head, file_len)?)
+}
+
+/// 从 URL 末段取扩展名（供共享魔数的容器族扩展名仲裁）；去查询串 / 片段，无点号返回 `None`。
+fn url_ext(url: &str) -> Option<&str> {
+    let path = url.split('/').next_back()?;
+    let path = path.split(['?', '#']).next()?;
+    path.rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty())
+}
+
 /// 读取并解析分片索引；返回清单与其所在目录（分片相对路径基目录）。
 fn manifest_from_index(
     index_path: &std::path::Path,
@@ -321,6 +397,16 @@ fn read_head(path: &std::path::Path, file_len: usize) -> Result<Vec<u8>> {
     let mut head = vec![0u8; cap];
     let read = std::io::Read::read(&mut file, &mut head)?;
     head.truncate(read);
+    Ok(head)
+}
+
+/// 经按需来源读首段索引头；远程 / 本地后端走同一 [`LazySource`] 契约，空包返回空头段。
+fn read_head_from_source(source: &Arc<dyn LazySource>, file_len: usize) -> Result<Vec<u8>> {
+    let cap = file_len.min(LAZY_HEAD_CHUNK);
+    let mut head = vec![0u8; cap];
+    if cap > 0 {
+        source.read_into(0, cap, &mut head)?;
+    }
     Ok(head)
 }
 
@@ -1054,5 +1140,153 @@ mod tests {
         .expect("index");
         assert!(read_shard_pack(&index).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    crate::rstest!(url_extract_tail_extension, [] {
+        assert_eq!(url_ext("http://host/weights/model.l2mf?x=1"), Some("l2mf"));
+        assert_eq!(url_ext("http://host/model"), None);
+        assert_eq!(url_ext("http://host/"), None);
+    });
+
+    crate::rstest!(assemble_lazy_from_memory_source_materializes, [] {
+        use crate::storage::LazyOwned;
+        use crate::test::fixture_f32;
+
+        let mut bag = WeightBag::new(FormatKind::L2m);
+        bag.insert(
+            "head",
+            WeightEntry::new(fixture_f32(&[2], &[0.25, -0.25])),
+        )
+        .expect("insert");
+        let mut archive = Vec::new();
+        write(FormatKind::L2m, &bag, &mut archive).expect("write archive");
+
+        let source = Arc::new(LazyOwned::new(archive));
+        let mut lazy = assemble_lazy(source, Some("l2mf")).expect("assemble lazy");
+        assert!(
+            lazy.get("head").expect("head").tensor.storage().is_lazy(),
+            "装配回路应挂惰性后端"
+        );
+        let bytes = lazy.materialized("head").expect("materialize");
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got, vec![0.25, -0.25]);
+    });
+
+    /// 起一个只持单段载荷的 loopback Range 服务器：坐标为段内局部偏移，回 206 定长响应，
+    /// `Content-Range` 总长为段长；供多 URL 分片门面端到端对拍。返回监听端口。
+    fn spawn_segment_server(bytes: Vec<u8>) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback segment");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let bytes = bytes.clone();
+                loop {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        if stream.read_exact(&mut byte).is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                        if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    let range = text.lines().find_map(|line| {
+                        let value = line.strip_prefix("Range: ")?;
+                        let range = value.strip_prefix("bytes=")?;
+                        let (start, end) = range.split_once('-')?;
+                        Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                    });
+                    let (start, end) = range.unwrap_or((0, bytes.len().saturating_sub(1)));
+                    let end = end.min(bytes.len().saturating_sub(1));
+                    let body = &bytes[start..=end];
+                    let len = body.len();
+                    let total = bytes.len();
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                    if stream.write_all(body).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        port
+    }
+
+    crate::rstest!(read_lazy_remote_shards_assembles_over_loopback, [] {
+        use crate::std::remote::RemoteShardSource;
+        use crate::test::fixture_f32;
+
+        let kind = FormatKind::L2m;
+        let mut bag = WeightBag::new(kind);
+        bag.insert(
+            "head",
+            WeightEntry::new(fixture_f32(&[2], &[0.25, -0.25])),
+        )
+        .expect("insert");
+        let mut archive = Vec::new();
+        write(kind, &bag, &mut archive).expect("write archive");
+        let total = archive.len();
+        let split = total / 2;
+
+        let port0 = spawn_segment_server(archive[..split].to_vec());
+        let port1 = spawn_segment_server(archive[split..].to_vec());
+        let shards = vec![
+            RemoteShardSource {
+                start: 0,
+                end: split,
+                url: format!("http://127.0.0.1:{port0}/a.l2mf"),
+            },
+            RemoteShardSource {
+                start: split,
+                end: total,
+                url: format!("http://127.0.0.1:{port1}/b.l2mf"),
+            },
+        ];
+
+        let mut lazy = read_lazy_remote_shards(&shards).expect("lazy remote shards");
+        assert_eq!(lazy.format(), kind);
+        assert!(
+            lazy.get("head").expect("head").tensor.storage().is_lazy(),
+            "分片远程条目应挂惰性后端"
+        );
+        let bytes = lazy.materialized("head").expect("materialize");
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got, vec![0.25, -0.25]);
+    });
+
+    crate::rstest!(read_lazy_remote_shards_rejects_length_mismatch, [] {
+        use crate::std::remote::RemoteShardSource;
+
+        let port = spawn_segment_server(vec![1, 2, 3]);
+        // 声明 span=5 大于段实际长度 3；门面片长一致性校验应拒绝。
+        let shards = vec![RemoteShardSource {
+            start: 0,
+            end: 5,
+            url: format!("http://127.0.0.1:{port}/a.l2mf"),
+        }];
+        assert!(read_lazy_remote_shards(&shards).is_err());
     });
 }

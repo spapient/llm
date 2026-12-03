@@ -15,3 +15,9 @@ backend = "file"
 # auto 模式下 mmap 适用的文件大小区间（字节）；0 表示该侧不限。非 unix 强制回退 file。
 mmap_min_bytes = 0
 mmap_max_bytes = 0
+
+[remote]
+# 远程按需后端：连接 / 读取类失败的额外重试次数；状态码 / 协议不符不重试。
+max_retries = 2
+# 单次连接与读写超时（毫秒）。
+timeout_ms = 10000

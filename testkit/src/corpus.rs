@@ -232,4 +232,57 @@ mod tests {
         let corpus = Corpus::for_target("a/b c");
         assert!(corpus.path().file_name().unwrap() == "a_b_c.txt");
     });
+
+    rstest!(corpus_at_explicit_path_echoes_path, [] {
+        let dir = std::env::temp_dir().join(format!("llm-corpus-at-{}", std::process::id()));
+        let path = dir.join("explicit.txt");
+        let corpus = Corpus::at(path.clone());
+        assert_eq!(corpus.path(), path.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    rstest!(record_appends_newline_before_new_witness, [] {
+        let dir = std::env::temp_dir().join(format!("llm-corpus-nl-{}", std::process::id()));
+        let corpus = Corpus::at(dir.join("t.txt"));
+        let _ = std::fs::remove_file(&corpus.path);
+        std::fs::create_dir_all(&dir).expect("corpus dir");
+        // 既有内容末行无换行：追加前必须补换行，否则两条 witness 粘在一行。
+        std::fs::write(corpus.path(), "seed 1").expect("seed line without trailing nl");
+        corpus.record_seed(2);
+        assert_eq!(
+            corpus.load(),
+            vec![Witness::Seed(1), Witness::Seed(2)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    rstest!(load_preserves_order_and_dedups_across_kinds, [] {
+        let dir = std::env::temp_dir().join(format!("llm-corpus-order-{}", std::process::id()));
+        let corpus = Corpus::at(dir.join("t.txt"));
+        let _ = std::fs::remove_file(&corpus.path);
+        std::fs::create_dir_all(&dir).expect("corpus dir");
+        std::fs::write(
+            corpus.path(),
+            "value [9]\nseed 5\nhex 0a\nseed 5\n",
+        )
+        .expect("mixed corpus body");
+        assert_eq!(
+            corpus.load(),
+            vec![
+                Witness::Value("[9]".to_owned()),
+                Witness::Seed(5),
+                Witness::Bytes(vec![0x0a]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    rstest!(empty_value_witness_roundtrips, [] {
+        let empty = Witness::Value(String::new());
+        assert_eq!(empty.to_line(), "value ");
+        assert_eq!(
+            Witness::parse_line("value ").as_ref(),
+            Some(&Witness::Value(String::new()))
+        );
+    });
 }

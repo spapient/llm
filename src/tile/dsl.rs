@@ -375,4 +375,199 @@ mod tests {
         ];
         assert!(kernel.validate().is_err());
     });
+
+    crate::rstest!(valid_kernel_covers_reduce_clear_compute_and_loops, [] {
+        // 综合合法 IR：分配 → 块搬移 → 归约 → 逐元素 → 清零 → 并行 / 流水循环主体递归审计。
+        let mut kernel = valid_kernel();
+        kernel.stmts = vec![
+            TileStmt::Alloc {
+                name: "t".into(),
+                level: MemLevel::Shared,
+                dims: TileDim::scalar(4),
+                dtype: DType::F32,
+            },
+            TileStmt::Copy {
+                src: "a".into(),
+                dst: "t".into(),
+                src_tile: TileDim::scalar(4),
+                dst_tile: TileDim::scalar(4),
+            },
+            TileStmt::Reduce {
+                dst: "c".into(),
+                dim: 1,
+                kind: ReduceKind::Sum,
+            },
+            TileStmt::Compute {
+                op: OpKind::Silu,
+                dst: "c".into(),
+                srcs: vec!["c".into()],
+            },
+            TileStmt::Clear { buf: "t".into() },
+            TileStmt::Parallel {
+                var: "i".into(),
+                range: (0, 2),
+                body: vec![TileStmt::Copy {
+                    src: "t".into(),
+                    dst: "c".into(),
+                    src_tile: TileDim::scalar(4),
+                    dst_tile: TileDim::scalar(4),
+                }],
+            },
+            TileStmt::Pipelined {
+                var: "j".into(),
+                range: (0, 2),
+                stages: 2,
+                body: vec![TileStmt::Clear { buf: "t".into() }],
+            },
+        ];
+        assert!(kernel.validate().is_ok());
+    });
+
+    crate::rstest!(alloc_empty_name_and_nonpositive_dims_rejected, [] {
+        let mut kernel = valid_kernel();
+        kernel.stmts = vec![TileStmt::Alloc {
+            name: " ".into(),
+            level: MemLevel::Shared,
+            dims: TileDim::scalar(4),
+            dtype: DType::F32,
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Alloc {
+            name: "t".into(),
+            level: MemLevel::Shared,
+            dims: TileDim::new(0, 4, 4),
+            dtype: DType::F32,
+        }];
+        assert!(kernel.validate().is_err());
+    });
+
+    crate::rstest!(copy_gemm_reduce_undefined_buffer_rejected, [] {
+        let mut kernel = valid_kernel();
+
+        kernel.stmts = vec![TileStmt::Copy {
+            src: "a".into(),
+            dst: "ghost".into(),
+            src_tile: TileDim::scalar(4),
+            dst_tile: TileDim::scalar(4),
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Gemm {
+            a: "ghost".into(),
+            b: "b".into(),
+            c: "c".into(),
+        }];
+        assert!(kernel.validate().is_err());
+        kernel.stmts = vec![TileStmt::Gemm {
+            a: "a".into(),
+            b: "ghost".into(),
+            c: "c".into(),
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Reduce {
+            dst: "ghost".into(),
+            dim: 1,
+            kind: ReduceKind::Max,
+        }];
+        assert!(kernel.validate().is_err());
+    });
+
+    crate::rstest!(loop_var_empty_inverted_range_and_body_undefined_rejected, [] {
+        let mut kernel = valid_kernel();
+
+        kernel.stmts = vec![TileStmt::Parallel {
+            var: " ".into(),
+            range: (0, 2),
+            body: Vec::new(),
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Parallel {
+            var: "i".into(),
+            range: (0, 2),
+            body: vec![TileStmt::Clear { buf: "ghost".into() }],
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Pipelined {
+            var: " ".into(),
+            range: (0, 2),
+            stages: 2,
+            body: Vec::new(),
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Pipelined {
+            var: "j".into(),
+            range: (4, 1),
+            stages: 2,
+            body: Vec::new(),
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Pipelined {
+            var: "j".into(),
+            range: (0, 2),
+            stages: 2,
+            body: vec![TileStmt::Clear { buf: "ghost".into() }],
+        }];
+        assert!(kernel.validate().is_err());
+    });
+
+    crate::rstest!(compute_and_clear_undefined_rejected, [] {
+        let mut kernel = valid_kernel();
+
+        kernel.stmts = vec![TileStmt::Compute {
+            op: OpKind::Silu,
+            dst: "ghost".into(),
+            srcs: vec!["c".into()],
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Compute {
+            op: OpKind::Silu,
+            dst: "c".into(),
+            srcs: vec!["ghost".into()],
+        }];
+        assert!(kernel.validate().is_err());
+
+        kernel.stmts = vec![TileStmt::Clear { buf: "ghost".into() }];
+        assert!(kernel.validate().is_err());
+    });
+
+    crate::rstest!(kernel_empty_name_rejected, [] {
+        let mut kernel = valid_kernel();
+        kernel.name = " ".into();
+        assert!(kernel.validate().is_err());
+    });
+
+    crate::rstest!(lowering_contract_object_safe_and_send_sync, [] {
+        struct Stub;
+        impl TileLowering for Stub {
+            fn target(&self) -> Framework {
+                Framework::native()
+            }
+            fn lower(&self, kernel: &TileKernel) -> Result<CompiledKernel> {
+                Ok(CompiledKernel {
+                    name: kernel.name.clone(),
+                    entry: "stub".into(),
+                    blob: Vec::new(),
+                    framework: Framework::native(),
+                })
+            }
+        }
+        // 契约对象安全：可经 `dyn TileLowering` 调分发方法；且桩满足 Send+Sync 线程边界。
+        let stub: &dyn TileLowering = &Stub;
+        assert_eq!(stub.target(), Framework::native());
+        let kernel = valid_kernel();
+        let compiled = stub.lower(&kernel).expect("stub lowering");
+        assert_eq!(compiled.name, kernel.name);
+        assert_eq!(compiled.entry, "stub");
+        assert!(compiled.blob.is_empty());
+        assert_eq!(compiled.framework, Framework::native());
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Stub>();
+    });
 }

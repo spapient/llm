@@ -174,6 +174,19 @@ mod tests {
         assert_eq!(config(4).block_bytes().expect("block bytes"), 32);
     });
 
+    crate::rstest!(block_bytes_scales_with_dtype, [] {
+        // 同一拓扑下字节数随标量宽度派生：f32 4B → 32B；FP8 / I8 1B → 8B。
+        let mut f32 = config(4);
+        f32.dtype = DType::F32;
+        assert_eq!(f32.block_bytes().expect("block bytes"), 32);
+        let mut fp8 = config(4);
+        fp8.dtype = DType::F8E4M3;
+        assert_eq!(fp8.block_bytes().expect("block bytes"), 8);
+        let mut i8 = config(4);
+        i8.dtype = DType::I8;
+        assert_eq!(i8.block_bytes().expect("block bytes"), 8);
+    });
+
     crate::rstest!(alloc_rounds_up_to_blocks, [] {
         let mut manager = PagedKvManager::new(config(4));
         let blocks = manager.alloc(1, 5).expect("alloc");

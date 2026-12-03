@@ -1611,6 +1611,45 @@ mod native {
                 .is_none());
             });
 
+            crate::rstest!(factory_rejects_quantized_and_fp8_dtype, [] {
+                // 量化块族 / FP8 / 整型 / 宽浮点在厂商工厂无后端内核槽位，一律回退参考档；
+                // 不挂空 vendor、不编不可达内核。仅有 f32/f16 进入厂商装配链路。
+                let map = HashMap::<String, (String, KernelStrategy)>::new();
+                let dev = DeviceId::cpu();
+                let unsupported = [
+                    DType::F64,
+                    DType::BF16,
+                    DType::F8E4M3,
+                    DType::F8E5M2,
+                    DType::I8,
+                    DType::Q8_0,
+                    DType::Q4_0,
+                    DType::Q4_1,
+                    DType::Q5_0,
+                    DType::Q5_1,
+                    DType::Q8_1,
+                    DType::Q2_K,
+                    DType::Q3_K,
+                    DType::Q5_K,
+                    DType::Q8_K,
+                ];
+                for dtype in unsupported {
+                    assert!(
+                        super::factory(
+                            "opencl",
+                            "vendor-matmul",
+                            dev.clone(),
+                            dtype,
+                            MemoryLayout::RowMajor,
+                            "vendor-",
+                            &map
+                        )
+                        .is_none(),
+                        "{dtype:?} 不应进入厂商内核装配"
+                    );
+                }
+            });
+
             crate::rstest!(factory_rejects_prefix_mismatch, [] {
                 let map = HashMap::<String, (String, KernelStrategy)>::new();
                 let dev = DeviceId::cpu();

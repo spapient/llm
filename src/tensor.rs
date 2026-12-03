@@ -26,21 +26,24 @@ pub struct TensorView {
 }
 
 impl TensorView {
-    /// 校验视图元素区间 `[elem_offset, elem_offset + numel)` 不越出存储可容纳元素数；
-    /// 量化块类型按 1B 下限估算。派生视图（切片推进偏移）与构造入口共用同一口径。
+    /// 校验视图元素区间 `[elem_offset, elem_offset + numel)` 不越出存储容量。
+    /// 量化块族按 `byte_len` 块字节严格对账（块长向上取整），标量类型按宽度 × 元素数。
     fn check_capacity(
         storage: &Storage,
         dtype: DType,
         elem_offset: usize,
         numel: usize,
     ) -> Result<()> {
-        let width = dtype.scalar_bytes().max(1);
-        let storage_numel = storage.byte_len() / width;
         let end = elem_offset
             .checked_add(numel)
             .ok_or_else(|| FrameError::InvalidState("tensor view offset overflow".into()))?;
-        if end > storage_numel {
-            return Err(FrameError::shape_mismatch(&[storage_numel], &[end]));
+        let needed = match dtype.quant_block() {
+            Some(_) => dtype.byte_len(end),
+            None => end.saturating_mul(dtype.scalar_bytes()),
+        };
+        let available = storage.byte_len();
+        if needed > available {
+            return Err(FrameError::shape_mismatch(&[available], &[needed]));
         }
         Ok(())
     }
@@ -72,6 +75,43 @@ impl TensorView {
     pub fn contiguous(storage: Arc<Storage>, shape: Shape) -> Result<Self> {
         let strides = Strides::row_major_checked(&shape)?;
         Self::new(storage, shape, strides, MemoryLayout::RowMajor)
+    }
+
+    /// 物化一份行主序连续的同精度副本：非连续视图（列切片 / 转置）按步长逐元素寻址拷出，
+    /// 连续视图直接返回自身。仅主机可读缓冲；量化块类型不参与逐元素字节拷贝，显式拒绝。
+    ///
+    /// 参考档 `f32` 路径下，列切片先经此物化再 reshape，避免在非连续视图上重算连续步长；
+    /// 设备后端后续可替换为原生 split / 拷贝内核，无需改调用方。
+    pub fn to_contiguous(&self) -> Result<Self> {
+        if self.is_contiguous() {
+            return Ok(self.clone());
+        }
+        if self.dtype.quant_block().is_some() {
+            return Err(FrameError::InvalidState(
+                "to_contiguous: quantized dtype needs block-aware copy".into(),
+            ));
+        }
+        let bytes = self.storage.host_bytes().ok_or_else(|| {
+            FrameError::InvalidState("to_contiguous: foreign device storage".into())
+        })?;
+        let numel = self.numel_checked()?;
+        let dims = self.shape.dims();
+        let width = self.dtype.scalar_bytes();
+        let mut out = Vec::with_capacity(numel * width);
+        let mut coord = vec![0usize; dims.len()];
+        for flat in 0..numel {
+            unroll_row_major(dims, flat, &mut coord);
+            let offset = self
+                .elem_offset
+                .checked_add(self.strides.offset_checked(&coord)?)
+                .ok_or_else(|| FrameError::InvalidState("to_contiguous: offset overflow".into()))?;
+            let start = offset.checked_mul(width).ok_or_else(|| {
+                FrameError::InvalidState("to_contiguous: byte offset overflow".into())
+            })?;
+            out.extend_from_slice(&bytes[start..start + width]);
+        }
+        let storage = Storage::from_host(out, self.dtype, self.device.clone());
+        TensorView::contiguous(storage, self.shape.clone())
     }
 
     pub fn shape(&self) -> &Shape {
@@ -214,6 +254,15 @@ impl TensorView {
         }
         let storage = Storage::from_host(out, target, self.device());
         TensorView::contiguous(storage, self.shape.clone())
+    }
+}
+
+/// 行主序把扁平序号展开为坐标（末维最快）；与参考档 `unroll_into` 同语义。
+fn unroll_row_major(dims: &[usize], flat: usize, coord: &mut [usize]) {
+    let mut rest = flat;
+    for (i, d) in dims.iter().enumerate().rev() {
+        coord[i] = rest % d;
+        rest /= d;
     }
 }
 
@@ -471,12 +520,22 @@ mod view_tests {
         assert_eq!(s.elem_offset(), 1);
     });
 
+    crate::rstest!(to_contiguous_materializes_non_contiguous_slice, [] {
+        let v = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        // 列 1 切片：步长 [3,1] 非连续，物化后应按行主序连续拷贝出 [2, 5]。
+        let s = v.slice(1, 1, 2).expect("slice");
+        assert!(!s.is_contiguous());
+        let m = s.to_contiguous().expect("materialize");
+        assert!(m.is_contiguous());
+        assert_eq!(m.shape().dims(), &[2, 1]);
+        assert_eq!(read_f32(&m), &[2.0, 5.0]);
+    });
+
     crate::rstest!(slice_rejects_out_of_range, [] {
         let v = fixture_f32(&[2, 3], &[0.0; 6]);
         assert!(v.slice(0, 0, 5).is_err()); // end 超过该轴维度
         assert!(v.slice(1, 2, 1).is_err()); // start > end
     });
-
     crate::rstest!(slice_rejects_unknown_axis, [] {
         let v = fixture_f32(&[2, 3], &[0.0; 6]);
         assert!(v.slice(5, 0, 1).is_err()); // 轴越界
@@ -488,6 +547,17 @@ mod view_tests {
         let shape = Shape::new(&[3]);
         let strides = Strides::row_major_checked(&shape).expect("strides");
         assert!(TensorView::new(storage, shape, strides, MemoryLayout::RowMajor).is_err());
+    });
+
+    crate::rstest!(quantized_view_capacity_checked_by_block_bytes, [] {
+        // Q8_0 一块 34B 恰容纳 32 元素；33B 不足一块时按块字节对账拒绝，不按 1B 下限放行。
+        let dtype = DType::Q8_0;
+        let shape = Shape::new(&[32]);
+        let strides = Strides::row_major_checked(&shape).expect("strides");
+        let ok = Storage::alloc(34, dtype, DeviceId::cpu(), 1).expect("storage");
+        assert!(TensorView::new(ok, shape.clone(), strides.clone(), MemoryLayout::RowMajor).is_ok());
+        let short = Storage::alloc(33, dtype, DeviceId::cpu(), 1).expect("storage");
+        assert!(TensorView::new(short, shape, strides, MemoryLayout::RowMajor).is_err());
     });
 
     crate::rstest!(new_rejects_stride_rank_mismatch, [] {
@@ -542,5 +612,20 @@ mod view_tests {
     crate::rstest!(cast_rejects_quantized_target, [] {
         let v = fixture_f32(&[2], &[1.0, 2.0]);
         assert!(v.cast(DType::Q8_0).is_err());
+    });
+
+    crate::rstest!(cast_f32_to_fp8_roundtrips_representable, [] {
+        // 张量层量化 oracle：f32 → FP8 窄化 → 回读 f32；可精确表示的值在两族双向无损。
+        for target in [DType::F8E4M3, DType::F8E5M2] {
+            for value in [1.0f32, 0.5, -1.0, -0.25] {
+                let v = fixture_f32(&[1], &[value]);
+                let q = v.cast(target).expect("cast fp8");
+                assert_eq!(q.dtype(), target);
+                let back = q.cast(DType::F32).expect("cast back f32");
+                let host = back.storage().host_bytes().expect("host");
+                let decoded = back.dtype().decode_host_f64(host, 0).expect("dec") as f32;
+                assert_eq!(decoded, value);
+            }
+        }
     });
 }

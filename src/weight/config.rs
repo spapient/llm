@@ -12,12 +12,22 @@ use std::sync::OnceLock;
 /// 随仓档案编译期嵌入：运行期档案缺失时的内置层。
 const SHIPPED: &str = include_str!("../../.cargo/weight.toml");
 
-const ROOT_KEYS: &[&str] = &["meta", "shard", "adapter", "runtime", "lazy"];
+const ROOT_KEYS: &[&str] = &["meta", "shard", "adapter", "runtime", "lazy", "remote"];
 const SHARD_KEYS: &[&str] = &["max_shard_bytes"];
 const ADAPTER_KEYS: &[&str] = &["rules"];
 const RULE_KEYS: &[&str] = &["target", "op", "axis_a", "axis_b", "dtype"];
 const RUNTIME_KEYS: &[&str] = &["max_resident_bytes"];
 const LAZY_KEYS: &[&str] = &["backend", "mmap_min_bytes", "mmap_max_bytes"];
+const REMOTE_KEYS: &[&str] = &[
+    "max_retries",
+    "timeout_ms",
+    "pool_max_idle",
+    "chunk_bytes",
+    "merge_gap",
+    "disk_dir",
+    "proxy",
+];
+const PROXY_KEYS: &[&str] = &["host", "port", "user", "pass"];
 
 /// 分片策略：单片驻留字节上限；`0` 表示不按字节切分。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +98,8 @@ pub struct WeightConfig {
     pub runtime: RuntimeConfig,
     /// 惰性本地后端策略：文件 / mmap / 自动选型。
     pub lazy: LazyConfig,
+    /// 远程按需后端口径：重试次数与超时。
+    pub remote: crate::std::remote::RemoteConfig,
     /// 档案登记的适配器规则表，按顺序首中生效；随仓默认为空。
     pub adapter: Vec<AdapterRule>,
 }
@@ -135,6 +147,30 @@ fn parse_backend(s: &str) -> Result<LazyBackendPreference> {
     }
 }
 
+/// 解析远程正向代理子表；表缺省或主机为空视为未配置。鉴权仅在 `user` 非空时装配。
+fn parse_proxy(over: &Table, base: &Table) -> Result<Option<crate::std::remote::ProxyConfig>> {
+    let Some(table) = extract::<&Table>(over, "proxy").or_else(|| extract::<&Table>(base, "proxy"))
+    else {
+        return Ok(None);
+    };
+    reject_unknown(table, PROXY_KEYS, "weight remote proxy")?;
+    let host = required_str(table, "host", "remote proxy")?;
+    if host.is_empty() {
+        return Ok(None);
+    }
+    let port_raw = extract::<u64>(table, "port").unwrap_or(8080);
+    let port = u16::try_from(port_raw)
+        .map_err(|_| FrameError::Format(format!("remote proxy: port {port_raw} out of range")))?;
+    let auth = match extract::<String>(table, "user") {
+        Some(user) if !user.is_empty() => Some(crate::std::remote::ProxyAuth {
+            user,
+            pass: extract::<String>(table, "pass").unwrap_or_default(),
+        }),
+        _ => None,
+    };
+    Ok(Some(crate::std::remote::ProxyConfig { host, port, auth }))
+}
+
 /// 装配内置层 + 覆盖层；覆盖层为空即随仓行为。
 fn assemble(overrides: &str) -> Result<WeightConfig> {
     let shipped = toml::parse(SHIPPED)?;
@@ -176,6 +212,37 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         mmap_max_bytes,
     };
 
+    let remote_base = extract::<&Table>(&shipped, "remote").unwrap_or(&empty);
+    let remote_over = extract::<&Table>(&over, "remote").unwrap_or(&empty);
+    reject_unknown(remote_over, REMOTE_KEYS, "weight remote")?;
+    let max_retries = extract::<u32>(remote_over, "max_retries")
+        .or_else(|| extract::<u32>(remote_base, "max_retries"))
+        .unwrap_or(2);
+    let timeout_ms = extract::<u64>(remote_over, "timeout_ms")
+        .or_else(|| extract::<u64>(remote_base, "timeout_ms"))
+        .unwrap_or(10_000);
+    let pool_max_idle = extract::<u64>(remote_over, "pool_max_idle")
+        .or_else(|| extract::<u64>(remote_base, "pool_max_idle"))
+        .unwrap_or(4) as usize;
+    let chunk_bytes = extract::<u64>(remote_over, "chunk_bytes")
+        .or_else(|| extract::<u64>(remote_base, "chunk_bytes"))
+        .unwrap_or(256 * 1024) as usize;
+    let merge_gap = extract::<u64>(remote_over, "merge_gap")
+        .or_else(|| extract::<u64>(remote_base, "merge_gap"))
+        .unwrap_or(64 * 1024) as usize;
+    let disk_dir = extract::<String>(remote_over, "disk_dir")
+        .or_else(|| extract::<String>(remote_base, "disk_dir"));
+    let proxy = parse_proxy(remote_over, remote_base)?;
+    let remote = crate::std::remote::RemoteConfig {
+        max_retries,
+        timeout_ms,
+        pool_max_idle,
+        chunk_bytes,
+        merge_gap,
+        proxy,
+        disk_dir,
+    };
+
     let adapter_over = extract::<&Table>(&over, "adapter").unwrap_or(&empty);
     reject_unknown(adapter_over, ADAPTER_KEYS, "weight adapter")?;
     let mut adapter = Vec::new();
@@ -187,6 +254,7 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         shard: ShardConfig { max_shard_bytes },
         runtime: RuntimeConfig { max_resident_bytes },
         lazy,
+        remote,
         adapter,
     })
 }
@@ -216,6 +284,12 @@ pub fn runtime_max_resident_bytes() -> usize {
 #[must_use]
 pub fn lazy_config() -> &'static LazyConfig {
     &archive().lazy
+}
+
+/// 远程按需后端口径（档案装配结果）：重试次数与超时。
+#[must_use]
+pub fn remote_config() -> &'static crate::std::remote::RemoteConfig {
+    &archive().remote
 }
 
 /// 档案登记的适配器规则表（按顺序首中生效）；随仓默认为空。
@@ -251,6 +325,48 @@ mod tests {
 
     crate::rstest!(weight_archive_rejects_unknown_runtime_key, [] {
         assert!(assemble("[runtime]\nbogus = 1\n").is_err());
+    });
+
+    crate::rstest!(weight_archive_overrides_remote_policy, [] {
+        let cfg = assemble(
+            "[remote]\nmax_retries = 5\ntimeout_ms = 3000\npool_max_idle = 8\nchunk_bytes = 4096\nmerge_gap = 1024\ndisk_dir = \"/tmp/llm-cache\"\n",
+        )
+        .expect("覆盖装配");
+        assert_eq!(cfg.remote.max_retries, 5);
+        assert_eq!(cfg.remote.timeout_ms, 3000);
+        assert_eq!(cfg.remote.pool_max_idle, 8);
+        assert_eq!(cfg.remote.chunk_bytes, 4096);
+        assert_eq!(cfg.remote.merge_gap, 1024);
+        assert_eq!(cfg.remote.disk_dir.as_deref(), Some("/tmp/llm-cache"));
+    });
+
+    crate::rstest!(weight_archive_remote_defaults, [] {
+        let cfg = assemble("").expect("随仓档案装配");
+        assert_eq!(cfg.remote.max_retries, 2);
+        assert_eq!(cfg.remote.timeout_ms, 10_000);
+        assert_eq!(cfg.remote.pool_max_idle, 4);
+        assert_eq!(cfg.remote.chunk_bytes, 256 * 1024);
+        assert_eq!(cfg.remote.merge_gap, 64 * 1024);
+        assert!(cfg.remote.proxy.is_none());
+        assert!(cfg.remote.disk_dir.is_none());
+    });
+
+    crate::rstest!(weight_archive_remote_proxy_with_basic_auth, [] {
+        let cfg = assemble(
+            "[remote.proxy]\nhost = \"127.0.0.1\"\nport = 8080\nuser = \"u\"\npass = \"p\"\n",
+        )
+        .expect("代理装配");
+        let proxy = cfg.remote.proxy.expect("proxy");
+        assert_eq!(proxy.host, "127.0.0.1");
+        assert_eq!(proxy.port, 8080);
+        let auth = proxy.auth.expect("auth");
+        assert_eq!(auth.user, "u");
+        assert_eq!(auth.pass, "p");
+    });
+
+    crate::rstest!(weight_archive_rejects_unknown_remote_key, [] {
+        assert!(assemble("[remote]\nbogus = 1\n").is_err());
+        assert!(assemble("[remote.proxy]\nbogus = 1\n").is_err());
     });
 
     crate::rstest!(weight_archive_rejects_unknown_keys, [] {

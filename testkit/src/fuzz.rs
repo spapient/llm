@@ -20,6 +20,7 @@
 //! 在脏字节上 panic / 越界。
 
 use crate::corpus::Corpus;
+use crate::gate::{FuzzGate, OperatorWeight};
 use crate::rng::Rng;
 use crate::shrink::{minimize, shrink_bytes};
 use llm::device::framework::Framework;
@@ -54,8 +55,8 @@ pub struct Report {
     pub rejected: usize,
     /// 从 `.cargo/testkit/corpus/` 回放的历史 witness 条数。
     pub replayed: usize,
-    /// 各算子被抽中次数，顺序对齐 [`OPS`]；用于验证算子分布不是单点。
-    pub op_counts: [usize; OPS.len()],
+    /// 各算子被抽中次数，顺序对齐档案算子表；用于验证算子分布不是单点。
+    pub op_counts: Vec<usize>,
 }
 
 impl Report {
@@ -70,83 +71,44 @@ impl Report {
     }
 }
 
-/// 单个变异算子：名字（报告）与权重（抽取概率，`u32` 避免浮点累加误差）。
-struct Operator {
-    /// 算子名。
-    pub name: &'static str,
-    /// 抽取权重。
-    pub weight: u32,
-}
-
-/// 变异算子表：闭集、按权重随机抽取。新增算子只需在表中追加一项并在 [`apply`] 实现分支。
-const OPS: &[Operator] = &[
-    Operator {
-        name: "bitflip",
-        weight: 5,
-    },
-    Operator {
-        name: "byte_overwrite",
-        weight: 5,
-    },
-    Operator {
-        name: "truncate",
-        weight: 3,
-    },
-    Operator {
-        name: "append",
-        weight: 3,
-    },
-    Operator {
-        name: "insert_interesting",
-        weight: 4,
-    },
-    Operator {
-        name: "dictionary",
-        weight: 3,
-    },
-    Operator {
-        name: "repeat_block",
-        weight: 2,
-    },
+/// 算子实现闭集：档案 `[operators]` 名字落在外面即由 [`FuzzGate`] 解析期校验报错；
+/// 新增算子在此登记并在 [`apply`] 补实现分支。
+pub const KNOWN_OPS: &[&str] = &[
+    "bitflip",
+    "byte_overwrite",
+    "truncate",
+    "append",
+    "insert_interesting",
+    "dictionary",
+    "repeat_block",
 ];
 
-/// 「有趣值」字节：有符号边界、ASCII 边界、常见 magic 低字节，覆盖解析器最容易出错的边界。
-const INTERESTING: [u8; 12] = [
-    0x00, 0x01, 0x7F, 0x80, 0xFF, 0xFE, b'0', b'9', b'A', b'z', b'-', b'\n',
-];
-
-/// 格式字典 token：各解析器最容易分叉的 magic / 关键字，拼接后能把随机输入拉进真实分支。
-const DICTIONARY: [&[u8]; 8] = [
-    b"GGUF",
-    b"L2MF",
-    b"safetensors",
-    b"PK\x03\x04",
-    b"\x80\x04",
-    b"[",
-    b"\"",
-    b"=",
-];
-
-/// 总权重；`OPS` 非空是硬约束。
-fn total_weight() -> u32 {
-    OPS.iter().map(|op| op.weight).sum()
+/// 总权重；算子表非空是硬约束（档案装载期校验）。
+fn total_weight(ops: &[OperatorWeight]) -> u32 {
+    ops.iter().map(|op| op.weight).sum()
 }
 
 /// 按权重抽算子下标；`rng` 固定则序列可复现。
-fn pick(rng: &mut Rng) -> usize {
-    let mut roll = rng.below(total_weight() as usize) as u32;
-    for (idx, op) in OPS.iter().enumerate() {
+fn pick(rng: &mut Rng, ops: &[OperatorWeight]) -> usize {
+    let mut roll = rng.below(total_weight(ops) as usize) as u32;
+    for (idx, op) in ops.iter().enumerate() {
         if roll < op.weight {
             return idx;
         }
         roll -= op.weight;
     }
-    OPS.len() - 1
+    ops.len() - 1
 }
 
-/// 对 `data` 施加第 `op_idx` 个算子（原地修改）。空输入下只能走 append / insert / dictionary。
-fn apply(rng: &mut Rng, data: &mut Vec<u8>, op_idx: usize) {
-    match OPS[op_idx].name {
+/// 对 `data` 施加 `op` 算子（原地修改）。空输入下只能走 append / insert / dictionary。
+fn apply(
+    rng: &mut Rng,
+    data: &mut Vec<u8>,
+    op: &OperatorWeight,
+    interesting: &[u8],
+    dictionary: &[Vec<u8>],
+) {
+    match op.name.as_str() {
         "bitflip" => {
             if !data.is_empty() {
                 let slot = rng.below(data.len());
@@ -170,11 +132,11 @@ fn apply(rng: &mut Rng, data: &mut Vec<u8>, op_idx: usize) {
         }
         "insert_interesting" => {
             let at = rng.below(data.len() + 1);
-            let byte = INTERESTING[rng.below(INTERESTING.len())];
+            let byte = interesting[rng.below(interesting.len())];
             data.insert(at, byte);
         }
         "dictionary" => {
-            let token = DICTIONARY[rng.below(DICTIONARY.len())];
+            let token = &dictionary[rng.below(dictionary.len())];
             let at = rng.below(data.len() + 1);
             let tail = data.split_off(at);
             data.extend_from_slice(token);
@@ -192,10 +154,16 @@ fn apply(rng: &mut Rng, data: &mut Vec<u8>, op_idx: usize) {
     }
 }
 
-/// 生成一条变异体：按权重随机选 1..=3 个算子叠加。
-fn mutate(rng: &mut Rng, data: &mut Vec<u8>) -> usize {
-    let op_idx = pick(rng);
-    apply(rng, data, op_idx);
+/// 生成一条变异体：按权重随机叠加算子（叠加数上限由档案 `stack_ops` 给定）。
+fn mutate(
+    rng: &mut Rng,
+    data: &mut Vec<u8>,
+    ops: &[OperatorWeight],
+    interesting: &[u8],
+    dictionary: &[Vec<u8>],
+) -> usize {
+    let op_idx = pick(rng, ops);
+    apply(rng, data, &ops[op_idx], interesting, dictionary);
     op_idx
 }
 
@@ -215,8 +183,15 @@ pub fn run_target_with(
     rounds: usize,
     corpus: &Corpus,
 ) -> Report {
+    let gate = FuzzGate::resolved();
+    let ops = &gate.operators;
+    let interesting = &gate.interesting;
+    let dictionary = &gate.dictionary;
+    let shrink_budget = gate.shrink_budget as usize;
+
     let mut report = Report {
         target: target.name().to_string(),
+        op_counts: vec![0; ops.len()],
         ..Report::default()
     };
 
@@ -224,7 +199,7 @@ pub fn run_target_with(
     for witness in corpus.replay_bytes() {
         report.fed += 1;
         report.replayed += 1;
-        if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, &witness) {
+        if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, &witness, shrink_budget) {
             report.rejected += 1;
         }
     }
@@ -232,19 +207,19 @@ pub fn run_target_with(
     // 2. 种子 + 加权随机变异。
     for (seed_idx, seed) in seeds.iter().enumerate() {
         report.fed += 1;
-        if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, seed) {
+        if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, seed, shrink_budget) {
             report.rejected += 1;
         }
-        let mut rng = Rng::seed(0xF00D + seed_idx as u64);
+        let mut rng = Rng::seed(gate.seed + seed_idx as u64);
         for _ in 0..rounds {
             let mut data = seed.to_vec();
-            // 每条变异体叠加 1..=3 个算子，覆盖算子组合路径。
-            for _ in 0..(1 + rng.below(3)) {
-                let op_idx = mutate(&mut rng, &mut data);
+            // 每条变异体叠加 1..=stack_ops 个算子，覆盖算子组合路径。
+            for _ in 0..(1 + rng.below(gate.stack_ops as usize)) {
+                let op_idx = mutate(&mut rng, &mut data, ops, interesting, dictionary);
                 report.op_counts[op_idx] += 1;
             }
             report.fed += 1;
-            if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, &data) {
+            if let FeedOutcome::Rejected = feed_or_shrink(target, corpus, &data, shrink_budget) {
                 report.rejected += 1;
             }
         }
@@ -255,9 +230,14 @@ pub fn run_target_with(
 /// 喂入一次并归类结果；panic 时缩减落盘后原样抛出。
 ///
 /// 用 [`std::panic::catch_unwind`] 捕获（`FuzzTarget: Send + Sync` 保证 unwind 安全边界
-/// 由实现方自行负责）；缩减预算 256 步，覆盖 7 个算子的常见最小化路径。
+/// 由实现方自行负责）；缩减预算由档案 `shrink_budget` 给定，覆盖各算子的常见最小化路径。
 /// 正常接受 / 拒绝原样回传，拒绝计数只依赖这一次喂入，不对靶重复执行。
-fn feed_or_shrink(target: &dyn FuzzTarget, corpus: &Corpus, data: &[u8]) -> FeedOutcome {
+fn feed_or_shrink(
+    target: &dyn FuzzTarget,
+    corpus: &Corpus,
+    data: &[u8],
+    shrink_budget: usize,
+) -> FeedOutcome {
     let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| target.feed(data)))
     {
         Ok(Ok(())) => FeedOutcome::Accepted,
@@ -273,7 +253,12 @@ fn feed_or_shrink(target: &dyn FuzzTarget, corpus: &Corpus, data: &[u8]) -> Feed
         }))
         .is_err()
     };
-    let (minimal, steps) = minimize(data.to_vec(), |v: &Vec<u8>| shrink_bytes(v), fails, 256);
+    let (minimal, steps) = minimize(
+        data.to_vec(),
+        |v: &Vec<u8>| shrink_bytes(v),
+        fails,
+        shrink_budget,
+    );
     corpus.record_bytes(&minimal);
     panic!(
         "{} panicked on {} bytes; minimal witness (after {steps} shrink steps): hex {}",
@@ -482,30 +467,21 @@ mod tests {
     use super::*;
     use llm::rstest;
 
-    const SEEDS: [&[u8]; 6] = [
-        &[],
-        &[0u8; 8],
-        b"GGUF",
-        b"L2MF",
-        b"safetensors",
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-    ];
-
     // 档案驱动入口：`.cargo/testkit/test.toml` 中 `layer = "fuzz"` 的每条 `[[cases]]` 各按
-    // 档案变异轮数回灌种子语料。**加一条配置即加一个模糊用例**。
+    // 档案变异轮数回灌种子语料；种子 / 算子 / 夹具口径由 `.cargo/testkit/fuzz.toml` 装配。
+    // **加一条配置即加一个模糊用例**。
     rstest!(fuzz_archive, [] {
-        use crate::gate::{CaseArchive, Layer};
+        use crate::gate::{CaseArchive, FuzzGate, Layer};
         let archive = CaseArchive::load().expect("test archive loads");
+        let gate = FuzzGate::resolved();
+        let seeds: Vec<&[u8]> = gate.seeds.iter().map(Vec::as_slice).collect();
         let specs = archive.layer(Layer::Fuzz);
         assert!(!specs.is_empty(), "fuzz layer declares cases");
         for spec in specs {
             let target = target(&spec.executor)
                 .unwrap_or_else(|| panic!("unknown fuzz executor {:?}", spec.executor));
-            let report = super::run_target(
-                target,
-                &SEEDS,
-                spec.mutations(&archive.defaults) as usize,
-            );
+            let rounds = spec.mutations.unwrap_or(gate.mutations).max(1) as usize;
+            let report = super::run_target(target, &seeds, rounds);
             assert!(report.ran(), "fuzz case {} fed nothing", spec.name);
             assert!(
                 report.distinct_ops() >= 5,
@@ -601,8 +577,10 @@ mod tests {
     rstest!(clean_target_never_records, [] {
         let corpus = temp_corpus("clean");
         let target = super::executor("detect_format").expect("detect_format registered");
-        let report = super::run_target_with(target, &SEEDS, 32, &corpus);
-        assert!(report.fed > SEEDS.len(), "mutations actually ran");
+        let gate = FuzzGate::resolved();
+        let seeds: Vec<&[u8]> = gate.seeds.iter().map(Vec::as_slice).collect();
+        let report = super::run_target_with(target, &seeds, 32, &corpus);
+        assert!(report.fed > seeds.len(), "mutations actually ran");
         assert!(corpus.load().is_empty(), "no witness on a clean target");
         assert!(report.distinct_ops() >= 5, "ops {:?}", report.op_counts);
     });
@@ -648,31 +626,38 @@ mod tests {
 
     rstest!(operators_cover_all_branches, [] {
         // 直接驱动 apply，逐算子验证不 panic 且语义成立（含空输入边界）。
+        let gate = FuzzGate::resolved();
+        let ops = &gate.operators;
+        let interesting = &gate.interesting;
+        let dictionary = &gate.dictionary;
         let mut rng = Rng::seed(7);
-        for (idx, op) in OPS.iter().enumerate() {
+        for op in ops {
             let mut empty: Vec<u8> = Vec::new();
-            super::apply(&mut rng, &mut empty, idx);
+            super::apply(&mut rng, &mut empty, op, interesting, dictionary);
             let mut data = b"GGUF\x00\x01\x02\x03".to_vec();
-            super::apply(&mut rng, &mut data, idx);
+            super::apply(&mut rng, &mut data, op, interesting, dictionary);
             assert!(data.len() <= 64, "{} produced oversized input", op.name);
         }
         // 空输入 + truncate / bitflip 等不改变长度；append / insert 必须增长。
+        let append = ops.iter().position(|o| o.name == "append").unwrap();
+        let truncate = ops.iter().position(|o| o.name == "truncate").unwrap();
         let mut rng = Rng::seed(3);
         let mut v: Vec<u8> = Vec::new();
         let before = v.len();
-        super::apply(&mut rng, &mut v, 3);
+        super::apply(&mut rng, &mut v, &ops[append], interesting, dictionary);
         assert!(v.len() > before, "append grows empty input");
-        super::apply(&mut rng, &mut v, 2);
+        super::apply(&mut rng, &mut v, &ops[truncate], interesting, dictionary);
         assert!(v.len() <= 4 + 1, "truncate never grows");
     });
 
     rstest!(weighted_pick_is_deterministic_and_in_range, [] {
+        let ops = &FuzzGate::resolved().operators;
         let mut a = Rng::seed(11);
         let mut b = Rng::seed(11);
-        let seq_a: Vec<usize> = (0..64).map(|_| super::pick(&mut a)).collect();
-        let seq_b: Vec<usize> = (0..64).map(|_| super::pick(&mut b)).collect();
+        let seq_a: Vec<usize> = (0..64).map(|_| super::pick(&mut a, ops)).collect();
+        let seq_b: Vec<usize> = (0..64).map(|_| super::pick(&mut b, ops)).collect();
         assert_eq!(seq_a, seq_b, "same seed same operator sequence");
-        assert!(seq_a.iter().all(|&i| i < OPS.len()));
-        assert!(total_weight() > 0);
+        assert!(seq_a.iter().all(|&i| i < ops.len()));
+        assert!(super::total_weight(ops) > 0);
     });
 }

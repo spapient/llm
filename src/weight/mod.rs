@@ -713,10 +713,27 @@ mod tests {
     });
 
     crate::rstest!(quant_meta_derived_from_codec, [] {
-        let meta = QuantMeta::for_dtype(DType::Q8_0, 64).expect("registered codec");
-        assert_eq!(meta.block_len, 32);
-        assert_eq!(meta.block_bytes, 34);
-        assert_eq!(meta.group_size, 64);
+        // 全 12 族块元信息与 codec 注册表逐一对账；非量化精度不派生元信息。
+        let cases = [
+            (DType::Q8_0, 32, 34),
+            (DType::Q4_0, 32, 18),
+            (DType::Q4_K, 256, 144),
+            (DType::Q6_K, 256, 210),
+            (DType::Q4_1, 32, 20),
+            (DType::Q5_0, 32, 22),
+            (DType::Q5_1, 32, 24),
+            (DType::Q8_1, 32, 36),
+            (DType::Q2_K, 256, 84),
+            (DType::Q3_K, 256, 110),
+            (DType::Q5_K, 256, 176),
+            (DType::Q8_K, 256, 292),
+        ];
+        for (dtype, block_len, block_bytes) in cases {
+            let meta = QuantMeta::for_dtype(dtype, 64).expect("registered codec");
+            assert_eq!(meta.block_len, block_len, "{dtype:?} block len");
+            assert_eq!(meta.block_bytes, block_bytes, "{dtype:?} block bytes");
+            assert_eq!(meta.group_size, 64);
+        }
         assert!(QuantMeta::for_dtype(DType::F32, 0).is_none());
     });
 

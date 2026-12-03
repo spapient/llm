@@ -34,6 +34,9 @@ pub enum OpKind {
     Attention,
     RoPE,
     Embedding,
+    // 序列状态模型（Mamba 族）
+    Conv1dCausal,
+    SsmScan,
     // 混合专家
     Gate,
     RouteTopK,
@@ -67,6 +70,8 @@ crate::open_enum!(OpKind, String, Custom;
     Attention => "attention",
     RoPE => "rope",
     Embedding => "embedding",
+    Conv1dCausal => "conv1d_causal",
+    SsmScan => "ssm_scan",
     Gate => "gate",
     RouteTopK => "route_topk",
     Quantize => "quantize",
@@ -287,6 +292,8 @@ mod tests {
             OpKind::Attention,
             OpKind::RoPE,
             OpKind::Embedding,
+            OpKind::Conv1dCausal,
+            OpKind::SsmScan,
             OpKind::Gate,
             OpKind::RouteTopK,
             OpKind::Quantize,

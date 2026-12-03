@@ -210,4 +210,30 @@ mod tests {
         }
         assert!(MemLevel::from_name("nope").is_none());
     });
+
+    crate::rstest!(schedule_validate_rejects_zero_stages_or_threads, [] {
+        assert!(ScheduleAnnot {
+            num_stages: 0,
+            threads: 128,
+            unroll: false,
+            tensorize: false,
+        }
+        .validate()
+        .is_err());
+        assert!(ScheduleAnnot {
+            num_stages: 1,
+            threads: 0,
+            unroll: false,
+            tensorize: false,
+        }
+        .validate()
+        .is_err());
+    });
+
+    crate::rstest!(binding_numel_overflow_rejected, [] {
+        let half = usize::MAX / 2 + 1;
+        let binding =
+            TileBinding::checked("w", half, 2, DType::F32, MemLevel::Global).expect("binding");
+        assert!(binding.numel_checked().is_err());
+    });
 }

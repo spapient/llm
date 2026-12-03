@@ -261,13 +261,20 @@ pub(crate) mod host {
         let numel = view.numel_checked()?;
         let dims = view.shape().dims().to_vec();
         let offset = view.elem_offset();
+        let vdtype = view.dtype();
         // 行主序连续快速路径：批量解码，跳过逐元素坐标展开 / 步长换算 / 单元素边界检查。
         // 仅限行主序：列主序连续的物理顺序不同，须走下方通用坐标路径以保持行主序物化。
         if view.layout() == crate::shape::MemoryLayout::RowMajor && view.is_contiguous() {
-            return Ok(Slice {
-                dims,
-                elems: E::decode_run(bytes, offset, numel)?,
-            });
+            let elems = if vdtype == E::HOST_DTYPE {
+                E::decode_run(bytes, offset, numel)?
+            } else {
+                // 窄化存储（F16 / BF16 等）解码进同精度计算轨：按存储 dtype 经
+                // [`DType::decode_host_f64`] 解到 f64 再窄化到 `E`，不按 `E` 宽度误读字节。
+                (0..numel)
+                    .map(|i| decode_elem(vdtype, bytes, offset + i))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            return Ok(Slice { dims, elems });
         }
         let strides = view.strides();
         let mut coord = vec![0usize; dims.len()];
@@ -277,9 +284,15 @@ pub(crate) mod host {
             let elem_at = offset
                 .checked_add(strides.offset_checked(&coord)?)
                 .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-            elems.push(E::decode(bytes, elem_at)?);
+            elems.push(decode_elem(vdtype, bytes, elem_at)?);
         }
         Ok(Slice { dims, elems })
+    }
+
+    /// 按存储 dtype 解单元素到计算轨标量；存储精度与计算精度不同时经 f64 中转窄化。
+    fn decode_elem<E: HostScalar>(dtype: DType, bytes: &[u8], elem_at: usize) -> Result<E> {
+        let value = dtype.decode_host_f64(bytes, elem_at)?;
+        Ok(E::from_f64(value))
     }
 
     /// 物化向量编码为连续行主序视图，归属给定设备。
@@ -825,6 +838,136 @@ pub(crate) mod host {
         }
         Ok(ids)
     }
+
+    /// 因果一维卷积参考档：`x [L, Cin] × w [Cout, Cin, K] (+ bias [Cout]) → [L, Cout]`。
+    ///
+    /// 左 pad `K-1` 个零；核位 `kk`（`0` 最旧）只回看到 `t - (K-1-kk)`，过去越界按零计，
+    /// 不触碰未来时刻。行主序朴素实现，作对拍基准；后端向量化卷积留 P2。
+    pub(crate) fn conv1d_causal<E: HostScalar>(
+        x: &Slice<E>,
+        w: &Slice<E>,
+        bias: Option<&Slice<E>>,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        if x.dims.len() != 2 || w.dims.len() != 3 {
+            return Err(mismatch(&[2, 3], &[x.dims.len(), w.dims.len()]));
+        }
+        let (seq, cin) = (x.dims[0], x.dims[1]);
+        let (cout, cin_w, k) = (w.dims[0], w.dims[1], w.dims[2]);
+        if cin != cin_w {
+            return Err(mismatch(&[cin], &[cin_w]));
+        }
+        if let Some(b) = bias {
+            if b.dims.len() != 1 || b.dims[0] != cout {
+                return Err(mismatch(&[cout], &b.dims));
+            }
+        }
+        let zero = E::zero();
+        let mut out = vec![zero; seq * cout];
+        for t in 0..seq {
+            for o in 0..cout {
+                let mut acc = bias.map(|b| b.elems[o]).unwrap_or(zero);
+                for c in 0..cin {
+                    for kk in 0..k {
+                        let src = t as isize - (k as isize - 1 - kk as isize);
+                        if src < 0 {
+                            continue;
+                        }
+                        let xi = x.elems[src as usize * cin + c];
+                        let wi = w.elems[(o * cin + c) * k + kk];
+                        acc = acc + wi * xi;
+                    }
+                }
+                out[t * cout + o] = acc;
+            }
+        }
+        Ok((vec![seq, cout], out))
+    }
+
+    /// 选择性状态空间扫描参考档（Mamba 递归，秩可分解子集）：
+    /// `x/delta [L, H, D]`（或二维 `[L, D]` 单头退化）、`a/d [H, D]`、
+    /// `b/c [L, H, D, R]`（秩维 `R`；缺末维视为 `R=1`）→ `[L, H, D]`。
+    ///
+    /// 状态 `h[H, D]` 初值零，逐时刻递归：
+    /// `h ← exp(delta·a)·h + delta·(Σ_r B_r)·x`；`y ← (Σ_r C_r)·h + d·x`。
+    /// `a` 须已是取负后的状态系数（`A_log → A = -exp(A_log)` 在层外完成），
+    /// `delta` 须已是 `softplus(dt + dt_bias)` 后的步长。状态维 `d_state` 与 MIMO
+    /// 五维混合结构留 P1。
+    pub(crate) fn ssm_scan<E: HostScalar>(
+        x: &Slice<E>,
+        delta: &Slice<E>,
+        a: &Slice<E>,
+        b: &Slice<E>,
+        c: &Slice<E>,
+        d: &Slice<E>,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        let seq = x.dims[0];
+        let (head, dim, out_dims): (usize, usize, Vec<usize>) = match x.dims.len() {
+            2 => (1, x.dims[1], vec![seq, x.dims[1]]),
+            3 => (x.dims[1], x.dims[2], vec![seq, x.dims[1], x.dims[2]]),
+            other => return Err(mismatch(&[2, 3], &[other])),
+        };
+        if delta.dims != x.dims {
+            return Err(mismatch(&x.dims, &delta.dims));
+        }
+        // `a [H, N]` 状态衰减（N=d_state），`d [H, D]` 跳连增益（按通道）。
+        if a.dims.len() != 2 || d.dims.len() != 2 {
+            return Err(mismatch(&[2, 2], &[a.dims.len(), d.dims.len()]));
+        }
+        let nstate = a.dims[1];
+        if a.dims[0] != head {
+            return Err(mismatch(&[head, nstate], &a.dims));
+        }
+        if d.dims[0] != head || d.dims[1] != dim {
+            return Err(mismatch(&[head, dim], &d.dims));
+        }
+        // B/C：`[L,H,R,N]` 完整态；`[L,H,R]` 退化为 N=1；`[L,C]` 退化为 H=1,R=1,N=1。
+        let (rank, n_b): (usize, usize) = match b.dims.len() {
+            2 => (1, 1),
+            3 => (b.dims[2], 1),
+            4 => (b.dims[2], b.dims[3]),
+            other => return Err(mismatch(&[2, 3, 4], &[other])),
+        };
+        if n_b != nstate {
+            return Err(mismatch(&[nstate], &[n_b]));
+        }
+        let b_prefix = &b.dims[..x.dims.len()];
+        let c_prefix = &c.dims[..x.dims.len()];
+        if b_prefix != x.dims.as_slice() || c_prefix != x.dims.as_slice() {
+            return Err(mismatch(&x.dims, b_prefix));
+        }
+        if c.dims != b.dims {
+            return Err(mismatch(&b.dims, &c.dims));
+        }
+        let zero = E::zero();
+        let mut state = vec![zero; head * nstate];
+        let mut out = vec![zero; seq * head * dim];
+        for t in 0..seq {
+            for hh in 0..head {
+                for dd in 0..dim {
+                    let flat = (t * head + hh) * dim + dd;
+                    let xi = x.elems[flat];
+                    let dt = delta.elems[flat];
+                    let gain = d.elems[hh * dim + dd];
+                    let mut y_acc = zero;
+                    for nn in 0..nstate {
+                        let mut b_sum = zero;
+                        let mut c_sum = zero;
+                        for r in 0..rank {
+                            let bidx = ((t * head + hh) * rank + r) * nstate + nn;
+                            b_sum = b_sum + b.elems[bidx];
+                            c_sum = c_sum + c.elems[bidx];
+                        }
+                        let decay = (dt * a.elems[hh * nstate + nn]).exp();
+                        let slot = &mut state[hh * nstate + nn];
+                        *slot = decay * *slot + dt * b_sum * xi;
+                        y_acc = y_acc + c_sum * *slot;
+                    }
+                    out[flat] = y_acc + gain * xi;
+                }
+            }
+        }
+        Ok((out_dims, out))
+    }
 }
 
 mod kernels {
@@ -834,10 +977,10 @@ mod kernels {
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
-        arity, binary, embedding, embedding_grad, gelu, gelu_grad, gemv, layer_norm,
+        arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv, layer_norm,
         layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, read_ids, read_view, reduce_to,
-        rms_norm, rms_norm_grad, silu, silu_grad, softmax, softmax_grad, unary, write_view,
-        HostScalar, Slice, DEFAULT_NORM_EPS,
+        rms_norm, rms_norm_grad, silu, silu_grad, softmax, softmax_grad, ssm_scan, unary,
+        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -998,6 +1141,105 @@ mod kernels {
             let a = read_view::<E>(a)?;
             let x = read_view::<E>(x)?;
             let (dims, out) = gemv(&a, &x)?;
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+    }
+
+    /// 量化融合矩阵乘参考档：f32 激活 `[M, K]` × 量化块权重 `[K, N]`；权重先经 codec 解码到
+    /// f32，再走主机矩阵乘。解码是纯主机闭环，不绑后端指令集；后端 mmq/mmvq 融合内核留 P2。
+    pub(crate) struct RefQuantMatmul;
+
+    impl ReferenceKernel for RefQuantMatmul {
+        fn kind(&self) -> OpKind {
+            OpKind::Matmul
+        }
+
+        fn name(&self) -> String {
+            "reference_quant_matmul".into()
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [a, w] = inputs else {
+                return Err(arity("quant_matmul", 2, inputs.len()));
+            };
+            if a.dtype() != DType::F32 {
+                return Err(FrameError::UnsupportedDtype(a.dtype().as_str()));
+            }
+            let wd = w.dtype();
+            if crate::dtype::codec::codec(wd).is_none() {
+                return Err(FrameError::UnsupportedDtype(wd.as_str()));
+            }
+            let packed = w.storage().host_bytes().ok_or_else(|| {
+                FrameError::InvalidState("quant matmul weight storage is not host-readable".into())
+            })?;
+            let w_numel = w.numel_checked()?;
+            let mut wf = vec![0.0f32; w_numel];
+            crate::dtype::codec::dequant(wd, packed, &mut wf)?;
+            let av = read_view::<f32>(a)?;
+            let ws = Slice {
+                dims: w.shape().dims().to_vec(),
+                elems: wf,
+            };
+            let out = matmul(&av, &ws)?;
+            let dims = vec![av.dims[0], ws.dims[1]];
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+    }
+
+    /// FP8 权重矩阵乘参考档：f32 激活 `[M,K]` × FP8（e4m3 / e5m2）权重 `[K,N]`，
+    /// 权重逐元素解码到 f32 后走主机矩阵乘；非 FP8 权重 / 非 f32 激活显式拒绝。
+    /// 把 FP8 标量视图逐元素解码为 f32 切片；调用方先校验 dtype。
+    fn fp8_slice(view: &TensorView) -> Result<Slice<f32>> {
+        let dtype = view.dtype();
+        let bytes = view.storage().host_bytes().ok_or_else(|| {
+            FrameError::InvalidState("fp8 view storage is not host-readable".into())
+        })?;
+        let numel = view.numel_checked()?;
+        let elems = (0..numel)
+            .map(|i| dtype.decode_host_f64(bytes, i).map(|v| v as f32))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Slice {
+            dims: view.shape().dims().to_vec(),
+            elems,
+        })
+    }
+
+    pub(crate) struct RefFp8Matmul;
+
+    impl ReferenceKernel for RefFp8Matmul {
+        fn kind(&self) -> OpKind {
+            OpKind::Matmul
+        }
+
+        fn name(&self) -> String {
+            "reference_fp8_matmul".into()
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [a, w] = inputs else {
+                return Err(arity("fp8_matmul", 2, inputs.len()));
+            };
+            let wd = w.dtype();
+            if !matches!(wd, DType::F8E4M3 | DType::F8E5M2) {
+                return Err(FrameError::UnsupportedDtype(wd.as_str()));
+            }
+            let ws = fp8_slice(w)?;
+            // 激活固定解码到 f32：f32 直读，FP8 逐元素解码；其余精度显式拒绝。
+            let av = match a.dtype() {
+                DType::F32 => read_view::<f32>(a)?,
+                DType::F8E4M3 | DType::F8E5M2 => fp8_slice(a)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            let out = matmul(&av, &ws)?;
+            let dims = vec![av.dims[0], ws.dims[1]];
             Ok(vec![write_view(&dims, &out, ctx.device())?])
         }
     }
@@ -1524,15 +1766,66 @@ mod kernels {
         let out = gelu_grad(&a, &g);
         write_view(&a.dims, &out, gout.device())
     }
+
+    /// 因果一维卷积参考内核：`x [L, Cin]`、`w [Cout, Cin, K]`、可选 `bias [Cout]`。
+    pub(crate) struct RefConv1dCausal;
+
+    impl ReferenceKernel for RefConv1dCausal {
+        fn kind(&self) -> OpKind {
+            OpKind::Conv1dCausal
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [x, w, bias @ ..] = inputs else {
+                return Err(arity("conv1d_causal", 3, inputs.len()));
+            };
+            let x = read_view::<E>(x)?;
+            let w = read_view::<E>(w)?;
+            let bias = bias.first().map(read_view::<E>).transpose()?;
+            let (dims, out) = conv1d_causal(&x, &w, bias.as_ref())?;
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+    }
+
+    /// 选择性状态空间扫描参考内核：六槽 `[x, delta, a, b, c, d]`，形状见 [`ssm_scan`]。
+    pub(crate) struct RefSsmScan;
+
+    impl ReferenceKernel for RefSsmScan {
+        fn kind(&self) -> OpKind {
+            OpKind::SsmScan
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [x, delta, a, b, c, d] = inputs else {
+                return Err(arity("ssm_scan", 6, inputs.len()));
+            };
+            let x = read_view::<E>(x)?;
+            let delta = read_view::<E>(delta)?;
+            let a = read_view::<E>(a)?;
+            let b = read_view::<E>(b)?;
+            let c = read_view::<E>(c)?;
+            let d = read_view::<E>(d)?;
+            let (dims, out) = ssm_scan(&x, &delta, &a, &b, &c, &d)?;
+            Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+    }
 }
 
 mod bridge {
     //! 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表，并登记参考档回退实现。
 
     use super::kernels::{
-        RefAdd, RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMaximum,
-        RefMul, RefRecip, RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub,
-        ReferenceKernel,
+        RefAdd, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv,
+        RefLayerNorm, RefMatmul, RefMaximum, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
+        RefScale, RefSilu, RefSoftmax, RefSqrt, RefSsmScan, RefSub, ReferenceKernel,
     };
     use crate::api::ExecutionContext;
     use crate::api::{Kernel, OpKey, Operator};
@@ -1633,6 +1926,8 @@ mod bridge {
             dtype,
             layout,
             ("ref-matmul", RefMatmul),
+            ("ref-qmatmul", RefQuantMatmul),
+            ("ref-fp8matmul", RefFp8Matmul),
             ("ref-gemv", RefGemv),
             ("ref-gate", RefGate),
             ("ref-add", RefAdd),
@@ -1648,6 +1943,8 @@ mod bridge {
             ("ref-softmax", RefSoftmax),
             ("ref-gelu", RefGelu),
             ("ref-embedding", RefEmbedding),
+            ("ref-conv1d-causal", RefConv1dCausal),
+            ("ref-ssm-scan", RefSsmScan),
         )
     }
 
@@ -1840,6 +2137,7 @@ mod compare {
 
     #[cfg(test)]
     mod tests {
+        use crate::reference::host::read_view;
         use super::*;
         use crate::device::DeviceId;
         use crate::dtype::DType;
@@ -1875,12 +2173,42 @@ mod compare {
             TensorView::contiguous(storage, Shape::new(&[elems.len()])).expect("view")
         }
 
+        /// 把 f32 值按目标窄精度（F16 / BF16）编码为主机字节，构造同 dtype 连续视图。
+        fn view_narrow(dtype: DType, elems: &[f32]) -> TensorView {
+            let mut bytes = Vec::with_capacity(elems.len() * dtype.scalar_bytes());
+            for e in elems {
+                bytes.extend_from_slice(
+                    &DType::encode_host_scalar(dtype, *e as f64).expect("encode narrow"),
+                );
+            }
+            let storage = Storage::from_host(bytes, dtype, DeviceId::cpu());
+            TensorView::contiguous(storage, Shape::new(&[elems.len()])).expect("view")
+        }
+
         crate::rstest!(compare_fp8_decodes, [] {
             // E4M3 0x38 与 E5M2 0x3C 均解码为 1.0，自比对应通过。
             let e4 = view_fp8(DType::F8E4M3, &[0x38]);
             assert!(compare(&e4, &e4, None).expect("compare").matched);
             let e5 = view_fp8(DType::F8E5M2, &[0x3C]);
             assert!(compare(&e5, &e5, None).expect("compare").matched);
+        });
+
+        crate::rstest!(read_view_decodes_bf16_and_f16_to_f32, [] {
+            // 可精确表示的值往返无误差；0.1 在窄精度下有舍入，按 dtype 各自宽松容差核对。
+            let exact = [1.0_f32, 0.5, 2.0, -1.0];
+            for dtype in [DType::BF16, DType::F16] {
+                let view = view_narrow(dtype, &exact);
+                let slice = read_view::<f32>(&view).expect("read narrow view");
+                assert_eq!(slice.dims, &[exact.len()]);
+                for (got, want) in slice.elems.iter().zip(exact.iter()) {
+                    assert!((got - want).abs() < 1e-6, "{dtype:?}: {got} vs {want}");
+                }
+
+                let rounded = view_narrow(dtype, &[0.1]);
+                let got = read_view::<f32>(&rounded).expect("read rounded").elems[0];
+                let tol = if dtype == DType::BF16 { 4e-3 } else { 1e-3 };
+                assert!((got - 0.1).abs() < tol, "{dtype:?}: {got}");
+            }
         });
 
         crate::rstest!(compare_identical_f32_matches, [] {
@@ -1961,9 +2289,9 @@ mod tests {
     use super::kernels::ReferenceKernel;
     use super::kernels::{
         AddAdjoint, EmbeddingAdjoint, LayerNormAdjoint, MatmulAdjoint, MulAdjoint, RefAdd,
-        RefEmbedding, RefGate, RefGelu, RefGemv, RefLayerNorm, RefMatmul, RefMaximum, RefMul,
-        RefRecip, RefRmsNorm, RefScale, RefSilu, RefSoftmax, RefSqrt, RefSub, RmsNormAdjoint,
-        SoftmaxAdjoint,
+        RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv, RefLayerNorm,
+        RefMatmul, RefMaximum, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefScale, RefSilu,
+        RefSoftmax, RefSqrt, RefSsmScan, RefSub, RmsNormAdjoint, SoftmaxAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -2075,6 +2403,8 @@ mod tests {
             OpKind::Softmax,
             OpKind::Gelu,
             OpKind::Embedding,
+            OpKind::Conv1dCausal,
+            OpKind::SsmScan,
         ];
         for kind in implemented {
             assert!(
@@ -2166,6 +2496,153 @@ mod tests {
             .run_typed::<f32>(&[a, x], &ctx)
             .expect("gemv runs");
         assert_eq!(read_f32(&out[0]), &[50.0, 122.0]);
+    });
+
+    fn view_quant_weight(dtype: DType, w_f32: &[f32], dims: &[usize]) -> TensorView {
+        let codec = crate::dtype::codec::codec(dtype).expect("quant codec registered");
+        let mut block = vec![0u8; codec.block_bytes() * (w_f32.len() / codec.block_len())];
+        for (values, chunk) in w_f32
+            .chunks(codec.block_len())
+            .zip(block.chunks_mut(codec.block_bytes()))
+        {
+            codec.quantize_block(values, chunk).expect("quantize block");
+        }
+        let storage = Storage::from_host(block, dtype, DeviceId::cpu());
+        TensorView::contiguous(storage, Shape::new(dims)).expect("quant weight view")
+    }
+
+    fn view_fp8_weight(dtype: DType, w_f32: &[f32], dims: &[usize]) -> TensorView {
+        let bytes: Vec<u8> = w_f32
+            .iter()
+            .flat_map(|v| DType::encode_host_scalar(dtype, *v as f64).expect("encode fp8"))
+            .collect();
+        let storage = Storage::from_host(bytes, dtype, DeviceId::cpu());
+        TensorView::contiguous(storage, Shape::new(dims)).expect("fp8 weight view")
+    }
+
+    crate::rstest!(reference_quant_matmul_numeric, [] {
+        // f32 激活 [2, 32] × Q8_0 量化权重 [32, 1]：权重解码后融合乘加，与 f32 参考 matmul 容差内。
+        let w_f32: Vec<f32> = (0..32).map(|i| (i % 5) as f32 * 0.2 - 0.4).collect();
+        let a = view_f32(&[2, 32], &[1.0; 64]);
+        let w = view_quant_weight(DType::Q8_0, &w_f32, &[32, 1]);
+        let ctx = crate::test::fixture_cpu_ctx();
+
+        let q = RefQuantMatmul
+            .run_typed::<f32>(&[a.clone(), w], &ctx)
+            .expect("quant matmul runs");
+        let reference = RefMatmul
+            .run_typed::<f32>(&[a, view_f32(&[32, 1], &w_f32)], &ctx)
+            .expect("reference matmul runs");
+
+        let qv = read_f32(&q[0]);
+        let rv = read_f32(&reference[0]);
+        assert_eq!(qv.len(), rv.len());
+        for (x, y) in qv.iter().zip(rv.iter()) {
+            assert!((x - y).abs() < 0.25, "quant {x} vs reference {y}");
+        }
+    });
+
+    crate::rstest!(reference_quant_matmul_packable_families_roundtrip, [] {
+        // 10 个可打包族逐档走参考档解码融合乘加：权重解码回环值与 f32 参考 matmul 容差内。
+        let packable = [
+            DType::Q8_0,
+            DType::Q4_0,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q8_1,
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q5_K,
+            DType::Q8_K,
+        ];
+        let ctx = crate::test::fixture_cpu_ctx();
+        for wd in packable {
+            let codec = crate::dtype::codec::codec(wd).expect("registered");
+            let k = codec.block_len();
+            let w_f32: Vec<f32> = (0..k).map(|i| ((i * 7) % 13) as f32 / 13.0 - 0.5).collect();
+            let a = view_f32(&[1, k], &vec![1.0; k]);
+            let w = view_quant_weight(wd, &w_f32, &[k, 1]);
+            let q = RefQuantMatmul
+                .run_typed::<f32>(&[a.clone(), w], &ctx)
+                .expect("quant matmul runs");
+            let reference = RefMatmul
+                .run_typed::<f32>(&[a, view_f32(&[k, 1], &w_f32)], &ctx)
+                .expect("reference matmul runs");
+            let qv = read_f32(&q[0]);
+            let rv = read_f32(&reference[0]);
+            assert_eq!(qv.len(), rv.len(), "{wd:?} out length");
+            for (x, y) in qv.iter().zip(rv.iter()) {
+                // Q2_K 为 2-bit 最粗族，块内共享尺度，256 元素和的累积量化损失放宽到 1.0。
+                assert!((x - y).abs() < 1.0, "{wd:?} quant {x} vs reference {y}");
+            }
+        }
+    });
+
+    crate::rstest!(reference_quant_matmul_rejects_non_quant_weight, [] {
+        // 权重槽非量化块族：参考档不解包，显式拒绝而非按 f32 误读。
+        let a = view_f32(&[2, 32], &[1.0; 64]);
+        let w = view_f32(&[32, 1], &[0.0; 32]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        assert!(RefQuantMatmul
+            .run_typed::<f32>(&[a, w], &ctx)
+            .is_err());
+    });
+
+    crate::rstest!(reference_fp8_matmul_numeric, [] {
+        // f32 激活 [1, 8] × FP8 e4m3 权重 [8, 1]：权重解码到 f32 后乘加，与 f32 参考 matmul 容差内。
+        let w_f32: Vec<f32> = (0..8).map(|i| i as f32 * 0.1 - 0.4).collect();
+        let a = view_f32(&[1, 8], &[1.0; 8]);
+        let w = view_fp8_weight(DType::F8E4M3, &w_f32, &[8, 1]);
+        let ctx = crate::test::fixture_cpu_ctx();
+
+        let q = RefFp8Matmul
+            .run_typed::<f32>(&[a.clone(), w], &ctx)
+            .expect("fp8 matmul runs");
+        let reference = RefMatmul
+            .run_typed::<f32>(&[a, view_f32(&[8, 1], &w_f32)], &ctx)
+            .expect("reference matmul runs");
+
+        let qv = read_f32(&q[0]);
+        let rv = read_f32(&reference[0]);
+        assert_eq!(qv.len(), rv.len());
+        for (x, y) in qv.iter().zip(rv.iter()) {
+            assert!((x - y).abs() < 0.1, "fp8 {x} vs reference {y}");
+        }
+    });
+
+    crate::rstest!(reference_fp8_matmul_fp8_activation_roundtrip, [] {
+        // FP8 e4m3 激活 [1,8] × FP8 e4m3 权重 [8,1]：两侧解码到 f32 后乘加，与 f32 参考容差内。
+        let a_f32: Vec<f32> = (0..8).map(|i| i as f32 * 0.05).collect();
+        let w_f32: Vec<f32> = (0..8).map(|i| (i % 5) as f32 * 0.1 - 0.4).collect();
+        let a = view_fp8_weight(DType::F8E4M3, &a_f32, &[1, 8]);
+        let w = view_fp8_weight(DType::F8E4M3, &w_f32, &[8, 1]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let q = RefFp8Matmul
+            .run_typed::<f32>(&[a, w], &ctx)
+            .expect("fp8 activation matmul runs");
+        let reference = RefMatmul
+            .run_typed::<f32>(
+                &[view_f32(&[1, 8], &a_f32), view_f32(&[8, 1], &w_f32)],
+                &ctx,
+            )
+            .expect("reference matmul runs");
+        let qv = read_f32(&q[0]);
+        let rv = read_f32(&reference[0]);
+        assert_eq!(qv.len(), rv.len());
+        for (x, y) in qv.iter().zip(rv.iter()) {
+            assert!((x - y).abs() < 0.15, "fp8 activation {x} vs reference {y}");
+        }
+    });
+
+    crate::rstest!(reference_fp8_matmul_rejects_non_fp8_weight, [] {
+        // 权重槽非 FP8（量化块族 / f32）：参考档不解包，显式拒绝。
+        let a = view_f32(&[1, 8], &[1.0; 8]);
+        let w = view_f32(&[8, 1], &[0.0; 8]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        assert!(RefFp8Matmul
+            .run_typed::<f32>(&[a, w], &ctx)
+            .is_err());
     });
 
     crate::rstest!(reference_gemv_shape_mismatch_rejected, [] {
@@ -2334,6 +2811,74 @@ mod tests {
             .run_typed::<f32>(&[ids, weight], &ctx)
             .expect("embedding runs");
         assert_eq!(read_f32(&out[0]), &[1.0, 2.0, 5.0, 6.0]);
+    });
+
+    crate::rstest!(reference_conv1d_causal_left_pads_keeps_past_only, [] {
+        // L=2, Cin=1, Cout=1, K=2；核位 0 最旧、1 当前。无偏置。
+        // t=0 旧核越界按零：y0 = w_cur·x0 = 2·1 = 2；t=1：y1 = w_old·x0 + w_cur·x1 = 1·1 + 2·2 = 5。
+        let x = view_f32(&[2, 1], &[1.0, 2.0]);
+        let w = view_f32(&[1, 1, 2], &[1.0, 2.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefConv1dCausal
+            .run_typed::<f32>(&[x, w], &ctx)
+            .expect("conv1d_causal runs");
+        assert_eq!(read_f32(&out[0]), &[2.0, 5.0]);
+    });
+
+    crate::rstest!(reference_ssm_scan_recurses_state_without_lookahead, [] {
+        // 单头单维、L=2；a=-1，delta=0.5，b=c=1，跳连 d=0。
+        // h0 = 0.5·1 = 0.5；h1 = e^{-0.5}·0.5 + 0.5 = 0.8032654；输出即状态（c=1, d=0）。
+        let x = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let delta = view_f32(&[2, 1, 1], &[0.5, 0.5]);
+        let a = view_f32(&[1, 1], &[-1.0]);
+        let b = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let c = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let d = view_f32(&[1, 1], &[0.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSsmScan
+            .run_typed::<f32>(&[x, delta, a, b, c, d], &ctx)
+            .expect("ssm_scan runs");
+        let values = read_f32(&out[0]);
+        assert!((values[0] - 0.5).abs() < 1e-6);
+        assert!((values[1] - 0.803_265_4).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_ssm_scan_sums_over_rank_dimension, [] {
+        // 单头单维、L=2、R=2；b/c 每时刻两秩各 1.0 → 秩和 2.0。
+        // h0 = 0.5·2·1 = 1；y0 = 2·h0 = 2；h1 = e^{-0.5}·1 + 0.5·2·1 = 1.606531；y1 = 2·h1。
+        let x = view_f32(&[2, 1], &[1.0, 1.0]);
+        let delta = view_f32(&[2, 1], &[0.5, 0.5]);
+        let a = view_f32(&[1, 1], &[-1.0]);
+        let b = view_f32(&[2, 1, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let c = view_f32(&[2, 1, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let d = view_f32(&[1, 1], &[0.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSsmScan
+            .run_typed::<f32>(&[x, delta, a, b, c, d], &ctx)
+            .expect("ssm_scan rank runs");
+        let values = read_f32(&out[0]);
+        assert_eq!(out[0].shape().dims(), &[2, 1]);
+        assert!((values[0] - 2.0).abs() < 1e-6);
+        assert!((values[1] - 3.213_061_4).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_ssm_scan_sums_over_state_dimension, [] {
+        // 单头单通道、L=2、R=1、N=2；两个状态维独立递归，输出对 N 求和。
+        // 每状态 h0=0.5、h1=0.8032654；y0=2·0.5=1.0，y1=2·0.8032654=1.6065307。
+        let x = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let delta = view_f32(&[2, 1, 1], &[0.5, 0.5]);
+        let a = view_f32(&[1, 2], &[-1.0, -1.0]);
+        let b = view_f32(&[2, 1, 1, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let c = view_f32(&[2, 1, 1, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let d = view_f32(&[1, 1], &[0.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSsmScan
+            .run_typed::<f32>(&[x, delta, a, b, c, d], &ctx)
+            .expect("ssm_scan state-n runs");
+        let values = read_f32(&out[0]);
+        assert_eq!(out[0].shape().dims(), &[2, 1, 1]);
+        assert!((values[0] - 1.0).abs() < 1e-6);
+        assert!((values[1] - 1.606_530_7).abs() < 1e-5);
     });
 
     crate::rstest!(reference_rejects_unsupported_dtype, [] {

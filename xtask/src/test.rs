@@ -182,3 +182,8 @@ rstest!(gpu_bench_archive_dir_isolated_from_cpu, [] {
     assert_eq!(bench_archive_dir(gpu, &gate), "target/bench/gpu");
     assert_eq!(bench_archive_dir(cpu, &gate), "target/bench");
 });
+
+rstest!(by_category_unknown_returns_empty, [] {
+    assert!(stage::by_category("no-such-category").is_empty());
+    assert!(!stage::by_category("bench").is_empty());
+});

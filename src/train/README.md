@@ -10,6 +10,8 @@
 | --- | --- | --- |
 | `autodiff.rs` | 反向图：算子伴随节点、入边、保存张量；叶子 `AccumulateGrad` 累积；逆序反向传播与多路径汇聚 | `GradGraph`、`GradNode`、`GradEdge`、`GradFn`（= `Adjoint` 别名） |
 | `optimizer.rs` | 优化器契约；SGD（动量 / Nesterov / 耦合衰减）与 AdamW（解耦衰减 / 偏差校正 / AMSGrad）；状态快照 | `Optimizer`、`Sgd`、`SgdConfig`、`AdamW`、`AdamWConfig`、`AdamWState`、`OptimizerSnapshot` |
+| `scheduler.rs` | 学习率调度：global step → 乘子纯函数族（Constant/Linear/Cosine/Step/Warmup/Exponential/Noam）+ Composed（乘/均归约）/Sequential（分段）组合器；档案装配与递归不变量校验 | `LrScheduler`、`LrSchedulerConfig`、`LrScheduleKind`、`CombineOp`、`SegmentConfig` |
+| `trainer.rs` | 单步编排门面：清梯度 → 前向闭包产图与根梯度 → 反向传播 → 调度器回填 lr → 优化器步进；配置经工厂装配 | `Trainer`、`TrainStep` |
 | `checkpoint.rs` | 检查点快照：参数张量 + 优化器状态 + 元数据；读写 provider 契约 | `Checkpoint`、`CheckpointIo` |
 | `mod.rs` | 模块聚合与公共再导出 | — |
 

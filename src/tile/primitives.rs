@@ -127,4 +127,36 @@ mod tests {
             other => panic!("unexpected primitive {other:?}"),
         }
     });
+
+    crate::rstest!(router_config_field_roundtrip, [] {
+        let router = RouterConfig::checked(8, 2, 64).expect("router");
+        assert_eq!(router.num_experts, 8);
+        assert_eq!(router.top_k, 2);
+        assert_eq!(router.group_size, 64);
+        // top_k 下界 1 与上界 num_experts 均合法闭区间。
+        assert!(RouterConfig::checked(8, 1, 64).is_ok());
+        assert!(RouterConfig::checked(8, 8, 64).is_ok());
+    });
+
+    crate::rstest!(quant_block_bytes_match_dtype_derivation, [] {
+        for dtype in [DType::F32, DType::I32, DType::I16, DType::I8, DType::F16] {
+            let block = QuantBlock::checked(dtype, 4).expect("block");
+            assert_eq!(block.block_bytes(), dtype.byte_len(4));
+            assert_eq!(block.group_size(), 4);
+            assert_eq!(block.dtype(), dtype);
+        }
+    });
+
+    crate::rstest!(primitive_variants_are_closed_set, [] {
+        let route = TilePrimitive::RouteTopK;
+        let gate = TilePrimitive::GateMix;
+        let activate = TilePrimitive::Activate;
+        let quant = TilePrimitive::GroupQuant {
+            block: QuantBlock::checked(DType::F32, 4).expect("block"),
+        };
+        assert!(matches!(route, TilePrimitive::RouteTopK));
+        assert!(matches!(gate, TilePrimitive::GateMix));
+        assert!(matches!(activate, TilePrimitive::Activate));
+        assert!(matches!(quant, TilePrimitive::GroupQuant { .. }));
+    });
 }

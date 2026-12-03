@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use llm::std::i18n::render;
 use testkit::baseline::report_from_text;
-use testkit::gate::GateConfig;
+use testkit::gate::{FuzzGate, GateConfig};
 use testkit::mutate;
 
 use crate::stage::{Selection, Stage};
@@ -158,18 +158,21 @@ fn launch_strategy(stage: &Stage) -> Launch {
     }
 }
 
-/// 门禁执行器；持有 dry-run 开关与装载一次的门禁配置，阶段命令本身不持状态。
+/// 门禁执行器；持有 dry-run 开关与装载一次的门禁 / fuzz 配置，阶段命令本身不持状态。
 pub struct Runner {
     dry_run: bool,
     gate: GateConfig,
+    fuzz: FuzzGate,
 }
 
 impl Runner {
-    /// 由选择结果构造执行器；门禁配置经清单锚点 `gate_archive` 从 `.cargo/testkit/gate.toml` 装载一次，失败回退内置默认。
+    /// 由选择结果构造执行器；门禁配置经清单锚点 `gate_archive` 从 `.cargo/testkit/gate.toml`、
+    /// fuzz 口径经 `fuzz_archive` 从 `.cargo/testkit/fuzz.toml` 各装载一次，失败回退内置默认。
     pub fn new(dry_run: bool) -> Self {
         Self {
             dry_run,
             gate: GateConfig::resolved(),
+            fuzz: FuzzGate::resolved(),
         }
     }
 
@@ -200,9 +203,9 @@ impl Runner {
     fn execute(&self, stage: &'static Stage) -> Outcome {
         announce(stage);
         let passed = if self.dry_run {
-            dry_run(stage, &self.gate)
+            dry_run(stage, &self.gate, &self.fuzz)
         } else {
-            launch(stage, &self.gate)
+            launch(stage, &self.gate, &self.fuzz)
         };
         Outcome { stage, passed }
     }
@@ -221,7 +224,7 @@ fn announce(stage: &Stage) {
 }
 
 /// dry-run：回显最终命令（含注入阈值），不 spawn，记为通过。
-fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
+fn dry_run(stage: &Stage, gate: &GateConfig, fuzz: &FuzzGate) -> bool {
     match launch_strategy(stage) {
         Launch::FeatureMatrix => {
             for check in crate::matrix::feature_check_matrix() {
@@ -236,7 +239,7 @@ fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
         }
         Launch::Fuzz => {
             for target in testkit::fuzz::EXECUTORS {
-                println!("    {}", fuzz_command(target, gate).join(" "));
+                println!("    {}", fuzz_command(target, fuzz).join(" "));
             }
             return true;
         }
@@ -257,15 +260,15 @@ fn dry_run(stage: &Stage, gate: &GateConfig) -> bool {
 }
 
 /// 真实 spawn：crate 级工具逐包展开，其余单命令执行；门禁配置随链下传以注入阶段阈值。
-fn launch(stage: &Stage, gate: &GateConfig) -> bool {
+fn launch(stage: &Stage, gate: &GateConfig, fuzz: &FuzzGate) -> bool {
     if stage.per_package {
-        launch_per_package(stage, gate)
+        launch_per_package(stage, gate, fuzz)
     } else if matches!(launch_strategy(stage), Launch::FeatureMatrix) {
         launch_feature_matrix(stage, gate)
     } else if matches!(launch_strategy(stage), Launch::Fuzz) {
-        launch_fuzz(stage, gate)
+        launch_fuzz(stage, fuzz)
     } else {
-        launch_one(stage, &[], gate)
+        launch_one(stage, &[], gate, fuzz)
     }
 }
 
@@ -279,25 +282,32 @@ fn launch_feature_matrix(stage: &Stage, _gate: &GateConfig) -> bool {
         })
 }
 
-/// libFuzzer 单靶命令：nightly 工具链选择 + `cargo fuzz run <target>`，`--` 之后收有界
-/// 轮次 / 墙钟上限。门禁口径取 `[fuzz]` 段（见 [`GateConfig::fuzz`]）。
-fn fuzz_command(target: &str, gate: &GateConfig) -> Vec<String> {
+/// libFuzzer 单靶命令：nightly 工具链选择 + `cargo fuzz run <target>`，靶名后接语料目录
+/// 位置参数，`--` 之后收有界轮次 / 墙钟上限 / 崩溃产物前缀。项目 / 语料 / 产物目录取 fuzz 档案（见 [`FuzzGate`]）。
+fn fuzz_command(target: &str, fuzz: &FuzzGate) -> Vec<String> {
+    let f = fuzz;
+    let corpus_dir = format!("{}/{}", f.corpus_dir.trim_end_matches('/'), target);
+    let artifact_prefix = format!("{}/", f.artifact_dir.trim_end_matches('/'));
     vec![
         "+nightly".to_owned(),
         "fuzz".to_owned(),
         "run".to_owned(),
         target.to_owned(),
+        corpus_dir,
+        "--fuzz-dir".to_owned(),
+        f.fuzz_dir.clone(),
         "--".to_owned(),
-        format!("-runs={}", gate.fuzz.runs),
-        format!("-max_total_time={}", gate.fuzz.max_total_time),
+        format!("-runs={}", f.runs),
+        format!("-max_total_time={}", f.max_total_time),
+        format!("-artifact_prefix={artifact_prefix}"),
     ]
 }
 
 /// libFuzzer 阶段：逐注册表靶有界运行；任一靶崩溃 / sanitizer 报错 / 非零退出即阶段失败。
-fn launch_fuzz(stage: &Stage, gate: &GateConfig) -> bool {
+fn launch_fuzz(stage: &Stage, fuzz: &FuzzGate) -> bool {
     testkit::fuzz::EXECUTORS.iter().all(|target| {
         println!("    └ {target}");
-        let args = fuzz_command(target, gate);
+        let args = fuzz_command(target, fuzz);
         spawn_standard(stage.program, &args, stage)
     })
 }
@@ -338,7 +348,7 @@ pub(crate) fn command_line(stage: &Stage, extra: &[String]) -> (String, Vec<Stri
 }
 
 /// crate 级工具：对每个库成员追加 `-p <pkg>`（双 target 包补 `--lib`），任一成员失败即阶段失败。
-fn launch_per_package(stage: &Stage, gate: &GateConfig) -> bool {
+fn launch_per_package(stage: &Stage, gate: &GateConfig, fuzz: &FuzzGate) -> bool {
     let members = library_packages();
     if members.is_empty() {
         eprintln!(
@@ -350,12 +360,12 @@ fn launch_per_package(stage: &Stage, gate: &GateConfig) -> bool {
     members.into_iter().all(|member| {
         let extra = package_extra(&member);
         println!("    └ {}", member.name);
-        launch_one(stage, &extra, gate)
+        launch_one(stage, &extra, gate, fuzz)
     })
 }
 
 /// 单条命令执行：计时并按启动策略归类成败；标准路径区分退出码与入口缺失，基准捕获归档，变异走 kill-rate 裁决。
-fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
+fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig, fuzz: &FuzzGate) -> bool {
     let started = Instant::now();
     let mut extra = extra.to_vec();
     extra.extend(feature_args(stage));
@@ -369,7 +379,7 @@ fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig) -> bool {
         // 矩阵阶段在 [`launch`] 前置分派到 [`launch_feature_matrix`]；此处只作穷尽兜底。
         Launch::FeatureMatrix => spawn_standard(&program, &args, stage),
         // fuzz 阶段在 [`launch`] 前置分派到 [`launch_fuzz`]；此处只作穷尽兜底。
-        Launch::Fuzz => launch_fuzz(stage, gate),
+        Launch::Fuzz => launch_fuzz(stage, fuzz),
     };
     let elapsed = format_elapsed(started);
     if passed {
@@ -633,6 +643,44 @@ mod tests {
             apply_gate_threshold(Vec::new(), &check, &gate),
             Vec::<String>::new()
         );
+    });
+
+    rstest!(fuzz_command_injects_project_corpus_and_artifact_dirs, [] {
+        let fuzz = FuzzGate::default();
+        let args = fuzz_command("toml_parse", &fuzz);
+        let sep = args.iter().position(|a| a == "--").expect("separator");
+        // 语料目录是 cargo-fuzz 位置参数，位于靶名之后、`--` 之前：`<corpus_dir>/<target>`。
+        let run_at = args.iter().position(|a| a == "run").expect("run");
+        let target_at = run_at + 1;
+        let expected_corpus = format!(
+            "{}/{}",
+            fuzz.corpus_dir.trim_end_matches('/'),
+            "toml_parse"
+        );
+        assert_eq!(&args[target_at], "toml_parse");
+        assert_eq!(&args[target_at + 1], &expected_corpus);
+        assert!(target_at + 1 < sep);
+        // --fuzz-dir <dir> 是 cargo-fuzz 自身选项（分离两参数），位于 `--` 之前。
+        let dir_at = args
+            .iter()
+            .position(|a| a == "--fuzz-dir")
+            .expect("fuzz-dir flag");
+        assert!(dir_at < sep);
+        assert_eq!(&args[dir_at + 1], &fuzz.fuzz_dir);
+        // 产物前缀是 libFuzzer flag，位于 `--` 之后，单参数 `-artifact_prefix=<dir>/`。
+        let prefix_arg = args[sep + 1..]
+            .iter()
+            .find(|a| a.starts_with("-artifact_prefix="))
+            .expect("artifact prefix");
+        let prefix = prefix_arg
+            .strip_prefix("-artifact_prefix=")
+            .expect("prefix value");
+        assert!(prefix.ends_with('/'));
+        assert_eq!(
+            prefix,
+            format!("{}/", fuzz.artifact_dir.trim_end_matches('/'))
+        );
+        assert!(sep < args.iter().position(|a| a.starts_with("-runs=")).expect("runs flag"));
     });
 
     rstest!(summarize_all_passed_is_zero, [] {

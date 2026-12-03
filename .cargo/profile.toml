@@ -2,7 +2,7 @@
 #
 # 装载顺序（逐层叠加，段存在才覆盖）：
 #   1. 代码内置 `Default` 兜底；
-#   2. 本档案基线（precision / parallel / quant / engine 段）；
+#   2. 本档案基线（precision / parallel / quant / engine / train 段）；
 #   3. `llm.toml` 顶层用户覆写。
 # 段缺失保留上一层值；键名拼写漂移在解析期由白名单拒绝。
 
@@ -35,3 +35,54 @@ block_size = 16
 gpu_memory_utilization = 0.9
 token_budget = 8192
 # memory_bytes = 0  # 探测到的设备总显存（字节）；留空用主机占位下限，实测回填留 P2。
+
+[train.loss]
+# 损失族：回归 mse / mae / lp / huber；分类 cross_entropy；序列 sequence_ce；蒸馏 kl_div / js_div。
+# 归约：mean / sum / none；weight 为线性组合权重（标量损失与梯度按此缩放）。
+# 族超参（按族取用，其余忽略）：
+#   smoothing      标签平滑 α∈[0,1]（cross_entropy / sequence_ce）
+#   class_weights  类权重向量（cross_entropy），长度对齐词表，缺省类别取 1.0
+#   pad_tokens     序列忽略的 pad token 下标（sequence_ce）
+#   huber_delta    Huber 阈值 δ≥0（huber），缺省 1.0
+#   lp_power       Lp 阶数 p≥1（lp），缺省 2.0
+#   temperature    蒸馏温度 T>0（kl_div / js_div），缺省 1.0
+# 公式与梯度仍在代码内实现，档案只选择族与超参；未知族 / 键名装配期报错，不静默降级。
+kind = "mse"
+reduction = "mean"
+weight = 1.0
+
+# 同域多分量组合器（可选）：各分量前向值由调用方按域算好，组合器只做加权聚合。
+# [train.losses]
+# reduction = "mean"
+# [[train.losses.items]]
+# kind = "mse"
+# weight = 1.0
+# [[train.losses.items]]
+# kind = "kl_div"
+# temperature = 2.0
+# weight = 0.25
+
+[train.optimizer]
+# 优化器族：sgd（动量 / Nesterov）/ adamw（解耦权重衰减）；缺省 adamw。
+# SGD 超参：lr>0、momentum/dampening∈[0,1]、weight_decay≥0、nesterov 开关。
+# AdamW 超参：lr>0、beta1/beta2∈[0,1)、eps>0、weight_decay≥0、amsgrad 开关。
+# 未知族 / 键名装配期报错；越界超参在 resolve 校验拒绝，不运行期 panic。
+kind = "adamw"
+lr = 0.001
+beta1 = 0.9
+beta2 = 0.999
+eps = 0.00000001
+weight_decay = 0.01
+amsgrad = false
+
+# [train.scheduler]
+# 学习率调度族：constant（恒定乘子 1.0，缺省）/ linear / cosine / step / warmup / exponential / noam。
+# 乘子统一作用于优化器基线 lr：`effective_lr = base_lr · factor(step)`，步数从 0 起。
+# linear：start/end 乘子端点，total 步饱和；cosine：min_factor∈[0,1]，total 步退火。
+# step：gamma>0、step_size≥1，每 step_size 步乘 gamma；warmup：steps 步线性 0→1。
+# exponential：gamma>0，每步乘 gamma（gamma^step）；noam：warmup≥1，逆平方根峰值归一到 1.0。
+# 组合器：composed 经 [[train.scheduler.children]] 列子调度器，op = multiply（缺省）/ mean；
+# sequential 经 [[train.scheduler.segments]] 列分段，until 为段结束步数（严格递增），末段兜底越界步数。
+# kind = "cosine"
+# min_factor = 0.1
+# total = 10000

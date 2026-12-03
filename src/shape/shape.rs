@@ -84,6 +84,85 @@ impl Shape {
         }
         Ok(Shape::new(&dims))
     }
+
+    /// 交换两轴；轴越界返回 [`FrameError::ShapeMismatch`]。
+    pub fn transpose(&self, dim0: usize, dim1: usize) -> Result<Shape> {
+        self.dim_checked(dim0)?;
+        self.dim_checked(dim1)?;
+        let mut dims = self.dims.clone();
+        dims.swap(dim0, dim1);
+        Ok(Shape::new(&dims))
+    }
+
+    /// 按轴置换重排维度；`axes` 须是 `0..rank` 的合法排列，越界 / 重复 / 秩不符拒绝。
+    pub fn permute(&self, axes: &[usize]) -> Result<Shape> {
+        check_permutation(self.rank(), axes)?;
+        let dims: Vec<usize> = axes.iter().map(|&axis| self.dims[axis]).collect();
+        Ok(Shape::new(&dims))
+    }
+
+    /// 删除大小为 `1` 的轴；该维非 `1` 或轴越界拒绝。
+    pub fn squeeze(&self, axis: usize) -> Result<Shape> {
+        let dim = self.dim_checked(axis)?;
+        if dim != 1 {
+            return Err(FrameError::shape_mismatch(&[1], &[dim]));
+        }
+        let dims: Vec<usize> = self
+            .dims
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != axis)
+            .map(|(_, value)| *value)
+            .collect();
+        Ok(Shape::new(&dims))
+    }
+
+    /// 在 `axis` 处插入大小为 `1` 的轴；`axis ∈ [0, rank]`，越界拒绝。
+    pub fn unsqueeze(&self, axis: usize) -> Result<Shape> {
+        if axis > self.rank() {
+            return Err(FrameError::shape_mismatch(&[self.rank() + 1], &[axis]));
+        }
+        let mut dims = self.dims.clone();
+        dims.insert(axis, 1);
+        Ok(Shape::new(&dims))
+    }
+
+    /// 展平为一维；元素总数经溢出校验后作为唯一维度。
+    pub fn flatten(&self) -> Result<Shape> {
+        let numel = self.numel_checked()?;
+        Ok(Shape::new(&[numel]))
+    }
+
+    /// 重排为给定维度；元素总数须守恒，乘积溢出或数量不符拒绝。
+    pub fn reshape(&self, dims: &[usize]) -> Result<Shape> {
+        let target = Shape::new(dims);
+        let old = self.numel_checked()?;
+        let new = target.numel_checked()?;
+        if old != new {
+            return Err(FrameError::shape_mismatch(&[old], &[new]));
+        }
+        Ok(target)
+    }
+}
+
+/// 校验 `axes` 是 `0..rank` 的合法排列：秩相符、无越界、无重复。
+fn check_permutation(rank: usize, axes: &[usize]) -> Result<()> {
+    if axes.len() != rank {
+        return Err(FrameError::shape_mismatch(&[rank], &[axes.len()]));
+    }
+    let mut seen = vec![false; rank];
+    for &axis in axes {
+        if axis >= rank {
+            return Err(FrameError::shape_mismatch(&[rank], &[axis + 1]));
+        }
+        if seen[axis] {
+            return Err(FrameError::Format(format!(
+                "permute: duplicate axis {axis}"
+            )));
+        }
+        seen[axis] = true;
+    }
+    Ok(())
 }
 
 impl fmt::Display for Shape {
@@ -236,6 +315,16 @@ impl Strides {
         }
         Ok(())
     }
+
+    /// 按轴置换重排步长；`axes` 合法性与 [`Shape::permute`] 同口径。
+    pub fn permute(&self, axes: &[usize]) -> Result<Strides> {
+        check_permutation(self.strides.len(), axes)?;
+        let strides: Vec<usize> = axes
+            .iter()
+            .map(|&axis| self.stride_checked(axis))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Strides::from_vec(strides))
+    }
 }
 
 #[cfg(test)]
@@ -334,5 +423,59 @@ mod tests {
     crate::rstest!(zero_dim_detected, [] {
         assert!(Shape::new(&[2, 0, 4]).has_zero_dim());
         assert!(!Shape::new(&[2, 3, 4]).has_zero_dim());
+    });
+
+    crate::rstest!(transpose_swaps_two_axes, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        let swapped = shape.transpose(0, 2).expect("transpose");
+        assert_eq!(swapped.dims(), &[4, 3, 2]);
+        assert!(shape.transpose(3, 0).is_err());
+    });
+
+    crate::rstest!(permute_reorders_and_rejects_bad_axes, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        let perm = shape.permute(&[2, 0, 1]).expect("permute");
+        assert_eq!(perm.dims(), &[4, 2, 3]);
+        assert!(shape.permute(&[0, 0, 1]).is_err());
+        assert!(shape.permute(&[0, 3, 1]).is_err());
+        assert!(shape.permute(&[0, 1]).is_err());
+    });
+
+    crate::rstest!(squeeze_removes_unit_axis, [] {
+        let shape = Shape::new(&[1, 3, 1]);
+        let squeezed = shape.squeeze(0).expect("squeeze");
+        assert_eq!(squeezed.dims(), &[3, 1]);
+        assert!(shape.squeeze(1).is_err());
+        assert!(shape.squeeze(3).is_err());
+    });
+
+    crate::rstest!(unsqueeze_inserts_unit_axis, [] {
+        let shape = Shape::new(&[3, 4]);
+        let expanded = shape.unsqueeze(0).expect("unsqueeze");
+        assert_eq!(expanded.dims(), &[1, 3, 4]);
+        let mid = shape.unsqueeze(1).expect("unsqueeze");
+        assert_eq!(mid.dims(), &[3, 1, 4]);
+        assert!(shape.unsqueeze(3).is_err());
+    });
+
+    crate::rstest!(flatten_collapses_to_one_dim, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        assert_eq!(shape.flatten().expect("flatten").dims(), &[24]);
+    });
+
+    crate::rstest!(reshape_preserves_numel, [] {
+        let shape = Shape::new(&[2, 6]);
+        let reshaped = shape.reshape(&[3, 4]).expect("reshape");
+        assert_eq!(reshaped.dims(), &[3, 4]);
+        assert!(shape.reshape(&[3, 5]).is_err());
+    });
+
+    crate::rstest!(strides_permute_reorders_steps, [] {
+        let shape = Shape::new(&[2, 3, 4]);
+        let strides = Strides::row_major_checked(&shape).expect("row major");
+        // 行主序步长 [12, 4, 1]；置换 [2,0,1] 后步长 [1,12,4]。
+        let permuted = strides.permute(&[2, 0, 1]).expect("stride permute");
+        assert_eq!(permuted.as_slice(), &[1, 12, 4]);
+        assert!(strides.permute(&[0, 0, 1]).is_err());
     });
 }

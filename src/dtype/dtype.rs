@@ -372,6 +372,12 @@ mod tests {
         assert_eq!(DType::Bool.byte_len(3), 3);
     });
 
+    crate::rstest!(quant_byte_len_rounds_up_partial_block, [] {
+        // 不足一块的尾部仍占整块：33 个 Q4_0 权重向上取整为 2 块。
+        assert_eq!(DType::Q4_0.byte_len(33), 36);
+        assert_eq!(DType::Q8_0.byte_len(1), 34);
+    });
+
     crate::rstest!(predicate_family_partition, [] {
         // 各类型族互斥：浮点 / 有符号整型 / 无符号整型 / 布尔 / 打包量化不重叠。
         for dtype in DType::ALL {

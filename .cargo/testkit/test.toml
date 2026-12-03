@@ -20,7 +20,6 @@ warmup = 3
 rounds = 64
 seed = 24301
 samples = 24
-mutations = 8
 
 # ── bench：wall-clock 基准（报告名沿用既有基线主键，保持建档连续） ──
 

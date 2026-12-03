@@ -108,3 +108,103 @@ impl LayerRegistry {
         self.factories.contains_key(kind)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prof::parameter::ParameterSet;
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry};
+
+    /// 恒等桩层：验证擦除契约的默认 forward 包装与对象边界。
+    struct StubLayer {
+        name: String,
+    }
+
+    impl StubLayer {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.to_owned(),
+            }
+        }
+    }
+
+    impl Module for StubLayer {
+        fn name(&self) -> &str {
+            &self.name
+        }
+    }
+
+    impl Layer for StubLayer {
+        fn kind(&self) -> LayerKind {
+            LayerKind::Custom(self.name.clone().into_boxed_str())
+        }
+
+        fn forward_one(
+            &self,
+            _ctx: &dyn ExecutionContext,
+            _registry: &dyn KernelRunner,
+            x: &TensorView,
+        ) -> Result<TensorView> {
+            Ok(x.clone())
+        }
+    }
+
+    /// 桩工厂：登记族标识，构造恒等桩层。
+    struct StubFactory {
+        kind: LayerKind,
+    }
+
+    impl LayerFactory for StubFactory {
+        fn kind(&self) -> LayerKind {
+            self.kind.clone()
+        }
+
+        fn build(
+            &self,
+            spec: &LayerSpec,
+            _params: &ParameterSet,
+            _children: Vec<Box<dyn Layer>>,
+        ) -> Result<Box<dyn Layer>> {
+            Ok(Box::new(StubLayer::new(spec.name.as_str())))
+        }
+    }
+
+    crate::rstest!(registry_resolve_missing_and_registered, [] {
+        let mut registry = LayerRegistry::new();
+        let kind = LayerKind::Linear;
+        assert!(!registry.contains(&kind));
+        assert!(registry.resolve(&kind).is_none());
+
+        registry.register(Arc::new(StubFactory { kind: kind.clone() }));
+        assert!(registry.contains(&kind));
+        assert!(registry.resolve(&kind).is_some());
+    });
+
+    crate::rstest!(registry_register_same_kind_overwrites, [] {
+        let mut registry = LayerRegistry::new();
+        let kind = LayerKind::Gelu;
+        registry.register(Arc::new(StubFactory { kind: kind.clone() }));
+        // 同族二次登记后写覆盖：注册表仍只持有一条，解析不报错。
+        registry.register(Arc::new(StubFactory { kind: kind.clone() }));
+        assert_eq!(registry.resolve(&kind).expect("factory").kind(), kind);
+    });
+
+    crate::rstest!(layer_forward_rejects_empty_inputs, [] {
+        let layer = StubLayer::new("stub");
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        assert!(layer.forward(&ctx, &registry, &[]).is_err());
+    });
+
+    crate::rstest!(layer_forward_wraps_single_input_output, [] {
+        let layer = StubLayer::new("stub");
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let input = fixture_f32(&[2], &[1.0, 2.0]);
+        let outputs = layer
+            .forward(&ctx, &registry, std::slice::from_ref(&input))
+            .expect("wrapped forward");
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].shape(), input.shape());
+    });
+}

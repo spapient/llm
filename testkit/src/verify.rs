@@ -916,4 +916,32 @@ mod tests {
         super::run_tiny_net(&ctx, &registry)
             .expect("tiny net matches golden oracle layer by layer");
     });
+
+    rstest!(compare_outputs_reports_count_mismatch, [] {
+        let expected = vec![f32_view(&[2], &[1.0, 2.0])];
+        let actual = vec![
+            f32_view(&[2], &[1.0, 2.0]),
+            f32_view(&[2], &[3.0, 4.0]),
+        ];
+        let err = compare_outputs(&expected, &actual, None).expect_err("count mismatch");
+        assert!(err.to_string().contains("output count mismatch"));
+    });
+
+    rstest!(all_matched_empty_report_is_clean, [] {
+        assert!(all_matched(&[]));
+    });
+
+    rstest!(gradcheck_report_passes_on_empty_mismatches, [] {
+        let clean = GradCheckReport { mismatches: vec![] };
+        assert!(clean.passed());
+        let drifted = GradCheckReport {
+            mismatches: vec![Mismatch {
+                param: "w".into(),
+                index: 0,
+                analytic: 1.0,
+                numeric: 2.0,
+            }],
+        };
+        assert!(!drifted.passed());
+    });
 }

@@ -13,7 +13,8 @@ use crate::dtype::DType;
 use crate::prof::operator::OpKind;
 use crate::prof::parameter::{GradEntry, ParameterSet};
 use crate::shape::Shape;
-use crate::std::error::Result;
+use crate::std::error::{FrameError, Result};
+use crate::std::toml::{self, extract_or, Table};
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
@@ -35,6 +36,12 @@ pub trait Optimizer: Send + Sync {
             p.zero_grad();
         }
     }
+
+    /// 当前基线学习率（调度器回填 / 监控对账用）。
+    fn current_lr(&self) -> f32;
+
+    /// 回填本步学习率；调度器在 [`step`](Self::step) 前按全局步数计算后调用。
+    fn set_lr(&mut self, lr: f32);
 
     fn name(&self) -> &str;
 }
@@ -89,7 +96,7 @@ fn ema_update(
 
 // ── SGD ──────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SgdConfig {
     pub lr: f32,
     pub momentum: f32,
@@ -107,6 +114,54 @@ impl Default for SgdConfig {
             weight_decay: 0.0,
             nesterov: false,
         }
+    }
+}
+
+/// SGD 档案段允许的键（`kind` 由外层分派透传，子层白名单一并放行）。
+const SGD_KEYS: &[&str] = &[
+    "kind",
+    "lr",
+    "momentum",
+    "dampening",
+    "weight_decay",
+    "nesterov",
+];
+
+impl SgdConfig {
+    /// 从档案表装配；缺失字段回退 [`Default`]，未知键报 [`FrameError::Format`]。
+    pub fn from_table(table: &Table, owner: &str) -> Result<Self> {
+        toml::reject_unknown(table, SGD_KEYS, owner)?;
+        let default = Self::default();
+        Ok(Self {
+            lr: extract_or(table, "lr", default.lr),
+            momentum: extract_or(table, "momentum", default.momentum),
+            dampening: extract_or(table, "dampening", default.dampening),
+            weight_decay: extract_or(table, "weight_decay", default.weight_decay),
+            nesterov: extract_or(table, "nesterov", default.nesterov),
+        })
+    }
+
+    /// 不变量校验：学习率为正；动量 / 阻尼 ∈ [0,1]；权重衰减非负。
+    pub fn validate(&self) -> Result<()> {
+        if self.lr <= 0.0 {
+            return Err(FrameError::InvalidState("sgd lr must be > 0".into()));
+        }
+        if !(0.0..=1.0).contains(&self.momentum) {
+            return Err(FrameError::InvalidState(
+                "sgd momentum must be in [0, 1]".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.dampening) {
+            return Err(FrameError::InvalidState(
+                "sgd dampening must be in [0, 1]".into(),
+            ));
+        }
+        if self.weight_decay < 0.0 {
+            return Err(FrameError::InvalidState(
+                "sgd weight_decay must be >= 0".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -199,6 +254,14 @@ impl Optimizer for Sgd {
         Ok(())
     }
 
+    fn current_lr(&self) -> f32 {
+        self.config.lr
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.config.lr = lr;
+    }
+
     fn name(&self) -> &str {
         "SGD"
     }
@@ -206,7 +269,7 @@ impl Optimizer for Sgd {
 
 // ── AdamW（解耦权重衰减）──────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdamWConfig {
     pub lr: f32,
     pub beta1: f32,
@@ -226,6 +289,59 @@ impl Default for AdamWConfig {
             weight_decay: 0.01,
             amsgrad: false,
         }
+    }
+}
+
+/// AdamW 档案段允许的键（`kind` 由外层分派透传，子层白名单一并放行）。
+const ADAMW_KEYS: &[&str] = &[
+    "kind",
+    "lr",
+    "beta1",
+    "beta2",
+    "eps",
+    "weight_decay",
+    "amsgrad",
+];
+
+impl AdamWConfig {
+    /// 从档案表装配；缺失字段回退 [`Default`]，未知键报 [`FrameError::Format`]。
+    pub fn from_table(table: &Table, owner: &str) -> Result<Self> {
+        toml::reject_unknown(table, ADAMW_KEYS, owner)?;
+        let default = Self::default();
+        Ok(Self {
+            lr: extract_or(table, "lr", default.lr),
+            beta1: extract_or(table, "beta1", default.beta1),
+            beta2: extract_or(table, "beta2", default.beta2),
+            eps: extract_or(table, "eps", default.eps),
+            weight_decay: extract_or(table, "weight_decay", default.weight_decay),
+            amsgrad: extract_or(table, "amsgrad", default.amsgrad),
+        })
+    }
+
+    /// 不变量校验：学习率 / ε 为正；β₁/β₂ ∈ [0,1)；权重衰减非负。
+    pub fn validate(&self) -> Result<()> {
+        if self.lr <= 0.0 {
+            return Err(FrameError::InvalidState("adamw lr must be > 0".into()));
+        }
+        if !(0.0..1.0).contains(&self.beta1) {
+            return Err(FrameError::InvalidState(
+                "adamw beta1 must be in [0, 1)".into(),
+            ));
+        }
+        if !(0.0..1.0).contains(&self.beta2) {
+            return Err(FrameError::InvalidState(
+                "adamw beta2 must be in [0, 1)".into(),
+            ));
+        }
+        if self.eps <= 0.0 {
+            return Err(FrameError::InvalidState("adamw eps must be > 0".into()));
+        }
+        if self.weight_decay < 0.0 {
+            return Err(FrameError::InvalidState(
+                "adamw weight_decay must be >= 0".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -397,8 +513,106 @@ impl Optimizer for AdamW {
         Ok(())
     }
 
+    fn current_lr(&self) -> f32 {
+        self.config.lr
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.config.lr = lr;
+    }
+
     fn name(&self) -> &str {
         "AdamW"
+    }
+}
+
+// ── 优化器配置：族枚举 + 配置对象 + 工厂 ──────────────────────────────
+
+/// 优化器族：封闭内置集合；新增族须追加变体、名表与 [`OptimizerConfig::build`] 臂。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OptimizerKind {
+    /// 随机梯度下降（含动量 / Nesterov）。
+    Sgd,
+    /// AdamW（解耦权重衰减）；档案缺省族。
+    #[default]
+    AdamW,
+}
+
+crate::name_enum!(OptimizerKind {
+    Sgd => "sgd",
+    AdamW => "adamw",
+});
+
+/// 优化器配置：族选择 + 对应族超参；档案装配与不变量校验在此收敛，实例化经
+/// [`build`](Self::build) 产出 [`Optimizer`] 对象，配置层不持有运行状态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OptimizerConfig {
+    Sgd(SgdConfig),
+    AdamW(AdamWConfig),
+}
+
+impl Default for OptimizerConfig {
+    fn default() -> Self {
+        Self::AdamW(AdamWConfig::default())
+    }
+}
+
+impl OptimizerConfig {
+    /// 档案段允许的键并集（族内精确白名单由 [`SgdConfig`] / [`AdamWConfig`] 各自拦截）。
+    const KEYS: &'static [&str] = &[
+        "kind",
+        "lr",
+        "momentum",
+        "dampening",
+        "weight_decay",
+        "nesterov",
+        "beta1",
+        "beta2",
+        "eps",
+        "amsgrad",
+    ];
+
+    /// 所属优化器族。
+    pub fn kind(&self) -> OptimizerKind {
+        match self {
+            Self::Sgd(_) => OptimizerKind::Sgd,
+            Self::AdamW(_) => OptimizerKind::AdamW,
+        }
+    }
+
+    /// 基线学习率（调度器乘子作用的锚点）。
+    pub fn base_lr(&self) -> f32 {
+        match self {
+            Self::Sgd(config) => config.lr,
+            Self::AdamW(config) => config.lr,
+        }
+    }
+
+    /// 从档案表装配：先解析 `kind`，再分派到对应族配置；未知族 / 键报 [`FrameError::Format`]。
+    pub fn from_table(table: &Table, owner: &str) -> Result<Self> {
+        toml::reject_unknown(table, Self::KEYS, owner)?;
+        let kind =
+            toml::enum_opt(table, "kind", owner, OptimizerKind::from_name)?.unwrap_or_default();
+        Ok(match kind {
+            OptimizerKind::Sgd => Self::Sgd(SgdConfig::from_table(table, owner)?),
+            OptimizerKind::AdamW => Self::AdamW(AdamWConfig::from_table(table, owner)?),
+        })
+    }
+
+    /// 委托族配置做不变量校验。
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Sgd(config) => config.validate(),
+            Self::AdamW(config) => config.validate(),
+        }
+    }
+
+    /// 实例化优化器：配置 → [`Optimizer`] 对象；状态缓冲在 `step` 时按需惰性分配。
+    pub fn build(self) -> Result<Box<dyn Optimizer>> {
+        Ok(match self {
+            Self::Sgd(config) => Box::new(Sgd::new(config)),
+            Self::AdamW(config) => Box::new(AdamW::new(config)),
+        })
     }
 }
 
@@ -470,6 +684,90 @@ mod tests {
         let ctx = fixture_cpu_ctx();
         (params, ctx, registry)
     }
+
+    crate::rstest!(optimizer_config_parses_sgd_and_builds, [] {
+        let table = crate::std::toml::parse(
+            r#"
+            kind = "sgd"
+            lr = 0.01
+            momentum = 0.9
+            weight_decay = 0.0001
+            nesterov = true
+            "#,
+        )
+        .expect("toml");
+        let cfg = OptimizerConfig::from_table(&table, "train.optimizer").expect("sgd cfg");
+        assert_eq!(cfg.kind(), OptimizerKind::Sgd);
+        let OptimizerConfig::Sgd(sgd) = cfg else {
+            panic!("expected sgd");
+        };
+        assert_eq!(sgd.lr, 0.01);
+        assert_eq!(sgd.momentum, 0.9);
+        assert!(sgd.nesterov);
+        cfg.validate().expect("sgd inside range");
+        let opt = cfg.build().expect("build sgd");
+        assert_eq!(opt.name(), "SGD");
+    });
+
+    crate::rstest!(optimizer_config_defaults_to_adamw, [] {
+        let table = crate::std::toml::parse("").expect("empty toml");
+        let cfg = OptimizerConfig::from_table(&table, "train.optimizer").expect("default cfg");
+        assert_eq!(cfg.kind(), OptimizerKind::AdamW);
+        cfg.validate().expect("adamw default inside range");
+        let opt = cfg.build().expect("build adamw");
+        assert_eq!(opt.name(), "AdamW");
+    });
+
+    crate::rstest!(optimizer_config_adamw_fields_roundtrip, [] {
+        let table = crate::std::toml::parse(
+            r#"
+            kind = "adamw"
+            lr = 0.0005
+            beta1 = 0.8
+            beta2 = 0.95
+            eps = 1e-6
+            weight_decay = 0.02
+            amsgrad = true
+            "#,
+        )
+        .expect("toml");
+        let cfg = OptimizerConfig::from_table(&table, "train.optimizer").expect("adamw cfg");
+        let OptimizerConfig::AdamW(adamw) = cfg else {
+            panic!("expected adamw");
+        };
+        assert_eq!(adamw.lr, 0.0005);
+        assert_eq!(adamw.beta1, 0.8);
+        assert_eq!(adamw.beta2, 0.95);
+        assert_eq!(adamw.eps, 1e-6);
+        assert!(adamw.amsgrad);
+        cfg.validate().expect("adamw inside range");
+    });
+
+    crate::rstest!(optimizer_config_rejects_unknown_kind_and_key, [] {
+        let bad_kind = crate::std::toml::parse(r#"kind = "rmsprop""#).expect("toml");
+        assert!(OptimizerConfig::from_table(&bad_kind, "train.optimizer").is_err());
+        let bad_key = crate::std::toml::parse(r#"momentum = 0.9"#).expect("toml");
+        // 未指定 kind（默认 adamw）下出现 SGD 专属键，族内白名单拦截。
+        assert!(OptimizerConfig::from_table(&bad_key, "train.optimizer").is_err());
+    });
+
+    crate::rstest!(sgd_config_rejects_out_of_range, [] {
+        let mut cfg = SgdConfig::default();
+        cfg.lr = -1.0;
+        assert!(cfg.validate().is_err());
+        cfg.lr = 1e-3;
+        cfg.momentum = 1.5;
+        assert!(cfg.validate().is_err());
+    });
+
+    crate::rstest!(adamw_config_rejects_out_of_range, [] {
+        let mut cfg = AdamWConfig::default();
+        cfg.beta2 = 1.2;
+        assert!(cfg.validate().is_err());
+        cfg.beta2 = 0.999;
+        cfg.eps = 0.0;
+        assert!(cfg.validate().is_err());
+    });
 
     crate::rstest!(sgd_plain_step_dispatches_update, [] {
         let (mut params, ctx, registry) = two_param_case();

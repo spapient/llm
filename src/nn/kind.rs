@@ -15,6 +15,9 @@ pub enum LayerKind {
     GatedMlp,
     Sequential,
     Residual,
+    MambaMixer,
+    MambaBlock,
+    MambaLayer,
     /// 配置声明的自定义层（名字唯一标识，进按名注册表）。
     Custom(Box<str>),
 }
@@ -28,5 +31,8 @@ crate::open_enum!(LayerKind, Box<str>, Custom;
     Gelu => "gelu",
     GatedMlp => "gated_mlp",
     Sequential => "sequential",
-    Residual => "residual"
+    Residual => "residual",
+    MambaMixer => "mamba_mixer",
+    MambaBlock => "mamba_block",
+    MambaLayer => "mamba_layer"
 );

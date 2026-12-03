@@ -149,4 +149,21 @@ mod tests {
         )
         .is_err());
     });
+
+    crate::rstest!(tile_config_rejects_invalid_schedule, [] {
+        let invalid = ScheduleAnnot {
+            num_stages: 0,
+            threads: 128,
+            unroll: false,
+            tensorize: false,
+        };
+        assert!(TileConfig::checked(
+            TileDim::new(16, 16, 16),
+            TileDim::new(1, 1, 1),
+            invalid,
+            None,
+            None,
+        )
+        .is_err());
+    });
 }

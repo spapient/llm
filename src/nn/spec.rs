@@ -250,4 +250,37 @@ mod tests {
         spec.children = vec![invalid];
         assert!(spec.validate().is_err());
     });
+
+    crate::rstest!(param_spec_fields_roundtrip, [] {
+        let spec = ParamSpec {
+            name: "weight".to_string(),
+            rank: 2,
+            dims: vec![3, 4],
+            dtype: Some(DType::F32),
+            trainable: false,
+        };
+        assert_eq!(spec.name, "weight");
+        assert_eq!(spec.rank, 2);
+        assert_eq!(spec.dims, vec![3, 4]);
+        assert_eq!(spec.dtype, Some(DType::F32));
+        assert!(!spec.trainable);
+    });
+
+    crate::rstest!(op_step_fields_roundtrip, [] {
+        let step = OpStep {
+            op: OpKind::Matmul,
+            inputs: vec!["x".to_string(), "w".to_string()],
+            output: "y".to_string(),
+        };
+        assert_eq!(step.op, OpKind::Matmul);
+        assert_eq!(step.inputs, vec!["x", "w"]);
+        assert_eq!(step.output, "y");
+    });
+
+    crate::rstest!(eps_non_f32_value_skips_numeric_check, [] {
+        let mut spec = baseline();
+        // eps 以非 f32 类型登记：数值对账只对 f32 生效，不按类型误拒。
+        spec.attrs.set("eps", AttrValue::I64(0));
+        assert!(spec.validate().is_ok());
+    });
 }

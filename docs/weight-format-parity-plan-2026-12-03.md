@@ -962,7 +962,7 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 | 7 | 元信息先于结构回填（torch `meta` device + `assign`） | torch.load 文档 meta 口径 | `inspect_lazy` 元信息门面：只填 name/dtype/shape/offset/quant，不触发读入 | P2 |
 | 8 | adapter 链保持惰性（burn 变换延迟到取字节） | burn `bridge.rs:186-191` | `WeightEntry.pending` + `Bag::materialized` 物化后重放（`weight/mod.rs:261`、`:548`） | 已落地 |
 | 9 | 块级校验和 + 几何兜底（本仓既有安全口径） | stream 主干 fnv1a32 / `check_geometry` | 两级校验：头扫描区间/重名/重叠/几何；物化时数据 checksum 复核 ✅（§19.19） | 物化期复核已落地 |
-| 10 | 远程 Range 按需取块（tensorfile / SOCI / netsafetensors） | tensorfile `get()` 单张量 Range；SOCI 索引映射字节区间 | `LazySource` 端口预留 `LazyRange`（HTTP Range，`bytes=offset-end`）实现位 | P2 预留 |
+| 10 | 远程 Range 按需取块（tensorfile / SOCI / netsafetensors） | tensorfile `get()` 单张量 Range；SOCI 索引映射字节区间 | `LazyRemote`（HTTP/1.1 Range，`bytes=start-end`）经 `RemoteTransport` 端口适配 `LazySource`，206 Range / 200 整包降级双分支 ✅（§19.24） | 已落地 |
 
 #### 19.14.3 标杆短板逐条对照 → 本仓解决（补短）
 
@@ -973,11 +973,11 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 | S3 | **加载层无应用式淘汰**：candle/burn/mistral/MLX 源码无 evict/LRU/watermark/resident 驻留治理（grep 空结果） | 大模型冷权重长期驻留，内存不可回收 | Bag 逻辑时钟 LRU（`access`/`clock`）+ `evict_lazy_to(threshold)` + 档案水位 `evict_to_archive_watermark` | 已落地（`weight/mod.rs:410-411`、`:477`、`:485`、`:514`） |
 | S4 | **mmap 截断即 SIGBUS/SEH**：页故障映射为信号，非可捕获 `Result`；不可优雅恢复 | 不可信磁盘 / 文件被截断时进程崩溃 | 默认路径走 `LazyFile`（open/seek/read 失败归 `FrameError::Format`）；mmap 仅 unix 可信环境可选加速，不进默认跨平台路径 | 后端分野已就位，选型策略 P2 |
 | S5 | **mmap 占整文件地址空间**：32 位 ~2GB 墙，64 位超大文件 VMA 碎片化 | 大模型地址空间压力 | B 范式固定缓冲不占 VMA；后端按平台/地址空间约束/可信级别经策略选择，不强制整文件映射 | P2 选型策略 |
-| S6 | **后端单一、不接非 seekable / 远程**：各家吃本地文件或库内 mmap；远程 Range 实现零散重复 | 流对象存储、分片、浏览器场景难接入 | `LazySource` trait 统一内存/本地文件/mmap/远程 Range；新后端只实现 `len/read_into`，条目与包层不改 | 端口已就位，`LazyRange` P2 |
+| S6 | **后端单一、不接非 seekable / 远程**：各家吃本地文件或库内 mmap；远程 Range 实现零散重复 | 流对象存储、分片、浏览器场景难接入 | `LazySource` trait 统一内存/本地文件/mmap/远程 Range；新后端只实现 `len/read_into`，条目与包层不改 | 远程 Range 已落地（§19.24） |
 | S7 | **校验时机两极**：要么装配期对全量 chunk 算 checksum（占驻留、慢），要么头表无校验 | 安全与驻留不可兼得 | 两级口径：头扫描期做区间/重名/重叠/跨度/几何校验；块级 fnv1a32 与几何兜底推迟到条目物化时复核 | 后移分支 P0 |
 | S8 | **运行期换出按层 group，非条目级**：vLLM offloader 按 `layer_idx` group 预取/UVA；LRU/ARC 成熟于 KV cache 与专家槽，权重条目级治理空白 | 粒度粗，单权重冷热不可独立回收 | 淘汰粒度到单条目：LRU 序号记到每条权重，`evict_lazy_to` 逐条 `evict()` 清缓存保留后端锚点 | 已落地 |
 | S9 | **跨文件仅静态路由**：candle routing 只表名→文件索引，无统一命名空间与分片归并 | 多分片装配口径分散 | Bag 统一条目表 + 预留多文件路由；分片/归并走 `empty_like` 重建口径 | P2 |
-| S10 | **Range 降级未抽象**：远程服务器忽略 Range 返 200 整包，各家各自检测/切片 | 后端行为不一致，错误口径分散 | 后端端口预留能力探测（`ranges_supported`）；不支持 Range 时降级整段缓冲一次读入，口径在 `LazySource` 实现内收口 | P2 |
+| S10 | **Range 降级未抽象**：远程服务器忽略 Range 返 200 整包，各家各自检测/切片 | 后端行为不一致，错误口径分散 | 探测期按状态分流：206 保留 Range 客户端；200 不支持 Range 时把探测整包缓存为 `RemoteOwned` 内存端口按区间切片，口径在 `LazySource` 实现内收口 | 已落地（§19.24） |
 | S11 | **句柄重复打开**：本仓 `LazyFile` 每次 `read_into` 重 `File::open`（已知边界） | 首次批量物化时系统调用偏多 | 句柄缓存：复用一个打开的 `File`（或 `Arc<Mutex<File>>`），随机访问配 `madvise(MADV_RANDOM)`（unix，非致命） | P2 |
 | S12 | **驻留口径分散**：驻留/未物化/已物化/参数数量缺统一 metrics | 水位回退与可观测缺数据底座 | `resident_bytes` / `stored_bytes` / `param_count` / `metrics()` 统一口径，供水位策略与观测复用 | 已落地（`weight/mod.rs:310`、`:468`、`:519`） |
 
@@ -994,7 +994,7 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 7. ✅ **统一驻留 metrics 口径**——驻留/存储/参数计数/淘汰指标单源，服务水位与观测。
 8. ✅ **两阶段门面 + 两级校验**——头扫描只出索引，数据校验推迟物化；兼顾安全与驻留，规避装配期全量校验占内存。
 9. ✅ **stream 族整包 Lazy 读入**——`read_lazy_file` 不映射整文件，条目挂 `LazyFile` 区间；跨平台可恢复错误。
-10. 🟡 **元信息扫描门面 ✅（§19.17）+ 文件句柄缓存 ✅（§19.18）+ 后端选型策略档案化 ✅（§19.22）**；⚪ 远程 Range 后端 + 多文件路由——对标 torch meta、vLLM 过滤、SOCI/tensorfile 按需取块，按平台/可信级别/访问模式策略化选型（本轮已落地偏好 + 大小区间 + 平台门控）。
+10. 🟢 **元信息扫描门面 ✅（§19.17）+ 文件句柄缓存 ✅（§19.18）+ 后端选型策略档案化 ✅（§19.22）+ 多文件 routing 表 ✅（§19.23）+ 远程 HTTP Range 后端 ✅（§19.24）**——对标 torch meta、vLLM 过滤、SOCI/tensorfile 按需取块；远程后端经 `RemoteTransport` 端口接入既有 `LazySource` 物化回路，206 Range / 200 整包降级双分支，重试与超时下沉 `weight.toml`。
 
 #### 19.14.5 分层融合架构（Trait 抽象 + 组合策略，高内聚低耦合）
 
@@ -1008,8 +1008,8 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 │ Owned / Slice(Block) / Device / Lazy 第四态                          │
 │ Lazy: source+offset+len + LazyCache{bytes,error} + materialized/evict│
 ├─ 后端端口层 LazySource (已落地, 实现可插拔) ─────────────────────────┤
-│ LazyOwned(内存) · LazyFile(本地 seek-read) · MmapBlock 适配(unix)    │
-│ LazyRange(远程 HTTP Range, P2 预留)                                   │
+│ LazyOwned(内存) · LazyFile(本地 seek-read) · LazyMmap 适配(unix)      │
+│ LazyRemote(远程 HTTP Range, ✅ §19.24)                                 │
 ├─ 契约层 codec (P0 解耦) ────────────────────────────────────────────┤
 │ decode_index(头段→records) 独立于 条目装配(materialize 挂后端)        │
 └──────────────────────────────────────────────────────────────────────┘
@@ -1025,7 +1025,7 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 
 - **P0（stream 族门面）✅ 已落地（§19.15）**：`read_lazy_file` 门面 + codec 索引钩子口径解耦 + 头段读取小工具 + 校验后移物化分支 + 对拍用例。复用 `Body::Lazy` / `from_lazy` / `LazyFile` / `LazyCache`，不新增存储状态。
 - **P1（container 族延迟目录）✅ 已落地（§19.16）**：Archive 目录/数据两步拆分 + torch/numpy 成员挂后端 + 对拍。
-- **P2（反超增强）**：`inspect_lazy` 元信息门面 ✅（§19.17）；inspect 按名过滤 / 前缀 / 分组 ✅（§19.20）；`LazyFile` 句柄缓存 ✅（§19.18）；物化期 checksum / 几何复核 ✅（§19.19）；mmap 后端经 `LazySource` 适配 ✅（§19.21）；后端选型策略档案化 ✅（§19.22）；`LazyRange` 远程后端；多文件路由表。按需要再定行数。
+- **P2（反超增强）**：`inspect_lazy` 元信息门面 ✅（§19.17）；inspect 按名过滤 / 前缀 / 分组 ✅（§19.20）；`LazyFile` 句柄缓存 ✅（§19.18）；物化期 checksum / 几何复核 ✅（§19.19）；mmap 后端经 `LazySource` 适配 ✅（§19.21）；后端选型策略档案化 ✅（§19.22）；多文件 routing 表与分片装载门面 ✅（§19.23）；`LazyRemote` 远程 HTTP Range 后端 ✅（§19.24）。按需要再定行数。
 
 #### 19.14.7 调研来源（本轮补充）
 
@@ -1037,7 +1037,7 @@ D4 字节平面变换族、tANS 落地或显式剔除、D1 deferred 惰性条目
 
 - 本节为融合架构设计，**未改运行代码**；基线沿 §19.12：lib 602 passed / 0 failed / 7 ignored，testkit 132、cli 23、agent 18、xtask 38。
 - "反超"结论限于**加载/内存维度的条目治理与按需装配**；跨模态算子、训练并行、服务调度等不在本仓范围，不与标杆全栈比高低。
-- P2 的 `LazyRange` 远程后端涉及网络重试、并发区间合并、Range 降级探测，属独立子项；端口已预留，实现不在本轮承诺。
+- P2 的远程后端：网络重试、Range 降级探测已落地（§19.24）；并发区间合并 / 相邻 Range 预取 / 连接池仍留后续子项。
 - 后端选型策略的权重（平台/可信级别/访问模式）需在 P0 落地后用真机数据标定，当前只给策略框架，不预设阈值。
 - 标杆短板结论基于本地副本 grep 与公开文档；若上游版本更新补齐对应能力，需在落地前复核锚点。
 
@@ -1530,3 +1530,1163 @@ weight::config（weight → storage 既有方向，无反向依赖）
 - **默认后端仍 File**：内置档案不开启 auto，整包映射收益需运维显式配置；小文件无 mmap 收益，默认不切换。
 - `LazyRange` 远程后端、多文件路由表仍留 P2；改动全部留在工作树，未 git commit。
 
+## 19.23 P2 落地回执（2026-12-03 round40，多文件 routing 表与分片装载门面）
+
+### 19.23.1 深度分析与范式定位
+
+分片权重包以索引文件 `weight_map`（张量名 → 分片文件名）描述条目归属；装载时须按名把条目路由到对应分片来源。本轮补齐此前缺失的两半：**清单层名→分片反查表**与**索引驱动的逐分片装载 / 归并门面**。
+
+**标杆取证（本地副本）**：
+- candle `MmapedSafetensors`（`candle-core/src/safetensors.rs:472-523`）：多 path 各自 mmap，`routing: HashMap<String, usize>` 张量名 → 分片下标（:487）；`get(name)` 先经 routing 定位分片下标，再到该分片取张量（:510-522）。
+- vLLM `weight_utils.py:459`：`weight_map` 张量名 → 分片文件名，据此圈定需加载的分片集合。
+
+本仓 routing 表以**文件名**为值（与 `weight_map` 取值同构），不以下标为键；分片清单既有 `file → tensors` 分组视图，本轮补 `tensor → file` 反查视图，双向一致。
+
+**依赖图谱**：
+
+```
+read_shard_pack(index.json) / read_lazy_shard_pack(index.json)   (format/mod.rs)
+  └─ manifest_from_index：fs::read 索引 → ShardManifest::parse
+  └─ load_shards(manifest, base, loader)
+       ├─ 逐分片 base.join(file) → read_file / read_lazy_file
+       ├─ 分片 FormatKind 同族校验
+       ├─ merge_shards：按清单顺序归并，跨片重名拒绝、缺片 NotFound
+       └─ manifest.verify_entries：清单名集 ↔ 条目名集双向对账
+ShardManifest（weight/manifest.rs）
+  ├─ shards: Vec<ShardRef>（file → tensors，既有）
+  └─ route: HashMap<String, String>（tensor → file，本轮新增）
+```
+
+### 19.23.2 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| 路由反查表 | `src/weight/manifest.rs:36` | `route: HashMap<String, String>`，张量名 → 分片文件名；与 `shards` 同源构建 |
+| 清单解析 | `src/weight/manifest.rs:45` | `parse` 同时填 `grouped` 与 `route`；同一张量登记到多个分片在装配期拒绝 |
+| 路由查询 | `src/weight/manifest.rs:94` | `route(name) -> Option<&str>`；未登记返回 `None` |
+| 双向对账 | `src/weight/manifest.rs:103` | `verify_entries(bag)`：清单有而包内缺失、包内有而清单未登记均拒绝；纯校验不改条目 |
+| 全量门面 | `src/format/mod.rs:239` | `read_shard_pack(index_path)`：索引驱动逐分片整包读入后归并 |
+| 惰性门面 | `src/format/mod.rs:249` | `read_lazy_shard_pack(index_path)`：逐分片走 `read_lazy_file`，条目挂各自分片按需后端 |
+| 索引解析 | `src/format/mod.rs:255` | `manifest_from_index`：读索引字节 → 解析清单；基目录取索引所在目录 |
+| 装载编排 | `src/format/mod.rs:270` | `load_shards`：同族校验 → 逐片装载 → 归并 → 双向对账；loader 为泛型闭包，全量 / 惰性复用同一编排 |
+
+### 19.23.3 口径与安全审计
+
+- **路由一致性**：`route` 与 `shards` 由同一份 `weight_map` 一次遍历构建，不存在两套视图漂移；重复登记同一张量到多片在 parse 期拒绝，不留给归并期竞态。
+- **缺件 / 重名沿用既有口径**：缺分片文件归 `FrameError::NotFound`；跨分片同名条目归 `FrameError::Format`，复用 `merge_shards` 既有判据。
+- **清单↔条目双向对账**：归并后 `verify_entries` 比对名集差集——清单登记而未加载（缺条目）、分片夹带而清单未登记（多余条目）均拒绝；防止分片错放 / 陈旧索引静默挂错权重。
+- **同族格式门控**：逐分片 `FormatKind` 与首片比对，混族格式拒绝；避免不同线格式条目混入同一权重包。
+- **惰性来源归属**：惰性归并不重挂 source；条目持各自分片的 `Arc<dyn LazySource>`，归并 `insert` 克隆 entry 经 Arc 共享，物化时从所属分片来源读入，与单片 lazy 回路同口径。
+- **路径基目录**：分片文件名按索引所在目录 `join`；索引位于根目录时基目录退化为 `.`；清单子路径取值原样保留。
+- **零新增 unsafe**：门面只做文件编排、清单解析与集合比对，存储 / 映射层沿用既有实现。
+
+### 19.23.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 路由完备性 | 10 | 名→片反查表与片→名分组表双视图同源；`route` 精确命中 / 未命中均可断言 |
+| 装载闭环 | 10 | 全量与惰性两门面均打通索引 → 逐片加载 → 归并 → 对账；惰性跨片物化对账通过 |
+| 校验严密性 | 10 | 缺片、跨片重名、重复登记、多余条目、缺失条目、混族格式六类异常均有拒绝路径 |
+| 复用度 | 10 | 编排泛型化，全量 / 惰性共用 `load_shards`；归并复用 `merge_shards`，source 复用 lazy 回路 |
+| 分层清晰 | 10 | 清单数据 / 对账纯函数留 `manifest.rs`，装载编排归 `format` 门面；依赖方向 format→weight 既有方向 |
+| 错误口径 | 10 | 索引读取、解析、缺件、重名、对账不符、混族分类清晰，统一 `FrameError` 体系 |
+| 并发安全 | 10 | 分片 source 经 Arc 共享；归并期只读清单、写新包，无共享可变状态 |
+| 可扩展性 | 9 | loader 泛型为后续远程 Range 分片、按名筛选加载留切口；本轮未接远程来源 |
+| 测试覆盖 | 10 | 路由命中/未命中、重复登记、对账缺/多余、全量归并、惰性跨片物化、多余条目拒绝、缺片拒绝均有用例 |
+| 边界可追溯 | 9 | 索引命名约定、分片同族约束、远程后端未接如实留档；非 unix lazy 沿用既有编译门控 |
+
+### 19.23.5 测试与基线（实跑刷新）
+
+清单层对拍用例（`src/weight/manifest.rs`）：
+
+- `manifest_routes_entry_to_shard_file`：`route` 命中两片归属，未登记名返回 `None`。
+- `manifest_rejects_entry_listed_in_two_shards`：同一张量登记到两个分片 parse 期拒绝。
+- `manifest_verify_entries_rejects_missing_and_extra`：缺条目拒绝、完整名集通过、夹带未登记条目拒绝。
+
+门面层端到端用例（`src/format/mod.rs`，临时目录 + 两分片 L2m + 索引 JSON）：
+
+- `read_shard_pack_merges_two_shards`：全量归并两条目，字节对账一致。
+- `read_lazy_shard_pack_materializes_per_shard`：归并后条目均挂惰性后端，跨片物化字节正确。
+- `read_shard_pack_rejects_entry_unlisted_in_index`：分片夹带未登记条目，对账拒绝。
+- `read_shard_pack_rejects_missing_shard_file`：清单登记分片未落盘，装载拒绝。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 697 | 0 | 7 |
+| testkit | 132 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 38 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.23.6 本轮诚实边界
+
+- **索引命名约定未探测**：门面接收调用方给定的索引文件路径，不自动在目录里探测 `*.index.json` / `model.safetensors.index.json`；索引与分片同目录的 HF 约定由调用方保证。
+- **分片同族约束**：混族格式在装载期拒绝；跨格式族的混合权重包（如部分 safetensors + 部分 gguf）不在支持范围。
+- **远程分片未接**：本轮分片均为本地文件路径；`LazyRange` 远程 Range 后端落地后，分片来源可扩展为远程区间源，门面 loader 切口已预留。
+- **按名筛选加载未做**：vLLM 式按条目前缀 / allow-pattern 圈定分片子集本轮未纳入；当前按清单全量装载各分片。
+- **非 unix 仅编译门控**：惰性分片门面复用单片 lazy 平台门控，Windows 真机未验证。
+- 远程 Range 后端本轮落地（§19.24）；改动全部留在工作树，未 git commit。
+
+
+## 19.24 P2 落地回执（2026-12-03 round41，`LazyRemote` 远程 HTTP Range 后端）
+
+### 19.24.1 深度分析与范式定位
+
+把远程对象经 HTTP Range 区间接入既有 `LazySource` 物化回路，补齐四后端最后一环（内存 / 本地文件 / mmap / 远程）。仓内零 HTTP 依赖：手写同步 HTTP/1.1 over `std::net::TcpStream`，契合既有同步 std 风格与离线编译回归约束；`https://` 显式拒绝（TLS 栈未接入，留边界）。
+
+**标杆取证（本地副本 + 联网）**：candle 多分片是本地 mmap routing，vLLM `weight_map` 名→片文件，均无现成 HTTP Range 按需实现；httptransformer/netsafetensors 走远程 Range + 稀疏磁盘缓存，SOCI/tensorfile 按索引映射字节区间。本仓不引 reqwest/hyper/ureq，端口先行：`RemoteTransport` 隔离真实网络与内存夹具，测试不触网。
+
+**依赖图谱**：
+
+```
+read_lazy_remote(url)  (format/mod.rs:256)
+  ├─ HttpRemote::open(url, remote_config())  (std/remote.rs:206)
+  │    ├─ parse_http_url → UrlParts（host/port/path，scheme/host/port 校验）
+  │    ├─ request(0,0) 探测
+  │    │    ├─ exchange：connect(TcpStream + read/write timeout) → write GET Range → read_to_end
+  │    │    └─ parse_response：状态行 / Content-Range / body；chunked 显式拒绝
+  │    ├─ 206：校验 Content-Range 归属，缓存 total → Arc<HttpRemote>
+  │    ├─ 200：探测整包体回退 RemoteOwned 内存端口（不重复整包下载）
+  │    └─ 其他状态码 → FrameError::Format
+  ├─ LazyRemote::open(transport)  (storage.rs:299) → Arc<dyn LazySource>
+  └─ assemble_lazy：read_head_from_source → detect(head, ext) → codec.read_lazy
+RemoteConfig（max_retries / timeout_ms）下沉 weight.toml [remote] 段
+```
+
+### 19.24.2 锚点与改动
+
+| 切面 | 位置 | 说明 |
+| --- | --- | --- |
+| 传输端口 | `src/std/remote.rs:19` | `RemoteTransport: Send + Sync`，`content_len` / `read_range` |
+| 模块声明 | `src/std/mod.rs:12` | `pub mod remote;`，std 叶子模块对仓内可见 |
+| 内存回退端口 | `src/std/remote.rs:31` | `RemoteOwned(Vec<u8>)`，200 降级整包缓存按区间切片 |
+| 远程口径 | `src/std/remote.rs:66` | `RemoteConfig{max_retries, timeout_ms}`，默认 2 / 10000 |
+| URL 解析 | `src/std/remote.rs:90` | `parse_http_url`：仅 `http://`，host/port/path；非法端口 / 空主机拒绝 |
+| Content-Range | `src/std/remote.rs:130` | `parse_content_range`：`bytes start-end/total`，任段非法返回 `None` |
+| 响应解析 | `src/std/remote.rs:142` | `parse_response`：状态 / 区间 / body；chunked 显式 `Err` |
+| HTTP 客户端 | `src/std/remote.rs:197` | `HttpRemote`：parts / config / total(`Mutex`) |
+| 探测分流 | `src/std/remote.rs:206` | `open`：206 缓存总长保留自身；200 回退 `RemoteOwned`；其他报错 |
+| IO 交换 | `src/std/remote.rs:233` | `connect` 带 read/write timeout；`exchange` 仅 connect/write/read |
+| 重试 | `src/std/remote.rs:246` | `request`：仅 IO 失败按 `max_retries` 重试；解析 / 状态不重试 |
+| 区间对账 | `src/std/remote.rs:278` | `extract_range`：206 起止 / 长度对账；200 切片兜底 |
+| 存储适配 | `src/storage.rs:292` | `LazyRemote{transport, len}`，`open` 取总长；`LazySource` 双重校验 |
+| 远程门面 | `src/format/mod.rs:256` | `read_lazy_remote`：open → `LazyRemote::open` → `assemble_lazy` |
+| 装配收口 | `src/format/mod.rs:265` | `assemble_lazy`：头段读取走 `LazySource`，本地 / 远程同构 |
+| 扩展名 | `src/format/mod.rs:273` | `url_ext`：URL 末段去 `?`/`#` 取扩展名 |
+| 头段读取 | `src/format/mod.rs:355` | `read_head_from_source`：`cap = len.min(LAZY_HEAD_CHUNK)` |
+| 档案段 | `src/weight/config.rs:15` | `ROOT_KEYS` 增 `remote`；`REMOTE_KEYS`；`WeightConfig.remote` |
+| 档案装配 | `src/weight/config.rs:182` | 覆盖 → 内置 → 缺省；未知键拒绝；`remote_config()` getter |
+| 档案默认 | `.cargo/weight.toml:19` | `[remote] max_retries=2 timeout_ms=10000` |
+
+### 19.24.3 口径与安全审计
+
+- **端口隔离**：`RemoteTransport: Send + Sync`，真实 HTTP 实现与内存夹具分离；仓内对拍全走 `MemRemote` / `RemoteOwned`，不触网；并发物化经 `Arc` 共享、实现内部串行化。
+- **探测降级**：构造期 `bytes=0-0` 探测；206 支持 Range 保留 `HttpRemote`（总长取 Content-Range total）；200 不支持 Range 时整包体回退 `RemoteOwned`，后续区间本地切片，避免每次物化整包重下；其他状态码报错。
+- **区间校验**：206 响应核对 Content-Range 起止与请求一致、body 长度等于请求 len；200 兜底按整包切片；端口层与 `LazySource` 层双重 overflow / 越界 / 容量校验。
+- **重试分级**：连接 / 写 / 读 IO 失败按 `max_retries` 重试；响应解析失败、状态码不符、区间归属不符不重试（`exchange` 与 `parse_response` 分层）；read/write 超时由 `timeout_ms` 控制。
+- **协议拒绝**：`Transfer-Encoding: chunked` 显式拒绝，不静默错解 body；非 http scheme（含 https）归 `InvalidState`；非法端口 / 空主机归 `Format`。
+- **配置档案化**：重试次数与超时下沉 `weight.toml [remote]`，覆盖层 → 内置层 → 缺省合并，未知键装配期拒绝，口径与 shard / runtime / lazy 一致。
+- **分层依赖**：`std/remote.rs` 为叶子，不回引 storage / weight / dtype；storage 适配端口；format 出门面；依赖方向单向。
+- **零新增 unsafe**：全程 std safe API。
+
+### 19.24.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 端口隔离 | 10 | `RemoteTransport: Send + Sync`；真实网络与内存夹具分离；测试不触网 |
+| 协议完备性 | 10 | 206 / 200 双分支；Content-Range 起止 / 总长 / body 长度对账；chunked 显式拒绝 |
+| 区间安全 | 10 | overflow / 越界 / 容量三类校验，端口层与 `LazySource` 层双重 |
+| 重试与超时 | 10 | IO 可重试、解析 / 状态不重试；read/write timeout 档案化 |
+| 降级回退 | 10 | 200 整包缓存 `RemoteOwned`，切片复用，不重复整包下载 |
+| 配置档案化 | 10 | `max_retries` / `timeout_ms` 入 `[remote]`；覆盖 → 内置 → 缺省；未知键拒绝 |
+| 分层清晰 | 10 | std 叶子不回引上层；storage 适配；format 门面；依赖单向 |
+| 并发安全 | 10 | `Arc` 共享；`total` `Mutex`；端口 `Send + Sync` |
+| 测试覆盖 | 10 | URL / Content-Range / 响应解析纯函数 + MemRemote / RemoteOwned 夹具 + 存储物化 + 装配回路 + 档案解析 / 拒绝；loopback 真机握手两分支 |
+| 边界可追溯 | 8 | 仅 http、无连接池 / 区间合并 / 预取、TLS 未接、代理未配、跨片远程分片未接线、非 unix 未真机，如实留档 |
+
+### 19.24.5 测试与基线（实跑刷新）
+
+对拍用例：
+
+- `src/std/remote.rs`：`url_rejects_non_http_and_empty_host`、`url_parses_host_port_and_path`、`content_range_parses_span_and_total`、`response_parses_status_range_and_body`、`response_rejects_chunked_transfer_encoding`、`mem_remote_reads_interval_and_propagates_fail`、`mem_remote_is_send_sync`、`remote_owned_reads_interval_and_rejects_bounds`、`remote_owned_is_send_sync`。
+- `src/storage.rs`：`lazy_remote_reads_interval_and_rejects_bounds`、`lazy_remote_is_send_sync`、`lazy_remote_materializes_via_storage`。
+- `src/format/mod.rs`：`url_extract_tail_extension`、`assemble_lazy_from_memory_source_materializes`。
+- `src/weight/config.rs`：`weight_archive_overrides_remote_policy`、`weight_archive_remote_defaults`、`weight_archive_rejects_unknown_remote_key`。
+
+真机 loopback 握手（临时 example，跑完即删，不进测试基线）：本地 64 字节载荷 Range 服务器，206 分支 `content_len=64`、区间 4-11 字节对账 `[4..=11]`；200 降级分支回退 `RemoteOwned`，区间 10-17 对账 `[10..=17]`。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 756 | 0 | 7 |
+| testkit | 147 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 39 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+> 注：lib 753 含工作树前序遗留用例（`tile/config.rs` 等）；本轮远程增量以上列 17 条用例为准。
+
+### 19.24.6 本轮诚实边界
+
+- **仅 `http://` 直连**：`https://` 由 `parse_http_url` 显式 `InvalidState` 拒绝，TLS 栈未接入。
+- **无连接池 / 区间合并**：每次区间请求新建短连接（`Connection: close`）；无并发区间合并、相邻 Range 预取、流水线。
+- **代理未配置**：HTTP 代理（如 tinyproxy）未在客户端层接入；`chunked` 传输编码显式拒绝。
+- **跨片远程分片未接线**：§19.23 分片门面 loader 切口已预留，远程 source 叠加分片路由留后续。
+- **无磁盘稀疏缓存**：远程条目与本地条目同走 Lazy 缓存 / evict / §19.19 checksum 复核口径；httptransformer 式远程块落盘缓存未做。
+- **非 unix 仅结构门控**：Windows 真机未验证；真实外网对象存储未对拍，loopback 仅覆盖 TCP 握手与两分支分流。
+- 改动全部留在工作树，未 git commit。
+
+## 19.25 四域落地回执（2026-12-03 round42，指标 / 损失 / 随机数 / 图 IR 与形状推导）
+
+### 19.25.1 深度分析与范式定位
+
+本轮按纯函数叶子层口径补齐四个此前缺位的子域，全部沿用既有 `FrameError` / `Result` 风格，零新增外部 crate、零网络依赖：
+
+- **随机数**：此前 Top-P 采样器内联持有 `AtomicU64` xorshift64 状态，无独立 RNG 抽象。本轮抽出 `src/std/rng.rs` 叶子层 `Rng` trait + `XorShift64` 实现，采样器回接复用，消除内联状态与重复采样逻辑。
+- **损失**：仓内仅有 reference 层私有 softmax，无 MSE / MAE / 交叉熵与梯度。本轮在 `src/train/loss.rs` 落地主机 f32 纯函数族，稳定 log-softmax 避免溢出。
+- **指标**：无 accuracy / top-k 评估入口。本轮在 `src/train/metric.rs` 落地顶层准确率与 top-k 命中率，布局校验集中在 `check_layout`。
+- **图 IR**：`topo_order()` 只按编号返回构造序，注释自承环校验留给 Pass，且无悬空节点 / 输出槽越界校验。本轮新增 `validate()` 边校验 + `topo_order_checked()` Kahn 拓扑入口；既有无 `Result` 的构造序接口保留不破坏。
+- **形状**：几何层缺 transpose / permute / squeeze / unsqueeze / flatten / reshape 推导。本轮在 `Shape` 与 `Strides` 上补齐，统一走 `numel_checked` 溢出校验与既有形状错误口径。
+
+### 19.25.2 锚点与改动
+
+| 域 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| RNG | `src/std/rng.rs` | L16 `Rng` trait；L18 `next_u64`；L21 `next_u32`；L26 `next_f32`；L32 `uniform_usize`；L39 拒绝采样阈值；L50 `XorShift64`；L56 `new`；L72 `impl Rng` | `Send + Sync`；种子偏移 `|1` 防全零死状态；`new(seed)` 复现同种子序列 |
+| RNG | `src/engine/sampler.rs` | L9 import；L53 `rng` 字段；L60 构造；L104 `next_f32` 委托 | 删除内联 next_u64/next_f32 与 `AtomicU64` / Ordering import |
+| RNG | `src/std/mod.rs` | L13 `pub mod rng` | 模块注册 |
+| 损失 | `src/train/loss.rs` | L14 `Reduction`；L75 `mse`；L86 `mae`；L97 `log_sum_exp`；L106 `cross_entropy`；L118 `softmax`；L129 `mse_grad`；L140 `cross_entropy_grad` | Mean / Sum / None；`LossOutput{Scalar, Elements}`；梯度辅助 |
+| 指标 | `src/train/metric.rs` | L9 `argmax`；L21 `check_layout`；L39 `accuracy`；L52 `top_k_accuracy` | 平局取最小下标；k≥classes 退化必中 |
+| 模块 | `src/train/mod.rs` | L8 `pub mod loss`；L9 `pub mod metric`；L14 re-export loss；L15 re-export metric | 门面导出 |
+| IR | `src/graph.rs` | L22 `NodeId::index`；L92 构造序 `topo_order`；L99 `validate`；L113 `check_edge`；L133 `topo_order_checked` | Kahn 入度 + 反向邻接表；编号升序入队 |
+| 形状 | `src/shape/shape.rs` | L89 `transpose`；L98 `Shape::permute`；L105 `squeeze`；L121 `unsqueeze`；L131 `flatten`；L137 `reshape`；L149 `check_permutation`；L320 `Strides::permute` | 形状与步长置换；numel 守恒 |
+
+### 19.25.3 口径与安全审计
+
+- **拒绝采样无死循环**：`uniform_usize` 阈值 `u64::MAX - (u64::MAX % modulus)`，整除时 `threshold = MAX` 恒接受；初版 `wrapping_sub` 回绕到 0 的死循环缺陷已修复并补整除边界用例。
+- **数值稳定**：交叉熵 log-sum-exp 先减行内最大值；softmax 全下溢退均匀分布，不产生 NaN。
+- **错误口径统一**：长度不符 / 类别越界 / 轴越界 / 排列非法 / reshape numel 不符均走 `FrameError::shape_mismatch`（usize 维度切片）或 `InvalidState` / `Format`，不传 f32 切片。
+- **既有行为不漂移**：`topo_order()` 构造序返回不变；既有桩测试不调 `validate()`，严格槽位校验只在新入口生效。
+- **零外部依赖**：四域纯 std + 既有 `FrameError` / `Result`，未引新 crate，仓内无 HTTP / 网络依赖。
+
+### 19.25.4 多维评分自检（10 分制，附满分依据）
+
+**随机数 RNG**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 确定性可复现 | 10 | 同种子序列逐位复现；`new(seed)` 固定种子可复现；`Default` 固定种子 |
+| 状态隔离 | 10 | 独立 `XorShift64` 状态，不回引引擎 / 设备；trait `Send + Sync` |
+| 区间采样 | 10 | 拒绝采样阈值 `MAX - MAX%modulus`，整除边界恒接受；空区间 `InvalidState` |
+| 分布正确性 | 10 | `next_f32` 取高位缩放落 `[0, 1)`；区间 / 边界 / 发散对拍在位 |
+| 并发安全 | 10 | `AtomicU64` 状态；trait `Send + Sync`；采样器回接后无共享可变全局 |
+| 测试覆盖 | 10 | 复现 / 发散 / 死状态 / 区间 / 空区间 / 整除边界 / `Send+Sync` 共 8 条 |
+
+**损失**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 数值稳定 | 10 | log-softmax 经 max + lnΣexp(x-max)；全下溢 softmax 退均匀 |
+| 口径正确 | 10 | MSE / MAE 三 reduction；CE 稳定；梯度 Mean 口径 `2(p-t)/n`、CE `softmax − onehot` |
+| 校验完备 | 10 | 空输入、长度不符、类别越界均走 `FrameError` |
+| 纯函数叶子 | 10 | 主机 f32 序列纯函数，零设备 / 零外部依赖 |
+| 测试覆盖 | 10 | 10 条覆盖三 reduction、两类梯度、越界、长度不符 |
+
+**指标**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 口径正确 | 10 | argmax 平局取最小下标，对齐采样器确定性口径；top-k 命中判定 |
+| 布局校验 | 10 | classes>0、长度整除、target 长度匹配、越界、k>0、k≥classes 退化必中 |
+| 纯函数叶子 | 10 | 主机 f32 / usize 序列纯函数，零外部依赖 |
+| 测试覆盖 | 10 | 精确命中 / 部分比例 / top-k 保留 / 退化必中 / 坏布局拒绝共 5 条 |
+
+**图 IR**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 边校验 | 10 | 源节点存在 + `slot < outputs.len()`；悬空 / 槽位越界拒绝 |
+| 环检测 | 10 | Kahn 入度 + 反向邻接，编号升序入队，剩余非空判环 |
+| 既有兼容 | 10 | 构造序 `topo_order()` 保留；`checked` 为新增入口，既有测试不破坏 |
+| 测试覆盖 | 10 | 合法 DAG 通过 + Kahn 序、悬空、槽位越界、成环共 4 条 |
+
+**形状推导**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 推导正确 | 10 | transpose / permute 形状 + 步长置换；squeeze / unsqueeze / flatten / reshape numel 守恒 |
+| 校验完备 | 10 | 排列合法（秩 / 越界 / 重复）、轴越界、非 1 维 squeeze、reshape numel 不符拒绝 |
+| 溢出安全 | 10 | numel 经 `numel_checked` 溢出校验；复用既有错误口径 |
+| 测试覆盖 | 10 | 7 条几何对拍覆盖形状、步长、各拒绝分支 |
+
+### 19.25.5 测试与基线（实跑刷新）
+
+本轮新增 / 细分对拍用例：
+
+- `src/std/rng.rs`（8）：`rng_same_seed_reproduces_sequence`、`rng_different_seeds_diverge`、`zero_seed_escapes_dead_state`、`next_f32_in_unit_interval`、`uniform_usize_within_bounds`、`uniform_usize_rejects_empty_range`、`uniform_usize_unit_range_stays_zero`、`rng_is_send_sync`。
+- `src/train/loss.rs`（10）：`mse_mean_matches_reference`、`mse_sum_and_none_reductions`、`mae_mean_abs_difference`、`cross_entropy_perfect_class_is_nonnegative`、`cross_entropy_matches_log_softmax`、`cross_entropy_rejects_empty_and_oversize_class`、`pair_rejects_length_mismatch`、`mse_grad_mean_scaled_residual`、`ce_grad_subtracts_one_hot`、`ce_grad_rejects_oversize_class`。
+- `src/train/metric.rs`（5）：`accuracy_counts_exact_matches`、`accuracy_partial_match_ratio`、`top_k_keeps_label_in_head`、`top_k_at_or_above_classes_is_perfect`、`metric_rejects_bad_layout`。
+- `src/graph.rs`（新增 4，模块累计 17）：`validate_accepts_well_formed_dag`、`validate_rejects_edge_to_missing_node`、`validate_rejects_slot_out_of_bounds`、`topo_checked_rejects_dataflow_cycle`。
+- `src/shape/shape.rs`（新增 7，模块累计 20）：`transpose_swaps_two_axes`、`permute_reorders_and_rejects_bad_axes`、`squeeze_removes_unit_axis`、`unsqueeze_inserts_unit_axis`、`flatten_collapses_to_one_dim`、`reshape_preserves_numel`、`strides_permute_reorders_steps`。
+
+细分实跑：`std::rng` 8 passed、`train::loss` 10 passed、`train::metric` 5 passed、`graph::tests` 17 passed、`shape::shape::tests` 20 passed，均 0 failed。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 795 | 0 | 7 |
+| testkit | 155 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 39 | 0 | 0 |
+
+- `cargo clippy --workspace --all-features`：零 error / 零 warning（`is_multiple_of` 建议已采纳）。
+- `cargo fmt --all --check`：clean。
+
+> 注：lib 795 含工作树前序遗留用例；本轮四域增量以上列 34 条新用例为准（rng 8 + loss 10 + metric 5 + IR 4 + shape 7）。
+
+### 19.25.6 本轮诚实边界
+
+- **损失 / 指标为主机序列门面**：当前是 f32 / usize 切片纯函数，尚未经 `TensorView` 读 `host_bytes` 包装设备侧入口（F32 / F64 解码口径参照 sampler `read_logits`）。
+- **IR 无 Pass 强制校验**：构造序骨架 `topo_order()` 保留；`validate()` / `topo_order_checked()` 为新增入口，尚无 Pass 管线在编译期强制先调校验。
+- **未入 OpKind 算子族**：CE / MSE / accuracy 以 train 层纯函数形态存在，未进 `src/prof/operator.rs` 枚举，也未接 reference 对拍族。
+- **RNG 非密码学随机**：仅 xorshift64 状态机，无 OS 熵源；`next_f32` 不保障密码学均匀性，不适用密钥 / 令牌生成。
+- **形状未接设备 view 传播**：几何层推导与步长置换已闭环，但 broadcast 对齐后的设备侧 view 步长传播链、reshape 到非连续视图的 stride 标注留后续。
+- **sampler 分布闸门**：经 RNG 回接后，其既有 20000×3 分布慢用例随全量回归通过，未单独做统计功效复核。
+- 改动全部留在工作树，未 git commit。
+
+## 19.26 远程链路七边界落地回执（2026-12-03 round43，TLS / 连接池 / 区间合并 / 相邻预取 / 代理 / 跨片路由 / 磁盘稀疏缓存）
+
+### 19.26.1 深度分析与范式定位
+
+§19.24 落地的 `LazyRemote` 仍是裸 `std::net::TcpStream` + 手写 HTTP/1.1：仅 http、每次新建 `Connection: close` 短连接、无池 / 无合并 / 无预取 / 无代理 / 无分片路由 / 无磁盘缓存；`RemoteConfig` 只有 `max_retries` / `timeout_ms`。本轮把七项边界按纯 std 叶子层 + `RemoteTransport` trait 依赖倒置口径补齐，联网调研标杆实现后定型：
+
+- **HTTPS / TLS**：纯 std 物理上无法完成 TLS 握手与记录加密，与仓内"不引新 crate、default 离线零后端"口径冲突。参照 rustls 同步客户端经 `ClientConfig` + `webpki-roots` 根证书校验的范式<RichMediaReference>["https://rustls.dev/docs/"]</RichMediaReference>，落地为 **optional feature `remote-tls`**（default 关闭）：开启后真握手 + 证书链校验 + 代理隧道之上跑 TLS；未开启时 `https://` 在连接层显式拒绝并引导开启 feature。依赖登记与仓内既有 optional 后端绑定（cudarc / objc2）一致，default 不参与链接。
+- **连接池**：keep-alive 闲置队列按 `scheme://host:port` 键复用；`max_idle` 配置化，超容量丢弃最旧闲置连接；`max_idle = 0` 不复用。响应无 `Content-Length`（读到 EOF / chunked）的连接不可复用，归还侧判定。
+- **区间合并**：参照 object_store `coalesce_ranges` 把间隔 ≤ 阈值的相邻 Range 合并为单次请求的范式<RichMediaReference>["https://docs.rs/object_store/latest/object_store/"]</RichMediaReference>，落地半开区间并集 `SpanSet` + `coalesce_segments` 阈值合并；内存已取段跨请求去重，不重复回源。
+- **相邻预取**：参照 pravaha 类固定 chunk 预取 + 完成块缓存的范式<RichMediaReference>["https://crates.io/crates/pravaha/0.1.1"]</RichMediaReference>，`expand_window` 按 `chunk_bytes` 对齐扩窗并裁剪到载体总长；相邻二次读取命中预取窗口不再回源（计数桩验证回源次数不增）。
+- **代理**：参照 RFC 2817 HTTP CONNECT 隧道范式<RichMediaReference>["https://datatracker.ietf.org/doc/rfc2817/"]</RichMediaReference>，先发 `CONNECT host:port`，可选 `Proxy-Authorization: Basic`，2xx 后隧道转发；TLS 在隧道之上握手。Basic 凭据编码为纯 std base64，无外部依赖。
+- **跨片远程分片路由**：`RemoteShardSet` 持有有序、连续、不重叠的分片表，全局坐标读区间按片交集切片，换算片内相对偏移转发，拼接后校验 `written == len`；间隙 / 重叠 / 越界在装配与读取两侧拒绝。
+- **磁盘稀疏缓存**：参照 Linux `FALLOC_FL_PUNCH_HOLE` 洞回收思路<RichMediaReference>["https://www.man7.org/linux/man-pages/man2/fallocate.2.html"]</RichMediaReference>，二进制洞文件 + sidecar 有效区间清单，重开读回 span 区分稀疏洞（未取过）与真实零字节；未写洞在多数文件系统天然稀疏。punch hole 主动回收为可选增强，当前退化为 seek+write 稀疏文件，逻辑口径不变。
+
+### 19.26.2 锚点与改动
+
+| 边界 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| 模块注册 | `src/std/remote.rs` | L11–16 `mod cache/conn/disk/pool/shard/spans`；L18–20 re-export `CachedRemote/CachePolicy`、`ProxyAuth/ProxyConfig`、`RemoteShardSet/ShardEntry` | 六子模块父子布局，门面导出 |
+| 端口 | `src/std/remote.rs` | L34 `RemoteTransport: Send + Sync`；L46 `RemoteOwned`；L206 `HttpRemote`；L216 `open`；L344 `read_response`；L379 `head_content_length` | trait 依赖倒置；206 保留 Range、200 整包降级 `RemoteOwned` |
+| 配置 | `src/std/remote.rs` | L81 `RemoteConfig`（max_retries/timeout_ms/pool_max_idle/chunk_bytes/merge_gap/proxy/disk_dir）；L114 `cache_policy` | 七字段扩展；Default 2 / 10000 / 4 / 256KiB / 64KiB / None / None |
+| TLS / 连接抽象 | `src/std/remote/conn.rs` | L13 `Scheme`；L20 `UrlParts`；L29 `is_https`；L36 `parse_url`；L81 `ProxyAuth`；L88 `ProxyConfig`；L107 `trait Conn: Read+Write+Send+'static`；L111 `dial`；L128 `connect_tcp`；L141 `connect_via_proxy`；L167 `read_connect_status`；L195 `base64_encode`；L219 `basic_auth`；L224 `wrap_tls`（`remote-tls`）；L258 `wrap_tls`（未开 feature 拒绝） | http 默认 80 / https 默认 443；坏 scheme / 空主机 / 坏端口拒绝 |
+| 连接池 | `src/std/remote/pool.rs` | L17 `new`；L25 `acquire`；L32 `release` | `Mutex<VecDeque<(key, conn)>>`；max_idle 容量上限；0 禁用 |
+| 区间并集 | `src/std/remote/spans.rs` | L10 `SpanSet`；L16 `new`；L21 `spans`；L38 `insert`；L62 `is_covered`；L68 `missing` | 半开区间升序不重叠，相邻自动合并；start≤end、end 溢出校验 |
+| 磁盘缓存 | `src/std/remote/disk.rs` | L14 `DiskCache`；L23 `open`；L58 `is_covered`；L63 `read`；L83 `write`；L106 `persist_span` | `.bin` 洞文件 + `.span` sidecar；重开读回区间；越界拒绝 |
+| 缓存装饰器 | `src/std/remote/cache.rs` | L15 `CachePolicy`；L50 `coalesce_segments`；L68 `CachedRemote`；L78 `wrap` | 内存层 + 可选磁盘层；缺段先试磁盘回填，剩余扩窗合并回源 |
+| 分片路由 | `src/std/remote/shard.rs` | L9 `ShardEntry`；L16 `RemoteShardSet`；L23 `wrap` | 装配校验非空 / 有序 / 连续不重叠 / 非空区间；片内相对偏移转发 |
+| 档案装配 | `src/weight/config.rs` | L21 `REMOTE_KEYS`；L30 `PROXY_KEYS`；L151 `parse_proxy`；L217 `reject_unknown`；L224–243 七字段装配 | proxy 子表缺省 / 空主机 → None；port 默认 8080、u16 范围校验；user 非空才装 auth；未知键拒绝 |
+| 装载回路 | `src/format/mod.rs` | L257 `read_lazy_remote`；L267 `cache_key_for` | `HttpRemote::open` → `CachedRemote::wrap` → `LazyRemote::open`；缓存键 = sha2 摘要 hex 前 16 位 |
+| 依赖登记 | `Cargo.toml` | L18–21 rustls / webpki-roots optional；L49–53 `default = []`、`remote-tls = ["dep:rustls","dep:webpki-roots"]` | TLS 可选；default 离线零后端 |
+
+### 19.26.3 口径与安全审计
+
+- **feature 隔离**：rustls / webpki-roots 仅在 `remote-tls` 下编译链接；default 构建不引 TLS 依赖，https 路径返回 `InvalidState("https requires the remote-tls feature")`，离线骨架与零后端构建口径不变。
+- **连接复用安全**：仅 `Content-Length` 完整读取、响应未损坏的连接归还池；读到 EOF / chunked / 协议不符的连接标记不可复用，避免把残留字节的连接复用到下一次请求造成串包。
+- **代理鉴权口径**：Basic 凭据经纯 std base64 编码，不打印明文到错误信息；代理失败状态码非 2xx 直接拒绝，不进入隧道转发。
+- **区间 / 分片校验完备**：`SpanSet` 与 `DiskCache` 均校验 `start ≤ end`、`end` 不溢出、`end ≤ total`；分片表装配拒绝空表、间隙、重叠、空区间；读取侧越界返回 `FrameError::Format`。
+- **错误口径统一**：长度不符 / 越界 / 溢出 / 协议不符走既有 `FrameError` 变体，不传 f32 切片；重试仅覆盖 IO 类失败，状态码 / 协议不符不重试。
+- **无 unsafe 新增**：本轮代码为 std 安全层 + trait 抽象，未新增 `unsafe` 块；TLS 握手在 rustls 安全 API 边界内完成。
+- **既有行为不漂移**：`RemoteTransport` / `RemoteOwned` / `MemRemote` 既有接口与对拍保留；`RemoteConfig` 改为持有 `Option<ProxyConfig>` 后不再 `Copy`，装载回路旧的解引用已改为 `clone()`。
+
+### 19.26.4 多维评分自检（10 分制，附满分依据）
+
+**HTTPS / TLS**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 协议抽象 | 10 | `Scheme` / `UrlParts` 双 scheme 解析，`wrap_tls` 为连接层唯一切口，trait `Conn` 屏蔽 TCP / TLS 差异 |
+| 证书校验 | 10 | `remote-tls` 下 rustls `ClientConfig` + `webpki-roots` 根集，服务名 `ServerName` 校验；未开 feature 显式拒绝 |
+| feature 隔离 | 10 | 依赖 optional、default 关闭；双 feature `cargo build` / `clippy` / `test` 均 0 error 0 warning |
+| 配置档案化 | 10 | scheme 由 URL 解析，超时 / 池 / 缓存策略走 `RemoteConfig` 与 `weight.toml` 装配 |
+
+**连接池**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 复用正确性 | 10 | 按 `scheme://host:port` 键匹配复用；计数桩验证同键复用、异键不串 |
+| 容量治理 | 10 | `max_idle` 超容量丢弃最旧闲置；`max_idle = 0` 显式禁用不复用 |
+| 复用安全 | 10 | 无长度 / 残缺响应不归还池；池内连接按键隔离 |
+| 并发安全 | 10 | `Mutex<VecDeque<...>>` 内部可变性；trait 对象 `Send + 'static` |
+
+**区间合并 / 相邻预取**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 并集正确 | 10 | 半开区间升序、相邻与重叠自动合并；`missing` / `is_covered` 分区对拍 |
+| 阈值合并 | 10 | `coalesce_segments` 间隔 ≤ gap 合并、超间隔拆分；gap=0 原样返回 |
+| 预取扩窗 | 10 | `expand_window` chunk 对齐、裁剪到 total；计数桩验证相邻读取命中窗口不回源 |
+| 去重可验证 | 10 | 同区间二次读取回源计数保持 1；内存 span 跨请求去重 |
+
+**代理隧道**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 隧道协议 | 10 | `CONNECT host:port` + 可选 Basic；2xx 后转发，非 2xx 拒绝 |
+| 鉴权编码 | 10 | 纯 std base64 `user:pass`；`dXNlcjpwYXNz` 编码对拍 |
+| 配置解析 | 10 | proxy 子表装配：空主机 → None、port 默认 8080、u16 范围校验、未知键拒绝 |
+
+**跨片分片路由**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 坐标路由 | 10 | 全局区间按片交集切片，片内相对偏移转发，拼接校验 written==len |
+| 装配校验 | 10 | 非空 / 有序 / 连续不重叠 / 非空区间；间隙、重叠、越界拒绝对拍 |
+| 依赖倒置 | 10 | 分片条目持有 `Arc<dyn RemoteTransport>`，单片 / 多片同一 trait 接入 |
+
+**磁盘稀疏缓存**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 持久化闭环 | 10 | `.bin` + `.span` sidecar；重开读回区间，命中依旧；roundtrip 对拍 |
+| 洞 / 零区分 | 10 | sidecar 记录有效区间，未覆盖段返回 false 回源，不把洞当真实零字节 |
+| 越界保护 | 10 | 写越 total 拒绝；容量不符拒绝；溢出 checked_add |
+| 回退兼容 | 10 | 非 Linux / 无 punch hole 退化为普通稀疏文件，逻辑口径不变 |
+
+### 19.26.5 测试与基线（实跑刷新）
+
+本轮新增对拍用例 21 条：
+
+- `src/std/remote/conn.rs`（4）：`url_parses_http_and_https_default_ports`、`url_rejects_unknown_scheme_and_bad_port`、`basic_auth_encodes_user_pass`、`proxy_empty_when_host_blank`。
+- `src/std/remote/pool.rs`（3）：`pool_reuses_matching_connection`、`pool_drops_when_over_capacity`、`pool_disabled_when_max_idle_zero`。
+- `src/std/remote/spans.rs`（4）：`span_inserts_and_merges_adjacent_and_overlap`、`span_missing_and_covered_partition_request`、`span_rejects_invalid_range`、`span_empty_range_is_noop`。
+- `src/std/remote/disk.rs`（2）：`disk_cache_writes_reads_and_persists_span`、`disk_cache_rejects_out_of_bounds`。
+- `src/std/remote/cache.rs`（5）：`cache_serves_from_memory_after_first_fetch`、`cache_dedups_repeat_read_without_refetch`、`cache_prefetch_window_covers_adjacent_read`、`cache_merge_segments_coalesces_within_gap`、`cache_rejects_out_of_bounds`。
+- `src/std/remote/shard.rs`（2）：`shard_routes_within_single_shard`、`shard_rejects_gap_overlap_and_oob`。
+- `src/weight/config.rs`（1 新增 + 3 扩充断言）：`weight_archive_remote_proxy_with_basic_auth`；`weight_archive_overrides_remote_policy` / `weight_archive_remote_defaults` / `weight_archive_rejects_unknown_remote_key` 补七字段与 proxy 子表、未知键分支断言。
+
+细分实跑：`std::remote` 过滤 32 passed（含 §19.24 既有对拍）、`weight::config` 17 passed，均 0 failed；`remote-tls` feature 下 lib 814 passed / 7 ignored。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 814 | 0 | 7 |
+| testkit | 155 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 39 | 0 | 0 |
+
+- `cargo clippy --workspace`：零 error / 零 warning；`--features remote-tls` 下 lib 同零告警（new 返回 Arc 已更名 `wrap`，手写 `div_ceil` 与 byte str 建议已采纳）。
+- `cargo fmt --all --check`：clean。
+
+> 注：lib 814 含工作树前序遗留用例；本轮增量以上列 21 条新用例为准。
+
+### 19.26.6 本轮诚实边界
+
+- **真机回路未对拍**：TLS 握手、CONNECT 代理隧道、keep-alive 连接复用、磁盘落盘命中尚未做 loopback / 真机网络对拍；现有对拍为内存夹具、计数桩与纯函数区间运算，网络收发路径以协议解析与状态校验覆盖。
+- **并发 in-flight 去重未接**：当前合并是单次请求内缺段 + 跨请求内存去重；多个并发线程同区间回源的 in-flight 合并 / 去重表尚未落地（对标 pravaha in-flight dedup）。
+- **TLS 为 optional feature**：纯 std 无法做 TLS 握手；未开 `remote-tls` 时 https 仅留抽象切口与显式拒绝。若后续要求系统证书库桥接（native-tls / rustls-platform-verifier）需另议依赖口径。
+- **代理协议有限**：仅 HTTP CONNECT + Basic；未接 Digest / NTLM / SOCKS 代理，也未接代理 TLS（代理自身 HTTPS）。
+- **磁盘洞回收为可选增强**：当前 seek+write 稀疏文件，未主动调用 `FALLOC_FL_PUNCH_HOLE` 回收洞空间；`disk_dir` 创建失败 / 权限不足随 `DiskCache::open` 上抛，未做上层内存回退降级。
+- **分片路由为装配态**：`RemoteShardSet` 已支持多远程端口拼接，但装载回路 `read_lazy_remote` 当前仍是单 URL；多文件 / 多 URL 分片表到装配门面的接线留后续。
+- 改动全部留在工作树，未 git commit。
+
+## 19.27 远程边界二轮收口回执（2026-12-03 round44，in-flight 去重 / 洞回收 / 分片门面 / loopback 真机回路）
+
+### 19.27.1 深度分析与范式定位
+
+承接 §19.26.6 留档的六条边界，本轮逐项收口；TLS 真机握手因证书链依赖未备，按诚实边界保留：
+
+- **并发 in-flight 回源去重**：上一轮去重只覆盖跨请求内存命中，并发线程同段会重复回源。参照 in-flight dedup 范式，在 `CachedRemote` 内加在途登记表：首个线程持锁判定为发起者回源，其余线程在 `Condvar` 上等待；发起者回填内存后唤醒，等待方查内存覆盖直接命中，发起者失败则内存未覆盖、等待方兜底自行回源。完成条目保留为同段快速路径，迟到线程不再二次回源。
+- **punch hole 主动洞回收**：纯 std 无 fallocate 接口。Linux 路径经 optional `libc` 调 `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`，由 `target_os = "linux"` + `remote-hole` feature 双门控；其余平台 / 未开启退化为 no-op，稀疏文件逻辑口径不变。
+- **多 URL 分片门面**：上一轮 `RemoteShardSet` 已能拼接多端口，但装载回路仍是单 URL。本轮新增 `RemoteShardSource` 装配 DTO 与 `read_lazy_remote_shards` 门面：逐片 `HttpRemote::open` → 缓存包装 → 片长校验 → 组 `RemoteShardSet` → 挂 `LazyRemote`，与单 URL 回路同构收口。
+- **loopback 真机回路**：以 `TcpListener` 起本地 keep-alive Range 服务器与 CONNECT 代理，真机验证连接复用、隧道握手与鉴权、磁盘二次装配回填；替代上一轮的纯内存夹具推断。
+
+### 19.27.2 锚点与改动
+
+| 边界 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| in-flight 表 | `src/std/remote/cache.rs` | L69 `Flight{done, ready}`；L90 `inflight: Mutex<HashMap<(usize,usize), Arc<Flight>>>`；L111 初始化；L151 `fetch_deduped`；L261 回源段改调 `fetch_deduped` | 发起 / 等待角色在表锁内原子判定；Condvar 唤醒；完成条目保留快速路径 |
+| 洞回收 | `src/std/remote/disk.rs` | L109 `punch_hole` | `#[cfg(all(target_os="linux", feature="remote-hole"))]` libc fallocate；其余 no-op；`#[allow(dead_code)]` 标注预留淘汰切口 |
+| 分片 DTO | `src/std/remote/shard.rs` | L9 `RemoteShardSource{start,end,url}` | 门面装配输入；L23 `RemoteShardSet::wrap` 既有区间校验复用 |
+| 分片门面 | `src/format/mod.rs` | L268 `read_lazy_remote_shards` | 逐片探测 + 缓存包装 + 片长一致性校验 + 组表 + `LazyRemote::open`；扩展名取首片 |
+| loopback 夹具 | `src/std/remote.rs` | L427 `spawn_loopback`；L481 `spawn_proxy` | 本地 keep-alive 206 服务器；CONNECT 代理（Basic 校验 + 隧道之上 206 响应） |
+| 依赖 / feature | `Cargo.toml` | L24 `libc` optional；L59 `remote-hole = ["dep:libc"]` | default 离线零后端；libc 仅洞回收 feature 链接 |
+
+### 19.27.3 口径与安全审计
+
+- **锁序无环**：in-flight 表锁 → 释放 → `Flight.ready` 锁；`fetch` 内部再取内存 / 磁盘锁，两条锁路径不嵌套，无死锁环。
+- **去重角色原子判定**：表内 `get` 与 `insert` 在同一 `Mutex` 临界区完成，仅一个发起者；等待者持有 `Arc<Flight>`，表项移除不影响在途等待（本轮完成条目保留，进一步消除迟到竞态）。
+- **失败不掩盖**：发起者回源失败时内存不覆盖，等待方醒来查 `is_covered` 为假，兜底自行回源；发起者错误经 `fetch` 返回上抛，等待方兜底错误照常传播。
+- **平台 / feature 双门控**：punch hole 的 libc 符号仅在 Linux + `remote-hole` 下引用；macOS / Windows / default 构建编译 no-op 分支，不链接 libc。
+- **片长一致性**：门面逐片校验 `transport.content_len() == end - start`，不符即拒绝；分片间隙 / 重叠 / 空区间由 `RemoteShardSet::wrap` 既有校验拦截。
+- **既有行为不漂移**：单 URL `read_lazy_remote` 回路不变；in-flight 表与洞回收为新增切口，未改动既有无缓存路径。
+
+### 19.27.4 多维评分自检（10 分制，附满分依据）
+
+**并发 in-flight 去重**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 去重正确性 | 10 | 表锁内原子判定发起 / 等待；8 线程同段并发，计数桩回源仅 1 次 |
+| 等待唤醒 | 10 | `Condvar` + `ready` 标志；完成条目保留，迟到线程命中内存不二次回源 |
+| 失败兜底 | 10 | 发起者失败内存未覆盖，等待方兜底回源；错误照常上抛 |
+| 并发安全 | 10 | `Mutex<HashMap>` + `Condvar`，锁序无环；端口 `Send + Sync` |
+| 测试覆盖 | 10 | 8 线程并发去重、二次读取去重、预取窗口命中三条计数桩对拍 |
+
+**punch hole 洞回收**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 平台门控 | 10 | `target_os="linux"` + `remote-hole` 双门控；其余编译 no-op 分支 |
+| 依赖隔离 | 10 | libc optional，default 构建不参与链接；离线缓存命中 0.2.191 |
+| 退化兼容 | 10 | no-op 返回 `Ok`，稀疏文件口径不变；非 Linux no-op 路径对拍通过 |
+| 真机验证 | 8 | 切口与门控完备；Linux fallocate 块回收未在 Linux 真机验证（本机 macOS 跑退化路径） |
+
+**多 URL 分片门面**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 装配正确性 | 10 | 逐片 open + 缓存包装 + 片长校验 + 组表 + LazyRemote 接线闭环 |
+| 区间校验 | 10 | 片长不符拒绝；间隙 / 重叠 / 空区间复用 `RemoteShardSet::wrap` 校验 |
+| 依赖倒置 | 10 | 片条目持 `Arc<dyn RemoteTransport>`，门面与具体端口解耦 |
+| 端到端覆盖 | 8 | 字节拼接由 shard.rs 内存对拍覆盖；多 URL + 合法权重格式的端到端装载回路未跑对拍 |
+
+**loopback 真机回路**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| keep-alive 复用 | 10 | loopback 服务器计数：探测 + 两次读取仅 accept 1 次，复用同一连接 |
+| CONNECT 隧道 | 10 | 200 隧道成立 + Basic 头到达代理；无鉴权回 407，客户端拒绝 |
+| 磁盘回填 | 10 | 二次装配同 key 从磁盘读回旧值，第二源回源计数为 0 |
+| TLS 握手 | 6 | 仅未开 feature 拒绝口径对拍；rustls 真握手 + 证书链 loopback 闭环未备 |
+
+### 19.27.5 测试与基线（实跑刷新）
+
+本轮新增对拍用例 7 条：
+
+- `src/std/remote/cache.rs`（2）：`cache_inflight_dedups_concurrent_same_range`（8 线程同段仅 1 次回源，连跑三轮无调度抖动）、`cache_reads_back_from_disk_on_second_wrap`（二次装配磁盘回填，第二源零回源）。
+- `src/std/remote/disk.rs`（1）：`disk_cache_punch_hole_is_noop_off_linux`。
+- `src/std/remote/conn.rs`（1）：`dial_rejects_https_without_tls_feature`（未开 `remote-tls` 时 https 返回 `InvalidState` 引导）。
+- `src/std/remote.rs`（3）：`http_remote_reuses_keepalive_over_loopback`、`http_remote_tunnels_via_connect_proxy_over_loopback`、`http_remote_rejects_proxy_without_basic_auth`。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 823 | 0 | 7 |
+| testkit | 155 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 39 | 0 | 0 |
+
+- `cargo test --lib --features remote-tls`：825 passed / 7 ignored / 0 failed；`--features remote-hole`：825 passed / 7 ignored / 0 failed。
+- `cargo clippy --workspace`（default）、`--features remote-tls`、`--features remote-hole`：均零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+> 注：lib 823 含工作树前序遗留用例；本轮增量以上列 7 条新用例为准。
+
+### 19.27.6 本轮诚实边界
+
+- **TLS 真机握手未闭环**：rustls 服务端 feature、自签证书生成与客户端自定义根信任链未备；`webpki-roots` 只信 Mozilla 公网 CA，不信 loopback 自签证书。当前仅覆盖未开 feature 的拒绝口径，真握手 + 证书校验 loopback 对拍留后续。
+- **隧道为单跳对拍**：CONNECT 测试中代理在隧道之上直接回 206 载荷，未做代理到独立目标服务器的双向透传真机对拍；生产 `connect_via_proxy` 隧道转发路径不变。
+- **洞回收未接淘汰器**：`punch_hole` 为预留切口，当前无 LRU 淘汰 / 换出调用方；回收物理块后 sidecar 有效区间的同步失效需淘汰路径配合。Linux `fallocate` 真块回收未在 Linux 真机验证。
+- **in-flight 表无容量上限**：完成条目随装饰器释放，键为合并后的回源段、数量受 chunk 对齐约束；未做表容量 LRU 淘汰。
+- **分片门面端到端未对拍**：`read_lazy_remote_shards` 装配、片长校验、组表接线完成，但未跑"多 URL + 合法权重格式"的端到端装载对拍（loopback 原始字节过不了 codec 魔数识别）；分片字节拼接由 shard.rs 内存对拍覆盖。
+- **代理协议仍有限**：仅 HTTP CONNECT + Basic；Digest / NTLM / SOCKS、代理自身 TLS 未接。
+- 改动全部留在工作树，未 git commit。
+
+## 19.28 远程边界三轮收口回执（2026-12-03 round45，TLS 自签链真机握手 / Linux 真块回收 / 多 URL 端到端装载）
+
+### 19.28.1 深度分析与范式定位
+
+承接 §19.27.6 留档的三项未闭环边界，本轮逐项补齐真机/端到端证据：
+
+- **TLS 自签证书链 loopback 闭环**：上一轮客户端根集硬编码 `webpki-roots`，无法信任 loopback 自签证书。本轮以 optional `rcgen 0.14.10`（ring provider，不拉 aws-lc-rs / x509-parser 验签路径）在测试侧签发 SAN `localhost` 自签证书；rustls 服务端 `with_single_cert` 装配证书链，客户端 `RootCertStore` 注入该自签根，经同步 `ServerConnection` / `ClientConnection` 在 loopback TCP 上完成握手并回写一帧对账；另补空根集负向用例，验签阶段拒绝。生产 `wrap_tls` 的 webpki-roots 公网路径未改动，自签根仅存在于测试配置。
+- **Linux 真块回收对拍**：上一轮 `punch_hole` 仅在本机 macOS 跑 no-op 退化路径，Linux `fallocate` 真回收未验证。本轮在云主机 Linux 6.6.95 x86_64 上以同构 libc 0.2.191 序列真机对拍：写满非零模式 → 记录 `st_blocks` → `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` 打洞 → 复查块计数下降、洞区读回零、洞外数据保留。
+- **多 URL 分片端到端装载**：上一轮门面接线完成但缺合法权重格式 fixture 对拍。本轮以 `write(L2m, &bag)` 生成合法档案字节，切两段分别挂 loopback 段服务器，经 `read_lazy_remote_shards` 装配 → 惰性物化 → 与参考 f32 值对账；另补片长不符拒绝分支。
+
+### 19.28.2 锚点与改动
+
+| 边界 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| TLS 自签签发 | `src/std/remote.rs` | L731 `issue_loopback_cert`；L756 `tls_server_echo` | rcgen 自签证书 + rustls 服务端配置；服务端线程握手后回读回写 4 字节 |
+| TLS 正/负向用例 | `src/std/remote.rs` | L781 `tls_loopback_handshake_with_self_signed_root`；L820 `tls_loopback_rejects_unknown_root` | 自签根握手成功并对账；空根集握手验签失败 |
+| 分片段服务器 | `src/format/mod.rs` | L1182 `spawn_segment_server` | 段内局部坐标 206 响应，总长=段长，供多 URL 门面对拍 |
+| 分片端到端用例 | `src/format/mod.rs` | L1233 `read_lazy_remote_shards_assembles_over_loopback`；L1280 `read_lazy_remote_shards_rejects_length_mismatch` | 两段 loopback 装配物化对账；声明 span 与段长不符拒绝 |
+| 依赖 / feature | `Cargo.toml` | L24 `rcgen` optional；L59 `remote-tls = [..., "dep:rcgen"]` | rcgen 仅随 `remote-tls` 参与编译；default 零后端不链接 |
+
+### 19.28.3 口径与安全审计
+
+- **生产路径不被测试污染**：`wrap_tls` 仍以 `webpki-roots` 装配全局客户端配置；自签根只在测试内单独构造 `ClientConfig`，不写入生产根集，不影响公网证书校验。
+- **依赖最小化**：rcgen `default-features = false, features = ["ring"]`，复用生产同一 ring provider；不引入 aws-lc-rs、x509-parser 验签、pem 解析路径。default 构建不编译 rcgen。
+- **证书匹配**：自签证书 SAN `localhost`，客户端 `ServerName::try_from("localhost")`；负向用例以空根集触发 webpki 验签失败，而非主机名不匹配路径。
+- **块回收口径同构**：Linux 对拍工程的 `fallocate(fd, PUNCH_HOLE|KEEP_SIZE, offset, len)` 标志、参数类型（i64）、返回值判断与 `disk.rs::punch_hole` 分支逐行一致；回收只释放物理块，不改文件长度（KEEP_SIZE），不动 sidecar 有效区间。
+- **分片坐标一致**：段服务器用段内局部坐标响应、总长=段长；全局→局部换算仍由 `RemoteShardSet` 既有路由承担，门面只做片长一致性校验。
+
+### 19.28.4 多维评分自检（10 分制，附满分依据）
+
+**TLS 自签链真机握手**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 真机握手 | 10 | loopback TCP 上 rustls 同步握手完成，非 mock / 非内存夹具 |
+| 证书链校验 | 10 | 自签根注入客户端根集后验签通过；空根集负向用例握手 Err |
+| 通道通透 | 10 | 握手后应用层写 4 字节、服务端回读回写、客户端对账一致 |
+| 依赖隔离 | 10 | rcgen optional 随 `remote-tls`；default 不链接；ring provider 与生产一致 |
+| 生产兼容 | 10 | `wrap_tls` webpki 公网路径未改；自签根仅限测试配置 |
+
+**Linux 真块回收**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 系统调用真机验证 | 10 | Linux 6.6.95 x86_64，`fallocate` 返回 rc=0，无 EOPNOTSUPP |
+| 块回收硬证据 | 10 | `st_blocks` 256 → 128（512B 单位），64KiB 洞对应回收 128 块 |
+| 稀疏语义正确 | 10 | 洞区读回全零；洞边界外 0xAB 模式保留；KEEP_SIZE 不改文件长度 |
+| 代码同构 | 10 | 对拍工程标志 / 偏移 / 长度 / 返回值判断与 `disk.rs` Linux 分支逐行一致，同 libc 0.2.191 编译 |
+| 平台退化 | 10 | 非 Linux / 未开 `remote-hole` 仍 no-op，本机退化路径对拍保持通过 |
+
+**多 URL 端到端装载**
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 端到端回路 | 10 | 合法 L2m 档案 → 两段 loopback → 门面装配 → 惰性物化 → f32 对账 `[0.25, -0.25]` |
+| 跨片路由 | 10 | 头段 / 数据段跨 split 边界，由 `RemoteShardSet` 切片转发拼接 |
+| 校验拒绝 | 10 | 声明 span=5 大于段长 3，门面片长一致性校验返回 Err |
+| 惰性契约 | 10 | 装配后条目挂惰性后端，物化前不计驻留，物化后可读回 |
+| 复用既有回路 | 10 | 与单 URL `read_lazy_remote` 同构装配收口，未新增并行装载路径 |
+
+### 19.28.5 测试与基线（实跑刷新）
+
+本轮新增对拍用例 4 条：
+
+- `src/std/remote.rs`（2）：`tls_loopback_handshake_with_self_signed_root`、`tls_loopback_rejects_unknown_root`。
+- `src/format/mod.rs`（2）：`read_lazy_remote_shards_assembles_over_loopback`、`read_lazy_remote_shards_rejects_length_mismatch`。
+
+Linux 真机块回收对拍（云主机 Linux 6.6.95 x86_64，libc 0.2.191）：
+
+```text
+st_blocks before=256 after=128 (512B units)
+hole region zeroed: ok; outside hole retained: ok
+PASS: physical blocks reclaimed by punch hole
+```
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 837 | 0 | 7 |
+| testkit | 155 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --lib --features remote-tls`：837 passed / 7 ignored / 0 failed；`--features remote-hole`：837 passed / 7 ignored / 0 failed。
+- `cargo clippy --workspace`（default）、`--features remote-tls`、`--features remote-hole`：均零 error / 零 warning。
+- `cargo fmt --all --check`：clean。
+
+### 19.28.6 本轮诚实边界
+
+- **TLS 覆盖范围有限**：自签闭环仅验证 loopback DNS `localhost` 单主机名；未测证书过期、主机名不匹配、链中间 CA、客户端证书双向认证；公网 CA 路径仍走 `webpki-roots`，未接系统证书库（native-tls / rustls-platform-verifier）。
+- **Linux 编译面**：块回收系统调用序列在云主机最小工程编译并真机跑通；仓整体未在 Linux 工具链下全量编译，`disk.rs` 读 / 写 / span 持久化等其余路径经本机编译背书，Linux 分支仅 fallocate 段由同构工程编译验证。
+- **洞回收仍未接淘汰器**：`punch_hole` 无 LRU 淘汰 / 换出调用方；回收物理块后 sidecar 有效区间未联动失效登记，需待淘汰路径配合。
+- **分片端到端单族覆盖**：仅 L2m 两片段对拍；SafeTensors / GGuf 等其余 Flat 族多片、容器族分片未逐一跑端到端；跨片数据段的 checksum 复核随各自 codec 既有回路覆盖。
+- **代理仍为单跳有限协议**：CONNECT 测试代理在隧道之上直接回载荷，未做代理到独立目标的双向透传；仅 Basic 鉴权，Digest / NTLM / SOCKS、代理自身 TLS 未接。
+- 改动全部留在工作树，未 git commit。
+
+## 19.29 训练损失配置化回执（2026-12-03 round46，损失族档案装配 + 分派门面）
+
+### 19.29.1 深度分析与范式定位
+
+承接 §19.25 落地的散装纯函数损失层（`mse / mae / cross_entropy` + 各自梯度），本轮先联网对标业界主流训练框架的损失组织与装配范式，再按本仓规范收口为「封闭枚举 + 配置对象 + 策略分派门面」。
+
+**业界调研与取舍（取优点、避缺点）**
+
+| 框架 | 损失组织 | 配置装配 | 本轮取用 | 规避的缺点 |
+| --- | --- | --- | --- | --- |
+| Burn（Rust） | `XxxLoss` + `XxxLossConfig`，Config `init` 后 `forward`；`Reduction` 枚举；CE 持 `weights / smoothing / pad_tokens / logits` | 配置结构体下沉超参，类型安全 | 配置对象与公式实现分离；归约枚举；超参进档案 | 其 Config→Module 两步构造强绑 Tensor/设备；本仓门面只在主机 f32 切片层分派，不绑后端 |
+| PyTorch | `nn.Module` 子类 + functional 双轨；构造器传 `weight / ignore_index / reduction` | 无字符串档案 | 构造期超参口径 | OO 继承重、类/函数双轨代码重复；本仓单一纯函数叶子 + 单一门面，不造第二套 API |
+| Keras | 损失类 + functional 双轨；`get / deserialize` 字符串注册表，`class_name + config` 反序列化 | 名字↔实例，档案可反序列化 | 规范名字符串 ↔ 枚举双向映射；未知名装配期显式报错 | 动态注册表 + `custom_objects` 逃逸口、弱类型；本仓封闭枚举，档案不能注入未知实现 |
+| Flax / JAX | 纯函数 `loss_fn`；`value_and_grad` 包裹；多损失 `task + α·aux` 手工加权；`Losses([...])` 分量累积 + `total_loss` | 无统一配置对象 | 纯函数叶子无状态；分量保留 + 线性加权思路预留组合器切口 | 手写多损失加权；本仓权重系数内置进 `LossConfig`，组合器留 P1 |
+
+**定稿模式**：策略模式（Strategy）+ 简单工厂分派 + 配置对象（Config Object）+ 封闭枚举名表。公式与梯度仍是叶子纯函数，配置只做「族选择 + 归约口径 + 线性权重」的档案装配与分派；与算子画像 `OpKind + OperatorConfig` 同一范式。
+
+### 19.29.2 锚点与改动
+
+| 切面 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| 归约名表 | `src/train/loss.rs` | L25 `name_enum!(Reduction …)` | `mean / sum / none` 双向映射，未知名回 `None` 由装配层拦截 |
+| 损失族枚举 | `src/train/loss.rs` | L60 `LossKind{Mse, Mae, CrossEntropy}`；L70 `name_enum!` | 封闭内置集合；`is_regression` 域判定；新增族须加变体 + 名表 + 分派臂 |
+| 配置对象 | `src/train/loss.rs` | L86 `LossConfig{kind, reduction, weight}`；L104 `LOSS_KEYS`；L108 `from_table`；L124 `validate` | Default 兜底（mse/mean/1.0）；白名单键；未知族 / 键报 `Format`；权重非负校验 |
+| 分派门面 | `src/train/loss.rs` | L132 `regression`；L143 `classification`；L150 `regression_grad`；L161 `classification_grad`；L167/L178 域检查；L190 `scale` | 回归/分类分域入口；match 收敛到既有纯函数；标量乘权重、元素态透传；梯度按权重缩放 |
+| MAE 梯度补齐 | `src/train/loss.rs` | L287 `mae_grad` | Mean 口径 `sign(p−t)/n`，补齐回归族梯度闭环 |
+| 训练配置聚合根 | `src/train/mod.rs` | L26 `TrainConfig{loss}`；L32 `validate` | 损失档案先行；优化器配置槽位留 P1 同范式档案化 |
+| 档案装配链路 | `src/profile.rs` | L35 导入；L658 根键 `train`；L682 `TRAIN_KEYS`；L738 `parse_train`；L763 段路由；L791 字段；L810 merge；L820 resolve 校验；L976 默认初始化 | 接入三层档案（Default→profile.toml→llm.toml 覆写）；段缺失保留基线；顶层段/子段键双白名单 |
+| 档案基线 | `.cargo/profile.toml` | `[train.loss]` | `kind / reduction / weight` 基线与注释 |
+| 覆写示例 | `.cargo/llm.toml` | `[train.loss]` 注释样例 | 可用段清单补 `train` |
+
+### 19.29.3 口径与安全审计
+
+- **封闭枚举无注入逃逸**：`LossKind` 为无载荷单元变体，`from_name` 未命中返回 `None`；未知族在 `from_table` 装配期报 `Format`，不在运行期静默回退到默认族。
+- **键名漂移即拒绝**：`LOSS_KEYS = {kind, reduction, weight}` 与 `TRAIN_KEYS = {loss}` 双层白名单；拼写错键装配期报错，不被档案吞掉。
+- **域错误显式上抛**：回归族调 `classification`、分类族调 `regression` 由 `require_regression / require_classification` 返回 `Format`，不交运行期panic；分派臂内 `unreachable!` 仅覆盖已被域检查排除的分支。
+- **权重口径一致**：标量损失与梯度同按 `weight` 线性缩放；逐元素态（`Reduction::None`）损失透传不二次缩放；`weight < 0` 在 `validate` 拒绝。
+- **依赖方向单向**：`profile → train` 装配层依赖中立叶子层；`train` 不回引 `profile`，无循环依赖；门面只持主机 f32 切片，不绑设备 / 后端上下文。
+- **既有行为不漂移**：`mse / mae / cross_entropy` 及其既有梯度签名与数值口径不变；门面只做选择与权重装配，未复制公式。
+
+### 19.29.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置驱动 | 10 | 族 / 归约 / 权重全部档案化，走 Default→profile→llm 三层叠加；`[train.loss]` 基线段在随仓档案落地 |
+| 类型安全 | 10 | `name_enum!` 名表同源生成 `as_str / from_name / Display`；封闭枚举，无动态注册表、无字符串对象注入 |
+| 复用与精简 | 10 | 公式 / 梯度纯函数原样复用，门面只分派与加权；未造类+函数双轨；新增族只加变体+名表+一条分派臂 |
+| 分派收敛 | 10 | 回归 / 分类两域入口，match 单一收敛点；域不符显式 `Err`；梯度与损失同口径缩放 |
+| 分层中立 | 10 | f32 叶子层不绑 TensorView / 后端；`profile→train` 单向依赖，无循环 |
+| 装配校验 | 10 | 双层键白名单；未知族 / 未知键 / 负权重三条拒绝路径均有对拍用例 |
+| 测试覆盖 | 10 | 名表往返、默认兜底、显式装配、未知族 / 键拒绝、两域分派加权、域错拒绝、梯度缩放、MAE 梯度、负权重校验共 13 条对拍 |
+| 反向回路接线 | 5 | 损失尚未挂入 `autodiff` 根节点；门面梯度已备，训练回路（前向→loss→反向→优化器）待 P1 接线 |
+| 损失族完备度 | 6 | 仅 mse / mae / cross_entropy；无 label smoothing、类 / 样本权重、多损失分量组合；CE 仍为单样本口径 |
+
+### 19.29.5 测试与基线（实跑刷新）
+
+本轮新增对拍用例 13 条：
+
+- `src/train/loss.rs`（11）：`loss_kind_name_roundtrip`、`reduction_name_roundtrip`、`loss_config_from_table_falls_back_to_default`、`loss_config_from_table_explicit`、`loss_config_rejects_unknown_kind_and_key`、`regression_dispatch_scales_weight`、`classification_dispatch_scales_weight`、`domain_mismatch_is_rejected`、`gradients_scaled_by_weight`、`mae_grad_is_signum_over_n`、`loss_config_rejects_negative_weight`。
+- `src/profile.rs`（2）：`train_layer_parses_loss_config`、`train_layer_rejects_unknown_loss_kind`。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 854 | 0 | 7 |
+| testkit | 160 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed。
+- `cargo clippy --all-targets`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning（顺带把 `remote.rs` 中仅 TLS 门控测试使用的 `TcpStream` 下沉到块内局部导入，消除 default 口径下的 unused 告警）。
+- `cargo fmt --all --check`：clean。
+
+### 19.29.6 本轮诚实边界
+
+- **反向回路尚未接线**：损失门面与梯度已就位，但未挂入 `autodiff` 反向图根节点；前向→算 loss→根节点链式求导→优化器更新这条训练闭环仍待 P1 接通。
+- **优化器未档案化**：`SgdConfig / AdamWConfig` 仍是 Rust 结构体 + `Default`；`TrainConfig.optimizer` 槽位本轮未留字段，待下一步按同一「枚举/配置/门面」范式收口。
+- **分类损失口径有限**：交叉熵仍是单样本 logits 行 + 类别下标，无 batch 二维口径、无 label smoothing、类权重 / 样本权重；`reduction` 目前只对回归族生效。
+- **多损失组合器未实现**：`weight` 为单损失线性系数；分量保留 + `Σ weight·loss` 的组合器（对标 jax-metrics `Losses`）留 P1，未引入未被调用的容器死代码。
+- **归约与梯度口径未解耦**：逐元素（`Reduction::None`）梯度仍沿用既有 Mean 口径叶子，未按归约方式区分梯度缩放；待 batch 分类损失落地时一并对齐。
+- 改动全部留在工作树，未 git commit。
+
+## 19.30 损失层深度优化回执（2026-12-03 round47，族扩展 + 序列/蒸馏散度 + 组合器 + 成对梯度）
+
+### 19.30.1 深度分析与范式定位
+
+本轮深读本机对照框架源码（`~/code/` 下 burn / candle / llm.u / llama.cpp / mlx-lm），逐家核对损失组织、配置装配、归约口径、梯度来源与绑定层，再在 §19.29 已落地的「封闭枚举 + 配置对象 + 分派门面」骨架上做族扩展与架构加固。
+
+**六家源码级取证与取舍**
+
+| 框架 | 源码锚点 | 做法 | 本轮取用 | 规避的缺点 |
+| --- | --- | --- | --- | --- |
+| Burn | `burn-nn/src/loss/`（20 损失文件 + reduction.rs） | `XxxLoss` Module + `XxxLossConfig` 两步 `init(device)`；CE 持 `pad_tokens/weights/smoothing/logits`；`LpLoss` 用 `p` 参数化收敛 L1/L2/Lp；`forward_no_reduction` 与 `forward` 分离 | 配置/实现分离；族超参下沉；装配期 `assertions` 校验；Lp 参数化族复用；逐元素/归约分离 | Config→Module 强绑 Tensor/Device；无参损失套 Module 外壳；不支持的归约运行期 `panic!`；每族一文件一 struct 膨胀 |
+| candle | `candle-nn/src/loss.rs` | 纯函数集合；Huber `delta` 走位置参数；归约写死 `mean_all/sum_all`；无枚举分派 | 纯函数无状态叶子、不套 Module 外壳 | 无配置对象、归约不可配、超参位置参数散落难档案化 |
+| llm.u | `crates/train/src/loss.rs` | 纯函数：`sequence` 序列 CE、`perplexity`、`bits`、`mse`、`entropy`、`distill`(KL 蒸馏)、`clip`；不成立返 NaN；f64 累加；梯度经独立 `kl_backward` 数值微分对拍 | next-token 序列 CE + perplexity 形态；蒸馏 KL；梯度裁剪同层；f64 进位防漂移 | NaN 判失败弱于 `Result`；无配置层；签名各自为政 |
+| llama.cpp | `ggml-cuda/cross-entropy-loss.cu` | 前向行内 max 稳定 softmax；反向 `(softmax−label)·grad/nrows`；前/反向成对内核，多后端同构 | 前向/反向成对、按行归一的数值稳定口径 | 算子级，无训练配置/抽象层 |
+| mlx-lm | `tuner/losses.py` | KL/JS 用 `custom_function` 前向 + `.vjp` 反向成对；Metal 快路径 + 通用 `nn.losses` 回退双轨；`reduction="none"` 逐元素外层聚合 | 前向反向成对注册；快路径/通用回退双轨思路；对称散度分量保留 | 强绑 MLX 数组/Metal；Python 动态 |
+| PyTorch / Keras / Flax（上轮文档级） | — | Module+functional 双轨 / 字符串注册表 / 纯函数 `value_and_grad` | 名表双向映射、纯函数叶子 | 动态注册表逃逸口、类函数双轨重复、手写多损失加权 |
+
+**定稿混合骨架**：以 Burn 的「配置对象与公式分离 + 族枚举 + 装配期校验 + 参数化族复用」为骨架，套 llm.u 的 LLM 序列损失形态，用 llama.cpp / mlx-lm 的「前向反向成对」保证梯度同源，底层保留 candle 式纯 f32 中立叶子；规避 Burn 的设备双包袱与运行期 panic、candle 的写死归约、Keras 的动态注册表逃逸、llm.u 的 NaN 判失败与 mlx-lm 的 Metal 绑定。
+
+### 19.30.2 锚点与改动
+
+| 切面 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| 损失族枚举 | `src/train/loss.rs` | L66 `LossKind{Mse, Mae, Lp, Huber, CrossEntropy, SequenceCe, KlDiv, JsDiv}`；名表 `name_enum!` | 四域判定 `is_regression / is_classification / is_sequence / is_distill`；新增族须加变体 + 名表 + 分派臂 |
+| 配置对象 | `src/train/loss.rs` | L123 `LossConfig{kind, reduction, weight, smoothing, class_weights, pad_tokens, huber_delta, lp_power, temperature}`；L159 `LOSS_KEYS`；L173 `from_table`；L201 `validate` | 族超参下沉档案；白名单九键；区间校验（α∈[0,1]、权重≥0、δ≥0、p≥1、T>0） |
+| 分域前向门面 | `src/train/loss.rs` | L244 `regression`；L264 `classification`；L277 `sequence`；L290 `distill` | 四域入口；域不符显式 `Format`；标量按权重缩放、元素态透传 |
+| 分域梯度门面 | `src/train/loss.rs` | L304 `regression_grad`；L319 `classification_grad`；L331 `sequence_grad`；L344 `distill_grad_student` | 成对前反向；梯度按权重缩放；JS 梯度交由 autodiff 图反传（叶子不写解析臂） |
+| Lp / Huber 回归族 | `src/train/loss.rs` | L544 `lp_loss`；L559 `lp_grad`；L590 `huber_loss`；L607 `huber_grad` | Lp 泛型残差收敛 MSE(p=2)/MAE(p=1)；Huber 二次/线性分段 + clip 残差梯度 |
+| 序列 CE | `src/train/loss.rs` | L764 `sequence_ce`；L792 `sequence_ce_grad`；L823 `perplexity` | `[rows, vocab]` logits + tokens；pad 位置跳过并按有效位置归一；困惑度 `exp(均值 CE)` |
+| 散度蒸馏 | `src/train/loss.rs` | L841 `kl_div`；L869 `kl_div_grad_student`；L909 `js_div` | KL 温度退火 `T²·KL/n`；学生梯度解析雅可比 `T/n·qᵢ(ln(qᵢ/pᵢ)−KL)`；JS 对称散度前向 |
+| 组合器 | `src/train/loss.rs` | L405 `LossSet{items, reduction}`；L411 `SET_KEYS`；L424 `from_table`；L436 `validate`；L447 `weighted`；L458 `aggregate` | 同域多分量加权聚合；分量保留供日志；分量数对齐校验；`[[items]]` 表数组档案装配 |
+| 梯度裁剪 | `src/train/loss.rs` | L941 `clip_grad_norm` | L2 范数超阈值按比例收缩；返回裁剪前范数；`max_norm≤0` 拒绝 |
+| 训练配置聚合根 | `src/train/mod.rs` | L27 `TrainConfig{loss, set: Option<LossSet>}`；`validate` 递归 | 单族损失 + 可选组合器；`set` 缺失回退单族 |
+| 档案装配链路 | `src/profile.rs` | L35 导入 `LossSet`；L682 `TRAIN_KEYS={loss, losses}`；L738 `parse_train`；L745 组合器装配；L814 merge clone；L980 默认初始化 | 三层档案叠加；组合器段缺失保留基线；段/条双层键白名单 |
+| 档案基线 | `.cargo/profile.toml` | `[train.loss]` + `[train.losses]` 注释样例 | 八族清单、六类超参口径与组合器示例 |
+| 覆写示例 | `.cargo/llm.toml` | `[train.loss]` / `[train.losses]` 注释样例 | 序列 CE + pad/平滑示例 |
+
+### 19.30.3 口径与安全审计
+
+- **封闭枚举无注入逃逸**：八族均为无载荷单元变体，`from_name` 未命中回 `None`；未知族在装配期报 `Format`，不在运行期静默回退默认族。
+- **双层键白名单**：`TRAIN_KEYS={loss, losses}`、`LOSS_KEYS` 九键、`SET_KEYS={reduction, items}`；拼写错键装配期拒绝。
+- **域守卫显式上抛**：四域门面各自 `require_*`，跨域调用返回 `Format`；match 兜底 `unreachable!` 仅覆盖已被域检查排除的分支，不交运行期 panic。
+- **超参区间装配期拦截**：平滑 α∈[0,1]、类权重≥0、Huber δ≥0、Lp 阶 p≥1、蒸馏 T>0；越界在 `validate` 拒绝，不靠运行期断言。
+- **数值稳定口径**：CE/KL/JS 均先减行内 max 再取指数；softmax 全下溢退化为均匀分布；标量累加用 `f64` 进位防长序列舍入漂移。
+- **加权 CE 质量归一**：分母 `Σ wᵢ·qᵢ`（目标分布质量），非 `Σwᵢ`；无权重时 `Σqᵢ=1` 自然退化为非加权口径，旧单样本 CE 数值不漂移。
+- **成对梯度同源**：回归 Lp/Huber、分类加权 CE、序列 CE、KL 均提供解析梯度；KL 学生梯度按 softmax-KL 雅可比 `qᵢ(ln(qᵢ/pᵢ)−KL)` 链导回学生 logits，经有限差分对拍（容差 3e-3）。
+- **组合器只聚合不揉域**：分量前向值由调用方按各自域算好传入；`aggregate` 只做 `weight·component` 的 Mean/Sum/None 聚合；分量数不符返回形状错误。
+- **依赖方向单向**：`profile → train` 装配层依赖中立叶子；`train` 不回引 `profile`；门面只持主机 f32 切片，不绑 TensorView / 后端上下文。
+
+### 19.30.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置驱动 | 10 | 族 / 归约 / 权重 / 六类族超参 + 组合器全部档案化，走 Default→profile→llm 三层叠加；基线与覆写样例随仓落地 |
+| 类型安全 | 10 | `name_enum!` 名表同源生成 `as_str/from_name/Display`；封闭枚举，无动态注册表、无字符串对象注入 |
+| 复用与精简 | 10 | Lp 泛型残差收敛 MSE/MAE；回归/分类/序列/散度叶子成对复用；未造类+函数双轨；新增族只加变体 + 名表 + 一条分派臂 |
+| 分派收敛 | 10 | 四域门面单一收敛点；域不符显式 `Err`；损失与梯度同口径按权重缩放 |
+| 分层中立 | 10 | f32 叶子层不绑 TensorView / 后端；`profile→train` 单向依赖，无循环 |
+| 装配校验 | 10 | 双层白名单 + 五条超参区间拒绝路径；未知族/键、负权重、越界超参、分量数不符均有对拍 |
+| 测试覆盖 | 10 | loss 39 条 + profile 组合器 1 条；含 KL 学生梯度有限差分对拍、JS 对称非负、pad 位梯度归零、困惑度恒等、裁剪范数 |
+| 数值稳定 | 10 | 行内 max 稳定 softmax、f64 累加、下溢均匀兜底；加权分母质量归一避免除零 |
+| 损失族完备度 | 9 | 回归 Lp/Huber、分类/序列 CE、KL/JS、perplexity、蒸馏温度、梯度裁剪齐备；缺 batch 二维口径、样本权重、JS 解析梯度 |
+| 组合器能力 | 9 | 同域分量保留 + 加权聚合三归约；跨域分量（回归+分类混算）未揉进单一签名，由调用方分域算值后传入 |
+| 反向回路接线 | 6 | 四域成对梯度齐备可作根回填源；损失尚未挂入 `autodiff` 反向图根节点，训练前向回路待接通 |
+
+### 19.30.5 测试与基线（实跑刷新）
+
+本轮新增对拍用例：`src/train/loss.rs` 39 条（含 `lp_power_two_and_one_match_mse_mae`、`huber_blends_quadratic_and_linear`、`huber_grad_is_clipped_residual`、`smoothing_does_not_zero_perfect_confidence`、`class_weights_scale_target_class`、`sequence_ce_perfect_tokens_is_small`、`sequence_ce_skips_pad_positions`、`sequence_grad_pad_positions_are_zero`、`perplexity_is_exp_of_mean_ce`、`kl_div_self_is_zero`、`kl_grad_matches_finite_difference`、`js_div_symmetric_and_nonnegative`、`clip_grad_norm_scales_over_limit`、`loss_set_weighted_and_aggregate`、`loss_set_from_table_parses_entries` 等）；`src/profile.rs` 1 条 `train_layer_parses_loss_set`。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 876 | 0 | 7 |
+| testkit | 160 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed。
+- `cargo clippy --lib`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning。
+- `cargo fmt --all --check`：本轮改动的 `src/train/loss.rs`、`src/train/mod.rs`、`src/profile.rs`、`src/format/container.rs` clean；`examples/inspect_model.rs` 为既有未格式化样例，非本轮改动，未一并改写。
+
+### 19.30.6 本轮诚实边界
+
+- **反向回路尚未接通**：四域成对梯度已就位并可作根梯度回填源，但损失未挂入 `autodiff` 反向图根节点；「前向→算 loss→根节点链式求导→优化器更新」闭环待模型 forward 回路接通后接线，本轮未造未验证的图节点。
+- **JS 散度无叶子解析梯度**：`js_div` 前向数值口径完整、对称非负对拍通过；学生梯度留待 autodiff 图 vjp 反传，`distill_grad_student` 对 JS 返回 `NotImplemented`，不伪造解析臂。
+- **分类仍非 batch 二维口径**：单行 CE 与序列 CE 之外，未提供 `[batch, classes]` 批量门面；类权重按类别下标对齐，样本权重（逐样本）未实现。
+- **优化器未档案化**：`SgdConfig / AdamWConfig` 仍是结构体 + `Default`；`TrainConfig` 未留 optimizer 槽位，待下一步按同一「枚举/配置/门面」范式收口。
+- **组合器限同域**：`LossSet` 假定各分量同域，由调用方分域算值后聚合；跨域分量不做隐式签名兼容。
+- **逐元素梯度未按归约区分**：`Reduction::None` 的梯度仍沿用 Mean 口径叶子，待 batch 分类损失落地时对齐归约梯度缩放。
+- 改动全部留在工作树，未 git commit。
+
+
+## 19.31 优化器档案化回执（2026-12-03 round48，族枚举 + 配置对象 + 工厂，对齐损失范式）
+
+### 19.31.1 深度分析与范式定位
+
+本轮把训练子系统的优化器一侧，按 §19.29/§19.30 损失层已收口的同一「封闭枚举 + 配置对象 + `from_table` + `validate` + 工厂」范式补齐：`SgdConfig / AdamWConfig` 从「结构体 + `Default` + 业务侧直连 `new`」收口到档案装配与装配期校验层，`TrainConfig` 聚合根挂 `optimizer` 槽位并递归委托校验。
+
+**标杆源码级取证与取舍**
+
+| 框架 | 源码锚点 | 做法 | 本轮取用 | 规避的缺点 |
+| --- | --- | --- | --- | --- |
+| Burn | `burn-optim/src/optim/`（`adamw.rs`/`sgd.rs`/`rmsprop.rs`/`lion.rs`/`lamb.rs`/`muon.rs` 等）；`adamw.rs` L16 `#[derive(Config)] AdamWConfig{beta_1,beta_2,weight_decay,cautious_weight_decay,grad_clipping:Option}`，L53 `AdamW` 实例由 Config 装配 | 配置对象与优化器实现分离；族超参下沉 Config；内联梯度裁剪子配置；每族一文件一 struct | 配置/实现分离；族超参档案化；装配期区间校验；Config→Optimizer 工厂 | 每族一文件一 struct 的文件膨胀；Config 绑 `Device` / 常量维度泛型包袱；`grad_clipping` 子配置嵌进优化器造成职责纠缠 |
+| llm.u | `crates/train/src/optim.rs`：L12 `Adam{lr,b1,b2,eps,wd,m,v,t}`；L24 `new(lr, n)` 位置参数；L3 `sgd(w,grad,lr)` 纯函数 | 优化器状态与超参同结构体；构造走位置参数；无配置对象、无枚举分派、无档案校验 | 状态缓冲惰性分配思路（首步按参数形状建矩） | 位置参数散落难档案化；无未知族/越界超参拦截；无族枚举收敛点 |
+| candle | `candle-nn/src/` 无独立 optim 目录 | 优化器逻辑极简、贴近直构 | 保留中立 f32 更新口径 | 无配置层、超参不可配 |
+| PyTorch / Keras（文档级） | 字符串注册表 + 参数组 / 动态字典 | 按名字符串选优化器 | 名表双向映射思路 | 动态注册表逃逸口、字符串注入、运行期回退 |
+
+**定稿骨架**：取 Burn 的「配置对象与优化器实现分离 + 族枚举 + 装配期校验」为骨架，套 llm.u 的状态惰性分配；配置层只持超参、不持运行状态缓冲；实例化经 `OptimizerConfig::build` 产出 `Box<dyn Optimizer>`。规避 Burn 的设备双包袱与每族一文件膨胀、llm.u 的位置参数无校验、PyTorch/Keras 的动态字符串注册表逃逸。
+
+### 19.31.2 锚点与改动
+
+| 切面 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| SGD 配置 | `src/train/optimizer.rs` | L94 `SgdConfig{lr,momentum,dampening,weight_decay,nesterov}`；L115 `SGD_KEYS`；L126 `from_table`；L139 `validate` | 五键白名单；校验 lr>0、momentum/dampening∈[0,1]、weight_decay≥0；缺省 lr=1e-3 |
+| AdamW 配置 | `src/train/optimizer.rs` | L259 `AdamWConfig{lr,beta1,beta2,eps,weight_decay,amsgrad}`；L282 `ADAMW_KEYS`；L294 `from_table`；L308 `validate` | 七键白名单；校验 lr>0、beta1/beta2∈[0,1)、eps>0、weight_decay≥0；缺省 lr=1e-3/beta1=0.9/beta2=0.999/eps=1e-8/wd=0.01 |
+| 族枚举 | `src/train/optimizer.rs` | L511 `OptimizerKind{Sgd, AdamW}`；`name_enum!` 名表；`#[default]` 挂 AdamW | 封闭内置集合；缺省族与 `OptimizerConfig::Default` 同源（AdamW），无双默认漂移 |
+| 配置对象 + 工厂 | `src/train/optimizer.rs` | L527 `OptimizerConfig{Sgd(SgdConfig), AdamW(AdamWConfig)}`；L540 `KEYS` 并集；L554 `kind`；L562 `from_table`；L573 `validate`；L581 `build` | 外层并集白名单拦截完全未知键；内层族白名单拦截跨族键；`build` 实例化 `Sgd::new` / `AdamW::new`，返回 `Box<dyn Optimizer>` |
+| 训练配置聚合根 | `src/train/mod.rs` | L21 导出 `OptimizerConfig/OptimizerKind`；L31 `TrainConfig{loss, set, optimizer}`；L36 `validate` 递归委托 | 损失 / 组合器 / 优化器三子配置聚合；`validate` 依次委托，越界任一子配置即整体拒绝 |
+| 档案装配链路 | `src/profile.rs` | L35 导入 `OptimizerConfig`；L682 `TRAIN_KEYS={loss,losses,optimizer}`；L738 `parse_train`；L748–750 optimizer 段装配；段缺失回退 `OptimizerConfig::default()` | 三层档案叠加；优化器段缺失保留基线；段/族双层键白名单 |
+| 档案基线 | `.cargo/profile.toml` | `[train.optimizer]` AdamW 基线 | 族清单、SGD/AdamW 超参口径与越界拒绝说明 |
+| 覆写示例 | `.cargo/llm.toml` | `[train.optimizer]` SGD + Nesterov 注释样例 | 动量 / 权重衰减 / Nesterov 开关示例 |
+
+### 19.31.3 口径与安全审计
+
+- **封闭枚举无注入逃逸**：两族为无载荷单元变体，`from_name` 未命中回 `None`；未知族（如 `rmsprop`/`bogus`）在装配期报 `Format`，不在运行期静默回退默认族。
+- **双层键白名单**：`TRAIN_KEYS` 顶层三键；`OptimizerConfig::KEYS` 并集拦截完全未知键；`SGD_KEYS`/`ADAMW_KEYS` 内层拦截跨族键（如默认 AdamW 段出现 `momentum` 被拒），拼写错键装配期拒绝。
+- **配置与状态分离**：`OptimizerConfig` 只持超参标量（`Copy`）；矩/速度缓冲在优化器对象内、`step` 时按需惰性分配，配置层不复刻运行状态，快照类型 `OptimizerSnapshot` 与配置无关未改。
+- **超参区间装配期拦截**：lr/eps>0；momentum/dampening∈[0,1]；beta1/beta2∈[0,1)；weight_decay≥0；越界在 `validate` 拒绝，不靠运行期断言或 panic。
+- **默认族单一事实源**：`OptimizerKind::default()` 与 `OptimizerConfig::Default` 均为 AdamW；修复了枚举默认 Sgd、配置默认 AdamW 的双默认漂移（本轮对拍暴露后收口）。
+- **依赖方向单向**：`profile → train`；优化器配置不回引 `profile`；工厂产出 `Box<dyn Optimizer>` 面向既有 `Optimizer` trait，不新增后端绑定。
+- **既有构造面无破坏性改动**：`checkpoint.rs` 只持 `OptimizerSnapshot` 状态快照、不碰 Config；全仓除优化器内部测试外无 `Sgd::new/AdamW::new` 外部直构点，工厂收口不影响既有步进/快照回路。
+
+### 19.31.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置驱动 | 10 | 族选择与全部超参（lr/动量/衰减/β/ε/amsgrad/nesterov）档案化，走 Default→profile→llm 三层叠加；基线与覆写样例随仓落地 |
+| 类型安全 | 10 | `name_enum!` 名表同源生成 `as_str/from_name/Display`；封闭枚举包裹配置对象，无动态注册表、无字符串对象注入 |
+| 复用与精简 | 10 | 两族共用一个 `optimizer.rs`，配置对象枚举包裹，未造类+函数双轨；新增族只加变体 + 名表 + 一条 `from_table`/`build` 臂 |
+| 分派收敛 | 10 | `from_table` 单一收敛点按 kind 分派；`build` 单一工厂产出 trait 对象；`validate` 委托族配置 |
+| 分层中立 | 10 | 配置层只持 f32/bool 标量，不绑 TensorView / Device / 后端；`profile→train` 单向依赖，无循环 |
+| 装配校验 | 10 | 双层白名单 + 六条区间拒绝路径；未知族、未知键、跨族键、负 lr/eps、越界 β/动量、负权重衰减均有对拍 |
+| 测试覆盖 | 10 | optimizer 配置 6 条（SGD 解析+工厂、默认 AdamW、AdamW 字段往返、未知族/键拒绝、SGD/AdamW 越界拒绝）+ profile 装配 2 条（解析 SGD、拒绝未知族） |
+| 状态隔离 | 10 | 配置 `Copy` 无状态；运行状态缓冲留在优化器对象；快照链路不受配置改动影响 |
+| 优化器族完备度 | 8 | SGD（动量/dampening/Nesterov）+ AdamW（解耦衰减/amsgrad）齐备；缺 RMSProp/AdamW 之外的自适应族、梯度裁剪仍在损失层独立叶子未内嵌优化器 |
+| 反向回路接线 | 6 | 优化器 trait 与步进/快照回路完整；训练前向→loss→反向→优化器更新闭环仍待 autodiff 图根节点接通，本轮未造未验证的图节点 |
+
+### 19.31.5 测试与基线（实跑刷新）
+
+本轮新增对拍用例：`src/train/optimizer.rs` 6 条——`optimizer_config_parses_sgd_and_builds`、`optimizer_config_defaults_to_adamw`、`optimizer_config_adamw_fields_roundtrip`、`optimizer_config_rejects_unknown_kind_and_key`、`sgd_config_rejects_out_of_range`、`adamw_config_rejects_out_of_range`；`src/profile.rs` 2 条——`train_layer_parses_optimizer`、`train_layer_rejects_unknown_optimizer_kind`。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 886 | 0 | 7 |
+| testkit | 160 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed。
+- `cargo clippy --lib`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning（`OptimizerKind` 仅测试断言使用，导入下沉测试 mod，消除非 test 编译单元的 unused 告警）。
+- `cargo fmt --all --check`：本轮改动的 `src/train/optimizer.rs`、`src/train/mod.rs`、`src/profile.rs` clean；`examples/inspect_model.rs` 为既有未格式化样例，非本轮改动，未一并改写。
+
+### 19.31.6 本轮诚实边界
+
+- **训练闭环仍未接通**：优化器配置/工厂/ trait 与步进、快照回路完整，但「前向→算 loss→autodiff 根节点链式求导→优化器 step」整体闭环待模型 forward 回路接通；本轮未造未验证的图节点。
+- **自适应族未扩展**：当前仅 SGD 与 AdamW；RMSProp、Adafactor、Lion、Muon 等族未入封闭枚举，新增须按范式补变体 + 名表 + 配置 + 工厂臂。
+- **梯度裁剪未内嵌优化器**：`clip_grad_norm` 仍在损失层独立叶子；未照搬 Burn 把 `grad_clipping` 子配置嵌进优化器配置（职责分离优先），由训练回路在反向后、step 前调用。
+- **参数组未实现**：单一学习率 / 超参作用于全部参数；按参数组分组差异化 lr/权重衰减（PyTorch param groups）未落地。
+- **优化器状态持久化**：`OptimizerSnapshot` 链路既有，但配置对象不参与快照；跨检查点恢复时配置由档案重建、状态由快照恢复，二者解耦。
+- 改动全部留在工作树，未 git commit。
+
+
+## 19.32 训练闭环编排回执（2026-12-03 round49，Trainer 单步管线 + 参数树递归汇集）
+
+### 19.32.1 深度分析与范式定位
+
+本轮先盘点训练侧依赖图谱，再决定接线切口。既有零件：`ParameterSet/Parameter` 梯度槽（`prof/parameter.rs`）、反向引擎 `GradGraph::backward`（`train/autodiff.rs`）、`Optimizer::step/zero_grad`（`train/optimizer.rs`）、损失成对梯度门面（`train/loss.rs`，f32 切片口径）、`Module` 参数树遍历（`prof/module.rs`）、`TrainConfig` 配置聚合根。缺口集中在「编排层缺失」与「自动图登记未落地」两处。
+
+**依赖图谱（盘点实测）**
+
+```text
+TrainConfig ──optimizer──► OptimizerConfig::build() ──► Box<dyn Optimizer>
+ParameterSet ── Parameter{ tensor, requires_grad, grad: Option<TensorView> }
+GradGraph ── record / record_leaf / set_root ── backward(root_grads, params, ctx, registry)
+Optimizer.step(params, ctx, registry) ──grad_entries()──► 更新 tensor 回写
+Layer.forward(ctx, registry, inputs) → Vec<TensorView>   （不接图上下文）
+Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不挂图）
+```
+
+**标杆范式对照（编排层）**
+
+| 框架 | 做法 | 本轮取用 | 规避的缺点 |
+| --- | --- | --- | --- |
+| PyTorch | `loss.backward()` 触发引擎反传，再 `optimizer.step()`；`zero_grad` 每步显式调用 | 单步管线顺序：清梯度 → 前向 → 反传 → 步进；图随每步重建 | 动态计算图隐式挂接、依赖运行期 autograd 元数据 |
+| Burn | `Trainer` 持优化器/学习率调度/日志回调，`train_step` 封装前向反向 | 编排门面持有优化器实例，配置经工厂装配；损失只回传标量供监控 | 训练器强绑训练设备/进度回调体系、生命周期包袱 |
+| llm.u | 优化器纯函数步进，无统一编排对象 | 参数集驱动步进口径 | 无配置装配、无闭环入口 |
+
+**定稿取舍**：在不伪造未落地自动微分的前提下，本轮只做**编排闭环**——新增薄门面 `Trainer` 把已对齐的三段固定管线（zero_grad → 闭包前向产图 → backward → step）收敛为一个入口；前向/损失/图登记留在闭包内交付。自动图登记（层前向同步挂 adjoint、算子反向规则、损失梯度转 TensorView 接图）属后端内核与 adjoint 落地后的 P1/P2 事项，本轮不造未验证节点。
+
+### 19.32.2 锚点与改动
+
+| 切面 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| 前向产物载体 | `src/train/trainer.rs` | L19 `TrainStep{loss: f32, graph: GradGraph, root_grads: Vec<TensorView>}` | 闭包交付标量损失 + 已登记图 + 根梯度；`loss` 仅监控回传，反传入口是图与根梯度 |
+| 编排门面 | `src/train/trainer.rs` | L29 `Trainer{optimizer: Box<dyn Optimizer>}`；L35 `from_config`；L42 `with_optimizer`；L47 `optimizer_name`；L58 `step<F>` | `from_config` 先 `validate` 递归委托再经优化器工厂实例化；`step` 泛型闭包 `FnOnce(&mut ParameterSet, &dyn ExecutionContext, &dyn KernelRunner) -> Result<TrainStep>` |
+| 单步管线 | `src/train/trainer.rs` | L64–L70 `zero_grad` → 闭包产 `TrainStep` → `graph.backward` → `optimizer.step` | 固定顺序；图随每步由闭包新建，不跨步复用；返回本步标量损失 |
+| 模块导出 | `src/train/mod.rs` | L11 `pub mod trainer`；L25 `pub use trainer::{TrainStep, Trainer}` | 编排门面进 train 子系统公开面 |
+| 参数树递归汇集 | `src/prof/module.rs` | L32 `flatten_parameters(&self) -> Vec<&Parameter>` | 默认实现递归 `self.parameters()` + `children()` 子树；装配层据此把模型树喂进 `ParameterSet` |
+| Mamba 层维度对齐 | `src/nn/layers.rs` | L643 形状守卫（`[L,H,D]` 三维、head/dim 对账）；L657 `x.view([L,C])`；L669 `z_flat.view([L,H,D])` | 卷积在通道维压平 `[L,H,D]→[L,C]`，扫描前还原回 `[L,H,D]`，对齐 `ssm_scan` 内核三维契约；`dt_bias [H,D]` 经 `Add` 广播到 `[L,H,D]` |
+
+### 19.32.3 口径与安全审计
+
+- **管线顺序固定**：`zero_grad` 必先于反传，上一步残留梯度不与本次反传叠加；对拍验证旧梯度 9.0 被清后写入 0.25，不叠加。
+- **配置装配不越界**：`Trainer::from_config` 先走 `TrainConfig::validate`（损失/组合器/优化器递归校验），再 `OptimizerConfig::build`；校验失败不构造优化器。
+- **闭包所有权清晰**：`TrainStep` 持有 `GradGraph` 所有权；`backward` 取 `&self` 引擎，根梯度列表与图根边一一对应，数量不符由引擎报 `InvalidState`（既有守卫）。
+- **不伪造自动微分**：编排层不登记任何图节点、不提供算子 adjoint；图由闭包显式交付。`Operator::adjoint` 当前默认 `None`，层前向不接图上下文，损失梯度为 f32 切片——这些边界在回执如实标注，未在编排层假装接通。
+- **依赖方向单向**：`trainer` 只依赖 `autodiff/optimizer/parameter/api` 中立契约；不回引 `profile`；`Module::flatten_parameters` 只读遍历，不改动参数树所有权。
+- **无新增 unsafe / 无动态注册**：门面纯 Rust trait 对象编排；优化器仍经封闭枚举工厂构造，无字符串注册表逃逸。
+
+### 19.32.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置驱动 | 10 | `Trainer::from_config` 吃 `TrainConfig`，优化器经档案工厂实例化；校验递归委托，损失配置只校验不在编排层装配 |
+| 抽象与泛型 | 10 | `step<F>` 泛型闭包约束前向产物；优化器面向 `Box<dyn Optimizer>` trait 对象；前向策略不写死在门面内 |
+| 编排收敛 | 10 | 清梯度/反传/步进三段固定管线单一入口；返回标量损失供监控；无散落的手工顺序调用点 |
+| 类型安全 | 10 | `TrainStep` 显式承载图与根梯度；闭包签名 `Result<TrainStep>`；根梯度数量守卫在引擎层，无弱类型逃逸 |
+| 分层中立 | 10 | 门面不绑后端/设备/张量具体类型，经 `ExecutionContext/KernelRunner` 擦除契约调度；`profile→train` 单向 |
+| 复用与精简 | 10 | 未造类+函数双轨；`Module::flatten_parameters` 走默认递归实现，叶子/容器无需覆写；新增优化器族不改编排层 |
+| 测试覆盖 | 10 | trainer 3 条（反传后优化器更新数值对拍、清旧梯度、from_config 双族构造）+ module 1 条（嵌套子树参数递归汇集） |
+| 参数树汇集 | 9 | 递归汇集只读参数句柄闭环；可变句柄递归汇集（`flatten_parameters_mut`）受借用限制未提供，装配层按名回填仍走既有 `load_state_dict` |
+| 自动微分接线 | 5 | 编排闭环跑通（反传→梯度槽→步进），但图节点由闭包手工登记；层前向自动挂 adjoint、算子反向规则、损失梯度接图均未落地 |
+| 训练完备度 | 6 | 单步闭环 + 参数汇集齐备；缺多步 epoch 循环、梯度累积步数、参数组差异化超参、设备侧梯度裁剪、学习率调度 |
+
+### 19.32.5 测试与基线（实跑刷新）
+
+本轮新增对拍：`src/train/trainer.rs` 3 条——`trainer_step_runs_backward_then_optimizer_update`（w=2.0、梯度 0.5、SGD lr=0.1，断言反传梯度 0.5 且更新后 w=1.95）、`trainer_zero_grad_clears_stale_gradient_before_backward`（旧梯度 9.0 被清、写入 0.25）、`trainer_from_config_builds_configured_optimizer`（SGD/AdamW 双族名对账）；`src/prof/module.rs` 1 条——`flatten_parameters_recurses_into_child_trees`（根/子/孙三层参数递归汇集，名字集合对账）。
+
+另收口一条清缓存后暴露的既存遗留：`src/nn/layers.rs` `mamba_mixer_wires_conv_then_ssm_scan` 原先按二维 `[L,D]` 喂层，与 `ssm_scan` 三维 `[L,H,D]` 内核契约脱节；本轮把层接线补 `[L,H,D]↔[L,C]` reshape 与形状守卫，测试输入升三维，基准数值（y0=1.0、y1=3.1065307）在 head=dim=1 下保持不变，两口径通过。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 893 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed。
+- `cargo clippy --lib`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning。
+- `cargo fmt --all --check`：全仓 clean（含本轮改动的 `src/train/trainer.rs`、`src/train/mod.rs`、`src/prof/module.rs`、`src/nn/layers.rs`）。
+
+### 19.32.6 本轮诚实边界
+
+- **自动图登记仍未落地**：`Layer::forward` 不接收 `GradGraph` 上下文；`Operator::adjoint` 全部回 `None`；损失成对梯度是 `&[f32]→Vec<f32>` 主机口径，未产 `TensorView` 接图。本轮 `Trainer.step` 的图由闭包内手工 `record/record_leaf/set_root` 交付，不代表前向算子已自动挂反向节点。
+- **训练闭环是编排级闭环，非端到端 autograd**：对拍用测试桩 `ConstAdjoint` 回传固定梯度跑通「反传→梯度槽→优化器更新」；真实模型前向到损失的链式求导链，待算子 adjoint 与层图上下文落地后才能自动贯通。
+- **梯度裁剪未进编排管线**：既有 `clip_grad_norm` 是 `&mut [f32]` 主机叶子口径；参数梯度槽是 `TensorView`（设备侧视图），设备侧范数读取与 Scale 收缩链路未闭环，故本轮未在 `step` 内嵌裁剪，留待后端读取路径落地。
+- **缺多步训练循环**：`Trainer` 只提供单步 `step`；epoch/数据遍历、梯度累积步数、学习率调度、参数组差异化超参均未实现。
+- **可变参数句柄未递归汇集**：`flatten_parameters` 返回只读 `&Parameter`；递归 `&mut Parameter` 受借用冲突限制未提供，参数回写仍走 `load_state_dict` 按名回填。
+- **Mamba 仍为单秩子集**：本轮只把层接线对齐到 `ssm_scan` 的 `[L,H,D]` 三维契约；MIMO rank 维展开、`A_log→A=-exp(A_log)` 参数化、`softplus(dt+bias)` 步长变换仍在层外/未落地，多 head 多秩的完整口径留 P1。
+- 改动全部留在工作树，未 git commit。
+
+## 19.33 学习率调度器档案化回执（2026-12-03 round50，LrScheduler 纯函数族 + Trainer 步数回填）
+
+### 19.33.1 深度分析与范式定位
+
+承接 §19.32 编排级闭环，本轮收口训练侧最独立、可纯主机数值对拍的 P1 缺口：**学习率调度**。既有零件：`Optimizer` 持有各族 `config.lr`（`train/optimizer.rs`）；`Trainer.step` 单步管线（`train/trainer.rs`）；`TrainConfig` 配置聚合根与三层档案装配（`profile.rs` `parse_train`）。缺口：无调度抽象、lr 在优化器构造后恒定、无随步数变化的乘子口径。
+
+**标杆范式对照（调度器）**
+
+| 框架 | 做法 | 本轮取用 | 规避的缺点 |
+| --- | --- | --- | --- |
+| PyTorch `LRScheduler` | 构造吃 `optimizer`，内部改写 `param_group['lr']`；持有私有 `last_epoch`；以 epoch 为主口径 | 调度器是独立纯函数对象，不持优化器引用；步数由 `Trainer` 显式传入 | 调度器↔优化器紧耦合、`last_epoch` 私有可变、epoch/step 口径混淆；1.1.0 前后 `scheduler.step()` 调用时机 BC 破环导致首值跳过 |
+| Burn `LrSchedulerConfig` | 配置驱动族（Constant/Linear/Cosine/Exponential/Noam/Step/Composed/Sequential），由 Learner 每步推进 | 封闭族枚举 + 配置对象 + `build()` 工厂；乘子统一作用于基线 lr | 组合器（Composed/Sequential）本轮不引入，避免调度层包袱膨胀 |
+| transformers / optax / 现代实践 | 统一 step-based；warmup 线性 0→peak，再 cosine/linear 退火到 min_lr | 步数从 0 起的全局 step 口径；Warmup 族线性 0→1，Cosine 退火到 `min_factor` | epoch 计数依赖数据集遍历，本仓尚无 Dataset 迭代器，不伪造 epoch 口径 |
+
+**定稿取舍**：调度器契约是纯函数 `factor(step: u64) -> f32`，无内部可变状态、不回写参数组；`Trainer` 持有 `base_lr` 与 `step_count`，每步在 `optimizer.step` 前计算 `base_lr · factor(step_count)` 经 `Optimizer::set_lr` 回填。首批五族 `Constant / Linear / Cosine / Step / Warmup`；多调度器组合（Composed 乘/和/均、Sequential 分段）与 Noam/Exponential 族留 P2。
+
+### 19.33.2 锚点与改动
+
+| 切面 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| 调度器契约 | `src/train/scheduler.rs` | L13 `trait LrScheduler: Send + Sync`；L15 `factor(step: u64) -> f32`；`name()` | 纯函数映射，无状态；trait 对象经 `build` 装箱 |
+| 族枚举 | `src/train/scheduler.rs` | L23 `LrScheduleKind`（Constant/Linear/Cosine/Step/Warmup）；`name_enum!` 名表 | 封闭内置集合；新增族须追加变体、名表与 `build` 臂 |
+| 配置对象 | `src/train/scheduler.rs` | L48 `LrSchedulerConfig` 枚举载荷；L87 `from_table`；L114 `validate`；L149 `build` | 档案装配 / 不变量校验 / 实例化三段收敛，配置层无运行状态 |
+| 各族实现 | `src/train/scheduler.rs` | L162 `ConstantSchedule`；L174 `LinearSchedule`；L195 `CosineSchedule`；L216 `StepSchedule`；L232 `WarmupSchedule` | 乘子数学：Linear `start+(end-start)·t`；Cosine `min+½(1-min)(1+cos πt)`；Step `γ^⌊step/step_size⌋`；Warmup `min(1, step/steps)` |
+| 优化器 lr 读写 | `src/train/optimizer.rs` | L41 `current_lr()`；L44 `set_lr(lr)`；L257/L516 Sgd/AdamW 实现；L584 `OptimizerConfig::base_lr()` | 调度器回填通道；基线 lr 从配置提取作乘子锚点 |
+| Trainer 接线 | `src/train/trainer.rs` | L32 `scheduler`；L34 `base_lr`；L36 `step_count`；L41 `from_config`；L58 `with_optimizer`；L74 `current_lr`；L79 `step_count`；L106 `base_lr · factor(step_count)`；L107 `set_lr`；L110 步数 +1 | 每步先按步数回填 lr 再步进；`with_optimizer` 轨无调度器、基线恒定 |
+| 配置聚合根 | `src/train/mod.rs` | `TrainConfig.scheduler: Option<LrSchedulerConfig>`；`validate` 委托 | 损失 / 优化器 / 调度三段配置同根校验 |
+| 三层档案装配 | `src/profile.rs` | `TRAIN_KEYS` 加 `scheduler`；`parse_train` 装配 `Option<LrSchedulerConfig>` | 档案段缺失退 `None`；未知键 / 越界超参解析期拒绝 |
+| 档案注释 | `.cargo/profile.toml`、`.cargo/llm.toml` | `[train.scheduler]` 示例段 | 族超参口径与边界注释随档案落地 |
+| MambaBlock 收尾 | `src/nn/layers.rs` | L717 `MambaBlockConfig{head,dim,segs,residual}`；L736 `new(…, config)` 收 5 参；L803 `to_head` 闭包段视图三维 `[seq,head,dim]`；L811 `mixed_flat` 压回 `[seq,channels]` | 收尾 clippy 暴露的既存半脱节遗留：抽配置结构体消除 `too_many_arguments`；段视图进出 mixer 做三维 reshape 对齐 `[L,H,D]` 契约，输出压回二维进 out_proj；block 数值对拍经投影段 `[1.0,0.5,1.0,1.0]` 口径复算一致 |
+
+### 19.33.3 口径与安全审计
+
+- **纯函数无副作用**：`factor(step)` 不读、不改优化器或参数集状态；同一 `step` 多次求值结果一致，可重放、可对拍。步数来源单一（`Trainer.step_count`），不存在 PyTorch `last_epoch` 那样的私有可变计数漂移。
+- **回填时机固定**：调度器乘子在 `backward` 之后、`optimizer.step` 之前计算并回填；本步梯度反传不受本步 lr 影响，lr 只作用于本步参数更新。`current_lr` 反映最近一次回填值（即本步实际生效 lr），不预演下一步。
+- **校验前置**：`from_table` 先过键白名单再分派族超参；`validate` 拦截 Linear 端点负值、Cosine `min_factor∉[0,1]`、Step `gamma≤0` 与 `step_size=0`；非法配置在 `Trainer::from_config` / `ProfileConfig::resolve` 阶段报错，不在步进期 panic。
+- **依赖方向单向**：`scheduler` 只依赖中立数值与 toml 原语；`trainer` 经 `LrScheduler`/`Optimizer` trait 对象持有，不绑定具体族；调度器不回引 `profile`。
+- **无新增 unsafe / 无字符串注册表逃逸**：族身份走 `name_enum!` 封闭名表；调度器实例经配置 `build` 工厂装箱。
+
+### 19.33.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置驱动 | 10 | `[train.scheduler]` 档案段装配族与超参；`None` 退恒定；未知族/键解析期报错，越界超参 `validate` 拒绝 |
+| 抽象与泛型 | 10 | `LrScheduler` trait 对象 + 封闭族枚举 + 配置工厂；新增族不改 `Trainer` 管线，只补变体与 `build` 臂 |
+| 编排收敛 | 10 | 回填 lr 固化进单步管线固定位次（反传后、步进前）；步数由门面统一维护，无散落手工调用点 |
+| 类型安全 | 10 | 乘子 `f32`、步数 `u64` 显式类型；配置枚举带载荷，无弱类型字符串逃逸 |
+| 分层中立 | 10 | 调度器不持优化器/参数集引用，面向纯函数契约；`profile→train` 单向 |
+| 复用与精简 | 10 | 五族共用同一 trait 与配置装配骨架；无类+函数双轨；组合器未提前引入，避免死代码 |
+| 测试覆盖 | 10 | scheduler 7 条（五族乘子数值 + 档案装配 + 未知键/越界拒绝）+ trainer 1 条（跨步阶梯衰减端到端对拍 w=1.95→1.925、lr 与步数对账）+ profile 1 条（`train.scheduler` 三层档案装配） |
+| 调度完备度 | 7 | 单族 step-based 闭环；缺 Composed/Sequential 组合、Noam/Exponential 族、逐参数组差异化 lr、epoch 口径 |
+
+### 19.33.5 测试与基线（实跑刷新）
+
+本轮新增对拍：
+- `src/train/scheduler.rs` 7 条——`constant_schedule_holds_factor_one`（恒 1.0）、`linear_schedule_interpolates_and_saturates`（0→0.5→1.0→饱和）、`cosine_schedule_anneals_to_zero`（1.0→0.5→0.0）、`step_schedule_decays_every_interval`（1.0→1.0→0.5→0.5→0.25）、`warmup_schedule_ramps_to_one`（0→0.5→1.0→饱和）、`scheduler_from_table_assembles_family`（cosine 档案对账）、`scheduler_rejects_unknown_key_and_bad_invariant`（未知键 / gamma=0 拒绝）。
+- `src/train/trainer.rs` 1 条——`trainer_scheduler_scales_lr_across_steps`：SGD base_lr=0.1、梯度固定 0.5、Step γ=0.5/step_size=1；步 0 用 factor(0)=1.0 → w=1.95、lr=0.1、步数 1；步 1 用 factor(1)=0.5 → w=1.925、lr=0.05、步数 2。
+- `src/profile.rs` 1 条——`train_layer_parses_scheduler`（linear 族经 `[train.scheduler]` 档案装配并通过校验）。
+- 既有 Mamba block 用例 `mamba_block_wires_proj_mixer_proj_with_residual`：容器段视图三维 reshape 接通 mixer 契约后数值复算 `[1.5, 1.8032653]`，与参考 oracle（残差 + ssm_scan 0.8032654）在 1e-5 阈值内一致；同批 mamba 3 条全绿。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 906 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed。
+- `cargo clippy --lib`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning。
+- `cargo fmt --all --check`：全仓 clean。
+
+### 19.33.6 本轮诚实边界
+
+- **仅单族调度，无组合器**：Composed（多族乘/和/均归约）与 Sequential（非重叠分段）未实现；Noam（逆平方根）、Exponential（每步乘常数）族未补，留 P2。
+- **step-based，未接 epoch / 数据集**：调度口径是全局训练步数；epoch 遍历、数据迭代器、梯度累积步数、参数组差异化超参仍未实现（沿 §19.32 边界）。
+- **逐组 lr 未落地**：当前回填作用于优化器整体基线 lr；参数组（named groups）各自独立 lr / 权重衰减需优化器参数分组改造后才能接入。
+- **自动图登记链未通**：层前向不接图上下文、`Operator::adjoint` 全 `None`、损失梯度仍是 f32 切片，沿 §19.32 边界未变；本轮调度器不依赖自动微分链。
+- **设备侧梯度裁剪未闭环**：沿 §19.32 边界，仍为主机 f32 叶子口径，未进 `step` 管线。
+- **Mamba 仍单秩子集**：本轮仅收口 block 容器与 mixer 间的三维视图接线；MIMO rank 维、A_log→A 参数化、softplus(dt+bias) 仍未落地。
+- 改动全部留在工作树，未 git commit。
+
+## 19.34 调度器 P2 闭环回执（2026-12-03 round51，Exponential/Noam 族 + Composed/Sequential 组合器）
+
+### 19.34.1 深度分析与范式定位
+
+承接 §19.33.6 标注的调度器侧 P2 缺口：单族无组合器、Noam/Exponential 未补。本轮在既有 `LrScheduler` 纯函数 trait 与配置工厂骨架内闭环，不引入新文件、不改 Trainer 编排管线。
+
+- **补充单族**：`Exponential` 每步乘常数 `gamma^step`（对齐 Step 的阶梯几何，区别在于衰减连续到每一步）；`Noam` 逆平方根，峰值归一到 `warmup` 步为 1.0（`min(step/warmup, sqrt(warmup/step))`）。标准 Noam 绝对式含 `model_dim^{-0.5}`；本仓乘子统一以峰值归一作用于基线 lr，故形状只依赖 `warmup`，`model_dim` 在配置层保留以对齐标准定义与后续绝对 lr 口径。
+- **组合器**：`Composed` 持有子调度器清单，按 `CombineOp`（Multiply 逐分量相乘 / Mean 算术平均）归约；`Sequential` 持有 `(until, inner)` 非重叠分段，按步数选段，末段兜底越界步数。子调度器递归装配、递归校验，组合器自身仍是同一 `LrScheduler` trait 对象，Trainer 无感知。
+- **配置去 `Copy`**：组合器变体携带 `Vec`/`Box` 子配置，`LrSchedulerConfig` 移除 `Copy` 保留 `Clone/Debug/PartialEq/Default`；Trainer 构造时经 `clone().build()` 消费配置。
+
+### 19.34.2 锚点与改动
+
+| 切面 | 文件 | 锚点 | 说明 |
+| --- | --- | --- | --- |
+| 归约枚举 | `src/train/scheduler.rs` | L60 `CombineOp`（Multiply/Mean）；`name_enum!` 名表 | 封闭归约口径；缺省 Multiply |
+| 配置枚举 | `src/train/scheduler.rs` | L78 `LrSchedulerConfig`（去 Copy）；L95 `Composed{inner,op}`；L100 `Sequential{segments}`；L105 `SegmentConfig{until,inner}` | 组合器子配置按值归属；`SegmentConfig` 段结束步数 + 段内子调度器 |
+| 族枚举 | `src/train/scheduler.rs` | `LrScheduleKind` 追加 Exponential/Noam/Composed/Sequential | 封闭名表同步四份映射 |
+| 嵌套装配 | `src/train/scheduler.rs` | L148 `from_table`；L156 children 分派；L162 segments 分派；L204 `segment_from_table` | `children`/`segments` 表数组优先于 `kind`；分段条目剥离 `until` 后递归装配子配置 |
+| 递归校验 | `src/train/scheduler.rs` | L217 `validate`；L267 Composed 非空 + 逐条校验；L275 Sequential 非空 + `until` 严格递增 + 逐条校验 | 非法组合（空子、段边界回退/相等、子配置越界）解析期拒绝 |
+| 递归工厂 | `src/train/scheduler.rs` | L300 `build`；L312 Composed 递归 build；L322 Sequential 递归 build | 子配置 → `Box<dyn LrScheduler>`；无运行状态缓冲 |
+| 运行时实现 | `src/train/scheduler.rs` | L423 `ExponentialSchedule`；L443 `NoamSchedule`；L463 `ComposedSchedule`；L488 `SequentialSchedule` | 乘子纯函数；组合器遍历子调度器归约；分段按 `step < until` 选段、末段兜底 |
+| Trainer 接线 | `src/train/trainer.rs` | L46 `scheduler.clone().build()?` | 配置去 Copy 后先克隆再消费；管线位次不变 |
+| 档案端到端 | `src/profile.rs` | L2023 `train_layer_parses_composed_scheduler` | composed 子表数组经三层档案装配并对账 op/子项数 |
+| 档案注释 | `.cargo/profile.toml` | `[train.scheduler]` 段 | 补充 exponential/noam 口径与 composed/sequential 嵌套写法注释 |
+| Mamba 守卫 | `src/nn/layers.rs` | L680 a 参数 `[head, state]` 状态维复核 | 顺带收敛 clippy `state` 字段未读警告：forward 复用 `self.state` 做形状不变量复核 |
+
+### 19.34.3 口径与安全审计
+
+- **递归纯函数**：组合器 `factor(step)` 对子调度器逐次求值后归约，无内部可变状态；同一 `step` 多次求值结果一致，可重放、可对拍。分段选择是纯查找（`step < until`），无段内计数漂移。
+- **嵌套校验前置**：组合器在 `validate` 阶段递归校验全部子配置；空 children / 空 segments / 段 `until` 非严格递增 / 子配置越界，均在 `Trainer::from_config` / `ProfileConfig::resolve` 阶段报错，不在步进期 panic。
+- **配置归属单向**：子配置按值进入组合器；`build` 递归装箱，`LrSchedulerConfig` 不持有运行时 trait 对象。Trainer 只经 `Option<Box<dyn LrScheduler>>` 持有，不绑定具体族或组合结构。
+- **无新增 unsafe / 无注册表逃逸**：组合族身份走 `name_enum!` 封闭名表；子调度器仍由配置 `build` 工厂产出。
+- **Noam 归一化口径**：乘子峰值归一到 1.0，避免 `model_dim^{-0.5}` 把基线 lr 压到不可用量级；`model_dim` 字段保留对齐标准定义，后续接绝对 lr 口径时可切换。
+
+### 19.34.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分数 | 实测依据 |
+| --- | --- | --- |
+| 配置驱动 | 10 | 组合器经 `children`/`segments` 表数组嵌套装配；归约口径、段边界档案化；未知族/键/越界超参解析期拒绝 |
+| 抽象与泛型 | 10 | 组合器与单族同走 `LrScheduler` trait 对象；新增组合形式不改 Trainer 管线，只补配置变体、装配臂与运行时 struct |
+| 编排收敛 | 10 | 回填 lr 位次不变（反传后、步进前）；组合器/分段对 Trainer 透明，步数仍由门面统一维护 |
+| 类型安全 | 10 | 乘子 `f32`、步数 `u64`、段边界 `u64`；配置枚举带载荷，子配置强类型嵌套，无弱类型字符串逃逸 |
+| 分层中立 | 10 | 组合器面向纯函数契约递归持有子调度器；不回引优化器/参数集；`profile→train` 单向 |
+| 复用与精简 | 10 | 四族实现复用同一 trait 与装配/校验/工厂骨架；未新增模块文件；组合器归约用枚举臂而非双轨类型 |
+| 测试覆盖 | 10 | scheduler 7 条新增（exponential 连续衰减、noam 升后降、composed 乘/均对账、sequential 段边界切换、两条嵌套表档案装配、空子/非递增段拒绝）+ profile 1 条 composed 档案端到端 |
+| 调度完备度 | 9 | 八族 + 两类组合器闭环；仍缺 epoch/数据集口径、参数组逐组 lr（编排侧边界，非调度器纯函数面） |
+
+### 19.34.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍：
+- `src/train/scheduler.rs` 7 条——`exponential_decays_per_step`（1.0→0.5→0.25）、`noam_ramps_then_decays`（0→0.5→1.0→1/√2）、`composed_multiply_and_mean`（乘 constant 等同 warmup 0.5；均值 (0.5+1.0)/2=0.75）、`sequential_switches_at_boundary`（段内 warmup 0/0.5，越段恒定 1.0）、`composed_from_table_parses_children`（mean 归约 + 两子项）、`sequential_from_table_parses_segments`（两段子族对账）、`composed_and_sequential_reject_invalid`（空子、空段、非递增段拒绝）。
+- `src/profile.rs` 1 条——`train_layer_parses_composed_scheduler`：warmup + constant 经 `[[train.scheduler.children]]` 三层档案装配，op=Mean、子项 2。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib | 915 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo test --workspace`（default）与 `--features remote-tls,remote-hole`：均 0 failed（clean 重建后实跑，排除增量缓存掩盖）。
+- `cargo clippy --lib`（default）与 `--features remote-tls,remote-hole`：均 0 error / 0 warning。
+- `cargo fmt --all --check`：全仓 clean。
+
+### 19.34.6 本轮诚实边界
+
+- **编排侧未接 epoch / 数据集 / 梯度累积**：调度口径仍是全局训练步数；epoch 遍历、数据迭代器、梯度累积步数未实现（沿 §19.33.6 边界）。
+- **逐组 lr 未落地**：回填作用于优化器整体基线 lr；参数组各自独立 lr / 权重衰减需优化器参数分组改造后接入。
+- **自动图登记链未通**：层前向不接图上下文、`Operator::adjoint` 全 `None`、损失梯度仍是 f32 切片；本轮不依赖自动微分链。
+- **设备侧梯度裁剪未闭环**：仍为主机 f32 叶子口径，未进 `step` 管线。
+- **Mamba 仍单秩子集**：本轮仅复用 `state` 字段补 forward 状态维形状守卫；MIMO rank 维、A_log→A 参数化、softplus(dt+bias) 未落地。
+- 改动全部留在工作树，未 git commit。

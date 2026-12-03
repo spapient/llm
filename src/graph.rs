@@ -11,11 +11,18 @@ use crate::api::{ExecutableKernel, ExecutionContext};
 use crate::prof::operator::OpDef;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(usize);
+
+impl NodeId {
+    /// 节点下标原值（图内索引）。
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
 
 /// 图边：某节点的第 `slot` 个输出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +91,74 @@ impl Graph {
     /// 拓扑排序（骨架：按节点编号已满足构造序；含环校验留给 Pass）。
     pub fn topo_order(&self) -> Vec<NodeId> {
         self.nodes.iter().map(|n| n.id).collect()
+    }
+
+    /// 整图校验：悬空节点、输出槽位越界与数据流环；任一不符返回 [`FrameError`]。
+    ///
+    /// 装配 / Pass 改写后调用此入口收口图不变量；纯函数校验，不改节点与边。
+    pub fn validate(&self) -> Result<()> {
+        for node in &self.nodes {
+            for edge in &node.inputs {
+                self.check_edge(edge)?;
+            }
+        }
+        for edge in self.inputs.iter().chain(self.outputs.iter()) {
+            self.check_edge(edge)?;
+        }
+        self.topo_order_checked()?;
+        Ok(())
+    }
+
+    /// 校验单条边：源节点存在，槽位落在源节点输出槽位范围内。
+    fn check_edge(&self, edge: &Edge) -> Result<()> {
+        let source = self
+            .nodes
+            .get(edge.node.index())
+            .ok_or_else(|| FrameError::InvalidState("graph edge references missing node".into()))?;
+        if edge.slot >= source.outputs.len() {
+            return Err(FrameError::InvalidState(format!(
+                "graph edge slot {} out of bounds (node {} has {} outputs)",
+                edge.slot,
+                edge.node.index(),
+                source.outputs.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Kahn 拓扑排序：入度归零后逐层出队；存在环时剩余节点非空，返回环错误。
+    ///
+    /// 队列按节点编号升序入队，DAG 下结果与构造序一致；环校验取代注释里
+    /// “含环校验留给 Pass” 的 TODO 口径。
+    pub fn topo_order_checked(&self) -> Result<Vec<NodeId>> {
+        let n = self.nodes.len();
+        let mut indegree = vec![0usize; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for node in &self.nodes {
+            let dst = node.id.index();
+            for edge in &node.inputs {
+                let src = edge.node.index();
+                indegree[dst] += 1;
+                dependents[src].push(dst);
+            }
+        }
+        let mut queue: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some(id) = queue.pop_front() {
+            order.push(self.nodes[id].id);
+            for &dst in &dependents[id] {
+                indegree[dst] -= 1;
+                if indegree[dst] == 0 {
+                    queue.push_back(dst);
+                }
+            }
+        }
+        if order.len() != n {
+            return Err(FrameError::InvalidState(
+                "graph contains a cycle in dataflow edges".into(),
+            ));
+        }
+        Ok(order)
     }
 
     /// 按谓词保留节点；访问者消除类优化的整图改写出口。
@@ -420,7 +495,15 @@ mod tests {
     use super::*;
     use crate::api::Operator;
     use crate::prof::operator::{OpDef, OpKind};
+    use crate::shape::Shape;
     use crate::test::{fixture_cpu_ctx, fixture_f32};
+
+    /// 带单个输出槽的算子定义桩：供图边槽位校验用例声明合法输出。
+    fn def_with_outputs(kind: OpKind) -> OpDef {
+        let mut def = OpDef::new(kind, "ir");
+        def.outputs = vec![Shape::new(&[])];
+        def
+    }
 
     /// 桩可执行内核：forward 回挂固定输出视图，供 VM 指令路径错误用例装配编译产物。
     struct StubExec {
@@ -458,6 +541,51 @@ mod tests {
         assert_eq!(graph.nodes().len(), 2);
         assert_eq!(graph.topo_order(), vec![a, b]);
         assert_eq!(graph.outputs().len(), 1);
+    });
+
+    crate::rstest!(validate_accepts_well_formed_dag, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(def_with_outputs(OpKind::Add), Vec::new(), "a");
+        let b = graph.add_node(
+            def_with_outputs(OpKind::Mul),
+            vec![Edge { node: a, slot: 0 }],
+            "b",
+        );
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        graph.validate().expect("dag validates");
+        assert_eq!(graph.topo_order_checked().expect("topo"), vec![a, b]);
+    });
+
+    crate::rstest!(validate_rejects_edge_to_missing_node, [] {
+        let mut graph = Graph::default();
+        graph.add_node(def_with_outputs(OpKind::Add), Vec::new(), "a");
+        let dangling = Edge { node: NodeId(99), slot: 0 };
+        graph.set_outputs(vec![dangling]);
+        assert!(graph.validate().is_err());
+    });
+
+    crate::rstest!(validate_rejects_slot_out_of_bounds, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(def_with_outputs(OpKind::Add), Vec::new(), "a");
+        // 源节点仅 1 个输出槽，引用槽位 5 越界。
+        graph.add_node(
+            def_with_outputs(OpKind::Mul),
+            vec![Edge { node: a, slot: 5 }],
+            "b",
+        );
+        assert!(graph.validate().is_err());
+    });
+
+    crate::rstest!(topo_checked_rejects_dataflow_cycle, [] {
+        let mut graph = Graph::default();
+        // 两节点互相引用构成环；NodeId 与 add_node 分配顺序一致（0、1）。
+        let a = NodeId(0);
+        let b = NodeId(1);
+        graph.add_node(def_with_outputs(OpKind::Add), vec![Edge { node: b, slot: 0 }], "a");
+        graph.add_node(def_with_outputs(OpKind::Mul), vec![Edge { node: a, slot: 0 }], "b");
+        assert!(graph.topo_order_checked().is_err());
+        assert!(graph.validate().is_err());
     });
 
     crate::rstest!(visitor_counts_node_kinds, [] {

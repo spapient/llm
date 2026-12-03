@@ -2,7 +2,7 @@
 #
 # 装载顺序：代码默认 → `profile.toml` 基线 → 本档案覆写。只写需要改动的段即可，
 # 未列出的段与字段继承基线；段内未列出的字段继承该段基线。
-# 可用段与键同 `profile.toml`：engine / precision / parallel / quant。
+# 可用段与键同 `profile.toml`：engine / precision / parallel / quant / train。
 #
 # 示例（按需取消注释并改值；校验不过会在装配期报错，不静默降级）：
 #
@@ -20,3 +20,27 @@
 #
 # [parallel]
 # tensor_world = 1
+#
+# [train.loss]
+# kind = "sequence_ce"
+# reduction = "mean"
+# weight = 1.0
+# smoothing = 0.1
+# pad_tokens = [0]
+#
+# [train.losses]
+# reduction = "mean"
+# [[train.losses.items]]
+# kind = "cross_entropy"
+# weight = 1.0
+#
+# [train.optimizer]
+# kind = "sgd"
+# lr = 0.01
+# momentum = 0.9
+# weight_decay = 0.0001
+# nesterov = true
+#
+# [train.scheduler]
+# kind = "warmup"
+# steps = 500

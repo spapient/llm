@@ -28,6 +28,15 @@ pub trait Module: Send + Sync {
         Vec::new()
     }
 
+    /// 递归扁平化全部参数（含子树）；装配层据此把模型树汇集进 [`ParameterSet`](crate::prof::parameter::ParameterSet)。
+    fn flatten_parameters(&self) -> Vec<&Parameter> {
+        let mut out = self.parameters();
+        for child in self.children() {
+            out.extend(child.flatten_parameters());
+        }
+        out
+    }
+
     /// 递归扁平化参数为 `路径 → 张量`。
     fn state_dict(&self) -> HashMap<String, TensorView> {
         let mut out = HashMap::new();
@@ -188,5 +197,21 @@ mod tests {
             read_f32(tree.parameters().first().expect("param").tensor()),
             &[0.0, 0.0]
         );
+    });
+
+    crate::rstest!(flatten_parameters_recurses_into_child_trees, [] {
+        let mut inner = ModuleTree::new("inner");
+        inner.add_param(Parameter::trainable("v", fixture_f32(&[1], &[1.0])));
+        let mut blk = ModuleTree::new("blk");
+        blk.add_param(Parameter::trainable("w", fixture_f32(&[1], &[2.0])));
+        blk.add_child(Box::new(inner));
+        let mut root = ModuleTree::new("net");
+        root.add_param(Parameter::trainable("x", fixture_f32(&[1], &[3.0])));
+        root.add_child(Box::new(blk));
+
+        let flat = root.flatten_parameters();
+        let mut names: Vec<&str> = flat.iter().map(|p| p.name()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["v", "w", "x"]);
     });
 }

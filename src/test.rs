@@ -385,3 +385,47 @@ bench_case!(gpu_vulkan, {
     #[cfg(feature = "vulkan")]
     run("intel");
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    rstest!(fixture_f32_roundtrips_through_read_f32, [] {
+        let view = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_dims(&view, &[2, 3]);
+        assert_eq!(read_f32(&view), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    });
+
+    rstest!(assert_close_within_tolerance_passes, [] {
+        // 绝对 + 相对容差内：偏大相对值与小绝对偏差均放行。
+        assert_close(&[1.0, 2.0], &[1.05, 2.0], 0.1, "t");
+        assert_close(&[1000.0], &[1001.0], 0.002, "t");
+    });
+
+    rstest!(assert_close_flags_out_of_tolerance, [] {
+        let drifted = std::panic::catch_unwind(|| assert_close(&[0.0, 0.0], &[0.5, 0.0], 1e-6, "t"));
+        assert!(drifted.is_err(), "element 0 exceeds tolerance");
+    });
+
+    rstest!(assert_close_flags_length_mismatch, [] {
+        let mismatched = std::panic::catch_unwind(|| assert_close(&[1.0, 2.0], &[1.0], 1e-6, "t"));
+        assert!(mismatched.is_err(), "length mismatch must panic");
+    });
+
+    rstest!(splitmix_bytes_reproducible_per_seed, [] {
+        let mut a = splitmix_bytes(42);
+        let va: Vec<u8> = (0..16).map(|_| a()).collect();
+        let mut b = splitmix_bytes(42);
+        let vb: Vec<u8> = (0..16).map(|_| b()).collect();
+        assert_eq!(va, vb, "same seed reproduces same stream");
+
+        let mut c = splitmix_bytes(43);
+        let vc: Vec<u8> = (0..16).map(|_| c()).collect();
+        assert_ne!(va, vc, "different seed yields a different stream");
+    });
+
+    rstest!(fixture_reference_registry_and_cpu_ctx_construct, [] {
+        let _registry = fixture_reference_registry();
+        let _ctx = fixture_cpu_ctx();
+    });
+}

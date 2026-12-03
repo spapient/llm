@@ -1728,17 +1728,43 @@ mod tests {
     crate::rstest!(kernel_archive_loads_reference_kernels, [] {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
-        // 16 个参考兜底（native）+ 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
+        // 18 个参考兜底（native）+ 2 个 native 精确键（ref-qmatmul 量化族 / ref-fp8matmul FP8 族）
+        // + 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
         // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）
         // + 1 个 OpenCL sgemm_xe 精确键（opencl）+ 1 个 Vulkan compute shader 精确键（vulkan）。
-        assert_eq!(kernels.kernels.len(), 23);
+        assert_eq!(kernels.kernels.len(), 27);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
-        assert_eq!(native.len(), 16);
+        assert_eq!(native.len(), 20);
         for entry in &native {
             assert_eq!(entry.strategy, KernelStrategy::Reference);
-            assert!(entry.fallback);
             assert!(frameworks.get(&entry.backend).is_some());
         }
+        let native_fallback: Vec<_> = native.iter().filter(|e| e.fallback).collect();
+        assert_eq!(native_fallback.len(), 18);
+        let native_exact: Vec<_> = native.iter().filter(|e| !e.fallback).collect();
+        assert_eq!(native_exact.len(), 2);
+        let find = |name: &str| native_exact.iter().find(|e| e.name == name).expect("exact kernel");
+        // 参考档量化 GEMM 逐族解码在位；打包夹具覆盖 10 个可打包族，Q4_K/Q6_K 仅解码留 P2。
+        assert_eq!(
+            find("ref-qmatmul").dtypes,
+            vec![
+                DType::Q8_0,
+                DType::Q4_0,
+                DType::Q4_1,
+                DType::Q5_0,
+                DType::Q5_1,
+                DType::Q8_1,
+                DType::Q2_K,
+                DType::Q3_K,
+                DType::Q5_K,
+                DType::Q8_K,
+            ]
+        );
+        // 参考档 FP8 权重矩阵乘：e4m3 / e5m2 两档主机解码基准，真机 FP8 内核留 P2。
+        assert_eq!(
+            find("ref-fp8matmul").dtypes,
+            vec![DType::F8E4M3, DType::F8E5M2]
+        );
         let metal: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "metal-mps").collect();
         assert_eq!(metal.len(), 2);
         for entry in &metal {

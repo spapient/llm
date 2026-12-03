@@ -141,6 +141,26 @@ pub fn dequant(dtype: DType, packed: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// 编码便捷入口：按块拆分 f32 权重，逐块量化打包为字节；元素数须为块长整数倍，
+/// 不足一块的尾部不在此静默丢弃（尾部补齐归装载链）。与 [`dequant`] 对称闭环。
+pub fn quantize(dtype: DType, values: &[f32]) -> Result<Vec<u8>> {
+    let codec = codec(dtype).ok_or_else(|| FrameError::UnsupportedDtype(dtype.as_str()))?;
+    let (block_len, block_bytes) = (codec.block_len(), codec.block_bytes());
+    if !values.len().is_multiple_of(block_len) {
+        return Err(FrameError::Format(format!(
+            "{} values {} is not a multiple of block {block_len}",
+            dtype.as_str(),
+            values.len()
+        )));
+    }
+    let blocks = values.len() / block_len;
+    let mut out = vec![0u8; blocks * block_bytes];
+    for (vals, chunk) in values.chunks(block_len).zip(out.chunks_mut(block_bytes)) {
+        codec.quantize_block(vals, chunk)?;
+    }
+    Ok(out)
+}
+
 // ── 位 / 标量基础助手 ──────────────────────────────────────────────────
 
 /// 块切片越界预检，返回指定区间。
@@ -1154,6 +1174,10 @@ mod tests {
             .expect("quantize");
     }
 
+    fn block_bytes_of(dtype: DType) -> usize {
+        codec(dtype).expect("registered codec").block_bytes()
+    }
+
     crate::rstest!(codec_block_metadata_registered, [] {
         let cases = [
             (DType::Q8_0, 32, 34),
@@ -1436,5 +1460,109 @@ mod tests {
         assert_eq!(DType::Q5_1.byte_len(32), 24);
         assert_eq!(DType::Q8_1.scalar_bytes(), 1);
         assert_eq!(DType::Q5_0.scalar_bytes(), 0);
+    });
+
+    crate::rstest!(dequant_entry_rejects_output_length_mismatch, [] {
+        // 一块 Q8_0 期望还原 32 个 f32；输出缓冲长度不符即形状错误，不解包。
+        let packed = vec![0u8; 34];
+        let mut out = [0.0f32; 31];
+        let result = crate::dtype::codec::dequant(DType::Q8_0, &packed, &mut out);
+        assert!(matches!(result, Err(FrameError::ShapeMismatch { .. })));
+    });
+
+    crate::rstest!(codec_metadata_bits_and_scalar_bytes_full_table, [] {
+        let cases = [
+            (DType::Q8_0, 8, 1),
+            (DType::Q4_0, 4, 0),
+            (DType::Q4_K, 4, 0),
+            (DType::Q6_K, 6, 0),
+            (DType::Q4_1, 4, 0),
+            (DType::Q5_0, 5, 0),
+            (DType::Q5_1, 5, 0),
+            (DType::Q8_1, 8, 1),
+            (DType::Q2_K, 2, 0),
+            (DType::Q3_K, 3, 0),
+            (DType::Q5_K, 5, 0),
+            (DType::Q8_K, 8, 1),
+        ];
+        for (dtype, bits, scalar) in cases {
+            let codec = codec(dtype).expect("quant codec registered");
+            assert_eq!(codec.weight_bits(), bits, "{dtype:?} weight bits");
+            assert_eq!(codec.scalar_bytes(), scalar, "{dtype:?} scalar bytes");
+        }
+    });
+
+    crate::rstest!(codec_none_for_non_quantized_dtypes, [] {
+        for dtype in [
+            DType::F32,
+            DType::F16,
+            DType::BF16,
+            DType::I8,
+            DType::U8,
+            DType::Bool,
+        ] {
+            assert!(codec(dtype).is_none(), "{dtype:?} must not carry a quant codec");
+        }
+    });
+
+    crate::rstest!(q5_1_affine_dequant_mapping, [] {
+        // d = 1.0，零点 m = 0；qh 高位平面全 0，qs[0] 低 nibble 4、高 nibble 2。
+        let mut block = vec![0u8; 24];
+        write_f16(&mut block, 0, 1.0);
+        write_f16(&mut block, 2, 0.0);
+        block[8] = 0x24;
+        let mut out = [0.0f32; 32];
+        decode(DType::Q5_1, &block, &mut out);
+        assert!((out[0] - 4.0).abs() < 1e-6);
+        assert!((out[16] - 2.0).abs() < 1e-6);
+    });
+
+    crate::rstest!(quantize_dequant_batch_roundtrip_packable_families, [] {
+        // 已实现块内量化的 10 族：批量打包 → 解码闭环，回环值落在量化误差宽限内。
+        let packable = [
+            DType::Q8_0,
+            DType::Q4_0,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q8_1,
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q5_K,
+            DType::Q8_K,
+        ];
+        for dtype in packable {
+            let codec = codec(dtype).expect("registered");
+            let block_len = codec.block_len();
+            let values: Vec<f32> = (0..block_len * 2)
+                .map(|i| ((i * 7) % 13) as f32 / 13.0 - 0.5)
+                .collect();
+            let packed = crate::dtype::codec::quantize(dtype, &values)
+                .expect("packable family must encode");
+            let blocks = packed.len() / block_bytes_of(dtype);
+            assert_eq!(blocks, 2, "{dtype:?} block count");
+            let mut out = vec![0.0f32; block_len * 2];
+            crate::dtype::codec::dequant(dtype, &packed, &mut out)
+                .expect("packed round-trips decode");
+            for (orig, back) in values.iter().zip(out.iter()) {
+                assert!((orig - back).abs() < 0.25, "{dtype:?} {orig}->{back}");
+            }
+        }
+    });
+
+    crate::rstest!(quantize_entry_rejects_non_integer_blocks, [] {
+        // 元素数不足一块时显式形状错误，不静默截断尾部。
+        let values = vec![0.1f32; 31];
+        let result = crate::dtype::codec::quantize(DType::Q8_0, &values);
+        assert!(matches!(result, Err(FrameError::Format { .. })));
+    });
+
+    crate::rstest!(quantize_entry_unsupported_for_decode_only_families, [] {
+        // Q4_K / Q6_K 仅解码在位（qu=None），批量打包显式不支持，不伪装可打包。
+        for dtype in [DType::Q4_K, DType::Q6_K] {
+            let values = vec![0.1f32; 256];
+            let result = crate::dtype::codec::quantize(dtype, &values);
+            assert!(matches!(result, Err(FrameError::UnsupportedDtype { .. })));
+        }
     });
 }

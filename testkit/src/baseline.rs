@@ -376,4 +376,48 @@ mod tests {
         assert_eq!(archived.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     });
+
+    rstest!(bench_kind_label_round_trip_and_unknown_rejected, [] {
+        for kind in [BenchKind::Latency, BenchKind::Throughput] {
+            assert_eq!(BenchKind::from_label(kind.label()), Some(kind));
+        }
+        assert_eq!(BenchKind::from_label("bogus"), None);
+        assert!(BenchKind::Latency.lower_is_better());
+        assert!(!BenchKind::Throughput.lower_is_better());
+    });
+
+    rstest!(compare_skips_non_finite_and_non_positive_baseline, [] {
+        let baseline = vec![Record {
+            id: "a".into(),
+            kind: BenchKind::Latency,
+            primary: 100.0,
+        }];
+        let nan = vec![Record {
+            id: "a".into(),
+            kind: BenchKind::Latency,
+            primary: f64::NAN,
+        }];
+        assert!(compare(&nan, &baseline, 0.20).is_empty());
+        let zero_baseline = vec![Record {
+            id: "b".into(),
+            kind: BenchKind::Latency,
+            primary: 0.0,
+        }];
+        let current = vec![Record {
+            id: "b".into(),
+            kind: BenchKind::Latency,
+            primary: 50.0,
+        }];
+        assert!(compare(&current, &zero_baseline, 0.20).is_empty());
+    });
+
+    rstest!(parse_rejects_unknown_duration_unit, [] {
+        assert!(parse_line("[x] mean=1.5xy").is_none());
+    });
+
+    rstest!(decode_skips_malformed_rows, [] {
+        let decoded = decode("id\tkind\tprimary\nnot-a-row\n\ta\t100\na\tlat\t100\n");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].id, "a");
+    });
 }
