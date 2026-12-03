@@ -12,6 +12,22 @@ pub(crate) trait LeafStore {
     fn store_mut(&mut self) -> &mut ParamStore;
 }
 
+/// 为持 `store: ParamStore` 字段的叶子层生成 [`LeafStore`] 取出器实现；字段名固定 `store`。
+#[macro_export]
+macro_rules! leaf_store {
+    ($struct:ident) => {
+        impl LeafStore for $struct {
+            fn store(&self) -> &ParamStore {
+                &self.store
+            }
+
+            fn store_mut(&mut self) -> &mut ParamStore {
+                &mut self.store
+            }
+        }
+    };
+}
+
 impl<T: LeafStore + Send + Sync> Module for T {
     fn name(&self) -> &str {
         self.store().name()

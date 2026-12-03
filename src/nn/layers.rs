@@ -7,6 +7,7 @@
 use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
 use crate::device::DeviceId;
 use crate::dtype::DType;
+use crate::leaf_store;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
 use crate::nn::store::LeafStore;
@@ -24,23 +25,6 @@ use crate::std::error::{FrameError, Result};
 use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
-
-/// 存储持叶子层：模块名与参数遍历统一委托 [`ParamStore`]，各叶子层只实现本取出存储的视图，
-/// 不再重复四行 [`Module`] 委托样板；组合容器（带子层）不实现本轨，走显式 `children` 遍历。
-/// 为持 `store: ParamStore` 字段的叶子层生成 [`LeafStore`] 取出器实现；字段名固定 `store`。
-macro_rules! leaf_store {
-    ($struct:ident) => {
-        impl LeafStore for $struct {
-            fn store(&self) -> &ParamStore {
-                &self.store
-            }
-
-            fn store_mut(&mut self) -> &mut ParamStore {
-                &mut self.store
-            }
-        }
-    };
-}
 
 /// 无参数单输入激活族：仅持存储、前向把单输入喂给同一算子；族 / 算子 / 标签作参数。
 macro_rules! stateless_layer {
