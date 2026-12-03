@@ -77,87 +77,64 @@ fn join_dims(dims: &[usize]) -> String {
         .join(",")
 }
 
+/// 统一经 i18n 目录取模板并插值后写出；`lang` 为 [`locale`] 解析结果。
+fn emit(f: &mut fmt::Formatter<'_>, lang: &str, key: &str, args: &[(&str, &str)]) -> fmt::Result {
+    write!(f, "{}", render(lang, key, args))
+}
+
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let lang = locale();
         match self {
-            FrameError::ShapeMismatch { expected, actual } => {
-                let expected = join_dims(expected);
-                let actual = join_dims(actual);
-                write!(
-                    f,
-                    "{}",
-                    render(
-                        lang,
-                        "error.shape_mismatch",
-                        &[("expected", &expected), ("actual", &actual)]
-                    )
-                )
+            FrameError::ShapeMismatch { expected, actual } => emit(
+                f,
+                lang,
+                "error.shape_mismatch",
+                &[
+                    ("expected", &join_dims(expected)),
+                    ("actual", &join_dims(actual)),
+                ],
+            ),
+            FrameError::Dispatch { op, device, reason } => emit(
+                f,
+                lang,
+                "error.dispatch",
+                &[
+                    ("op", op.as_str()),
+                    ("device", device.as_str()),
+                    ("reason", reason.as_str()),
+                ],
+            ),
+            FrameError::UnsupportedDtype(d) => {
+                emit(f, lang, "error.unsupported_dtype", &[("dtype", d)])
             }
-            FrameError::Dispatch { op, device, reason } => write!(
+            FrameError::UnsupportedDevice(d) => emit(
                 f,
-                "{}",
-                render(
-                    lang,
-                    "error.dispatch",
-                    &[
-                        ("op", op.as_str()),
-                        ("device", device.as_str()),
-                        ("reason", reason.as_str())
-                    ]
-                )
+                lang,
+                "error.unsupported_device",
+                &[("device", d.as_str())],
             ),
-            FrameError::UnsupportedDtype(d) => write!(
-                f,
-                "{}",
-                render(lang, "error.unsupported_dtype", &[("dtype", d)])
-            ),
-            FrameError::UnsupportedDevice(d) => write!(
-                f,
-                "{}",
-                render(lang, "error.unsupported_device", &[("device", d.as_str())])
-            ),
-            FrameError::Format(m) => write!(
-                f,
-                "{}",
-                render(lang, "error.format", &[("message", m.as_str())])
-            ),
+            FrameError::Format(m) => emit(f, lang, "error.format", &[("message", m.as_str())]),
             FrameError::OutOfMemory {
                 requested,
                 available,
-            } => {
-                let requested = requested.to_string();
-                let available = available.to_string();
-                write!(
-                    f,
-                    "{}",
-                    render(
-                        lang,
-                        "error.out_of_memory",
-                        &[("requested", &requested), ("available", &available)]
-                    )
-                )
+            } => emit(
+                f,
+                lang,
+                "error.out_of_memory",
+                &[
+                    ("requested", &requested.to_string()),
+                    ("available", &available.to_string()),
+                ],
+            ),
+            FrameError::NotFound(k) => emit(f, lang, "error.not_found", &[("key", k.as_str())]),
+            FrameError::InvalidState(m) => {
+                emit(f, lang, "error.invalid_state", &[("message", m.as_str())])
             }
-            FrameError::NotFound(k) => write!(
-                f,
-                "{}",
-                render(lang, "error.not_found", &[("key", k.as_str())])
-            ),
-            FrameError::InvalidState(m) => write!(
-                f,
-                "{}",
-                render(lang, "error.invalid_state", &[("message", m.as_str())])
-            ),
-            FrameError::NotImplemented(m) => write!(
-                f,
-                "{}",
-                render(lang, "error.not_implemented", &[("feature", m)])
-            ),
-            FrameError::Internal(m) => write!(
-                f,
-                "{}",
-                render(lang, "error.internal", &[("message", m.as_str())])
-            ),
+            FrameError::NotImplemented(m) => {
+                emit(f, lang, "error.not_implemented", &[("feature", m)])
+            }
+            FrameError::Internal(m) => emit(f, lang, "error.internal", &[("message", m.as_str())]),
             FrameError::Chained { context, source } => {
                 write!(f, "{context}: {source}")
             }
