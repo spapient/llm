@@ -3,7 +3,7 @@
 //! 对应 Burn `Module` / PyTorch `nn.Module`：参数与子模块统一注册，
 //! 序列化按 `parent.child.param` 点分路径存取，加载时按名匹配。
 
-use crate::prof::parameter::Parameter;
+use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::prof::store::ParamStore;
 use crate::std::error::{FrameError, Result};
 use crate::std::scalar::Scalar;
@@ -35,6 +35,61 @@ pub trait Module: Send + Sync {
             out.extend(child.flatten_parameters());
         }
         out
+    }
+
+    /// 递归汇集整棵参数树为独立 [`ParameterSet`](crate::prof::parameter::ParameterSet)：参数张量按句柄
+    /// 克隆（不复制存储字节），梯度槽置空，供反传引擎落梯度；与层实例解耦，避免反传期间借用层树可变句柄。
+    fn collect_parameters(&self) -> ParameterSet {
+        let flat = self.flatten_parameters();
+        ParameterSet::new(flat.into_iter().cloned().collect())
+    }
+
+    /// 把参数集里已算梯度按名回填回参数树：递归匹配 [`parameters_mut`](Self::parameters_mut)，
+    /// 梯度形状与参数张量几何对账；冻结 / 无梯度 / 集内未登记的参数保持原梯度槽不变。
+    ///
+    /// 反传落进独立参数集后，经本方法把梯度回写到层实例自身参数，优化器步长再据此更新权重。
+    fn import_grads(&mut self, set: &ParameterSet) -> Result<()> {
+        for p in self.parameters_mut() {
+            let Some(src) = set.get(p.name()) else {
+                continue;
+            };
+            let Some(g) = src.grad() else {
+                continue;
+            };
+            if g.shape() != p.tensor().shape() {
+                return Err(FrameError::shape_mismatch(
+                    p.tensor().shape().dims(),
+                    g.shape().dims(),
+                ));
+            }
+            p.set_grad(Some(g.clone()));
+        }
+        for c in self.children_mut() {
+            c.import_grads(set)?;
+        }
+        Ok(())
+    }
+
+    /// 把参数集里已更新的权重张量按名回填回参数树：递归匹配 [`parameters_mut`](Self::parameters_mut)，
+    /// 几何形状对账后 `set_tensor`；集内未登记的参数保持原张量不变。优化器步长在独立参数集上更新后，
+    /// 经本方法把新权重回写到层实例自身参数。
+    fn import_tensors(&mut self, set: &ParameterSet) -> Result<()> {
+        for p in self.parameters_mut() {
+            let Some(src) = set.get(p.name()) else {
+                continue;
+            };
+            if src.tensor().shape() != p.tensor().shape() {
+                return Err(FrameError::shape_mismatch(
+                    p.tensor().shape().dims(),
+                    src.tensor().shape().dims(),
+                ));
+            }
+            p.set_tensor(src.tensor().clone());
+        }
+        for c in self.children_mut() {
+            c.import_tensors(set)?;
+        }
+        Ok(())
     }
 
     /// 递归扁平化参数为 `路径 → 张量`。
@@ -150,6 +205,7 @@ impl Module for ModuleTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prof::parameter::ParameterSet;
     use crate::test::{fixture_f32, read_f32};
 
     crate::rstest!(module_load_backfills_matching_shape, [] {
@@ -213,5 +269,86 @@ mod tests {
         let mut names: Vec<&str> = flat.iter().map(|p| p.name()).collect();
         names.sort_unstable();
         assert_eq!(names, vec!["v", "w", "x"]);
+    });
+
+    crate::rstest!(module_import_grads_recurses_into_child, [] {
+        let mut inner = ModuleTree::new("inner");
+        inner.add_param(Parameter::trainable("v", fixture_f32(&[1], &[1.0])));
+        let mut blk = ModuleTree::new("blk");
+        blk.add_param(Parameter::trainable("w", fixture_f32(&[1], &[2.0])));
+        blk.add_child(Box::new(inner));
+        let mut root = ModuleTree::new("net");
+        root.add_param(Parameter::trainable("x", fixture_f32(&[1], &[3.0])));
+        root.add_child(Box::new(blk));
+
+        let mut set = ParameterSet::new(vec![
+            Parameter::trainable("x", fixture_f32(&[1], &[3.0])),
+            Parameter::trainable("w", fixture_f32(&[1], &[2.0])),
+            Parameter::trainable("v", fixture_f32(&[1], &[1.0])),
+        ]);
+        set.get_mut("x").unwrap().set_grad(Some(fixture_f32(&[1], &[0.1])));
+        set.get_mut("w").unwrap().set_grad(Some(fixture_f32(&[1], &[0.2])));
+        set.get_mut("v").unwrap().set_grad(Some(fixture_f32(&[1], &[0.3])));
+
+        root.import_grads(&set).expect("import grads recurses");
+
+        let by_name: HashMap<&str, &Parameter> = root
+            .flatten_parameters()
+            .iter()
+            .map(|p| (p.name(), *p))
+            .collect();
+        assert_eq!(read_f32(by_name["x"].grad().unwrap()), &[0.1]);
+        assert_eq!(read_f32(by_name["w"].grad().unwrap()), &[0.2]);
+        assert_eq!(read_f32(by_name["v"].grad().unwrap()), &[0.3]);
+    });
+
+    crate::rstest!(module_import_grads_rejects_shape_mismatch, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[2], &[0.0, 0.0])));
+        let mut set = ParameterSet::new(vec![Parameter::trainable(
+            "w",
+            fixture_f32(&[2], &[0.0, 0.0]),
+        )]);
+        set.get_mut("w")
+            .unwrap()
+            .set_grad(Some(fixture_f32(&[3], &[1.0, 2.0, 3.0])));
+        assert!(tree.import_grads(&set).is_err());
+    });
+
+    crate::rstest!(module_import_tensors_recurses_into_child, [] {
+        let mut inner = ModuleTree::new("inner");
+        inner.add_param(Parameter::trainable("v", fixture_f32(&[1], &[1.0])));
+        let mut blk = ModuleTree::new("blk");
+        blk.add_param(Parameter::trainable("w", fixture_f32(&[1], &[2.0])));
+        blk.add_child(Box::new(inner));
+        let mut root = ModuleTree::new("net");
+        root.add_param(Parameter::trainable("x", fixture_f32(&[1], &[3.0])));
+        root.add_child(Box::new(blk));
+
+        let set = ParameterSet::new(vec![
+            Parameter::trainable("x", fixture_f32(&[1], &[3.1])),
+            Parameter::trainable("w", fixture_f32(&[1], &[2.2])),
+            Parameter::trainable("v", fixture_f32(&[1], &[1.3])),
+        ]);
+        root.import_tensors(&set).expect("import tensors recurses");
+
+        let by_name: HashMap<&str, &Parameter> = root
+            .flatten_parameters()
+            .iter()
+            .map(|p| (p.name(), *p))
+            .collect();
+        assert_eq!(read_f32(by_name["x"].tensor()), &[3.1]);
+        assert_eq!(read_f32(by_name["w"].tensor()), &[2.2]);
+        assert_eq!(read_f32(by_name["v"].tensor()), &[1.3]);
+    });
+
+    crate::rstest!(module_import_tensors_rejects_shape_mismatch, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[2], &[0.0, 0.0])));
+        let set = ParameterSet::new(vec![Parameter::trainable(
+            "w",
+            fixture_f32(&[3], &[1.0, 2.0, 3.0]),
+        )]);
+        assert!(tree.import_tensors(&set).is_err());
     });
 }

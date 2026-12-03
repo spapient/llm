@@ -7,7 +7,7 @@
 //! 分层：本模块只面向中立端口（[`KernelRegistry`] / [`ExecutionContext`] /
 //! [`TensorView`]），不回引层装配或具体后端实现。
 
-use crate::api::{ExecutionContext, KernelRegistry};
+use crate::api::{ExecutionContext, KernelRegistry, Recorder};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::prof::operator::OpKind;
@@ -79,7 +79,7 @@ impl Trace {
     ///
     /// `inputs` 与 `input_edges` 一一对应；saved 快照为前向输入视图，供 adjoint 反传取用。
     /// 选中内核挂有 adjoint 时登记真实反向规则，否则退化为不反传空节点。
-    pub fn forward_op<R: KernelRegistry>(
+    pub fn forward_op<R: KernelRegistry + ?Sized>(
         &mut self,
         ctx: &dyn ExecutionContext,
         registry: &R,
@@ -120,6 +120,39 @@ impl Trace {
     }
 }
 
+impl Recorder for Trace {
+    fn record_leaf(&mut self, param: &Parameter) -> crate::api::Edge {
+        self.leaf(param).node
+    }
+
+    fn constant(&mut self) -> crate::api::Edge {
+        self.constant().node
+    }
+
+    fn apply(
+        &mut self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        kind: OpKind,
+        inputs: &[TensorView],
+        edges: &[crate::api::Edge],
+    ) -> crate::std::error::Result<(TensorView, crate::api::Edge)> {
+        let input_edges: Vec<GradEdge> = edges
+            .iter()
+            .map(|&node| GradEdge { node, slot: 0 })
+            .collect();
+        let (out, edge) = self.forward_op(ctx, registry, kind, inputs, &input_edges)?;
+        Ok((out, edge.node))
+    }
+
+    fn set_root(&mut self, edge: crate::api::Edge) {
+        self.set_root(GradEdge {
+            node: edge,
+            slot: 0,
+        });
+    }
+}
+
 /// 主机 f32 梯度列表装配为连续 F32 视图：损失梯度 `Vec<f32>` 接图根的适配入口。
 ///
 /// 元素数与形状逐元素对账，不符报形状错误；设备取当前执行设备（主机参考轨为 CPU）。
@@ -141,6 +174,7 @@ mod tests {
         assert_close, fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32,
     };
     use crate::train::LossConfig;
+    use crate::train::LossKind;
 
     crate::rstest!(trace_linear_mse_backpropagates_weight_and_bias, [] {
         let ctx = fixture_cpu_ctx();
@@ -265,5 +299,202 @@ mod tests {
         assert_close(&dw, &[18.0, 38.0, 25.5, 53.5], 1e-3, "dW batch");
         let db = read_f32(params.get("b").expect("b").grad().expect("b grad"));
         assert_close(&db, &[7.5, 15.5], 1e-3, "db batch");
+    });
+
+    crate::rstest!(trace_cross_entropy_root_grad_backpropagates_linear, [] {
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+        let w_view = fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]);
+        let b_view = fixture_f32(&[2], &[0.5, -0.5]);
+        let w = Parameter::trainable("w", w_view);
+        let b = Parameter::trainable("b", b_view);
+        let mut params = ParameterSet::new(vec![w, b]);
+
+        let mut trace = Trace::new();
+        let x_edge = trace.constant();
+        let w_edge = trace.leaf(params.get("w").expect("w"));
+        let b_edge = trace.leaf(params.get("b").expect("b"));
+
+        let (z, z_edge) = trace
+            .forward_op(
+                &ctx,
+                &registry,
+                OpKind::Matmul,
+                &[x.clone(), params.get("w").expect("w").tensor().clone()],
+                &[x_edge, w_edge],
+            )
+            .expect("matmul forward");
+        let (y, y_edge) = trace
+            .forward_op(
+                &ctx,
+                &registry,
+                OpKind::Add,
+                &[z, params.get("b").expect("b").tensor().clone()],
+                &[z_edge, b_edge],
+            )
+            .expect("bias add forward");
+        trace.set_root(y_edge);
+
+        let pred = read_f32(&y);
+        let loss = LossConfig {
+            kind: LossKind::CrossEntropy,
+            ..Default::default()
+        };
+        let dy = loss.classification_grad(&pred, 0).expect("ce root grad");
+        let root = gradient_view(&[1, 2], dy.clone(), ctx.device()).expect("root view");
+
+        let graph = trace.into_graph();
+        graph
+            .backward(&[root], &mut params, &ctx, &registry)
+            .expect("backward");
+
+        // 单样本链式法则：dW[i,j] = x[i]·dY[j]，db[j] = dY[j]。
+        let dw = read_f32(params.get("w").expect("w").grad().expect("w grad"));
+        assert_close(
+            &dw,
+            &[dy[0], dy[1], 2.0 * dy[0], 2.0 * dy[1]],
+            1e-4,
+            "dW ce",
+        );
+        let db = read_f32(params.get("b").expect("b").grad().expect("b grad"));
+        assert_close(&db, &dy, 1e-4, "db ce");
+    });
+
+    crate::rstest!(trace_sequence_ce_root_grad_reduces_batch, [] {
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+
+        // 两样本 M=2、词表 V=2；tokens 长度 3 → 两个预测位置。
+        let x = fixture_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let w_view = fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]);
+        let b_view = fixture_f32(&[2], &[0.5, -0.5]);
+        let w = Parameter::trainable("w", w_view);
+        let b = Parameter::trainable("b", b_view);
+        let mut params = ParameterSet::new(vec![w, b]);
+
+        let mut trace = Trace::new();
+        let x_edge = trace.constant();
+        let w_edge = trace.leaf(params.get("w").expect("w"));
+        let b_edge = trace.leaf(params.get("b").expect("b"));
+
+        let (z, z_edge) = trace
+            .forward_op(
+                &ctx,
+                &registry,
+                OpKind::Matmul,
+                &[x.clone(), params.get("w").expect("w").tensor().clone()],
+                &[x_edge, w_edge],
+            )
+            .expect("matmul forward");
+        let (y, y_edge) = trace
+            .forward_op(
+                &ctx,
+                &registry,
+                OpKind::Add,
+                &[z, params.get("b").expect("b").tensor().clone()],
+                &[z_edge, b_edge],
+            )
+            .expect("bias add forward");
+        trace.set_root(y_edge);
+
+        let pred = read_f32(&y);
+        let tokens = [0u32, 1, 0];
+        let loss = LossConfig {
+            kind: LossKind::SequenceCe,
+            ..Default::default()
+        };
+        let dy = loss
+            .sequence_grad(&pred, &tokens, 2)
+            .expect("sequence ce root grad");
+        let root = gradient_view(&[2, 2], dy.clone(), ctx.device()).expect("root view");
+
+        let graph = trace.into_graph();
+        graph
+            .backward(&[root], &mut params, &ctx, &registry)
+            .expect("backward");
+
+        // 批链式法则：dW[i,j] = Σ_m x[m,i]·dY[m,j]，db[j] = Σ_m dY[m,j]。
+        let xv = read_f32(&x);
+        let expect_db: Vec<f32> = (0..2).map(|j| dy[j] + dy[2 + j]).collect();
+        let mut expect_dw = Vec::with_capacity(4);
+        for i in 0..2 {
+            for j in 0..2 {
+                let mut s = 0.0f32;
+                for m in 0..2 {
+                    s += xv[m * 2 + i] * dy[m * 2 + j];
+                }
+                expect_dw.push(s);
+            }
+        }
+        let dw = read_f32(params.get("w").expect("w").grad().expect("w grad"));
+        assert_close(&dw, &expect_dw, 1e-3, "dW sequence");
+        let db = read_f32(params.get("b").expect("b").grad().expect("b grad"));
+        assert_close(&db, &expect_db, 1e-3, "db sequence");
+    });
+
+    crate::rstest!(trace_kl_distill_root_grad_backpropagates_student, [] {
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+        let w_view = fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]);
+        let b_view = fixture_f32(&[2], &[0.5, -0.5]);
+        let teacher = fixture_f32(&[2], &[0.1, 0.2]);
+        let w = Parameter::trainable("w", w_view);
+        let b = Parameter::trainable("b", b_view);
+        let mut params = ParameterSet::new(vec![w, b]);
+
+        let mut trace = Trace::new();
+        let x_edge = trace.constant();
+        let w_edge = trace.leaf(params.get("w").expect("w"));
+        let b_edge = trace.leaf(params.get("b").expect("b"));
+
+        let (z, z_edge) = trace
+            .forward_op(
+                &ctx,
+                &registry,
+                OpKind::Matmul,
+                &[x.clone(), params.get("w").expect("w").tensor().clone()],
+                &[x_edge, w_edge],
+            )
+            .expect("matmul forward");
+        let (y, y_edge) = trace
+            .forward_op(
+                &ctx,
+                &registry,
+                OpKind::Add,
+                &[z, params.get("b").expect("b").tensor().clone()],
+                &[z_edge, b_edge],
+            )
+            .expect("bias add forward");
+        trace.set_root(y_edge);
+
+        let student = read_f32(&y);
+        let teacher_v = read_f32(&teacher);
+        let loss = LossConfig {
+            kind: LossKind::KlDiv,
+            ..Default::default()
+        };
+        let dy = loss
+            .distill_grad_student(&student, &teacher_v, 2)
+            .expect("kl root grad");
+        let root = gradient_view(&[1, 2], dy.clone(), ctx.device()).expect("root view");
+
+        let graph = trace.into_graph();
+        graph
+            .backward(&[root], &mut params, &ctx, &registry)
+            .expect("backward");
+
+        let dw = read_f32(params.get("w").expect("w").grad().expect("w grad"));
+        assert_close(
+            &dw,
+            &[dy[0], dy[1], 2.0 * dy[0], 2.0 * dy[1]],
+            1e-4,
+            "dW kl",
+        );
+        let db = read_f32(params.get("b").expect("b").grad().expect("b grad"));
+        assert_close(&db, &dy, 1e-4, "db kl");
     });
 }

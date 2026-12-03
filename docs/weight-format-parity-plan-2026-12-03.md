@@ -2988,4 +2988,546 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - 改动全部留在工作树，未 git commit。
 
 
+## 19.40 自动图三断点闭环回执（2026-12-04 round55，层可微端口 + adjoint 族扩充 + 分域损失接根）
+
+### 19.40.1 背景与对标
+
+承接 §19.35.6 标注的自动图三断点：①层前向不接图上下文，层内算子派发不录制反向节点；②算子反向规则覆盖偏窄，仅 9 族挂 adjoint，其余族反传退化为 `NoopGrad` 断流；③损失梯度接图根只打通回归族，分类 / 序列 / 蒸馏梯度入口未走图链对拍。本轮只读复核仓内现状后逐项闭合，不合并 `train::GradGraph`（反传磁带）与 `graph::Graph`（前向 IR）两条职责不同的图。
+
+范式对标：PyTorch `grad_fn` tape 在每次前向同步把伴随节点压入磁带；Burn `AutodiffRecorder` 把追踪操作叠在基础后端之上，代价是后端 × 精度 × 自动微分三层泛型参数膨胀。本轮取两者之长、规避其短：边关系用不透明槽位 [`Edge`](crate::api::recorder::Edge) 显式枚举、可自检，张量不携带隐藏 `grad_fn` 指针；可微能力经中立端口 [`Recorder`](crate::api::recorder::Recorder) 注入，`nn` 层只面向端口、不回引 `train::Trace` / `GradGraph`，避免 Burn 式泛型污染与模块依赖反转。
+
+### 19.40.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/api/recorder.rs`（新增） | `Edge = usize` L18；`Recorder` L24；`record_leaf` L26；`apply` L32；`set_root` L42 | 中立可微录制端口：参数叶子登记、常量占位、算子前向挂反向节点、图根登记四方法；边身份收敛为图节点下标，端口不暴露 `GradEdge` 结构，层只透传不解析拓扑。 |
+| `src/api/mod.rs` | 导出 L11/L19 | 挂 `recorder` 模块与 `Edge` / `Recorder` 再导出。 |
+| `src/train/trace.rs` | `impl Recorder for Trace` L123；`record_leaf` L124；`constant` L128；`apply` L132；`set_root` L148 | 磁带实现中立端口：`Edge` 下标还原 `GradEdge{node, slot:0}`；`apply` 转调既有 `forward_op`，回输出视图与节点下标；`forward_op` 泛型放宽 `R: KernelRegistry + ?Sized` 以接受 `&dyn KernelRegistry`。 |
+| `src/nn/layer.rs` | `forward_tracked` L62；`forward_one_tracked` L76 | `Layer` 契约增双轨前向：默认回退推理前向、输出边登记常量占位；可微叶子 / 容器覆写本方法挂参数叶子与算子节点。默认实现不破既有层与桩层。 |
+| `src/nn/layers.rs` | `stateless_layer` 宏 L81；`norm_layer` 宏 L161；`Linear` L279；`Embedding` L360；`GatedMlp` L461；`Sequential` L576；`Residual` L654 | 无参数激活族 / 归一化族经一处宏覆写 tracked 前向；Linear 挂权重 / 偏置叶子 + matmul + bias add；Embedding 挂权重叶子；GatedMlp 串联 gate/up 子层 → SiLU → Mul → down 子层；Sequential 逐子层串联边槽；Residual 透传输入边到残差 Add。 |
+| `src/reference.rs` | 一元下钻 `unary_grad_typed` / `unary_grad_dispatch` L2283 区；`SqrtAdjoint` L2310；`RecipAdjoint` L2325；`SoftplusAdjoint` L2340；`SigmoidAdjoint` L2360；`HeavyTailAdjoint` L2380；`SubAdjoint` L2400；`MaximumAdjoint` L2440；`ClampMaxAdjoint` L2457 | 新增 8 族伴随规则；`ref_unary` / `unary_activation` 宏补可选 `adjoint =` 挂载参数；`Scale` 前向与 Mul 同形，复用 `MulAdjoint`；二元掩码梯度 `binary_mask_grad` 按谓词选通后广播归约到输入形状；Sub 右输入反传经 `reduce_grad_neg` 取负归约。 |
+
+设计要点：
+- **端口泛型、无按族分支**：层可微前向面向 `Recorder` 擦除端口；伴随规则取自内核 `adjoint()` 钩子，录制层与算子规则、后端实现三分离；新增可微层只覆写一个 tracked 方法，核心契约不写按层 / 按族 `match`。
+- **依赖单向**：`api::Recorder` 位于接缝层；`nn` 依赖 `api` 端口，`train::Trace` 实现端口，未形成 `nn → train` 反向引用。
+- **无 `unsafe`、无张量字节复制**：录制只存输入视图句柄与边槽；adjoint 数值计算复用既有 `read_view` / `write_view` / `reduce_to` 主机参考轨。
+
+### 19.40.3 口径与安全审计
+
+- 冻结参数经 `record_leaf` 内部降级为 `NoopGrad` 占位节点，前向值照常参与计算但不回流梯度；特征输入走 `constant` 占位边，仅占拓扑槽位供下游入边对齐。
+- 无 adjoint 钩子的算子在 `forward_op` 退化为 `NoopGrad`（`apply` 返回空输入梯度），图拓扑保持完整但不向下游反传，避免悬空边。
+- 二元广播维梯度按分量求和归约到输入形状（复用 `reduce_grad` / `reduce_to`）；Maximum / ClampMax 相等分支取 0 次梯度，不偏向任一路。
+- `Edge` 恒为单输出槽 0 的节点下标；层不透传槽位，`Trace::set_root` 还原边时槽位固定 0，与既有图链一致。
+- 依赖方向：`api/recorder` 只依赖中立端口、`prof::operator::OpKind`、`prof::parameter::Parameter`；`nn` 不回引 `train`；`train` 只依赖 `api` 端口与主机参考轨。
+- 无 `unsafe`；精度边界与前向参考内核一致，非 F32/F64 返回 `UnsupportedDtype`。
+
+### 19.40.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 可微能力经中立 `Recorder` 端口注入，层 / 磁带 / 算子规则三分离；双轨前向默认回退推理轨，可微覆写不污染既有契约；边槽类型擦除为 `usize`，无第二套边概念。 |
+| 配置化 | 8 | 伴随规则由内核 `adjoint()` 钩子按族挂接，层 tracked 前向由结构覆写驱动；本轮未新增可微档位 / 录制策略配置。 |
+| 功能闭环 | 9 | Linear + MSE / CE / 序列 CE / KL 四根图链反传到权重 / 偏置叶子；GatedMlp / Sequential / Residual 边串联通路经层通道用例验证；复杂 recurrent mixer（SsmScan / MimoScan / Conv1dCausal）与注意力 / 通信族 adjoint 仍缺位。 |
+| 性能 | 9 | 一次选核同时跑前向与取回 adjoint，不重复派发；视图共享 `Arc<Storage>`，录制不复制字节；saved 仅存输入视图句柄。 |
+| 可验证对拍 | 10 | 9 族新增 adjoint 单 `apply` 数值对拍（含广播归约与掩码分支）；三域损失梯度按链式法则解析回推 dW / db 与图反传结果 `assert_close`；层 tracked 前向与推理轨逐元素一致。 |
+| 安全边界 | 10 | 形状 / 元素数对账沿用 `gradient_view` 与既有归约；冻结参数不回流；无 adjoint 退化空节点；无 `unsafe`。 |
+| 精简度 | 9 | 端口单文件、契约增两个默认方法；族 adjoint 经宏可选挂载复用既有骨架；未为每层复制录制样板，未新增第二层编排框架。 |
+| 测试覆盖 | 8 | 覆盖 Linear 单 / 双样本回归、分类、序列、蒸馏五条图链 + 8 族 adjoint 单测 + 层通道录制计数；Embedding / Norm / Softmax / Gelu 端到端图链与多路径汇聚在层内组合容器链未独立构造用例。 |
+| 文档同步 | 9 | 端口注释、层契约注释与本回执锚点一致；仓内无独立 autodiff README 单页。 |
+| 分层依赖 | 10 | 未形成上层反向引用；端口位于 `api` 接缝层，`nn` / `train` 各自只依赖下层契约。 |
+
+### 19.40.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍：
+- `reference::tests`：`sqrt` / `recip` / `softplus` / `sigmoid` / `heavy_tail` / `sub` / `maximum` / `clamp_max` 八族 adjoint 链式法则单测；`scale_kernel_reuses_mul_adjoint` 验证 Scale 复用 Mul 伴随。
+- `train::trace::tests`：`trace_cross_entropy_root_grad_backpropagates_linear`（CE 单样本 dW/db 链式对账）；`trace_sequence_ce_root_grad_reduces_batch`（两样本序列 CE 跨样本累加与偏置归约）；`trace_kl_distill_root_grad_backpropagates_student`（KL 蒸馏学生 logits 反传）。
+- `nn::layers::tests`：`linear_tracked_registers_tape_nodes_and_matches_forward`（训练轨前向与推理轨一致，断言磁带登记 1 常量边 + 2 叶子 + 2 算子节点，输出边槽有效）。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1063 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）0 failed（`--skip comm::`，43 个 comm 用例过滤）；其余 workspace crate 0 failed。
+- `cargo clippy --lib`（default）0 error / 0 warning；`cargo fmt --all --check` clean。
+- **remote feature 口径**：`--features remote-tls,remote-hole` 下 `cargo check --lib` Finished、`cargo clippy --lib` 0 error / 0 warning、lib 测试 1063 passed / 0 failed（`--skip comm::`）；§19.39.5 记录的 comm/serve 未解析导入阻断本轮已解除。
+- **并行在制品口径**：`src/comm/*`、`src/serve/*` 属另一并行会话改动，本轮未越界触碰；上表为排除 comm loopback 用例后的绿快照。
+
+### 19.40.6 本轮诚实边界
+
+- **recurrent / 注意力 / 通信族 adjoint 未补**：`Gemv / RoPE / Attention / Conv1dCausal / SsmScan / MimoScan / Split / MimoRankProj / MimoGate / TrapMix / Gate / RouteTopK / Quantize / Dequantize / AllReduce / AllGather / ReduceScatter / Broadcast` 仍回 `None`，反传走 `NoopGrad`；这些族涉及时序扫描、路由选通、集合通信归约，需单独的状态梯度与通信对偶规则，留作后续轨。
+- **层通道端到端反传落叶子未在层内闭环**：层 tracked 用例验证磁带节点登记与前向一致；参数所有权在层 `ParamStore` 内，图反传落叶子仍由编排侧把层参数汇集进 `ParameterSet` 后驱动 `GradGraph::backward`，层与参数集之间的自动回环未接线。
+- **端到端图链覆盖族有限**：图链对拍打通 Matmul + Add（四损失根）；Mul / Silu 在 GatedMlp 编排内，Softplus / Sigmoid / HeavyTail / Sqrt / Recip / Sub / Maximum / ClampMax 仅有单 `apply` 单测，未走完整「前向录制 → 根梯度 → 叶子反传」图链。
+- **仅主机参考轨可数值对拍**：后端单态计算轨梯度未接；设备侧 TensorView 梯度裁剪、参数组逐组 lr 沿旧边界未变。
+- **JS 散度梯度仍留 autodiff 轨**：`distill_grad_student` 对 `JsDiv` 返回 `NotImplemented`，本轮只接 KL 学生梯度。
+- **编排侧未接 epoch / 数据集 / 梯度累积**：仍为单步闭包口径；数据迭代、梯度累积步数、多批次图复用未实现。
+- 改动全部留在工作树，未 git commit。
+
+
+## 19.41 层参数回环闭环回执（2026-12-04 round56，参数汇集 + 梯度按名回填层实例）
+
+### 19.41.1 背景与对标
+
+承接 §19.40.6 第二条边界：层 `ParamStore` 持有参数所有权，反传引擎 `GradGraph::backward` 落梯度到独立 `ParameterSet`；层可微前向已能录制磁带，但图反传结果无法回写到层实例自身参数槽，层通道只验证了节点登记、未跑通「前向录制 → 根梯度 → 反传 → 梯度落层参数」的完整回环。本轮补齐这条通路。
+
+范式对标 PyTorch `nn.Module.parameters()` 递归遍历 + `.grad` 就地累积、Burn `ModuleParameters` 汇集；本轮不取 PyTorch 式参数与图节点隐式绑定（边不可枚举），也不走 Burn 式把参数集泛型挂进后端。汇集与回填收敛到中立参数树契约 [`Module`](crate::prof::module::Module) 上的两个递归方法：参数张量按句柄克隆进独立集供反传借用，反传后按名把梯度回填层实例；`nn` / `train` 都只依赖 `prof` 参数树契约，不形成 `nn → train` 反向引用。
+
+### 19.41.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/prof/module.rs` | `collect_parameters` L42 | 递归汇集整棵参数树为独立 [`ParameterSet`](crate::prof::parameter::ParameterSet)：`flatten_parameters` 取全部参数，张量按句柄克隆（`Arc<Storage>` 共享，不复制字节），梯度槽置空；与层实例解耦，反传期间不持有层可变句柄。 |
+| `src/prof/module.rs` | `import_grads` L51 | 递归按名回填梯度：遍历 `parameters_mut`，从参数集按名取已算梯度，几何形状与参数张量对账后 `set_grad(Some)`；冻结 / 无梯度 / 集内未登记参数保持原槽不变；再递归 `children_mut` 完成子树回填。 |
+| `src/nn/layers.rs` | `linear_tracked_backward_imports_grads_back_into_layer` L2217 | 层通道端到端对拍：`Linear` 实例 `collect_parameters` → `forward_one_tracked` 录制 → MSE 根梯度 → `backward` 落参数集 → `import_grads` 回填层 → 读层内 weight/bias 梯度与解析 dW/db 逐元素对账。 |
+| `src/prof/module.rs` | `module_import_grads_recurses_into_child` L252 | 三层树（root → blk → inner）参数梯度经递归回填全部命中。 |
+| `src/prof/module.rs` | `module_import_grads_rejects_shape_mismatch` L283 | 梯度形状与参数几何不符返回形状错误，不静默写入。 |
+
+设计要点：
+- **参数树职责内聚**：汇集 / 回填是参数树遍历职责，落在 `Module` 契约而非训练编排层；`GradGraph`、优化器、层三侧都只面向 `ParameterSet` 与 `Module` 中立契约。
+- **无按族 match**：递归遍历走 `parameters` / `children` 默认递归，新增层 / 子树不补回填分支；回填匹配按参数名，不按层族派发。
+- **借用解耦**：反传落独立集（`&mut ParameterSet`），层实例只读录制；回填阶段再取 `&mut Module`，两段借用不重叠。
+
+### 19.41.3 口径与安全审计
+
+- 汇集副本梯度槽置空：每步反传从干净梯度开始，与优化器 `zero_grad` 口径一致；参数张量句柄克隆共享存储，不复制字节。
+- 回填前几何对账：`grad.shape() != param.tensor().shape()` 返回 `shape_mismatch`，不把异形梯度写进参数。
+- 集内未登记的层参数跳过；层参数名在集内查不到不报错（对齐 `backward` 未知叶子静默跳过口径）。
+- 依赖方向：`prof::module` 依赖 `prof::parameter`，`nn` / `train` 复用该契约；未引入 `nn → train` 反向引用。
+- 无 `unsafe`；递归深度沿用既有 `flatten_parameters` / `state_dict` 调用栈口径。
+
+### 19.41.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 汇集 / 回填内聚在 `Module` 参数树契约，反传引擎、优化器、层三侧解耦；递归遍历默认实现，新增子树不补分支；无按族 `match`。 |
+| 配置化 | 8 | 按名匹配回填；本轮未新增参数组 / 梯度分片 / 命名空间配置，重名消歧仍靠参数名唯一。 |
+| 功能闭环 | 9 | Linear 单样本 MSE 全链：层前向录制 → 根梯度 → backward → 回填层参数 → dW/db 对账通过；三层子树递归回填命中；优化器步长回写层张量、多批次梯度累加未接。 |
+| 性能 | 9 | 参数张量句柄克隆共享存储；回填只搬梯度视图句柄；汇集线性扫描参数表，哈希索引沿用旧 P2 预留。 |
+| 可验证对拍 | 10 | 层内 weight 梯度 `[4.5,8.5,9.0,17.0]`、bias `[4.5,8.5]` 与链式法则解析值逐元素一致；子树三参数梯度分别命中 0.1/0.2/0.3；异形梯度拒绝写入。 |
+| 安全边界 | 10 | 形状对账前置；未登记 / 无梯度参数跳过；借用分段不重叠；无 `unsafe`。 |
+| 精简度 | 9 | 两个递归方法落既有 `Module` trait；未新增文件、未第二套参数遍历框架；端到端用例复用既有夹具与损失梯度口径。 |
+| 测试覆盖 | 8 | 覆盖 Linear 层落叶子、子树递归、形状拒绝三条路径；嵌入 / 归一化 / 门控 MLP 容器的回填链、重名参数消歧、冻结参数跳过回填未独立构造用例。 |
+| 文档同步 | 9 | 契约注释与本回执锚点一致；仓内无独立参数树 README 单页。 |
+| 分层依赖 | 10 | 未形成上层反向引用；端口位于 `prof` 参数树层，`nn` / `train` 各自只依赖下层契约。 |
+
+### 19.41.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍：
+- `module_import_grads_recurses_into_child`：root/blk/inner 三层参数 `x/w/v` 梯度经递归回填分别命中 `0.1/0.2/0.3`。
+- `module_import_grads_rejects_shape_mismatch`：参数 `[2]` 收到 `[3]` 梯度，`import_grads` 返回形状错误。
+- `linear_tracked_backward_imports_grads_back_into_layer`：层实例经 `collect_parameters` 汇集 → tracked 前向 → MSE 反传 → `import_grads` 回填，层内 dW `[4.5,8.5,9.0,17.0]`、db `[4.5,8.5]` 对账通过。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1067 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）0 failed（`--skip comm::`，43 个 comm 用例过滤）；其余 workspace crate 0 failed。
+- `cargo clippy --lib`（default 与 `remote-tls,remote-hole`）均 0 error / 0 warning；`cargo fmt --all --check` clean。
+- **remote feature 口径**：`--features remote-tls,remote-hole` 下 lib 测试 1067 passed / 0 failed，与 default 口径一致。
+- **并行在制品口径**：`src/comm/*`、`src/serve/*` 属另一并行会话改动，本轮未越界触碰；上表为排除 comm loopback 用例后的绿快照。
+
+### 19.41.6 本轮诚实边界
+
+- **Trainer 尚未接层树**：`Trainer::step` 仍收独立 `&mut ParameterSet`；汇集 / 回填端口已就位，但编排门面未把 `dyn Layer` / `ModuleTree` 树接进训练闭包，层树到参数集的每步汇集与回写仍需编排侧调用。
+- **优化器步长未回写层张量**：`Optimizer::step` 更新参数集内张量视图，层实例自身权重张量尚未按名回写；本轮只闭合梯度落层，权重更新回环留后续轨。
+- **按名匹配未做点分路径对账**：回填以裸参数名匹配，子树重名参数未走 `state_dict` 式 `parent.child.param` 路径消歧；深树重名场景需补路径前缀。
+- **端到端图链覆盖族仍有限**：本轮闭环仅 Linear（Matmul + Add）；嵌入 / 归一化 / 门控 MLP 容器的回填链未独立构造用例；recurrent / 注意力 / 通信 / 量化族 adjoint 仍回 `NoopGrad`（沿用 §19.40.6 第一条）。
+- **JS 散度梯度未实现、设备侧梯度未接、编排 epoch / 数据集 / 梯度累积未实现**：沿用 §19.40.6 既有边界，本轮未越界。
+- 改动全部留在工作树，未 git commit。
+
+
+## 19.42 层树一步训练闭环回执（2026-12-04 round57，张量回填端口 + Trainer 层树编排轨）
+
+### 19.42.1 背景与对标
+
+承接 §19.41.6 前两条边界：梯度已能回填层实例，但优化器步长仍只更新独立 `ParameterSet` 内张量，层实例权重未回写；`Trainer::step` 仍收独立参数集，层树到参数集的每步汇集 / 回写要调用方手工完成。本轮把这两条断口闭合，形成「层树汇集 → 清梯度 → 前向录制 → 反传 → 优化步进 → 梯度 / 权重双回填层」的一步训练闭环。
+
+范式对标 PyTorch `nn.Module.train()` 一步内 `loss.backward()` + `optimizer.step()` + 参数就地更新、Burn `ModuleParameters` 与优化器逐参数回写；本轮不取 PyTorch 式参数与优化器状态隐式绑定，也不把层树泛型挂进后端。汇集 / 回填内聚在中立 [`Module`](crate::prof::module::Module) 参数树契约，编排轨 [`Trainer::step_module`](crate::train::trainer::Trainer::step_module) 只面向 `dyn Module`，`train` 依赖 `prof` 单向，不回引 `nn`。
+
+### 19.42.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/prof/module.rs` | `import_tensors` L76 | 对称 `import_grads` 的张量回填端口：递归按名把参数集内更新后权重 `set_tensor` 回层参数，几何形状对账前置；集内未登记参数保持原张量；子树递归命中。 |
+| `src/train/trainer.rs` | `step_module` L120 | 层树编排轨：`collect_parameters` 汇集层树 → `zero_grad` → 前向闭包产 [`TrainStep`](crate::train::trainer::TrainStep) → `GradGraph::backward` 落集 → 调度器回填 lr → `Optimizer::step` 更新集 → `import_grads` / `import_tensors` 双回填层实例，步数 +1。 |
+| `src/train/trainer.rs` | `trainer_step_module_updates_layer_parameters` L213 | 一步闭环对拍：`ModuleTree` 叶子 w=2.0、固定梯度 0.5、SGD lr=0.1，step_module 后层内梯度 0.5、权重 1.95 与解析值对账。 |
+| `src/prof/module.rs` | `module_import_tensors_recurses_into_child` L318 | 三层树 `x/w/v` 新权重经递归回填分别命中 3.1/2.2/1.3。 |
+| `src/prof/module.rs` | `module_import_tensors_rejects_shape_mismatch` L345 | 参数 `[2]` 收到 `[3]` 张量，`import_tensors` 返回形状错误。 |
+
+设计要点：
+- **双轨并存**：既有 `step`（独立 `ParameterSet`）轨保持不变；`step_module` 为层树轨，两轨复用同一优化器 / 调度器 / 反传引擎，不复制管线。
+- **职责单向**：汇集 / 回填是参数树职责（`prof::Module`），编排顺序是训练器职责（`train::Trainer`）；前向录制仍由闭包交付已登记图，编排层不伪造自动微分链。
+- **借用分段**：汇集只读借层构造独立集，回填阶段再取 `&mut dyn Module`，两段借用不重叠；张量 / 梯度均视图句柄克隆，不复制存储字节。
+
+### 19.42.3 口径与安全审计
+
+- 回填张量前几何对账：`src.tensor().shape() != param.tensor().shape()` 返回 `shape_mismatch`，不把异形权重写进参数。
+- 集内未登记参数跳过；层参数名在集内查不到不报错（与 `backward` 未知叶子、`import_grads` 同口径）。
+- 优化器状态（动量 / Adam 矩）由优化器自身 `HashMap` 按参数名持有，跨步保留；层树回写只搬张量与梯度，不回写优化器状态槽。
+- 依赖方向：`prof::module` 依赖 `prof::parameter`；`train::trainer` 依赖 `prof::module` 与 `prof::parameter`；未引入 `train → nn` 反向引用。
+- 无 `unsafe`；递归深度沿用既有参数树遍历口径。
+
+### 19.42.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 汇集 / 梯度回填 / 张量回填三个参数树端口对称内聚；编排轨与独立集轨复用同一反传 / 优化器内核；`dyn Module` 对象安全，无按层族 `match`。 |
+| 配置化 | 8 | 优化器 / 调度器配置沿用既有档案；本轮未新增参数组、梯度分片或回填策略配置，重名消歧仍靠裸名唯一。 |
+| 功能闭环 | 9 | 层树一步：汇集 → 反传 → 优化步进 → 权重 / 梯度回层全链对拍通过；子树递归回填命中；层树自动前向派发、跨批次梯度累积未接。 |
+| 性能 | 9 | 张量句柄克隆共享存储；回填线性扫描参数表；汇集不复制字节；参数表哈希索引沿用旧 P2 预留。 |
+| 可验证对拍 | 10 | 层内权重 1.95（2.0 − 0.1·0.5）与梯度 0.5 逐元素对账；子树三参数 3.1/2.2/1.3 命中；异形张量拒绝写入。 |
+| 安全边界 | 10 | 形状对账前置；未登记参数跳过；借用分段；无 `unsafe`。 |
+| 精简度 | 9 | 一个回填端口 + 一个编排方法落既有模块；未新增文件、未第二套训练管线；测试复用既有 ConstAdjoint 与夹具。 |
+| 测试覆盖 | 8 | 覆盖层树一步更新、子树张量回填、形状拒绝；真实 Linear 层经 `step_module` 的串联闭环、冻结参数跳过回填、优化器状态跨步保留未独立构造用例。 |
+| 文档同步 | 9 | 契约注释与本回执锚点一致；仓内无独立训练编排 README 单页。 |
+| 分层依赖 | 10 | 未形成上层反向引用；编排器只依赖 `prof` 参数树契约与中立执行面。 |
+
+### 19.42.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍：
+- `trainer_step_module_updates_layer_parameters`：`ModuleTree` 叶子经 `step_module` 跑 SGD 一步，层内权重回写到 1.95、梯度 0.5。
+- `module_import_tensors_recurses_into_child`：三层树权重递归回填命中。
+- `module_import_tensors_rejects_shape_mismatch`：异形张量回填拒绝。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1070 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）0 failed（`--skip comm::`，43 个 comm 用例过滤）；其余 workspace crate 0 failed。
+- `cargo clippy --lib`（default 与 `remote-tls,remote-hole`）均 0 error / 0 warning；`cargo fmt --all --check` clean。
+- **remote feature 口径**：`--features remote-tls,remote-hole` 下 lib 测试 1070 passed / 0 failed，与 default 口径一致。
+- **并行在制品口径**：`src/comm/*`、`src/serve/*` 属另一并行会话改动，本轮未越界触碰；上表为排除 comm loopback 用例后的绿快照。
+
+### 19.42.6 本轮诚实边界
+
+- **层树前向仍由闭包编排**：`step_module` 只自动完成汇集 / 反传 / 优化 / 回填，层内算子前向与图登记仍由调用方闭包完成；编排器未按层树拓扑自动派发子层前向。
+- **真实层串联闭环未在同一例对拍**：`step_module` 轨用 `ModuleTree` 叶子 + ConstAdjoint 验证管线；Linear tracked 录制链在 `nn/layers.rs` 对拍，两条通路尚未在同一个端到端用例里串联。
+- **按名匹配未做点分路径消歧**：回填以裸参数名匹配，子树重名参数未走 `state_dict` 式 `parent.child.param` 路径对账（沿用 §19.41.6 第三条）。
+- **优化器状态不回写层**：动量 / Adam 矩由优化器按名自持，层实例只持有张量与梯度槽；参数状态序列化 / 跨会话恢复未接。
+- **其余族 adjoint、JS 梯度、设备侧梯度、epoch / 数据集 / 梯度累积**：沿用 §19.40.6 / §19.41.6 既有边界，本轮未越界。
+- 改动全部留在工作树，未 git commit。
+
+## 19.43 参考内核 adjoint 扩充回执（2026-12-04 round58，Gate / TrapMix 链式法则反向规则）
+
+### 19.43.1 背景与对标
+
+承接 §19.40.1 已挂的 17 族参考 adjoint 之后，OpKind 内仍有前向公式明确、可复用既有 SiLU / 广播归约 helper 的门控与混合族未挂反向规则，反传落到 `NoopGrad`。本轮从中挑两族确定性纯代数算子补齐链式法则：
+
+- **Gate（SwiGLU 门控）**：前向 `out = silu(gate) · up`；反向 `grad_up = silu(gate) · gout`，`grad_gate = silu'(gate) · up · gout`。
+- **TrapMix（时间步混合）**：前向 `out = trap · cur + (1 − trap) · prev`；反向 `grad_cur = trap · gout`，`grad_prev = (1 − trap) · gout`，`grad_trap = (cur − prev) · gout`。
+
+范式对标 Burn `Activation` 与其导数对偶、PyTorch `torch.nn.functional.silu` 反向；本轮不取框架式按算子族大 `match` 分发，每族内聚为独立 `Adjoint` 结构由内核 `adjoint()` 钩子挂出，反向复用既有 `mul_grad_broadcast`（乘后沿广播维 `reduce_to` 归约到目标形状）与 `silu_backward_grad`，不新写归约 / 导数内核。
+
+### 19.43.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/reference.rs` | `saved_three` L1899 | 三输入 saved 快照解包 helper，按 `UnsupportedDtype` / 槽数对账，TrapMix 复用。 |
+| `src/reference.rs` | `silu_view` / `silu_view_typed` L2565 | 由门控前向值重算同形 `silu(x)` 视图，F32/F64 typed 下钻，`UnsupportedDtype` 边界。 |
+| `src/reference.rs` | `one_minus_view` / `one_minus_view_typed` L2583 | 逐元素 `1 − x` 同形视图，供 TrapMix `(1−trap)` 乘子。 |
+| `src/reference.rs` | `sub_view` / `sub_view_typed` L2603 | 逐元素 `a − b` 同形视图，供 TrapMix `(cur − prev)` 乘子。 |
+| `src/reference.rs` | `GateAdjoint` L2620 | 门控反向：`grad_up = silu(gate)·gout`，`grad_gate = silu'(gate)·up·gout`；返回顺序 `[grad_gate, grad_up]` 与输入一致；广播维归约到各输入形状。 |
+| `src/reference.rs` | `TrapMixAdjoint` L2640 | 混合反向：`grad_cur = trap·gout`、`grad_prev = (1−trap)·gout`、`grad_trap = (cur−prev)·gout`；返回顺序 `[grad_trap, grad_cur, grad_prev]`。 |
+| `src/reference.rs` | `RefGate::adjoint` L2685 / `RefTrapMix::adjoint` L3308 | 两内核补 `adjoint()` 钩子，分别挂 `Some(Box::new(GateAdjoint))` / `Some(Box::new(TrapMixAdjoint))`。 |
+| `src/reference.rs` | tests  kernels 导入清单 L3801 | 补 `GateAdjoint`、`TrapMixAdjoint` 显式导入（tests mod 不经 `super::*` 见 kernels 内 `pub(crate)` 结构）。 |
+| `src/reference.rs` | `gate_adjoint_chain_rule` L5143 | 对拍：gate `[0,1]`、up `[2,3]`、gout `[1,1]`；`grad_up ≈ [0, 0.7310586]`，`grad_gate ≈ [1.0, 0.9276707·3.0]`。 |
+| `src/reference.rs` | `trap_mix_adjoint_chain_rule` L5160 | 对拍：trap `[0.25,0.5]`、cur `[4,6]`、prev `[2,1]`、gout `[1,1]`；`grad_cur=[0.25,0.5]`、`grad_prev=[0.75,0.5]`、`grad_trap=[2.0,5.0]`。 |
+
+设计要点：
+- **复用既有导数与归约**：门控导数走 `silu_backward_grad`，所有乘子乘积走 `mul_grad_broadcast`，新增代码只提供前向值的重算视图，不复制广播归约逻辑。
+- **返回槽位对齐输入**：两族返回 `Vec<TensorView>` 槽序与前向输入顺序一一对应，反传引擎按 `GradEdge{node,slot}` 归槽，不依赖位置约定之外的隐式映射。
+- **视图零拷贝**：重算视图基于输入快照元素迭代产出同形 `TensorView`，不触碰设备存储；反向全程 host 参考档口径。
+
+### 19.43.3 口径与安全审计
+
+- 视图 helper 对 F32/F64 双精度下钻；其他 dtype 回 `UnsupportedDtype`，与既有 `unary`/`read_view` 口径一致。
+- 广播乘子乘积经 `mul_grad_broadcast` 末尾 `reduce_to` 归约到目标输入形状，形状对账前置；同形一维对拍无广播维。
+- saved 快照由 `saved_two` / `saved_three` 槽数对账，缺槽返回 `FrameError`，不越界读视图。
+- 依赖方向：两 Adjoint 位于 `reference::kernels`，只复用同 mod 既有 helper，未上引 `nn` / `train`；无 `unsafe`。
+- 未新增配置族；算子注册 / 内核派发沿用既有注册表，本轮只补内核侧反向钩子。
+
+### 19.43.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 每族反向独立成 `Adjoint` 结构，内核 `adjoint()` 钩子挂出；无按族 `match`，复用通用广播归约与 SiLU 导数 helper。 |
+| 配置化 | 7 | 反向规则由内核邻接携带，无新增超参；视图 helper 为内部纯函数，未下沉档案配置。 |
+| 功能闭环 | 9 | Gate / TrapMix 两族前向公式的全输入梯度均闭合；门控两路、混合三路梯度槽位与输入对齐；时序扫描 / 路由选通 / 集合通信 / 量化族仍未挂。 |
+| 性能 | 9 | 重算视图 host 迭代，零设备拷贝；广播归约复用既有线性 reduce；反向不重复保存前向权重之外的中间量。 |
+| 可验证对拍 | 10 | SiLU 导数解析值对账（silu'(0)=0.5、silu'(1)≈0.9276707）；TrapMix 三路梯度精确到位 `[0.25,0.5]/[0.75,0.5]/[2,5]`。 |
+| 安全边界 | 10 | dtype 边界回 `UnsupportedDtype`；saved 槽数对账；形状归约前置；无 `unsafe`。 |
+| 精简度 | 9 | 两 Adjoint + 三视图 helper + 两个钩子，未新增文件、未第二套反向管线；测试复用既有 `view_f32`/`read_f32` 夹具。 |
+| 测试覆盖 | 8 | 覆盖两族同形一维链式法则；广播维（标量乘向量、宽维归约）、F64 路径未独立构造对拍。 |
+| 文档同步 | 9 | 注释标注前向公式与反向分量；本回执锚点与符号一致。 |
+| 分层依赖 | 10 | 反向实现内聚参考档，未形成跨层反向引用。 |
+
+### 19.43.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍：
+- `gate_adjoint_chain_rule`：门控两路梯度对拍。
+- `trap_mix_adjoint_chain_rule`：时间混合三路梯度对拍。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1072 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）0 failed（`--skip comm::`，43 个 comm 用例过滤，7 ignored）；其余 workspace crate 0 failed。
+- `cargo clippy --lib`（default 与 `remote-tls,remote-hole`）均 0 error / 0 warning；`cargo fmt --all --check` clean。
+- **remote feature 口径**：`--features remote-tls,remote-hole` 下 lib 测试 1072 passed / 0 failed，与 default 口径一致。
+- **并行在制品口径**：`src/comm/*`、`src/serve/*` 属另一并行会话改动，本轮未越界触碰。
+
+### 19.43.6 本轮诚实边界
+
+- **剩余未挂 adjoint 族**：Gemv / RoPE / Attention / Conv1dCausal / SsmScan / MimoScan / Split / MimoRankProj / MimoGate / RouteTopK / Quantize / Dequantize / AllReduce / AllGather / ReduceScatter / Broadcast 仍走 `NoopGrad`；时序扫描状态梯度、路由选通离散索引、集合通信对偶、量化 STE 伪梯度规则复杂，留后续轨。
+- **广播 / F64 对拍缺口**：本轮两例同形一维；标量广播到宽维、F64 反向路径未独立构造用例，依赖既有 `mul_grad_broadcast`/typed helper 的通用覆盖。
+- **前向输入 x 仍为常量边**：特征输入不回流梯度；设备侧梯度、JS 散度梯度、epoch / 数据集 / 梯度累积等沿用 §19.40.6 / §19.41.6 / §19.42.6 既有边界，本轮未越界。
+- 改动全部留在工作树，未 git commit。
+
+## 19.44 参考内核 adjoint 扩充回执（2026-12-04 round59，Gemv 矩阵向量乘 + Split 段切反向规则）
+
+### 19.44.1 背景与对标
+
+承接 §19.43.1 已挂的 19 族参考 adjoint，本轮再从剩余族里挑两族前向公式明确、可内聚为纯 host 反传的线性 / 结构算子补齐链式法则：
+
+- **Gemv（矩阵向量乘）**：前向 `out = A·x`，`A [M,K]`、`x [K]`、`out [M]`；反向 `grad_A[i,p] = gout[i]·x[p]`（外积 `[M,K]`），`grad_x[p] = Σ_i A[i,p]·gout[i]`（`Aᵀ·gout` `[K]`）。与既有 `MatmulAdjoint` 同构，只是 gout 为一维、无 N 维归约。
+- **Split（轴段切分）**：前向沿轴 `axis` 取 `[lo, hi)` 段；反向把段梯度回填到原张量对应区间，轴外其余位置填零。`bounds=[axis,lo,hi]` 是整数常量配置边，不回流梯度，返回槽只对应可微输入 `x`。
+
+范式对标 Burn 线性层矩阵 / 向量两路梯度、PyTorch `torch.split` 分段梯度回拼；本轮不取按算子族大 `match`，每族独立 `Adjoint` 结构由内核 `adjoint()` 钩子挂出，反传内聚在 host 参考档，不复制归约 / 坐标映射内核。反传槽位与图记录的可微入边按位置 zip（`GradGraph::backward` L132），常量边不占梯度槽。
+
+### 19.44.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `src/reference.rs` | `gemv_grad_a` L909 | host 外积反传：`grad_A[i,p] = gout[i]·x[p]`，gout `[M]`、x `[K]` → `[M,K]`；一维形状对账前置。 |
+| `src/reference.rs` | `gemv_grad_x` L927 | host 向量反传：`grad_x[p] = Σ_i A[i,p]·gout[i]`，A `[M,K]`、gout `[M]` → `[K]`。 |
+| `src/reference.rs` | `split_grad_put` L296 | host 段梯度回填：零初始化原形状，遍历段坐标映射回原轴坐标（`coord[axis]+=lo`）写回，轴外保留零；轴宽与其余维对账。 |
+| `src/reference.rs` | `GemvAdjoint` L2241 | 矩阵向量乘反向：`grad_A` 外积、`grad_x` 转置乘；返回顺序 `[grad_A, grad_x]` 与输入 `[A, x]` 对齐；F32/F64 typed 下钻。 |
+| `src/reference.rs` | `gemv_grad_typed` L2260 | typed 下钻：读 gout/A/x 三 Slice，调两路 host 梯度 helper，`write_view` 回设备视图。 |
+| `src/reference.rs` | `SplitAdjoint` L2778 | 段切反向：saved `[x, bounds]`，`read_ids` 解 `[axis,lo,hi]`；段梯度回填原形状；`bounds` 常量边不占返回槽，返回 `vec![grad_x]`。 |
+| `src/reference.rs` | `split_grad_typed` L2803 | typed 下钻：读 gout Slice 与 x 原形状，`split_grad_put` 回填成同形梯度。 |
+| `src/reference.rs` | `RefGemv::adjoint` / `RefSplit::adjoint` | 两内核补 `adjoint()` 钩子，分别挂 `Some(Box::new(GemvAdjoint))` / `Some(Box::new(SplitAdjoint))`。 |
+| `src/reference.rs` | `gemv_adjoint_chain_rule` L5335 | 对拍：A `[2,2]=[1,2,3,4]`、x `[5,6]`、gout `[1,1]`；`grad_A=[5,6,5,6]`，`grad_x=[4,6]`。 |
+| `src/reference.rs` | `gemv_kernel_exposes_adjoint` L5347 | 钩子挂载断言：`adjoint.name()=="gemv"`。 |
+| `src/reference.rs` | `split_adjoint_chain_rule` L5352 | 对拍：x `[2,4]`、轴 1 段 `[1,3)`、段 gout `[0.1,0.2,0.3,0.4]`；`grad_x=[0,0.1,0.2,0, 0,0.3,0.4,0]`，区间外填零。 |
+| `src/reference.rs` | `split_kernel_exposes_adjoint` L5368 | 钩子挂载断言：`adjoint.name()=="split"`。 |
+
+设计要点：
+- **与矩阵乘反向同族模式**：Gemv 复用 Matmul 的「读三 Slice → typed 下钻 → 两路 host 梯度 → 回写视图」结构，只是 host helper 按一维 gout 重写，不强行套二维归约。
+- **结构算子零拷贝回填**：Split 不乘不加，只把段梯度按坐标放回原形状；零初始化保证未切到的轴外位置不残留垃圾值。
+- **常量边显式不入槽**：`bounds` 是 I32 段表配置，Adjoint 返回单槽；与图轨「可微入边 zip」口径一致，避免给配置边造空梯度槽。
+
+### 19.44.3 口径与安全审计
+
+- Gemv 形状对账：A 须二维、x/gout 须一维；`x.dims[0]==K`、`gout.dims[0]==M`，不符返回 `mismatch`。
+- Split 形状对账：`axis < src.rank`、段宽 `gout.dims[axis]==hi-lo`、非轴维两侧相等；越界 / 异形返回错误。
+- bounds 经 `read_ids` 读 I32，非 I32 回 `UnsupportedDtype`；槽数 `[axis,lo,hi]` 不足回 `InvalidState`。
+- F32/F64 双精度下钻；其他 dtype 回 `UnsupportedDtype`，与既有 Adjoint 口径一致。
+- 依赖方向：两 Adjoint 位于 `reference::kernels`，复用同 mod 既有 helper 与 host 坐标工具，未上引 `nn` / `train`；无 `unsafe`。
+
+### 19.44.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 10 | 两族反向独立成 `Adjoint` 结构，内核钩子挂出；无按族 `match`；Gemv 复用 Matmul typed 下钻骨架，Split 复用 host 坐标映射工具。 |
+| 配置化 | 7 | 段表 bounds 由前向视图携带，反向只读不写；本轮未新增超参或档案配置。 |
+| 功能闭环 | 9 | Gemv 权重 / 向量两路梯度闭合；Split 段梯度回填原形状、轴外填零；RoPE/Attention/Conv/Scan/路由/通信/量化族仍未挂。 |
+| 性能 | 9 | host 三重循环按 M·K / M·K 规模；外积与转置乘无冗余中间张量；Split 单次遍历段元素回填，零初始化原形状。 |
+| 可验证对拍 | 10 | Gemv `grad_A=[5,6,5,6]`、`grad_x=[4,6]` 解析值精确对账；Split 段内 0.1/0.2/0.3/0.4 落位、轴外四位精确为零。 |
+| 安全边界 | 10 | 形状 / 轴 / dtype / 槽数前置对账；常量边不造梯度槽；无 `unsafe`。 |
+| 精简度 | 9 | 两 Adjoint + 两 typed helper + 三个 host helper + 两钩子；未新增文件、未第二套反传管线；测试复用既有夹具。 |
+| 测试覆盖 | 8 | 覆盖 Gemv 二维 A 一维 x、Split 二维轴切段回填与钩子挂载；Gemv 非方阵、Split 轴 0 / 高维、F64 路径未独立构造用例。 |
+| 文档同步 | 9 | 注释标注前向公式与反向分量、常量边口径；本回执锚点与符号一致。 |
+| 分层依赖 | 10 | 反向实现内聚参考档，未形成跨层反向引用。 |
+
+### 19.44.5 测试与基线（实跑刷新，clean 重建后）
+
+本轮新增对拍：
+- `gemv_adjoint_chain_rule`：矩阵向量乘两路梯度对拍。
+- `gemv_kernel_exposes_adjoint`：Gemv 钩子挂载。
+- `split_adjoint_chain_rule`：段切分段梯度回填对拍。
+- `split_kernel_exposes_adjoint`：Split 钩子挂载。
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（skip `comm::`） | 1076 | 0 | 7 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| cli | 23 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后，`cargo test --lib`（default）0 failed（`--skip comm::`，43 个 comm 用例过滤，7 ignored）；其余 workspace crate 0 failed。
+- `cargo clippy --lib`（default 与 `remote-tls,remote-hole`）均 0 error / 0 warning；`cargo fmt --all --check` clean。
+- **remote feature 口径**：`--features remote-tls,remote-hole` 下 lib 测试 1076 passed / 0 failed，与 default 口径一致。
+- **并行在制品口径**：`src/comm/*`、`src/serve/*` 属另一并行会话改动，本轮未越界触碰。
+
+### 19.44.6 本轮诚实边界
+
+- **剩余未挂 adjoint 族**：RoPE / Attention / Conv1dCausal / SsmScan / MimoScan / MimoRankProj / MimoGate / RouteTopK / Quantize / Dequantize / AllReduce / AllGather / ReduceScatter / Broadcast 仍走 `NoopGrad`；旋转位置编码的角度对偶、注意力键值梯度、时序扫描状态梯度、路由离散索引、集合通信对偶、量化 STE 伪梯度规则复杂，留后续轨。
+- **对拍覆盖缺口**：Gemv 仅非对称 `[2,2]` 方阵例；Split 仅轴 1 二维例；非方阵、轴 0、高维、F64 反向路径未独立构造用例，依赖既有 helper 通用覆盖。
+- **图轨接线未扩展**：本轮补的是参考档 `Adjoint` 规则与内核钩子；Trace 录制侧把 Split bounds 作为常量边、Gemv 两输入入边的图轨登记尚未在端到端用例串联。
+- **前向输入 x 仍为常量边**、设备侧梯度、JS 散度梯度、epoch / 数据集 / 梯度累积等沿用 §19.40.6 / §19.41.6 / §19.42.6 / §19.43.6 既有边界，本轮未越界。
+- 改动全部留在工作树，未 git commit。
+
+## 19.45 通信 / 服务族归并回执（2026-12-04 round60，comm·serve 平铺 bin 三文件 + TcpServer 迁移）
+
+### 19.45.1 背景与对标
+
+承接 §19.44 后，对原顶层 `src/comm`（9 文件）与 `src/serve`（5 文件）做深度归并重构。范式对标：
+
+- **Burn**：后端端口 trait 留在中立 core，具体网络 / 设备实现落后端 crate；core 不反向依赖后端装配。
+- **vLLM / Triton 风格分层**：线协议（字节编解码）、传输（连接 / 流原语）、通信器（集合 / P2P 算法与后端选型）三层分离；协议层不绑流类型，传输层不持集合语义，后端层只做装配 concrete。
+- **本仓取舍**：受单 crate + bin/lib 可见性硬约束——纯叶子无张量 / 设备依赖的坐标校验与锁中毒映射下沉 `std`；网络通信 concrete 与线协议落 bin `cli`；通信端口 trait 与服务 DTO / 服务端口 / 部署配置留 lib。lib 不能反向引用 bin，故服务 DTO、`InferenceService` 端口、`ServeConfig` 必须留 lib，唯一可迁 bin 的是纯 TCP 传输件 `TcpServer`。
+
+最终 bin 侧三文件（上限 3）：
+
+| 文件 | 职责 |
+| --- | --- |
+| `cli/wire.rs` | 线协议：`MessageKind` / `Envelope` / `TensorFrame` / `HttpMethod` / `HttpRequest` / `HttpResponse` 自描述字节帧编解码，不绑流、不持连接状态。 |
+| `cli/transport.rs` | TCP 传输：连接状态机 `ConnState`、按 peer 分锁 `ConnectionTable`、信封收发原语、推理服务端 `TcpServer<S: InferenceService>`。 |
+| `cli/protocol.rs` | 通信后端装配：`LocalCommunicator`（进程内集合 / P2P / 屏障）、`RpcCommunicator`（TCP RPC P2P）、`CommBackend` / `CommConfig` 后端选型工厂。 |
+
+### 19.45.2 锚点与改动
+
+| 文件 | 锚点 | 改动 |
+| --- | --- | --- |
+| `cli/wire.rs` | `Envelope` / `TensorFrame` / `Http*` | 合并旧 `comm/envelope.rs`、`comm/frame.rs`、`comm/http.rs` 线协议；抽公共 `line_tokens` / `decode_payload`（`HeadBody` 别名）消除请求 / 响应首行与头块解析重复；`#[cfg(test)] mod fixtures` 内聚同语义最小夹具。 |
+| `cli/transport.rs` | `ConnState` / `PeerConnection` / `ConnectionTable` | 合并旧 `comm/connection.rs` 连接状态机与按 peer 分锁连接矩阵；合法转移表显式登记，非法转移回 `InvalidState`；复用 `std::stream` 前缀帧与 `std::coord` 坐标校验。 |
+| `cli/transport.rs` | `TcpServer<S>` | 自旧 `serve/server.rs` 迁入：`bind` / `local_addr` / `handle_stream` / `accept`；同步整段与逐片段两通道；服务端 `max_tokens` 钳制；尾字节不一致拒绝。 |
+| `cli/protocol.rs` | `LocalCommunicator` / `RpcCommunicator` / `CommBackend` / `CommConfig` | 合并旧 `comm/local.rs`、`comm/rpc.rs`、`comm/factory.rs`；集合四槽数组化为 `collectives: [Mutex<Arc<Round>>; 4]`（`REDUCE/GATHER/SCATTER/BROADCAST` 常量下标），去掉四个重复字段与重复构造；RPC 后端由 `transport` 归回本文件，名实相符。 |
+| `std/coord.rs` | `validate_rank_world` / `validate_peer` / `lock_mutex` | 坐标边界校验与锁 poison 静默映射下沉共享叶子，通信 / 传输两侧复用。 |
+| `std/stream.rs` | `read_prefixed` / `write_prefixed` | 长度前缀帧读写提 `pub`，供 bin 传输件复用。 |
+| `std/wire.rs` | `Cursor` / `Writer` | 游标 / 写出器提 `pub`；补 `Cursor::is_empty` 消 `len_without_is_empty`。 |
+| `api/communicator.rs` | `Communicator` / `CollectiveCommunicator` / `P2PCommunicator` / `ReduceOp` | 端口契约留 lib，bin 只依赖 trait，不反向暴露 concrete。 |
+| `engine` 根 | `GenerateRequest` / `StreamChunk` / `GenerateResponse` / `ServeConfig` / `InferenceService` / `EngineService` | 服务 DTO / 端口 / 配置留 lib（内联 `engine` 根），不随传输件迁 bin。 |
+
+删除（工作树物理移除，git 记录为 `D`）：旧 `src/comm/` 九文件、旧 `src/serve/` 五文件、旧 `src/cli/comm/` 子目录。
+
+### 19.45.3 口径与安全审计
+
+- **分层单向依赖**：`protocol → transport → wire`；三文件只向下游 lib 公开端口（`api::communicator`、`engine` 服务端口与 DTO、`std` 基座），lib 内无任何 `cli` / bin 引用。
+- **可见性**：被 bin 复用的 `std` 件提 `pub`；`pub(crate)` 件不跨 crate 暴露；lib test 夹具不进 rlib，bin 测试在 `wire.rs` 内聚 `#[cfg(test)] fixtures`。
+- **前置对账**：rank/world/peer 坐标越界、形状不符、请求帧尾随字节、不支持 dtype / 设备句柄均显式回 `FrameError`，不编伪聚合数值。
+- **无 `unsafe`**：整族纯 `std`，无第三方 RPC / HTTP / FFI 依赖；锁中毒经 `coord::lock_mutex` 映射为错误。
+- **命名收口**：旧含糊缩写 `comm` 废弃；bin 三文件按 `wire` / `transport` / `protocol` 命名，lib 端口仍为 `api::communicator`。
+
+### 19.45.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | --- | --- |
+| 架构抽象 | 9 | 端口 trait 中立留 lib，concrete 落 bin；三层按协议 / 传输 / 后端职责分离，泛型 `TcpServer<S: InferenceService>` 接服务端口；`protocol` 与 `wire` 命名职责仍有少量语义重叠。 |
+| 配置化 | 8 | `CommBackend` 枚举 + `CommConfig` 配置对象 + `build()` 工厂装配；后端超参档案化程度有限，RPC endpoint 表尚未接 TOML 档案。 |
+| 功能闭环 | 8 | 进程内集合 / P2P / 屏障、TCP P2P 回环、服务端同步 / 流式 / 钳制 / 尾字节拒绝均闭合；跨进程集合握手、accept 线程池、超时、鉴权为后续桩。 |
+| 性能 | 8 | 按 peer 独立分锁，同 peer 串行、异 peer 不阻塞；前缀帧与游标复用基座；未做连接池复用、零拷贝与批量归约优化。 |
+| 可验证对拍 | 10 | 信封 / 张量帧 / HTTP 往返形状与数值精确对账；RPC 回环 `[2,2]` 四值一致；服务端同步响应、逐片段帧、`max_tokens` 钳制、尾字节拒绝四例闭环。 |
+| 安全边界 | 10 | 坐标 / 形状 / 尾字节 / dtype / 槽数前置对账；常量配置边不造空槽；无 `unsafe`；锁 poison 映射错误。 |
+| 精简度 | 8 | 旧 14 文件归并为 bin 三文件（2283 行，生产 ≈1379 / 测试 ≈904）；集合算法、连接状态机、协议编解码为实质逻辑非重复，不可再压。 |
+| 测试覆盖 | 8 | local 17 + factory 3 + rpc 2 + connection 5 + server 4 + wire 13；窄浮点、设备侧句柄、非 0 维拼接、高维形状路径未独立构造用例。 |
+| 文档同步 | 9 | CLI README 分层图与文件表已同步三文件符号 / 职责；本回执锚点与磁盘路径一致。 |
+| 分层依赖 | 10 | bin→lib 单向，lib 不引 bin；端口契约在 `api`，装配 concrete 在 `cli`。 |
+
+### 19.45.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | --- | --- | --- |
+| lib（default） | 1071 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1071 | 0 | 7 |
+| bin `llm` | 68 | 0 | 0 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后：`cargo test --lib` 与 `--features remote-tls,remote-hole` 均 0 failed（7 ignored）；`cargo test --bin llm` 0 failed；`cargo test --workspace` 全 crate 0 failed。
+- `cargo clippy --lib`（default 与 remote）、`cargo clippy --bin llm` 均 0 error / 0 warning；`cargo fmt --all --check` clean。
+- **基线差值口径**：lib 由上一基线 1075 → 1071，差 4 为 `TcpServer` 四例回环测试迁入 bin；bin 64 → 68，对应 +4。
+
+### 19.45.6 本轮诚实边界
+
+- **减量口径不凑百分比**：旧 `comm`+`serve` HEAD 合计 3141 行（含测试）；新 bin 三文件 2283 行（生产 ≈1379 / 测试 ≈904）。其中旧 `serve` 的 protocol(281) + service(227) + config(122) 共 630 行是 DTO / 端口 / 配置，受 lib 不可反向引用 bin 约束留 lib（内联 `engine` 根），未计入 bin 减量；测试为对拍资产不可砍。剩余生产代码多为集合算法、连接状态机、协议编解码等实质逻辑，非可删重复。
+- **跨进程集合族为桩**：`RpcCommunicator` 的 all_reduce / all_gather / reduce_scatter / broadcast / barrier 与跨进程集合握手返回 `NotImplemented`；NCCL / MPI 为 feature 门控槽位，仓内不引 FFI / 系统库。
+- **服务端并发 / 治理未落地**：阻塞 accept 循环、线程池派发、连接超时、鉴权、真实 HTTP/JSON 文本协议为后续适配点，本轮只提供 bind 与单连接处理原语。
+- **后端入口未接线**：三文件 concrete 后端与线协议先行对拍覆盖，`#![allow(dead_code)]` 模块级豁免待 CLI 生产入口装配接线后移除。
+- 改动全部留在工作树，未 git commit。
+
+## 19.46 全仓深度减码盘点与 P0/P1 探查回执（2026-12-04 round61，基线冻结 + 薄壳抽取实测回退）
+
+### 19.46.1 背景与对标
+
+承接 §19.45 comm/serve 归并后，按新诉求对全仓做深度重构减码：契约抽象 / 泛型 / 配置化 / 既有宏范式回收重复样板，提升复用与命名规范，目标整体降码。范式对标：
+
+- **Burn**：`Backend` trait 泛型静态分派，`#[derive(Config/Module)]` 过程宏自动生成装配与 trait 实现；配置 struct + `init(device)` 工厂。
+- **enum_dispatch**：同质实现族包进枚举生成 match 分派，消去 `dyn` vtable 与手写分派壳。
+- **本仓约束**：纯 std 生产依赖（仅 `toml`/`sha2`），无过程宏、无 serde derive；只能手写 `macro_rules!` + 公共泛型 helper + 档案化枚举/工厂；bin/lib 可见性硬约束；对拍测试资产不砍；不编伪实现。
+- **仓内可复用范本**：`train/loss.rs`、`train/optimizer.rs`、`train/scheduler.rs` 的「封闭轴枚举 + 配置 struct + 叶子纯函数 + 组合器 + `build()` 工厂」三件套；既有 25 个 `macro_rules!` 已覆盖层 / 标量 / 线读写 / 后端端口 / 参考内核 / 枚举名 / 档案合并族。
+
+### 19.46.2 锚点与改动
+
+本轮为盘点与探查轮，**未落地生产代码**；产出盘点方案文档 `docs/refactor-code-reduction-audit-2026-12-04.md`。
+
+| 动作 | 锚点 | 结论 |
+| --- | --- | --- |
+| 基线冻结 | 全仓 122 个 `.rs` | prod 35752 / test 23145 / 注释 4960 / 空行 5418，合计 58897；模块分布与生产 Top 单文件入方案文档 §1。 |
+| P0 死件排查 | 各模块私有件 / 注释块 / 重复自由函数 | clippy 0 warning，无注释代码块；残留 `allow(dead_code)` 均为 feature 门控预留槽，不可删；重复 fn 名均为 trait 方法，无同签名自由函数可下沉。 |
+| P1 薄壳抽取实验 | `device/registry.rs` 五族 Archive `from_table` | 抽泛型 `assemble_entries` 覆盖四族同构壳；实测净 +21 行（1420→1441），调用点多行展开 + helper 本体大于被消副本，减行为负；**已整体回退**，registry 回到 1420 行。 |
+| 大族性质判定 | `reference.rs` adjoint / `nn/layers.rs` / `device/driver.rs` / `dtype/codec.rs` | 通用下钻 helper 前几轮已抽出；剩余为各异反向公式、容器/状态层独立前向、七端 FFI 绑定、量化块算法，属实质逻辑非重复样板。 |
+
+### 19.46.3 口径与安全审计
+
+- **基线保持**：回退负贡献抽象后 `cargo clean` 重建，lib 两口径 + bin + workspace 全 0 failed；clippy 0/0；fmt clean。
+- **未删功能 / 未砍测试**：测试 23145 行对拍资产原样保留；feature 门控槽位与预留接线切口原样保留。
+- **分层单向依赖**：本轮无跨层引用新增；lib 不引 bin 约束未破坏。
+- **无 `unsafe`**：探查与实验代码均纯 std；回退后无残留实验符号（`assemble_entries` 已 grep 确认移除）。
+
+### 19.46.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 评分 | 依据 |
+| --- | ---: | --- |
+| 架构抽象 | 8 | 端口 trait 中立、concrete 落 bin；后端/算子经 trait 泛型；档案族尚无统一泛型基。 |
+| 配置化 | 7 | train 三族已是枚举+配置+工厂；device/format/nn 部分装配仍手写。 |
+| 功能闭环 | 8 | 训练反传、图 lowering、选核、远程分片、通信回环闭合；跨进程集合/治理为桩。 |
+| 性能 | 7 | 分锁、前缀帧、参考内核对拍；零拷贝/连接池/批量归约未优化。 |
+| 可验证对拍 | 10 | lib 1071 + bin 68 + testkit 164 + agent 18 + xtask 40 全绿，clean 重建两口径。 |
+| 安全边界 | 10 | 形状/坐标/尾字节/dtype 前置对账；无 unsafe；锁 poison 映射错误。 |
+| 精简度 | 7 | 同质族已宏化；薄壳泛型化实测不减行，剩余物理重复块待相似度定位。 |
+| 测试覆盖 | 8 | 对拍覆盖主干；窄浮点、设备侧句柄、高维形状路径用例偏薄。 |
+| 文档同步 | 9 | 本轮盘点方案文档 + 本回执锚点与磁盘路径一致。 |
+| 分层依赖 | 10 | bin→lib 单向，lib 不引 bin；端口契约在 api。 |
+
+### 19.46.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | ---: | ---: | ---: |
+| lib（default） | 1071 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1071 | 0 | 7 |
+| bin `llm` | 68 | 0 | 0 |
+| testkit | 164 | 0 | 0 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后两口径 lib 均 0 failed（7 ignored）；`cargo test --workspace` 全 crate 0 failed。
+- `cargo clippy --lib`（default 与 remote）、`cargo clippy --bin llm` 均 0 error / 0 warning；`cargo fmt --all --check` clean。
+- 回退后 `device/registry.rs` prod 1420 / test 694，与基线一致；全仓 prod 回到 35752、test 23145。
+
+### 19.46.6 本轮诚实边界
+
+- **「整体降 50%」不可达**：生产 35752 行中七后端 FFI 桥、量化/格式块编解码、参考内核 adjoint、档案字段与不变量、图/VM/形状推导、训练回路为实质功能与算法；前几轮已用 25 个宏与泛型 helper 回收主要同质族。测试 23145 行按口径保留。在不删功能、不删对拍、不编伪实现前提下，可无损回收面为低双位数百分点，强行 50% 只能删后端适配、算法内核或对拍用例，违背安全口径。
+- **薄壳套抽象不减行**：Rust 函数调用多行展开 + helper 本体常大于被消除的三行副本；本轮 registry 实验净 +21 行已回退，后续不再做此类负贡献泛型壳。
+- **真正减行方向**：物理近重复块合并（同一函数/结构两处以上抄录），需逐文件相似度定位后合并为单一实现；列为下一轮 P1/P2 专项（#238 探查结论、#239 待落地）。
+- **未落地生产改动**：本轮结论与计划入方案文档，代码改动仅为可回退的实验，工作树生产代码相对基线无净增减。
+- 改动全部留在工作树，未 git commit。
+
 

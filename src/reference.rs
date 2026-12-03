@@ -291,6 +291,42 @@ pub(crate) mod host {
         })
     }
 
+    /// Split 反传：把段梯度 `gout` 回填到原形状 `src_dims` 的 `[lo, hi)` 区间，轴外其余位置填零。
+    /// `gout` 形状除轴维为 `hi − lo` 外与原张量对齐；返回与原张量同形的梯度。
+    pub(crate) fn split_grad_put<E: HostScalar>(
+        gout: &Slice<E>,
+        src_dims: &[usize],
+        axis: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        if axis >= src_dims.len() {
+            return Err(FrameError::InvalidState(format!(
+                "split grad: axis {axis} out of rank {}",
+                src_dims.len()
+            )));
+        }
+        if gout.dims[axis] != hi - lo {
+            return Err(mismatch(&[gout.dims[axis]], &[hi - lo]));
+        }
+        for (i, (g, s)) in gout.dims.iter().zip(src_dims.iter()).enumerate() {
+            if i != axis && g != s {
+                return Err(mismatch(&gout.dims, src_dims));
+            }
+        }
+        let numel: usize = src_dims.iter().product();
+        let mut out = vec![E::zero(); numel];
+        let mut coord = vec![0usize; src_dims.len()];
+        for flat in 0..gout.elems.len() {
+            unroll_into(&gout.dims, flat, &mut coord);
+            coord[axis] += lo;
+            let src_flat = row_major_index(src_dims, &coord);
+            out[src_flat] = gout.elems[flat];
+            coord[axis] -= lo;
+        }
+        Ok((src_dims.to_vec(), out))
+    }
+
     /// 段表驱动列切：二维宽向量 `[rows, width]` 按八段 `(lo, hi)` 列区间逐段物化。
     ///
     /// 输出顺序对齐段表（`MIMO_BLOCK_SEGS`）；各段保持 `[rows, hi − lo]` 展平形态，
@@ -869,6 +905,47 @@ pub(crate) mod host {
         Ok((vec![m], out))
     }
 
+    /// Gemv 反传 A 路：`out = A·x`，`grad_A[i,p] = gout[i]·x[p]`；gout `[M]`，x `[K]`，输出 `[M,K]`。
+    pub(crate) fn gemv_grad_a<E: HostScalar>(
+        gout: &Slice<E>,
+        x: &Slice<E>,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        if gout.dims.len() != 1 || x.dims.len() != 1 {
+            return Err(mismatch(&[1], &[gout.dims.len(), x.dims.len()]));
+        }
+        let (m, k) = (gout.dims[0], x.dims[0]);
+        let mut out = vec![E::zero(); m * k];
+        for i in 0..m {
+            for p in 0..k {
+                out[i * k + p] = gout.elems[i] * x.elems[p];
+            }
+        }
+        Ok((vec![m, k], out))
+    }
+
+    /// Gemv 反传 x 路：`grad_x[p] = Σ_i A[i,p]·gout[i]`；A `[M,K]`，gout `[M]`，输出 `[K]`。
+    pub(crate) fn gemv_grad_x<E: HostScalar>(
+        a: &Slice<E>,
+        gout: &Slice<E>,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        if a.dims.len() != 2 || gout.dims.len() != 1 {
+            return Err(mismatch(&[2, 1], &[a.dims.len(), gout.dims.len()]));
+        }
+        let (m, k) = (a.dims[0], a.dims[1]);
+        if gout.dims[0] != m {
+            return Err(mismatch(&[m], &[gout.dims[0]]));
+        }
+        let mut out = vec![E::zero(); k];
+        for p in 0..k {
+            let mut acc = E::zero();
+            for i in 0..m {
+                acc = acc + a.elems[i * k + p] * gout.elems[i];
+            }
+            out[p] = acc;
+        }
+        Ok((vec![k], out))
+    }
+
     /// 广播二元逐元素：尾部维度对齐，维度为 1 的一侧广播到另一侧。
     pub(crate) fn binary<E: HostScalar>(
         a: &Slice<E>,
@@ -973,8 +1050,71 @@ pub(crate) mod host {
 
     /// Sigmoid：`1 / (1 + e^{-x})`，用于 Mamba-3 `trap` 两端点门。
     pub(crate) fn sigmoid<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
+        x.elems.iter().map(|&v| sigmoid_value(v)).collect()
+    }
+
+    /// 单元素 sigmoid；一元导数族复用同一闭式。
+    fn sigmoid_value<E: HostScalar>(v: E) -> E {
         let one = E::one();
-        x.elems.iter().map(|&v| one / (one + (-v).exp())).collect()
+        one / (one + (-v).exp())
+    }
+
+    /// Sqrt 反传：`∂√x/∂x = 1/(2√x)`；`grad_x = gout/(2·√x)`。
+    pub(crate) fn sqrt_grad<E: HostScalar>(x: &Slice<E>, gout: &Slice<E>) -> Vec<E> {
+        let two = E::from_f64(2.0);
+        x.elems
+            .iter()
+            .zip(gout.elems.iter())
+            .map(|(&v, &g)| g / (two * v.sqrt()))
+            .collect()
+    }
+
+    /// Recip 反传：`∂(1/x)/∂x = −1/x²`。
+    pub(crate) fn recip_grad<E: HostScalar>(x: &Slice<E>, gout: &Slice<E>) -> Vec<E> {
+        let one = E::one();
+        x.elems
+            .iter()
+            .zip(gout.elems.iter())
+            .map(|(&v, &g)| -g * one / (v * v))
+            .collect()
+    }
+
+    /// Softplus 反传：`∂ln(1+eˣ)/∂x = σ(x)`。
+    pub(crate) fn softplus_grad<E: HostScalar>(x: &Slice<E>, gout: &Slice<E>) -> Vec<E> {
+        x.elems
+            .iter()
+            .zip(gout.elems.iter())
+            .map(|(&v, &g)| g * sigmoid_value(v))
+            .collect()
+    }
+
+    /// Sigmoid 反传：`σ'(x) = σ(x)(1 − σ(x))`。
+    pub(crate) fn sigmoid_grad<E: HostScalar>(x: &Slice<E>, gout: &Slice<E>) -> Vec<E> {
+        let one = E::one();
+        x.elems
+            .iter()
+            .zip(gout.elems.iter())
+            .map(|(&v, &g)| {
+                let s = sigmoid_value(v);
+                g * s * (one - s)
+            })
+            .collect()
+    }
+
+    /// Heavy-tail 反传：`x ≥ 0 → f' = 1`；`x < 0 → f' = 1/(1 − x)²`。
+    pub(crate) fn heavy_tail_grad<E: HostScalar>(x: &Slice<E>, gout: &Slice<E>) -> Vec<E> {
+        let one = E::one();
+        x.elems
+            .iter()
+            .zip(gout.elems.iter())
+            .map(|(&v, &g)| {
+                if v >= E::zero() {
+                    g
+                } else {
+                    g * one / (one - v) / (one - v)
+                }
+            })
+            .collect()
     }
 
     /// Heavy-tail 激活（Mamba-3 数据依赖 `A`）：`x ≥ 0 → 1 + x`；`x < 0 → 1 / (1 − x)`。
@@ -1771,11 +1911,12 @@ mod kernels {
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
-        arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv, heavy_tail,
-        layer_norm, layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate,
-        mimo_rank_proj, mimo_scan, read_ids, read_view, reduce_to, rms_norm, rms_norm_grad, rope,
-        sigmoid, silu, silu_grad, softmax, softmax_grad, softplus, split_slice, ssm_scan, trap_mix,
-        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv,
+        gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm, layer_norm_grad, matmul,
+        matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj, mimo_scan, read_ids, read_view,
+        recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, sigmoid, sigmoid_grad, silu,
+        silu_grad, softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice,
+        sqrt_grad, ssm_scan, trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -1831,6 +1972,17 @@ mod kernels {
         Ok((a, b))
     }
 
+    /// 解包前向保存的三个输入；数量不符按算子名报 arity。
+    fn saved_three<'a>(
+        op: &str,
+        saved: &'a [TensorView],
+    ) -> Result<(&'a TensorView, &'a TensorView, &'a TensorView)> {
+        let [a, b, c] = saved else {
+            return Err(arity(op, 3, saved.len()));
+        };
+        Ok((a, b, c))
+    }
+
     /// 二元逐元素算子骨架：解包两输入 → 读视图 → `binary` 逐元素 → 写回；`op` 为无捕获
     /// 二元函数，`adjoint` 可选。算子只给族名 / 策略函数，执行样板只在本宏臂写一次。
     macro_rules! ref_binary {
@@ -1867,7 +2019,7 @@ mod kernels {
 
     /// 一元逐元素算子骨架：解包单输入 → 读视图 → `unary` 逐元素（形状不变）→ 写回。
     macro_rules! ref_unary {
-        ($struct:ident, $kind:expr, $name:expr, $op:expr) => {
+        ($struct:ident, $kind:expr, $name:expr, $op:expr $(, adjoint = $adj:ident)?) => {
             pub(crate) struct $struct;
 
             impl ReferenceKernel for $struct {
@@ -1887,6 +2039,12 @@ mod kernels {
                     let out = unary(&a, $op);
                     Ok(vec![write_view(&a.dims, &out.elems, ctx.device())?])
                 }
+
+                $(
+                    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+                        Some(Box::new($adj))
+                    }
+                )?
             }
         };
     }
@@ -1937,6 +2095,10 @@ mod kernels {
             let x = read_view::<E>(x)?;
             let (dims, out) = gemv(&a, &x)?;
             Ok(vec![write_view(&dims, &out, ctx.device())?])
+        }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(GemvAdjoint))
         }
     }
 
@@ -2075,6 +2237,42 @@ mod kernels {
         ))
     }
 
+    /// 矩阵向量乘反向：`out = A·x`，`grad_A = gout·xᵀ`（外积），`grad_x = Aᵀ·gout`。
+    pub(crate) struct GemvAdjoint;
+
+    impl Adjoint for GemvAdjoint {
+        fn name(&self) -> &str {
+            "gemv"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("gemv adjoint", grad_out)?;
+            let (a, x) = saved_two("gemv adjoint saved", saved)?;
+            let (grad_a, grad_x) = match gout.dtype() {
+                DType::F32 => gemv_grad_typed::<f32>(gout, a, x)?,
+                DType::F64 => gemv_grad_typed::<f64>(gout, a, x)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(vec![grad_a, grad_x])
+        }
+    }
+
+    fn gemv_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        a: &TensorView,
+        x: &TensorView,
+    ) -> Result<(TensorView, TensorView)> {
+        let g = read_view::<E>(gout)?;
+        let av = read_view::<E>(a)?;
+        let xv = read_view::<E>(x)?;
+        let (da, ga) = gemv_grad_a(&g, &xv)?;
+        let (dx, gx) = gemv_grad_x(&av, &g)?;
+        Ok((
+            write_view(&da, &ga, gout.device())?,
+            write_view(&dx, &gx, gout.device())?,
+        ))
+    }
+
     ref_binary!(
         RefAdd,
         OpKind::Add,
@@ -2089,21 +2287,48 @@ mod kernels {
         |l, r| l * r,
         adjoint = MulAdjoint
     );
-    ref_binary!(RefSub, OpKind::Sub, "sub", |l, r| l - r);
-    ref_binary!(RefScale, OpKind::Scale, "scale", |l, r| l * r);
-    ref_unary!(RefSqrt, OpKind::Sqrt, "sqrt", |v| v.sqrt());
-    ref_binary!(RefMaximum, OpKind::Maximum, "maximum", |l, r| if l > r {
-        l
-    } else {
-        r
-    });
+    ref_binary!(
+        RefSub,
+        OpKind::Sub,
+        "sub",
+        |l, r| l - r,
+        adjoint = SubAdjoint
+    );
+    ref_binary!(
+        RefScale,
+        OpKind::Scale,
+        "scale",
+        |l, r| l * r,
+        adjoint = MulAdjoint
+    );
+    ref_unary!(
+        RefSqrt,
+        OpKind::Sqrt,
+        "sqrt",
+        |v| v.sqrt(),
+        adjoint = SqrtAdjoint
+    );
+    ref_binary!(
+        RefMaximum,
+        OpKind::Maximum,
+        "maximum",
+        |l, r| if l > r { l } else { r },
+        adjoint = MaximumAdjoint
+    );
     ref_binary!(
         RefClampMax,
         OpKind::ClampMax,
         "clamp_max",
-        |l, r| if l > r { r } else { l }
+        |l, r| if l > r { r } else { l },
+        adjoint = ClampMaxAdjoint
     );
-    ref_unary!(RefRecip, OpKind::Recip, "recip", |v| E::one() / v);
+    ref_unary!(
+        RefRecip,
+        OpKind::Recip,
+        "recip",
+        |v| E::one() / v,
+        adjoint = RecipAdjoint
+    );
 
     /// Add 反向：两输入梯度均为上游梯度；广播维按分量求和归约到输入形状。
     pub(crate) struct AddAdjoint;
@@ -2184,6 +2409,234 @@ mod kernels {
         write_view(&reduced.dims, &reduced.elems, gout.device())
     }
 
+    /// 一元逐元素反传通用下钻：`grad_x = f(x, gout)`，形状不变；精度边界同前向参考内核。
+    fn unary_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        x: &TensorView,
+        f: fn(&Slice<E>, &Slice<E>) -> Vec<E>,
+    ) -> Result<TensorView> {
+        let g = read_view::<E>(gout)?;
+        let a = read_view::<E>(x)?;
+        let out = f(&a, &g);
+        write_view(&a.dims, &out, gout.device())
+    }
+
+    fn unary_grad_dispatch(
+        gout: &TensorView,
+        x: &TensorView,
+        f32: fn(&Slice<f32>, &Slice<f32>) -> Vec<f32>,
+        f64: fn(&Slice<f64>, &Slice<f64>) -> Vec<f64>,
+    ) -> Result<TensorView> {
+        match gout.dtype() {
+            DType::F32 => unary_grad_typed::<f32>(gout, x, f32),
+            DType::F64 => unary_grad_typed::<f64>(gout, x, f64),
+            other => Err(FrameError::UnsupportedDtype(other.as_str())),
+        }
+    }
+
+    /// Sqrt 反向：`grad_x = gout / (2·√x)`，saved 为前向输入 `x`。
+    pub(crate) struct SqrtAdjoint;
+
+    impl Adjoint for SqrtAdjoint {
+        fn name(&self) -> &str {
+            "sqrt"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("sqrt adjoint", grad_out)?;
+            let x = saved_one("sqrt adjoint saved", saved)?;
+            Ok(vec![unary_grad_dispatch(gout, x, sqrt_grad, sqrt_grad)?])
+        }
+    }
+
+    /// Recip 反向：`grad_x = −gout / x²`，saved 为前向输入 `x`。
+    pub(crate) struct RecipAdjoint;
+
+    impl Adjoint for RecipAdjoint {
+        fn name(&self) -> &str {
+            "recip"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("recip adjoint", grad_out)?;
+            let x = saved_one("recip adjoint saved", saved)?;
+            Ok(vec![unary_grad_dispatch(gout, x, recip_grad, recip_grad)?])
+        }
+    }
+
+    /// Softplus 反向：`grad_x = gout · σ(x)`，saved 为前向输入 `x`。
+    pub(crate) struct SoftplusAdjoint;
+
+    impl Adjoint for SoftplusAdjoint {
+        fn name(&self) -> &str {
+            "softplus"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("softplus adjoint", grad_out)?;
+            let x = saved_one("softplus adjoint saved", saved)?;
+            Ok(vec![unary_grad_dispatch(
+                gout,
+                x,
+                softplus_grad,
+                softplus_grad,
+            )?])
+        }
+    }
+
+    /// Sigmoid 反向：`grad_x = gout · σ(x)(1 − σ(x))`，saved 为前向输入 `x`。
+    pub(crate) struct SigmoidAdjoint;
+
+    impl Adjoint for SigmoidAdjoint {
+        fn name(&self) -> &str {
+            "sigmoid"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("sigmoid adjoint", grad_out)?;
+            let x = saved_one("sigmoid adjoint saved", saved)?;
+            Ok(vec![unary_grad_dispatch(
+                gout,
+                x,
+                sigmoid_grad,
+                sigmoid_grad,
+            )?])
+        }
+    }
+
+    /// Heavy-tail 反向：分段导数 `x ≥ 0 → 1`；`x < 0 → 1/(1−x)²`，saved 为输入 `x`。
+    pub(crate) struct HeavyTailAdjoint;
+
+    impl Adjoint for HeavyTailAdjoint {
+        fn name(&self) -> &str {
+            "heavy_tail"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("heavy_tail adjoint", grad_out)?;
+            let x = saved_one("heavy_tail adjoint saved", saved)?;
+            Ok(vec![unary_grad_dispatch(
+                gout,
+                x,
+                heavy_tail_grad,
+                heavy_tail_grad,
+            )?])
+        }
+    }
+
+    /// Sub 反向：`z = a − b`，`grad_a = gout`，`grad_b = −gout`；广播维归约到输入形状。
+    pub(crate) struct SubAdjoint;
+
+    impl Adjoint for SubAdjoint {
+        fn name(&self) -> &str {
+            "sub"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("sub adjoint", grad_out)?;
+            let (a, b) = saved_two("sub adjoint saved", saved)?;
+            let grad_a = reduce_grad(gout, a)?;
+            let grad_b = reduce_grad_neg(gout, b)?;
+            Ok(vec![grad_a, grad_b])
+        }
+    }
+
+    /// 上游梯度取负后归约到目标形状（Sub 右输入反传）。
+    fn reduce_grad_neg(gout: &TensorView, target: &TensorView) -> Result<TensorView> {
+        match gout.dtype() {
+            DType::F32 => reduce_grad_neg_typed::<f32>(gout, target),
+            DType::F64 => reduce_grad_neg_typed::<f64>(gout, target),
+            other => Err(FrameError::UnsupportedDtype(other.as_str())),
+        }
+    }
+
+    fn reduce_grad_neg_typed<E: HostScalar>(
+        gout: &TensorView,
+        target: &TensorView,
+    ) -> Result<TensorView> {
+        let g = read_view::<E>(gout)?;
+        let t = read_view::<E>(target)?;
+        let neg = Slice {
+            dims: g.dims.clone(),
+            elems: g.elems.iter().map(|&v| -v).collect(),
+        };
+        let reduced = reduce_to(&neg, &t.dims)?;
+        write_view(&reduced.dims, &reduced.elems, gout.device())
+    }
+
+    /// Maximum 反向：`z = max(l, r)`；`grad_l = gout·[l>r]`，`grad_r = gout·[r>l]`，相等取 0 次梯度。
+    pub(crate) struct MaximumAdjoint;
+
+    impl Adjoint for MaximumAdjoint {
+        fn name(&self) -> &str {
+            "maximum"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("maximum adjoint", grad_out)?;
+            let (l, r) = saved_two("maximum adjoint saved", saved)?;
+            let grad_l = binary_mask_grad(gout, l, r, l, true)?;
+            let grad_r = binary_mask_grad(gout, l, r, r, false)?;
+            Ok(vec![grad_l, grad_r])
+        }
+    }
+
+    /// ClampMax 反向：`z = min(l, cap)`；`grad_l = gout·[l<cap]`，`grad_cap = gout·[cap<l]`。
+    pub(crate) struct ClampMaxAdjoint;
+
+    impl Adjoint for ClampMaxAdjoint {
+        fn name(&self) -> &str {
+            "clamp_max"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("clamp_max adjoint", grad_out)?;
+            let (l, cap) = saved_two("clamp_max adjoint saved", saved)?;
+            let grad_l = binary_mask_grad(gout, l, cap, l, false)?;
+            let grad_cap = binary_mask_grad(gout, l, cap, cap, true)?;
+            Ok(vec![grad_l, grad_cap])
+        }
+    }
+
+    /// 二元逐元素掩码梯度：`gout · keep(l, r)` 后归约到目标形状。
+    ///
+    /// `left=true` 谓词为 `l > r`（Maximum 左路）；`left=false` 谓词为 `r > l`。
+    /// ClampMax 把两路口谓词对调：被截断输入路谓词 `l < cap`，阈值路 `cap < l`。
+    fn binary_mask_grad(
+        gout: &TensorView,
+        l: &TensorView,
+        r: &TensorView,
+        target: &TensorView,
+        left: bool,
+    ) -> Result<TensorView> {
+        match gout.dtype() {
+            DType::F32 => binary_mask_grad_typed::<f32>(gout, l, r, target, left),
+            DType::F64 => binary_mask_grad_typed::<f64>(gout, l, r, target, left),
+            other => Err(FrameError::UnsupportedDtype(other.as_str())),
+        }
+    }
+
+    fn binary_mask_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        l: &TensorView,
+        r: &TensorView,
+        target: &TensorView,
+        left: bool,
+    ) -> Result<TensorView> {
+        let g = read_view::<E>(gout)?;
+        let lv = read_view::<E>(l)?;
+        let rv = read_view::<E>(r)?;
+        let t = read_view::<E>(target)?;
+        let mask = if left {
+            binary(&lv, &rv, |a, b| if a > b { E::one() } else { E::zero() })?
+        } else {
+            binary(&lv, &rv, |a, b| if b > a { E::one() } else { E::zero() })?
+        };
+        let gated = binary(&g, &mask, |gg, m| gg * m)?;
+        let reduced = reduce_to(&gated, &t.dims)?;
+        write_view(&reduced.dims, &reduced.elems, gout.device())
+    }
+
     pub(crate) struct RefSilu;
 
     impl ReferenceKernel for RefSilu {
@@ -2225,6 +2678,141 @@ mod kernels {
         }
     }
 
+    /// 重算 `silu(x)` 为同形视图；Gate 反传需要门控前向值作乘子。
+    fn silu_view(x: &TensorView) -> Result<TensorView> {
+        match x.dtype() {
+            DType::F32 => silu_view_typed::<f32>(x),
+            DType::F64 => silu_view_typed::<f64>(x),
+            other => Err(FrameError::UnsupportedDtype(other.as_str())),
+        }
+    }
+
+    fn silu_view_typed<E: HostScalar>(x: &TensorView) -> Result<TensorView> {
+        let a = read_view::<E>(x)?;
+        let s = Slice {
+            dims: a.dims.clone(),
+            elems: silu(&a),
+        };
+        write_view(&s.dims, &s.elems, x.device())
+    }
+
+    /// `1 − x` 同形视图；TrapMix 反传 prev 路乘子。
+    fn one_minus_view(x: &TensorView) -> Result<TensorView> {
+        match x.dtype() {
+            DType::F32 => one_minus_view_typed::<f32>(x),
+            DType::F64 => one_minus_view_typed::<f64>(x),
+            other => Err(FrameError::UnsupportedDtype(other.as_str())),
+        }
+    }
+
+    fn one_minus_view_typed<E: HostScalar>(x: &TensorView) -> Result<TensorView> {
+        let a = read_view::<E>(x)?;
+        let one = E::one();
+        let elems = a.elems.iter().map(|&v| one - v).collect();
+        let s = Slice {
+            dims: a.dims.clone(),
+            elems,
+        };
+        write_view(&s.dims, &s.elems, x.device())
+    }
+
+    /// `a − b` 广播视图；TrapMix 反传 trap 路差值乘子。
+    fn sub_view(a: &TensorView, b: &TensorView) -> Result<TensorView> {
+        match a.dtype() {
+            DType::F32 => sub_view_typed::<f32>(a, b),
+            DType::F64 => sub_view_typed::<f64>(a, b),
+            other => Err(FrameError::UnsupportedDtype(other.as_str())),
+        }
+    }
+
+    fn sub_view_typed<E: HostScalar>(a: &TensorView, b: &TensorView) -> Result<TensorView> {
+        let la = read_view::<E>(a)?;
+        let lb = read_view::<E>(b)?;
+        let s = binary(&la, &lb, |l, r| l - r)?;
+        write_view(&s.dims, &s.elems, a.device())
+    }
+
+    /// Gate 反向：`out = silu(gate)·up`；`grad_up = silu(gate)·gout`，
+    /// `grad_gate = silu'(gate)·up·gout`；广播维归约到各输入形状。
+    pub(crate) struct GateAdjoint;
+
+    impl Adjoint for GateAdjoint {
+        fn name(&self) -> &str {
+            "gate"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("gate adjoint", grad_out)?;
+            let (gate, up) = saved_two("gate adjoint saved", saved)?;
+            let silu_gate = silu_view(gate)?;
+            let grad_up = mul_grad_broadcast(gout, &silu_gate, up)?;
+            let dgate_pre = silu_backward_grad(gout, gate)?;
+            let grad_gate = mul_grad_broadcast(&dgate_pre, up, gate)?;
+            Ok(vec![grad_gate, grad_up])
+        }
+    }
+
+    /// TrapMix 反向：`out = trap·cur + (1−trap)·prev`；`grad_cur = trap·gout`，
+    /// `grad_prev = (1−trap)·gout`，`grad_trap = (cur−prev)·gout`；广播维归约到各输入形状。
+    pub(crate) struct TrapMixAdjoint;
+
+    impl Adjoint for TrapMixAdjoint {
+        fn name(&self) -> &str {
+            "trap_mix"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("trap_mix adjoint", grad_out)?;
+            let (trap, cur, prev) = saved_three("trap_mix adjoint saved", saved)?;
+            let grad_cur = mul_grad_broadcast(gout, trap, cur)?;
+            let one_minus = one_minus_view(trap)?;
+            let grad_prev = mul_grad_broadcast(gout, &one_minus, prev)?;
+            let diff = sub_view(cur, prev)?;
+            let grad_trap = mul_grad_broadcast(gout, &diff, trap)?;
+            Ok(vec![grad_trap, grad_cur, grad_prev])
+        }
+    }
+
+    /// Split 反向：段梯度回填到原张量 `[lo, hi)` 区间，轴外其余位置填零；`bounds` 是常量配置边，
+    /// 不回流梯度，返回槽只对应可微输入 `x`。
+    pub(crate) struct SplitAdjoint;
+
+    impl Adjoint for SplitAdjoint {
+        fn name(&self) -> &str {
+            "split"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let gout = first_grad("split adjoint", grad_out)?;
+            let (x, bounds) = saved_two("split adjoint saved", saved)?;
+            let ids = read_ids(bounds)?;
+            let [axis, lo, hi] = ids[..] else {
+                return Err(FrameError::InvalidState(
+                    "split bounds must be [axis, lo, hi]".into(),
+                ));
+            };
+            let grad_x = match gout.dtype() {
+                DType::F32 => split_grad_typed::<f32>(gout, x, axis, lo, hi)?,
+                DType::F64 => split_grad_typed::<f64>(gout, x, axis, lo, hi)?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(vec![grad_x])
+        }
+    }
+
+    fn split_grad_typed<E: HostScalar>(
+        gout: &TensorView,
+        x: &TensorView,
+        axis: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Result<TensorView> {
+        let g = read_view::<E>(gout)?;
+        let src_dims = x.shape().dims().to_vec();
+        let (dims, elems) = split_grad_put(&g, &src_dims, axis, lo, hi)?;
+        write_view(&dims, &elems, gout.device())
+    }
+
     /// SwiGLU 门控：`out = silu(gate) · up`，两路按广播逐元素相乘；参考档固定 silu 门控。
     pub(crate) struct RefGate;
 
@@ -2249,6 +2837,10 @@ mod kernels {
             };
             let out = binary(&gated, &up, |l, r| l * r)?;
             Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+        }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(GateAdjoint))
         }
     }
 
@@ -2534,7 +3126,7 @@ mod kernels {
     }
 
     macro_rules! unary_activation {
-        ($struct:ident, $kind:expr, $name:expr, $helper:ident) => {
+        ($struct:ident, $kind:expr, $name:expr, $helper:ident $(, adjoint = $adj:ident)?) => {
             pub(crate) struct $struct;
 
             impl ReferenceKernel for $struct {
@@ -2554,13 +3146,37 @@ mod kernels {
                     let out = $helper(&a);
                     Ok(vec![write_view(&a.dims, &out, ctx.device())?])
                 }
+
+                $(
+                    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+                        Some(Box::new($adj))
+                    }
+                )?
             }
         };
     }
 
-    unary_activation!(RefSoftplus, OpKind::Softplus, "softplus", softplus);
-    unary_activation!(RefSigmoid, OpKind::Sigmoid, "sigmoid", sigmoid);
-    unary_activation!(RefHeavyTail, OpKind::HeavyTail, "heavy_tail", heavy_tail);
+    unary_activation!(
+        RefSoftplus,
+        OpKind::Softplus,
+        "softplus",
+        softplus,
+        adjoint = SoftplusAdjoint
+    );
+    unary_activation!(
+        RefSigmoid,
+        OpKind::Sigmoid,
+        "sigmoid",
+        sigmoid,
+        adjoint = SigmoidAdjoint
+    );
+    unary_activation!(
+        RefHeavyTail,
+        OpKind::HeavyTail,
+        "heavy_tail",
+        heavy_tail,
+        adjoint = HeavyTailAdjoint
+    );
 
     /// GELU 反向：`grad_x = grad_out · (0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π))`，saved 为前向输入 `x`。
     pub(crate) struct GeluAdjoint;
@@ -2772,6 +3388,10 @@ mod kernels {
             let out = split_slice(&src, axis, lo, hi)?;
             Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(SplitAdjoint))
+        }
     }
 
     /// MIMO 秩投影参考内核：`[x, weight]`，方向由 `x` 秩决定（展开 3D→4D / 压缩 4D→3D）。
@@ -2844,6 +3464,10 @@ mod kernels {
             let prev = read_view::<E>(prev)?;
             let out = trap_mix(&trap, &cur, &prev)?;
             Ok(vec![write_view(&out.0, &out.1, ctx.device())?])
+        }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(TrapMixAdjoint))
         }
     }
 }
@@ -3335,12 +3959,14 @@ mod tests {
     };
     use super::kernels::ReferenceKernel;
     use super::kernels::{
-        AddAdjoint, EmbeddingAdjoint, LayerNormAdjoint, MatmulAdjoint, MulAdjoint, RefAdd,
+        AddAdjoint, ClampMaxAdjoint, EmbeddingAdjoint, GateAdjoint, GemvAdjoint, HeavyTailAdjoint,
+        LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MulAdjoint, RecipAdjoint, RefAdd,
         RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv,
         RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
         RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
         RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
-        RefSub, RefTrapMix, RmsNormAdjoint, SoftmaxAdjoint,
+        RefSub, RefTrapMix, RmsNormAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint,
+        SplitAdjoint, SqrtAdjoint, SubAdjoint, TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -4589,6 +5215,165 @@ mod tests {
         assert!((grad_x[0] - 0.5).abs() < 1e-4);
         assert!((grad_x[1] - 1.083_315_5).abs() < 1e-4);
         assert!((grad_x[2] + 0.083_315_5).abs() < 1e-4);
+    });
+
+    crate::rstest!(sqrt_adjoint_chain_rule, [] {
+        let x = view_f32(&[1], &[4.0]);
+        let gout = view_f32(&[1], &[1.0]);
+        let grads = SqrtAdjoint
+            .apply(&[gout], &[x])
+            .expect("sqrt adjoint applies");
+        // d√x/dx = 1/(2√x) = 1/4。
+        assert_eq!(read_f32(&grads[0]), &[0.25]);
+    });
+
+    crate::rstest!(recip_adjoint_chain_rule, [] {
+        let x = view_f32(&[1], &[2.0]);
+        let gout = view_f32(&[1], &[1.0]);
+        let grads = RecipAdjoint
+            .apply(&[gout], &[x])
+            .expect("recip adjoint applies");
+        // d(1/x)/dx = −1/x² = −1/4。
+        assert_eq!(read_f32(&grads[0]), &[-0.25]);
+    });
+
+    crate::rstest!(softplus_adjoint_chain_rule, [] {
+        let x = view_f32(&[1], &[0.0]);
+        let gout = view_f32(&[1], &[1.0]);
+        let grads = SoftplusAdjoint
+            .apply(&[gout], &[x])
+            .expect("softplus adjoint applies");
+        // σ(0) = 0.5。
+        assert_eq!(read_f32(&grads[0]), &[0.5]);
+    });
+
+    crate::rstest!(sigmoid_adjoint_chain_rule, [] {
+        let x = view_f32(&[1], &[0.0]);
+        let gout = view_f32(&[1], &[1.0]);
+        let grads = SigmoidAdjoint
+            .apply(&[gout], &[x])
+            .expect("sigmoid adjoint applies");
+        // σ(0)(1−σ(0)) = 0.25。
+        assert_eq!(read_f32(&grads[0]), &[0.25]);
+    });
+
+    crate::rstest!(heavy_tail_adjoint_chain_rule, [] {
+        let x = view_f32(&[2], &[1.0, -1.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = HeavyTailAdjoint
+            .apply(&[gout], &[x])
+            .expect("heavy tail adjoint applies");
+        // x≥0 → 1；x<0 → 1/(1−x)² = 1/4。
+        assert_eq!(read_f32(&grads[0]), &[1.0, 0.25]);
+    });
+
+    crate::rstest!(sub_adjoint_chain_rule, [] {
+        let a = view_f32(&[2], &[2.0, 3.0]);
+        let b = view_f32(&[2], &[1.0, 1.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = SubAdjoint
+            .apply(&[gout], &[a, b])
+            .expect("sub adjoint applies");
+        assert_eq!(read_f32(&grads[0]), &[1.0, 1.0]);
+        assert_eq!(read_f32(&grads[1]), &[-1.0, -1.0]);
+    });
+
+    crate::rstest!(maximum_adjoint_chain_rule, [] {
+        let l = view_f32(&[2], &[3.0, 1.0]);
+        let r = view_f32(&[2], &[1.0, 3.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = MaximumAdjoint
+            .apply(&[gout], &[l, r])
+            .expect("maximum adjoint applies");
+        assert_eq!(read_f32(&grads[0]), &[1.0, 0.0]);
+        assert_eq!(read_f32(&grads[1]), &[0.0, 1.0]);
+    });
+
+    crate::rstest!(clamp_max_adjoint_chain_rule, [] {
+        let l = view_f32(&[2], &[1.0, 3.0]);
+        let cap = view_f32(&[2], &[3.0, 1.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = ClampMaxAdjoint
+            .apply(&[gout], &[l, cap])
+            .expect("clamp max adjoint applies");
+        // min(l, cap)：l<cap 路回 l，cap<l 路回 cap。
+        assert_eq!(read_f32(&grads[0]), &[1.0, 0.0]);
+        assert_eq!(read_f32(&grads[1]), &[0.0, 1.0]);
+    });
+
+    crate::rstest!(gate_adjoint_chain_rule, [] {
+        let gate = view_f32(&[2], &[0.0, 1.0]);
+        let up = view_f32(&[2], &[2.0, 3.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = GateAdjoint
+            .apply(&[gout], &[gate, up])
+            .expect("gate adjoint applies");
+        // d_up = silu(gate)·gout：silu(0)=0，silu(1)≈0.7310586。
+        let grad_up = read_f32(&grads[1]);
+        assert!(grad_up[0].abs() < 1e-5);
+        assert!((grad_up[1] - 0.731_058_6).abs() < 1e-5);
+        // d_gate = silu'(gate)·up·gout：silu'(0)=0.5，silu'(1)≈0.9276707。
+        let grad_gate = read_f32(&grads[0]);
+        assert!((grad_gate[0] - 1.0).abs() < 1e-5);
+        assert!((grad_gate[1] - 0.927_670_7 * 3.0).abs() < 1e-5);
+    });
+
+    crate::rstest!(trap_mix_adjoint_chain_rule, [] {
+        let trap = view_f32(&[2], &[0.25, 0.5]);
+        let cur = view_f32(&[2], &[4.0, 6.0]);
+        let prev = view_f32(&[2], &[2.0, 1.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = TrapMixAdjoint
+            .apply(&[gout], &[trap, cur, prev])
+            .expect("trap mix adjoint applies");
+        // d_cur = trap·gout；d_prev = (1−trap)·gout；d_trap = (cur−prev)·gout。
+        assert_eq!(read_f32(&grads[1]), &[0.25, 0.5]);
+        assert_eq!(read_f32(&grads[2]), &[0.75, 0.5]);
+        assert_eq!(read_f32(&grads[0]), &[2.0, 5.0]);
+    });
+
+    crate::rstest!(gemv_adjoint_chain_rule, [] {
+        let a = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let x = view_f32(&[2], &[5.0, 6.0]);
+        let gout = view_f32(&[2], &[1.0, 1.0]);
+        let grads = GemvAdjoint
+            .apply(&[gout], &[a, x])
+            .expect("gemv adjoint applies");
+        // d_A[i,p] = gout[i]·x[p]：两行均为 x 的拷贝；d_x[p] = Σ_i A[i,p]·gout[i]。
+        assert_eq!(read_f32(&grads[0]), &[5.0, 6.0, 5.0, 6.0]);
+        assert_eq!(read_f32(&grads[1]), &[4.0, 6.0]);
+    });
+
+    crate::rstest!(gemv_kernel_exposes_adjoint, [] {
+        let adjoint = RefGemv.adjoint().expect("gemv exposes adjoint");
+        assert_eq!(adjoint.name(), "gemv");
+    });
+
+    crate::rstest!(split_adjoint_chain_rule, [] {
+        // x [2,4]：行0 [1,2,3,4]，行1 [5,6,7,8]；沿轴 1 取列 [1,3)。
+        let x = view_f32(&[2, 4], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let bounds = view_i32(&[3], &[1, 1, 3]);
+        // 段梯度 [2,2]：列 1/2 回填，列 0/3 区间外填零。
+        let gout = view_f32(&[2, 2], &[0.1, 0.2, 0.3, 0.4]);
+        let grads = SplitAdjoint
+            .apply(&[gout], &[x, bounds])
+            .expect("split adjoint applies");
+        assert_eq!(grads[0].shape().dims(), &[2, 4]);
+        assert_eq!(
+            read_f32(&grads[0]),
+            &[0.0, 0.1, 0.2, 0.0, 0.0, 0.3, 0.4, 0.0]
+        );
+    });
+
+    crate::rstest!(split_kernel_exposes_adjoint, [] {
+        let adjoint = RefSplit.adjoint().expect("split exposes adjoint");
+        assert_eq!(adjoint.name(), "split");
+    });
+
+    crate::rstest!(scale_kernel_reuses_mul_adjoint, [] {
+        let kernel = RefScale;
+        let adjoint = kernel.adjoint().expect("scale reuses mul adjoint");
+        assert_eq!(adjoint.name(), "mul");
     });
 
     crate::rstest!(graph_backward_mul_accumulates_leaves, [] {

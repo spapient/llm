@@ -5,7 +5,7 @@
 //! 对标 [`Operator`](crate::api::Operator) 擦除契约与
 //! [`FrameworkAdapter`](crate::device::framework::FrameworkAdapter) 工厂注册表范式。
 
-use crate::api::{ExecutionContext, KernelRunner};
+use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
 use crate::nn::kind::LayerKind;
 use crate::nn::spec::LayerSpec;
 use crate::prof::module::Module;
@@ -53,6 +53,48 @@ pub trait Layer: Module + Send + Sync + 'static {
         registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView>;
+
+    /// 训练轨可微前向：把参数叶子与算子节点经 [`Recorder`] 登记进反传磁带。
+    ///
+    /// 默认回退推理前向，输出边登记为常量占位（不反传）；可微叶子 / 容器覆写本方法，
+    /// 把参数经 [`Recorder::record_leaf`] 挂叶子、算子经 [`Recorder::apply`] 挂反向节点。
+    /// `input_edges` 与 `inputs` 一一对应；回退轨不读取入边，仅保留签名供覆写透传。
+    fn forward_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        inputs: &[TensorView],
+        _input_edges: &[Edge],
+    ) -> Result<(Vec<TensorView>, Vec<Edge>)> {
+        let outs = self.forward(ctx, registry, inputs)?;
+        let edges = outs.iter().map(|_| recorder.constant()).collect();
+        Ok((outs, edges))
+    }
+
+    /// 单入单出训练轨前向；默认包装 [`forward_tracked`] 取首输出与其首槽边。
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        x: &TensorView,
+        x_edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let (outs, edges) = self.forward_tracked(
+            ctx,
+            registry,
+            recorder,
+            std::slice::from_ref(x),
+            std::slice::from_ref(&x_edge),
+        )?;
+        let out = crate::tensor::first_view(outs, "layer tracked")?;
+        let edge = edges
+            .first()
+            .copied()
+            .unwrap_or_else(|| recorder.constant());
+        Ok((out, edge))
+    }
 }
 
 /// 编译期单态层：绑定后端 `B` 与元素精度 `E`。

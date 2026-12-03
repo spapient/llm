@@ -6,6 +6,7 @@
 //! P1/P2 事项，当前闭包显式交付一张已登记图与根梯度，编排层不伪造未落地的自动微分链。
 
 use crate::api::{ExecutionContext, KernelRunner};
+use crate::prof::module::Module;
 use crate::prof::parameter::ParameterSet;
 use crate::std::error::Result;
 use crate::tensor::TensorView;
@@ -110,11 +111,43 @@ impl Trainer {
         self.step_count += 1;
         Ok(step.loss)
     }
+
+    /// 层树一步训练闭环：参数树汇集 → 清梯度 → 前向闭包产出图与根梯度 → 反传 → 优化器步进 →
+    /// 梯度与更新后权重双回填回层实例。
+    ///
+    /// 与 [`step`](Self::step) 的区别：本轨直接收一棵 [`Module`] 参数树，汇集 / 回写由编排器自动完成，
+    /// 调用方无需手工构造与回拷 `ParameterSet`；前向录制仍由闭包在参数集上完成，编排层不伪造自动微分链。
+    pub fn step_module<F>(
+        &mut self,
+        module: &mut dyn Module,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        forward: F,
+    ) -> Result<f32>
+    where
+        F: FnOnce(&mut ParameterSet, &dyn ExecutionContext, &dyn KernelRunner) -> Result<TrainStep>,
+    {
+        let mut params = module.collect_parameters();
+        self.optimizer.zero_grad(&mut params);
+        let step = forward(&mut params, ctx, registry)?;
+        step.graph
+            .backward(&step.root_grads, &mut params, ctx, registry)?;
+        if let Some(scheduler) = &self.scheduler {
+            let lr = self.base_lr * scheduler.factor(self.step_count);
+            self.optimizer.set_lr(lr);
+        }
+        self.optimizer.step(&mut params, ctx, registry)?;
+        module.import_grads(&params)?;
+        module.import_tensors(&params)?;
+        self.step_count += 1;
+        Ok(step.loss)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prof::module::ModuleTree;
     use crate::prof::parameter::Parameter;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
     use crate::train::{LrSchedulerConfig, OptimizerConfig, SgdConfig};
@@ -174,6 +207,53 @@ mod tests {
         let g = read_f32(params.get("w").expect("w").grad().expect("grad"));
         assert_eq!(g, &[0.5]);
         let w_after = read_f32(params.get("w").expect("w").tensor());
+        assert!((w_after[0] - 1.95).abs() < 1e-5, "w after step: {w_after:?}");
+    });
+
+    crate::rstest!(trainer_step_module_updates_layer_parameters, [] {
+        let mut net = ModuleTree::new("net");
+        net.add_param(Parameter::trainable("w", fixture_f32(&[1], &[2.0])));
+        // 叶子 w 反传梯度固定 0.5；SGD lr=0.1 无动量无衰减：w ← 2.0 − 0.1·0.5 = 1.95。
+        let grad = fixture_f32(&[1], &[0.5]);
+        let cfg = SgdConfig {
+            lr: 0.1,
+            momentum: 0.0,
+            dampening: 0.0,
+            weight_decay: 0.0,
+            nesterov: false,
+        };
+        let mut trainer = Trainer::with_optimizer(Box::new(crate::train::Sgd::new(cfg)));
+
+        let loss = trainer
+            .step_module(
+                &mut net,
+                &fixture_cpu_ctx(),
+                &fixture_reference_registry(),
+                |_p, _ctx, _reg| {
+                    let mut graph = GradGraph::default();
+                    let leaf = graph.record_leaf("w".into());
+                    let node = graph.record(
+                        Box::new(ConstAdjoint { grad: grad.clone() }),
+                        vec![crate::train::GradEdge { node: leaf, slot: 0 }],
+                        vec![],
+                    );
+                    graph.set_root(crate::train::GradEdge { node, slot: 0 });
+                    Ok(TrainStep {
+                        loss: 0.5,
+                        graph,
+                        root_grads: vec![fixture_f32(&[1], &[1.0])],
+                    })
+                },
+            )
+            .expect("step_module");
+
+        assert_eq!(loss, 0.5);
+        let params = net.parameters();
+        let w = params.first().expect("layer param w");
+        // 梯度与更新后权重都回填回层实例自身参数槽。
+        let g = read_f32(w.grad().expect("grad"));
+        assert_eq!(g, &[0.5]);
+        let w_after = read_f32(w.tensor());
         assert!((w_after[0] - 1.95).abs() < 1e-5, "w after step: {w_after:?}");
     });
 

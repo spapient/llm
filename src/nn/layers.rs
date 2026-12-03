@@ -4,7 +4,7 @@
 //! 每层只声明族标识、属性表与前向本体。新增层族 = 层结构体 + 前向 + 工厂登记，
 //! 核心契约与注册表不写按层分支。
 
-use crate::api::{ExecutionContext, KernelRunner};
+use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
 use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::nn::kind::LayerKind;
@@ -77,6 +77,23 @@ macro_rules! stateless_layer {
             ) -> Result<TensorView> {
                 run_one(ctx, registry, $op, std::slice::from_ref(x), $label)
             }
+
+            fn forward_one_tracked(
+                &self,
+                ctx: &dyn ExecutionContext,
+                registry: &dyn KernelRegistry,
+                recorder: &mut dyn Recorder,
+                x: &TensorView,
+                x_edge: Edge,
+            ) -> Result<(TensorView, Edge)> {
+                recorder.apply(
+                    ctx,
+                    registry,
+                    $op,
+                    std::slice::from_ref(x),
+                    std::slice::from_ref(&x_edge),
+                )
+            }
         }
 
         leaf_store!($struct);
@@ -138,6 +155,24 @@ macro_rules! norm_layer {
                     $op,
                     &[x.clone(), self.weight().tensor().clone()],
                     $label,
+                )
+            }
+
+            fn forward_one_tracked(
+                &self,
+                ctx: &dyn ExecutionContext,
+                registry: &dyn KernelRegistry,
+                recorder: &mut dyn Recorder,
+                x: &TensorView,
+                x_edge: Edge,
+            ) -> Result<(TensorView, Edge)> {
+                let w_edge = recorder.record_leaf(self.weight());
+                recorder.apply(
+                    ctx,
+                    registry,
+                    $op,
+                    &[x.clone(), self.weight().tensor().clone()],
+                    &[x_edge, w_edge],
                 )
             }
         }
@@ -240,6 +275,35 @@ impl Layer for Linear {
         }
         Ok(y)
     }
+
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        x: &TensorView,
+        x_edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let w_edge = recorder.record_leaf(self.weight_param());
+        let (z, z_edge) = recorder.apply(
+            ctx,
+            registry,
+            OpKind::Matmul,
+            &[x.clone(), self.weight_param().tensor().clone()],
+            &[x_edge, w_edge],
+        )?;
+        if let Some(bias) = self.bias_param() {
+            let b_edge = recorder.record_leaf(bias);
+            return recorder.apply(
+                ctx,
+                registry,
+                OpKind::Add,
+                &[z, bias.tensor().clone()],
+                &[z_edge, b_edge],
+            );
+        }
+        Ok((z, z_edge))
+    }
 }
 
 leaf_store!(Linear);
@@ -290,6 +354,24 @@ impl Layer for Embedding {
             OpKind::Embedding,
             &[ids.clone(), self.weight().tensor().clone()],
             "embedding",
+        )
+    }
+
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        ids: &TensorView,
+        ids_edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let w_edge = recorder.record_leaf(self.weight());
+        recorder.apply(
+            ctx,
+            registry,
+            OpKind::Embedding,
+            &[ids.clone(), self.weight().tensor().clone()],
+            &[ids_edge, w_edge],
         )
     }
 }
@@ -375,6 +457,38 @@ impl Layer for GatedMlp {
         let mixed = run_one(ctx, registry, OpKind::Mul, &[gated, u], "gate mix")?;
         self.down.forward_one(ctx, registry, &mixed)
     }
+
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        x: &TensorView,
+        x_edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let (g, g_edge) = self
+            .gate
+            .forward_one_tracked(ctx, registry, recorder, x, x_edge)?;
+        let (u, u_edge) = self
+            .up
+            .forward_one_tracked(ctx, registry, recorder, x, x_edge)?;
+        let (gated, gated_edge) = recorder.apply(
+            ctx,
+            registry,
+            OpKind::Silu,
+            std::slice::from_ref(&g),
+            std::slice::from_ref(&g_edge),
+        )?;
+        let (mixed, mixed_edge) = recorder.apply(
+            ctx,
+            registry,
+            OpKind::Mul,
+            &[gated, u],
+            &[gated_edge, u_edge],
+        )?;
+        self.down
+            .forward_one_tracked(ctx, registry, recorder, &mixed, mixed_edge)
+    }
 }
 
 impl Module for GatedMlp {
@@ -458,6 +572,23 @@ impl Layer for Sequential {
         }
         Ok(x)
     }
+
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        x: &TensorView,
+        mut edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let mut x = x.clone();
+        for layer in &self.layers {
+            let (next, next_edge) = layer.forward_one_tracked(ctx, registry, recorder, &x, edge)?;
+            x = next;
+            edge = next_edge;
+        }
+        Ok((x, edge))
+    }
 }
 
 impl Module for Sequential {
@@ -517,6 +648,26 @@ impl Layer for Residual {
             OpKind::Add,
             &[x.clone(), hidden],
             "residual add",
+        )
+    }
+
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        x: &TensorView,
+        x_edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let (hidden, hidden_edge) = self
+            .inner
+            .forward_one_tracked(ctx, registry, recorder, x, x_edge)?;
+        recorder.apply(
+            ctx,
+            registry,
+            OpKind::Add,
+            &[x.clone(), hidden],
+            &[x_edge, hidden_edge],
         )
     }
 }
@@ -1767,6 +1918,7 @@ mod tests {
     use crate::nn::spec::ParamSpec;
     use crate::reference::host::Slice;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
+    use crate::train::{gradient_view, LossConfig, Trace};
 
     /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`；工厂可装箱为 `dyn LayerFactory`。
     fn assert_layer_object_safe<T: Layer + ?Sized>() {}
@@ -2037,6 +2189,77 @@ mod tests {
             .forward_one(&ctx, &registry, &fixture_f32(&[1, 2], &[2.0, 3.0]))
             .expect("linear with bias");
         assert_eq!(read_f32(&out), vec![6.0, 6.0, 6.0]);
+    });
+
+    crate::rstest!(linear_tracked_registers_tape_nodes_and_matches_forward, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]));
+        let bias = Parameter::trainable("bias", fixture_f32(&[2], &[0.5, -0.5]));
+        let linear = Linear::new("lin", weight, Some(bias)).expect("linear");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+
+        let mut trace = crate::train::Trace::new();
+        let x_edge = trace.constant().node;
+        let (tracked, out_edge) = linear
+            .forward_one_tracked(&ctx, &registry, &mut trace, &x, x_edge)
+            .expect("tracked forward");
+        let plain = linear
+            .forward_one(&ctx, &registry, &x)
+            .expect("plain forward");
+        // 训练轨前向结果与推理轨逐元素一致。
+        assert_eq!(read_f32(&tracked), read_f32(&plain));
+        // 常量输入边 + 权重 / 偏置两叶子 + matmul + bias add 两算子节点。
+        assert_eq!(trace.node_count(), 5);
+        assert!(out_edge < trace.node_count());
+    });
+
+    crate::rstest!(linear_tracked_backward_imports_grads_back_into_layer, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]));
+        let bias = Parameter::trainable("bias", fixture_f32(&[2], &[0.5, -0.5]));
+        let mut linear = Linear::new("lin", weight, Some(bias)).expect("linear");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+        let target = fixture_f32(&[2], &[1.0, 2.0]);
+
+        // 层参数汇集进独立参数集：反传落梯度不借用层实例可变句柄。
+        let mut params = linear.collect_parameters();
+
+        let mut trace = Trace::new();
+        let x_edge = trace.constant().node;
+        let (out, out_edge) = linear
+            .forward_one_tracked(&ctx, &registry, &mut trace, &x, x_edge)
+            .expect("tracked forward");
+        Recorder::set_root(&mut trace, out_edge);
+
+        let pred = read_f32(&out);
+        let target_v = read_f32(&target);
+        let loss = LossConfig::default();
+        let grad = loss.regression_grad(&pred, &target_v).expect("mse root grad");
+        let root = gradient_view(&[1, 2], grad, ctx.device()).expect("root view");
+
+        let graph = trace.into_graph();
+        graph
+            .backward(&[root], &mut params, &ctx, &registry)
+            .expect("backward");
+
+        // 反传落进参数集后，按名回填回层实例自身参数梯度槽。
+        linear.import_grads(&params).expect("import grads");
+
+        fn layer_param<'a>(layer: &'a Linear, name: &str) -> &'a Parameter {
+            layer
+                .parameters()
+                .into_iter()
+                .find(|p| p.name() == name)
+                .expect(name)
+        }
+
+        // dY = y − t = [4.5, 8.5]；dW[k,j] = x[k]·dY[j]，db[j] = dY[j]。
+        let dw = read_f32(layer_param(&linear, "weight").grad().expect("weight grad"));
+        assert_eq!(dw, &[4.5, 8.5, 9.0, 17.0]);
+        let db = read_f32(layer_param(&linear, "bias").grad().expect("bias grad"));
+        assert_eq!(db, &[4.5, 8.5]);
     });
 
     crate::rstest!(linear_rejects_non_rank2_weight, [] {
