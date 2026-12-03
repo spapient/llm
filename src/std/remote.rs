@@ -38,8 +38,19 @@ pub trait RemoteTransport: Send + Sync {
     }
 }
 
-/// 校验读取区间：输出容量相符、起点+长度未溢出、未越过载体总长；返回半开终点 `end`。
-/// `label` 进错误信息区分 remote / cache / shard 簇。各端口 `read_range` 共用此口径。
+/// 校验起点+长度未溢出且未越过载体总长（无输出缓冲口径）；返回半开终点 `end`。
+/// `label` 进错误信息区分 remote / cache / shard 簇。
+pub(crate) fn checked_end(total: usize, offset: usize, len: usize, label: &str) -> Result<usize> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| FrameError::Format(format!("{label}: range overflow")))?;
+    if end > total {
+        return Err(FrameError::Format(format!("{label}: range out of bounds")));
+    }
+    Ok(end)
+}
+
+/// 校验读取区间：输出容量相符后委托 [`checked_end`] 做溢出 / 越界判据；返回半开终点 `end`。
 pub(crate) fn check_range(
     total: usize,
     offset: usize,
@@ -53,13 +64,7 @@ pub(crate) fn check_range(
             out.len()
         )));
     }
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| FrameError::Format(format!("{label}: range overflow")))?;
-    if end > total {
-        return Err(FrameError::Format(format!("{label}: range out of bounds")));
-    }
-    Ok(end)
+    checked_end(total, offset, len, label)
 }
 
 /// 解包互斥锁守卫：poison 映射为 `{label}: lock {e}` 格式错误；守卫生命周期原样透传。

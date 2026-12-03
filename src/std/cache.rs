@@ -3,7 +3,7 @@
 //! 与 [`crate::std::remote`] 传输簇同属远程域；本文件只做缓存 / 分片装饰，回源仍委托
 //! `RemoteTransport` 端口。纯 std 叶子，不回引存储 / 上层。
 
-use super::{locked, RemoteTransport};
+use super::{checked_end, locked, RemoteTransport};
 use crate::std::error::{FrameError, Result};
 use std::collections::HashMap;
 use std::fs::File;
@@ -203,14 +203,7 @@ impl DiskCache {
 
     /// 回填一段字节到稀疏文件并登记有效区间，随后持久化 sidecar。
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
-        let end = offset
-            .checked_add(bytes.len())
-            .ok_or_else(|| FrameError::Format("remote cache: range overflow".into()))?;
-        if end > self.total {
-            return Err(FrameError::Format(
-                "remote cache: range out of bounds".into(),
-            ));
-        }
+        let end = checked_end(self.total, offset, bytes.len(), "remote cache")?;
         self.file
             .seek(SeekFrom::Start(offset as u64))
             .map_err(|err| FrameError::Format(format!("remote cache: seek {err}")))?;
@@ -227,14 +220,7 @@ impl DiskCache {
     /// 淘汰 `[offset, offset + len)`：先从有效集登记失效并重写 sidecar，再回收物理块；
     /// 返回淘汰前该段是否整段已落盘有效。物理回收口径见 [`Self::punch_hole`]。
     pub fn evict(&mut self, offset: usize, len: usize) -> Result<bool> {
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("remote cache: range overflow".into()))?;
-        if end > self.total {
-            return Err(FrameError::Format(
-                "remote cache: range out of bounds".into(),
-            ));
-        }
+        let end = checked_end(self.total, offset, len, "remote cache")?;
         let covered = self.span.is_covered(offset, end)?;
         self.span.remove(offset, end)?;
         self.persist_span()?;
@@ -504,14 +490,7 @@ impl super::RemoteTransport for CachedRemote {
         if len == 0 {
             return Ok(false);
         }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| FrameError::Format("remote cache: range overflow".into()))?;
-        if end > self.total {
-            return Err(FrameError::Format(
-                "remote cache: range out of bounds".into(),
-            ));
-        }
+        let end = checked_end(self.total, offset, len, "remote cache")?;
         let mut cache = locked(self.cache.lock(), "remote cache")?;
         let covered = cache.span.is_covered(offset, end)?;
         cache.span.remove(offset, end)?;
