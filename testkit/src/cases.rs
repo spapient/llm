@@ -203,3 +203,86 @@ impl Boundary for JsonRoundtrip {
         1
     }
 }
+
+/// 形状几何算术：numel 乘积、行主序步长、坐标偏移与轴置换链；纯 CPU 几何值，不持张量句柄。
+pub struct ShapeArithmetic {
+    shape: llm::shape::Shape,
+    coord: Vec<usize>,
+}
+
+impl ShapeArithmetic {
+    pub fn new() -> Self {
+        Self {
+            shape: llm::shape::Shape::new(&[4, 1024, 256]),
+            coord: vec![1, 2, 3],
+        }
+    }
+}
+
+impl Boundary for ShapeArithmetic {
+    const LABEL: &'static str = "shape_arithmetic";
+    const AREA: &'static str = "shape";
+
+    fn step(&mut self, _iter: u64) {
+        let numel = self.shape.numel_checked().unwrap_or(0);
+        let strides = llm::shape::Strides::row_major_checked(&self.shape);
+        let offset = match strides.as_ref() {
+            Ok(strides) => strides.offset_checked(&self.coord).unwrap_or(usize::MAX),
+            Err(_) => usize::MAX,
+        };
+        let permuted = self.shape.permute(&[2, 0, 1]);
+        black_box((numel, offset, permuted.is_ok()));
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        1
+    }
+}
+
+/// 格式头识别：多段魔数头逐个探测；纯字节扫描，不触文件映射或存储句柄。
+pub struct FormatDetect {
+    heads: Vec<Vec<u8>>,
+}
+
+impl FormatDetect {
+    pub fn new() -> Self {
+        let mut heads = Vec::new();
+
+        let mut gguf = vec![0u8; 16];
+        gguf[0..4].copy_from_slice(b"GGUF");
+        heads.push(gguf);
+
+        let mut l2mf = vec![0u8; 16];
+        l2mf[0..4].copy_from_slice(b"L2MF");
+        heads.push(l2mf);
+
+        let mut safetensors = vec![0u8; 10];
+        safetensors[0..8].copy_from_slice(&2u64.to_le_bytes());
+        safetensors[8] = b'{';
+        safetensors[9] = b'}';
+        heads.push(safetensors);
+
+        heads.push(vec![0u8; 8]);
+
+        Self { heads }
+    }
+}
+
+impl Boundary for FormatDetect {
+    const LABEL: &'static str = "format_detect";
+    const AREA: &'static str = "format";
+
+    fn step(&mut self, _iter: u64) {
+        let mut matched = 0u64;
+        for head in &self.heads {
+            if llm::format::detect(head, None).is_ok() {
+                matched += 1;
+            }
+        }
+        black_box(matched);
+    }
+
+    fn ops_per_iter(&self) -> u64 {
+        self.heads.len() as u64
+    }
+}
