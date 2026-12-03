@@ -95,6 +95,10 @@ firmware_archive = ".cargo/device/firmware.toml"
 format_archive = ".cargo/format.toml"
 profile_archive = ".cargo/profile.toml"
 llm_archive = ".cargo/llm.toml"
+# 层蓝图档案：[[layer]] 条目声明族 / 名 / IO 弧 / attrs / params / children / op_chain。
+nn_archive = ".cargo/nn/nn.toml"
+# 层族登记与模块树元数据：族名 ↔ 注册表键、enabled、默认 attrs、参数树前缀。
+module_archive = ".cargo/nn/module.toml"
 
 # 门禁 / 基准口径：bench/iai 轮次、归档目录、回归容差、覆盖下限。testkit `gate` 经本锚点
 # 装配 `.cargo/testkit/gate.toml`（缺段回退内置默认并校验不变量）；基准轮次仍允许环境变量

@@ -1,0 +1,16 @@
+# 层族登记与模块树元数据档案（标准 TOML）。
+#
+# 族名 ↔ 注册表键、enabled 开关、默认属性与参数树前缀；新增同类架构在此追加登记条目，
+# 不必为每族在 Rust 侧写配置结构体。族工厂闭包仍经注册表登记（见 `nn::layers::builtin_registry`）。
+
+[meta]
+schema_version = 1
+
+# 族登记示例：
+# [[family]]
+# kind = "rms_norm"
+# enabled = true
+# prefix = "norm"
+#
+# [family.attrs]
+# eps = 1e-5

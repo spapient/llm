@@ -6,6 +6,9 @@ use crate::dtype::DType;
 use crate::nn::kind::LayerKind;
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::std::error::{FrameError, Result};
+use crate::std::toml::{
+    enum_opt, extract, extract_array, extract_or, reject_unknown, required_str, table_array, Table,
+};
 
 /// 单条参数规格：秩 / 维度画像 / 精度 / 可训练标记。`dims` 空表表示整层任意；
 /// 单轴置 `0` 表示该维以权重实测形状为准（配置隐层宽与权重漂移时不硬对账），其余轴严格相等。
@@ -19,6 +22,23 @@ pub struct ParamSpec {
 }
 
 impl ParamSpec {
+    /// 从档案 `[[params]]` 条目装配；`rank` 缺省取 `dims` 长度，`trainable` 缺省 `true`。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        reject_unknown(table, PARAM_KEYS, "param")?;
+        let name = required_str(table, "name", "param")?;
+        let dims = extract_array::<usize>(table, "dims");
+        let rank = extract_or(table, "rank", dims.len());
+        let dtype = enum_opt(table, "dtype", "param", DType::from_name)?;
+        let trainable = extract_or(table, "trainable", true);
+        Ok(Self {
+            name,
+            rank,
+            dims,
+            dtype,
+            trainable,
+        })
+    }
+
     fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() {
             return Err(FrameError::InvalidState("param name empty".into()));
@@ -43,6 +63,22 @@ pub struct OpStep {
     pub output: String,
 }
 
+impl OpStep {
+    /// 从档案 `[[op_chain]]` 条目装配；算子名经开放族回退 `Custom`。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        reject_unknown(table, STEP_KEYS, "op step")?;
+        let op = extract::<String>(table, "op")
+            .ok_or_else(|| FrameError::Format("op step missing 'op'".into()))?;
+        let inputs = extract_array::<String>(table, "inputs");
+        let output = required_str(table, "output", "op step")?;
+        Ok(Self {
+            op: OpKind::from_name(&op),
+            inputs,
+            output,
+        })
+    }
+}
+
 /// 层蓝图条目：档案只声明事实，工厂按此构造实例。
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSpec {
@@ -57,6 +93,38 @@ pub struct LayerSpec {
 }
 
 impl LayerSpec {
+    /// 从档案 `[[layer]]` 条目装配；`inputs`/`outputs` 缺省 `1`，子蓝图递归解析。
+    pub fn from_table(table: &Table) -> Result<Self> {
+        reject_unknown(table, LAYER_KEYS, "layer")?;
+        let kind = required_str(table, "kind", "layer")?;
+        let name = required_str(table, "name", "layer")?;
+        let inputs = extract_or(table, "inputs", 1);
+        let outputs = extract_or(table, "outputs", 1);
+        let attrs = AttrMap::from_toml(extract::<&Table>(table, "attrs"));
+        let params = table_array(table, "params")
+            .iter()
+            .map(|t| ParamSpec::from_table(t))
+            .collect::<Result<Vec<_>>>()?;
+        let children = table_array(table, "children")
+            .iter()
+            .map(|t| LayerSpec::from_table(t))
+            .collect::<Result<Vec<_>>>()?;
+        let op_chain = table_array(table, "op_chain")
+            .iter()
+            .map(|t| OpStep::from_table(t))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            kind: LayerKind::from_name(&kind),
+            name,
+            inputs,
+            outputs,
+            attrs,
+            params,
+            children,
+            op_chain,
+        })
+    }
+
     /// 装配期不变量对账：名非空且同级唯一、IO 弧数 ≥ 1、`eps > 0`、子蓝图递归通过、
     /// 算子链槽位名非空。
     pub fn validate(&self) -> Result<()> {
@@ -99,6 +167,15 @@ impl LayerSpec {
     }
 }
 
+/// 层条目允许键；拼写漂移在解析期经 [`reject_unknown`] 暴露。
+const LAYER_KEYS: &[&str] = &[
+    "kind", "name", "inputs", "outputs", "attrs", "params", "children", "op_chain",
+];
+/// 参数条目允许键。
+const PARAM_KEYS: &[&str] = &["name", "rank", "dims", "dtype", "trainable"];
+/// 算子链条目允许键。
+const STEP_KEYS: &[&str] = &["op", "inputs", "output"];
+
 fn unique_names(label: &str, names: &[&str]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for name in names {
@@ -115,6 +192,7 @@ fn unique_names(label: &str, names: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::prof::operator::{AttrValue, OpKind};
+    use crate::std::toml::{parse, table_array};
 
     fn attr_eps(eps: f32) -> AttrMap {
         let mut attrs = AttrMap::default();
@@ -148,6 +226,92 @@ mod tests {
             }],
         }
     }
+
+    fn first_layer(text: &str) -> LayerSpec {
+        let table = parse(text).expect("toml parses");
+        let entries = table_array(&table, "layer");
+        let entry = entries.first().expect("one layer entry");
+        LayerSpec::from_table(entry).expect("entry parses")
+    }
+
+    crate::rstest!(layer_entry_roundtrips_from_toml, [] {
+        let spec = first_layer(
+            r#"
+            [[layer]]
+            kind = "rms_norm"
+            name = "norm"
+
+            [layer.attrs]
+            eps = 1e-5
+
+            [[layer.params]]
+            name = "weight"
+            dims = [3]
+            dtype = "f32"
+
+            [[layer.children]]
+            kind = "gelu"
+            name = "act"
+
+            [[layer.op_chain]]
+            op = "rms_norm"
+            inputs = ["x"]
+            output = "y"
+            "#,
+        );
+        assert_eq!(spec.kind, LayerKind::RmsNorm);
+        assert_eq!(spec.name, "norm");
+        assert_eq!(spec.inputs, 1);
+        assert_eq!(spec.outputs, 1);
+        assert_eq!(spec.attrs.f32("eps"), Some(1e-5));
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].name, "weight");
+        assert_eq!(spec.params[0].rank, 1);
+        assert_eq!(spec.params[0].dims, vec![3]);
+        assert_eq!(spec.params[0].dtype, Some(DType::F32));
+        assert!(spec.params[0].trainable);
+        assert_eq!(spec.children.len(), 1);
+        assert_eq!(spec.children[0].kind, LayerKind::Gelu);
+        assert_eq!(spec.children[0].name, "act");
+        assert_eq!(spec.op_chain.len(), 1);
+        assert_eq!(spec.op_chain[0].op, OpKind::RmsNorm);
+        assert_eq!(spec.op_chain[0].inputs, vec!["x"]);
+        assert_eq!(spec.op_chain[0].output, "y");
+    });
+
+    crate::rstest!(entry_missing_fields_take_defaults, [] {
+        let spec = first_layer(
+            r#"
+            [[layer]]
+            kind = "linear"
+            name = "lin"
+
+            [[layer.params]]
+            name = "w"
+            dims = [4, 8]
+            "#,
+        );
+        assert_eq!(spec.inputs, 1);
+        assert_eq!(spec.outputs, 1);
+        assert_eq!(spec.params[0].rank, 2);
+        assert!(spec.params[0].trainable);
+        assert_eq!(spec.params[0].dtype, None);
+    });
+
+    crate::rstest!(unknown_layer_key_rejected, [] {
+        let table = parse(
+            r#"
+            [[layer]]
+            kind = "linear"
+            name = "lin"
+            bogus = 1
+            "#,
+        )
+        .expect("toml parses");
+        let entries = table_array(&table, "layer");
+        let entry = &entries[0];
+        assert!(LayerSpec::from_table(entry).is_err());
+    });
 
     crate::rstest!(valid_spec_passes_invariants, [] {
         assert!(baseline().validate().is_ok());

@@ -79,6 +79,19 @@ impl TensorView {
         Self::new(storage, shape, strides, MemoryLayout::RowMajor)
     }
 
+    /// 以当前视图为底派生新视图：存储 / 精度 / 设备 / 布局沿用，覆写形状 / 步长 / 元素偏移。
+    fn derived(&self, shape: Shape, strides: Strides, elem_offset: usize) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            shape,
+            strides,
+            layout: self.layout,
+            dtype: self.dtype,
+            device: self.device.clone(),
+            elem_offset,
+        }
+    }
+
     /// 物化一份行主序连续的同精度副本：非连续视图（列切片 / 转置）按步长逐元素寻址拷出，
     /// 连续视图直接返回自身。仅主机可读缓冲；量化块类型不参与逐元素字节拷贝，显式拒绝。
     ///
@@ -167,15 +180,7 @@ impl TensorView {
             MemoryLayout::ColMajor => Strides::col_major_checked(&shape)?,
             MemoryLayout::Blocked(_) => self.strides.clone(),
         };
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape,
-            strides,
-            layout: self.layout,
-            dtype: self.dtype,
-            device: self.device.clone(),
-            elem_offset: self.elem_offset,
-        })
+        Ok(self.derived(shape, strides, self.elem_offset))
     }
 
     /// 沿轴取一个切片视图（`start..end`），元素单位。
@@ -198,15 +203,7 @@ impl TensorView {
         let shape = Shape::new(&dims);
         let numel = shape.numel_checked()?;
         Self::check_capacity(&self.storage, self.dtype, elem_offset, numel)?;
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape,
-            strides: Strides::from_vec(strides),
-            layout: self.layout,
-            dtype: self.dtype,
-            device: self.device.clone(),
-            elem_offset,
-        })
+        Ok(self.derived(shape, Strides::from_vec(strides), elem_offset))
     }
 
     /// 交换两轴的视图元数据（形状 / 步长），不复制字节；返回转置视图。
@@ -227,15 +224,7 @@ impl TensorView {
         dims.swap(axis_a, axis_b);
         let mut strides = self.strides.as_slice().to_vec();
         strides.swap(axis_a, axis_b);
-        Ok(Self {
-            storage: self.storage.clone(),
-            shape: Shape::new(&dims),
-            strides: Strides::from_vec(strides),
-            layout: self.layout,
-            dtype: self.dtype,
-            device: self.device.clone(),
-            elem_offset: self.elem_offset,
-        })
+        Ok(self.derived(Shape::new(&dims), Strides::from_vec(strides), self.elem_offset))
     }
 
     /// 主机侧 dtype 重排：逐元素解码源视图、按目标精度重新编码，产出连续新视图；字节拷贝一份。

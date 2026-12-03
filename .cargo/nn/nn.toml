@@ -1,0 +1,38 @@
+# 层蓝图档案（标准 TOML，toml crate 解析）。
+#
+# 每条 `[[layer]]` 声明一个蓝图条目：族 / 名 / IO 弧 / 属性 / 参数规格 / 子层引用 / 算子链。
+# 配置只声明事实，不绑内核、不绑后端设备；解析口径见 `nn::spec::LayerSpec::from_table`。
+#
+# 条目字段：
+# - `kind` 层族（规范蛇形名，未命中内置族回退 `custom`）；`name` 同级唯一点分路径段；
+# - `inputs` / `outputs` IO 弧数（缺省 1）；
+# - `[layer.attrs]` 超参标量（i64 / f32 / bool / str / 整型数组）；
+# - `[[layer.params]]` 参数规格：`name` / `rank` / `dims` / `dtype` / `trainable`；
+# - `[[layer.children]]` 子层引用（容器层填写，叶子层省略）；
+# - `[[layer.op_chain]]` 声明式算子链：`op` / `inputs` / `output`（纯函数层可省略）。
+
+[meta]
+schema_version = 1
+
+# 示例条目（启用后由装配链解析为 LayerSpec 树；现阶段主栈仍走编程式蓝图，档案装载归 P1）。
+# [[layer]]
+# kind = "rms_norm"
+# name = "norm"
+#
+# [layer.attrs]
+# eps = 1e-5
+#
+# [[layer.params]]
+# name = "weight"
+# dims = [3]
+# dtype = "f32"
+# trainable = true
+#
+# [[layer.children]]
+# kind = "gelu"
+# name = "act"
+#
+# [[layer.op_chain]]
+# op = "rms_norm"
+# inputs = ["x"]
+# output = "y"

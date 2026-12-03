@@ -7,6 +7,7 @@
 use crate::shape::Shape;
 use crate::std::error::Result;
 use crate::std::scalar::Scalar;
+use crate::std::toml::{Table, Value};
 use crate::tensor::{Backend, TensorView};
 use std::collections::HashMap;
 
@@ -172,12 +173,45 @@ pub enum AttrValue {
     Shape(Vec<usize>),
 }
 
+impl AttrValue {
+    /// TOML 节点 → 属性值；表 / 日期节点无属性语义，回 `None`。整型数组收束为形状画像。
+    pub(crate) fn from_toml(value: &Value) -> Option<Self> {
+        match value {
+            Value::Integer(v) => Some(AttrValue::I64(*v)),
+            Value::Float(v) => Some(AttrValue::F32(*v as f32)),
+            Value::Boolean(v) => Some(AttrValue::Bool(*v)),
+            Value::String(v) => Some(AttrValue::Str(v.clone())),
+            Value::Array(arr) => Some(AttrValue::Shape(
+                arr.iter()
+                    .filter_map(Value::as_integer)
+                    .filter_map(|v| usize::try_from(v).ok())
+                    .collect(),
+            )),
+            Value::Table(_) | Value::Datetime(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttrMap {
     inner: HashMap<String, AttrValue>,
 }
 
 impl AttrMap {
+    /// 从档案属性表装配；不可解析节点（表 / 日期）跳过。缺省返回空表。
+    pub(crate) fn from_toml(table: Option<&Table>) -> Self {
+        let mut attrs = Self::default();
+        let Some(table) = table else {
+            return attrs;
+        };
+        for (key, value) in table {
+            if let Some(attr) = AttrValue::from_toml(value) {
+                attrs.set(key.clone(), attr);
+            }
+        }
+        attrs
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }

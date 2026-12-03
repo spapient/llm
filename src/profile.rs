@@ -24,13 +24,13 @@ use crate::device::{
 };
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{self, extract, extract_array, extract_or, table_array, Table, Value};
+use crate::std::toml::{self, extract, extract_array, extract_or, table_array, Table};
 use crate::strategy::{KernelEligibility, KernelPolicy, KernelStrategy};
 
 use crate::device::framework::CapabilityFlag;
 use crate::device::IsaPreference;
 use crate::dtype::DType;
-use crate::prof::operator::{AttrMap, AttrValue, OpKind};
+use crate::prof::operator::{AttrMap, OpKind};
 use crate::shape::MemoryLayout;
 use crate::train::{LossConfig, LossSet, LrSchedulerConfig, OptimizerConfig, TrainConfig};
 use std::collections::{HashMap, HashSet};
@@ -1133,7 +1133,7 @@ fn parse_operator(table: &Table) -> Result<OperatorConfig> {
         requires,
         inputs,
         outputs,
-        attrs: parse_attrs(extract::<&Table>(table, "attrs")),
+        attrs: AttrMap::from_toml(extract::<&Table>(table, "attrs")),
         policy: KernelPolicy {
             strategy,
             tile_m: extract_or(table, "tile_m", 0),
@@ -1185,37 +1185,6 @@ fn parse_bench(table: &Table) -> Result<BenchSpec> {
         ops: extract_or(table, "ops", 0),
         bytes: extract_or(table, "bytes", 0),
     })
-}
-
-fn parse_attrs(table: Option<&Table>) -> AttrMap {
-    let mut attrs = AttrMap::default();
-    let Some(table) = table else {
-        return attrs;
-    };
-    for (key, value) in table {
-        if let Some(attr) = attr_value(value) {
-            attrs.set(key.clone(), attr);
-        }
-    }
-    attrs
-}
-
-fn attr_value(value: &Value) -> Option<AttrValue> {
-    match value {
-        Value::Integer(v) => Some(AttrValue::I64(*v)),
-        Value::Float(v) => Some(AttrValue::F32(*v as f32)),
-        Value::Boolean(v) => Some(AttrValue::Bool(*v)),
-        Value::String(v) => Some(AttrValue::Str(v.clone())),
-        Value::Array(arr) => {
-            let dims = arr
-                .iter()
-                .filter_map(Value::as_integer)
-                .filter_map(|v| usize::try_from(v).ok())
-                .collect();
-            Some(AttrValue::Shape(dims))
-        }
-        Value::Table(_) | Value::Datetime(_) => None,
-    }
 }
 
 fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpec>> {

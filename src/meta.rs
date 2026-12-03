@@ -52,6 +52,10 @@ const DEFAULT_WEIGHT: &str = ".cargo/weight.toml";
 const DEFAULT_PROFILE: &str = ".cargo/profile.toml";
 /// 顶层用户覆写档案；段存在即覆盖画像基线，缺失段保留基线。
 const DEFAULT_LLM: &str = ".cargo/llm.toml";
+/// 层蓝图档案：[[layer]] 条目（族 / 名 / IO / attrs / params / children / op_chain）。
+const DEFAULT_NN: &str = ".cargo/nn/nn.toml";
+/// 层族登记与模块树元数据档案（族名 ↔ 注册表键、enabled、默认 attrs）。
+const DEFAULT_MODULE: &str = ".cargo/nn/module.toml";
 
 /// 仓根目录：主 crate 清单目录即仓根；外部成员经本层入口取绝对路径，不各自回溯 manifest。
 fn workspace_root() -> &'static Path {
@@ -82,6 +86,10 @@ pub struct ArchivePaths {
     pub profile: PathBuf,
     /// 顶层用户覆写档案绝对路径。
     pub llm: PathBuf,
+    /// 层蓝图档案绝对路径。
+    pub nn: PathBuf,
+    /// 层族登记与模块树元数据档案绝对路径。
+    pub module: PathBuf,
 }
 
 /// 从 `[package.metadata.paths]` 段取键；缺失或非字符串回退约定相对路径。
@@ -109,6 +117,8 @@ impl ArchivePaths {
             weight: root.join(pick_path(paths, "weight_archive", DEFAULT_WEIGHT)),
             profile: root.join(pick_path(paths, "profile_archive", DEFAULT_PROFILE)),
             llm: root.join(pick_path(paths, "llm_archive", DEFAULT_LLM)),
+            nn: root.join(pick_path(paths, "nn_archive", DEFAULT_NN)),
+            module: root.join(pick_path(paths, "module_archive", DEFAULT_MODULE)),
         }
     }
 
@@ -166,6 +176,8 @@ mod tests {
         assert!(paths.weight.starts_with(workspace_root()));
         assert!(paths.profile.starts_with(workspace_root()));
         assert!(paths.llm.starts_with(workspace_root()));
+        assert!(paths.nn.starts_with(workspace_root()));
+        assert!(paths.module.starts_with(workspace_root()));
         assert!(paths.device.ends_with("device.toml"));
         assert!(paths.framework.ends_with("framework.toml"));
         assert!(paths.operators.ends_with("operators.toml"));
@@ -176,6 +188,8 @@ mod tests {
         assert!(paths.weight.ends_with("weight.toml"));
         assert!(paths.profile.ends_with("profile.toml"));
         assert!(paths.llm.ends_with("llm.toml"));
+        assert!(paths.nn.ends_with("nn.toml"));
+        assert!(paths.module.ends_with("module.toml"));
     });
 
     crate::rstest!(empty_table_falls_back_to_default_paths, [] {
@@ -190,11 +204,13 @@ mod tests {
         assert_eq!(paths.weight, workspace_root().join(DEFAULT_WEIGHT));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
+        assert_eq!(paths.nn, workspace_root().join(DEFAULT_NN));
+        assert_eq!(paths.module, workspace_root().join(DEFAULT_MODULE));
     });
 
     crate::rstest!(metadata_paths_section_overrides_defaults, [] {
         let table: Table = parse(
-            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nformat_archive = \"data/custom-format.toml\"\nweight_archive = \"data/custom-weight.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\n",
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nformat_archive = \"data/custom-format.toml\"\nweight_archive = \"data/custom-weight.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\nnn_archive = \"data/custom-nn.toml\"\nmodule_archive = \"data/custom-module.toml\"\n",
         )
         .expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
@@ -208,6 +224,8 @@ mod tests {
         assert_eq!(paths.weight, workspace_root().join("data/custom-weight.toml"));
         assert_eq!(paths.profile, workspace_root().join("data/custom-profile.toml"));
         assert_eq!(paths.llm, workspace_root().join("data/custom-llm.toml"));
+        assert_eq!(paths.nn, workspace_root().join("data/custom-nn.toml"));
+        assert_eq!(paths.module, workspace_root().join("data/custom-module.toml"));
     });
 
     crate::rstest!(absolute_path_is_preserved, [] {
@@ -230,5 +248,7 @@ mod tests {
         assert_eq!(paths.weight, workspace_root().join(DEFAULT_WEIGHT));
         assert_eq!(paths.profile, workspace_root().join(DEFAULT_PROFILE));
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
+        assert_eq!(paths.nn, workspace_root().join(DEFAULT_NN));
+        assert_eq!(paths.module, workspace_root().join(DEFAULT_MODULE));
     });
 }

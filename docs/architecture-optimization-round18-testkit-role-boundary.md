@@ -829,7 +829,7 @@ llm lib 用例 495 → 525（+30）；全 workspace 668 → 698 passed / 0 faile
 | --- | --- | --- | --- |
 | ① 后端融合内核 `mmq/mmvq` | 真机设备与 f32/f16 桥在位；cuBLAS / oneMKL / MPS / muBLAS 不提供本仓 gguf 块布局融合量化 GEMM，本地 macOS 无法闭环七栈手写 C/Shader 内核；不挂空 vendor 字段 | 栈桥 `.cargo/device/*.toml` | 七栈去量化融合乘加符号、单态内核与真机对拍（region41 / sha1 / win / metal） |
 | ② 块族精度档 | 画像 matmul 精度集合与 `ref-qmatmul` 精确键同步登记 10 个可打包族：`q8_0 q4_0 q4_1 q5_0 q5_1 q8_1 q2_k q3_k q5_k q8_k`；参考档单内核按 OpKey.dtype 逐档解码复用 | `.cargo/device/operators.toml` matmul `dtypes`；`.cargo/device/registry.toml` `ref-qmatmul`；`device/registry.rs` 守卫 | `q4_k/q6_k` 仅解码在位（`qu=None`，不可打包）；FP8 e4m3/e5m2 乘加档无内核 / 参考基准，不伪登记 |
-| ③ 量化权重装载链 | 批量打包入口 `codec::quantize(dtype, &[f32]) -> Result<Vec<u8>>`（与 `dequant` 对称，元素数须为块长整数倍）；视图容量对账由 1B 下限改为量化族按 `byte_len` 块字节严格对账；`QuantMeta` 全 12 族块长 / 块字节元信息派生 | `src/dtype/codec.rs` `quantize`；`src/tensor.rs` `check_capacity`；`src/weight/mod.rs` `QuantMeta::for_dtype` | 生产侧权重文件（gguf / 二进制）解析、尾部不足一块补齐、磁盘洞与内存驻留对账 |
+| ③ 量化权重装载链 | 批量打包入口 `codec::quantize(dtype, &[f32]) -> Result<Vec<u8>>`（与 `dequant` 对称，元素数须为块长整数倍）；视图容量对账由 1B 下限改为量化族按 `byte_len` 块字节严格对账；`QuantMeta` 全 12 族块长 / 块字节元信息派生 | `src/dtype/codec.rs` `quantize`；`../src/tensor/mod.rs` `check_capacity`；`src/weight/mod.rs` `QuantMeta::for_dtype` | 生产侧权重文件（gguf / 二进制）解析、尾部不足一块补齐、磁盘洞与内存驻留对账 |
 | ④ 跨后端容差 | `ToleranceSpec::for_dtype` 分级基线覆盖全 codec 量化族（atol 1e-2 / rtol 1e-3）与 FP8 独立档；`q8_0` 显式容差入 tolerance 表，经画像 dtype 范围对账校验 | `src/profile.rs` `for_dtype`；`.cargo/device/operators.toml` `[tolerance.q8_0]` | 真机内核落地后补七栈端到端精度对账；其余块族误差上界待实测校准 |
 
 ### 22.2 本轮补测清单（8 例，纯测试 + 配置）
@@ -884,7 +884,7 @@ llm lib 用例 495 → 525（+30）；全 workspace 668 → 698 passed / 0 faile
 | 项 | 本轮落地 | 锚点 | 剩余 P2 |
 | --- | --- | --- | --- |
 | ① 后端融合内核 `mmq/mmvq` | 真机设备与 f32/f16 桥在位；厂商 BLAS 不提供本仓块布局融合量化 GEMM，本地 macOS 无法闭环七栈手写 C/Shader 内核；不挂空 vendor | 栈桥 `.cargo/device/*.toml` | 七栈去量化融合乘加符号、单态内核与真机对拍（region41 / sha1 / win / metal） |
-| ② 生产装载链 | 装载区间跨度按块字节对账：`check_explicit_extent` 对量化族按 `byte_len` 核对声明区间，谎报宽度显式拒绝；打包入口 / 视图块字节对账 / 元信息派生随 §22 在位 | `src/format/wire.rs` `check_explicit_extent`；`src/tensor.rs` `check_capacity` | 真实 gguf / safetensors 二进制头解析（kv 表、张量名 / 形状 / 类型码反序列化）、不足一块尾部补齐、落盘对齐 |
+| ② 生产装载链 | 装载区间跨度按块字节对账：`check_explicit_extent` 对量化族按 `byte_len` 核对声明区间，谎报宽度显式拒绝；打包入口 / 视图块字节对账 / 元信息派生随 §22 在位 | `src/format/wire.rs` `check_explicit_extent`；`../src/tensor/mod.rs` `check_capacity` | 真实 gguf / safetensors 二进制头解析（kv 表、张量名 / 形状 / 类型码反序列化）、不足一块尾部补齐、落盘对齐 |
 | ③ FP8 乘加档 | 主机参考档 `RefFp8Matmul`：f32 激活 × FP8（e4m3 / e5m2）权重，逐元素 `decode_host_f64` 解码到 f32 后走主机矩阵乘；画像 matmul 精度集合与档案 `ref-fp8matmul` 精确键同步登记 | `src/reference.rs` `RefFp8Matmul`；工厂键 `ref-fp8matmul`；`.cargo/device/operators.toml`；`.cargo/device/registry.toml` | 七栈真机 FP8 融合乘加内核；FP8 激活侧（非权重）路径 |
 | ④ 跨后端容差 | 分级基线已覆盖 FP8 独立档（atol 1e-2 / rtol 5e-2）与全量化族；显式 `q8_0` 容差随 §22 入表；未登记精度不回落到 f32 收紧值 | `src/profile.rs` `for_dtype`；`.cargo/device/operators.toml` `[tolerance.q8_0]` | 真机内核落地后按实测误差上界回填各族 / FP8 显式容差档 |
 
