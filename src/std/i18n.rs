@@ -18,7 +18,7 @@ static CATALOGS: LazyLock<RwLock<HashMap<String, HashMap<String, String>>>> =
 /// 进程界面语言：取 `LLM_LOCALE`，仅 `zh` 命中简体中文，其余一律回退 `en`；解析一次缓存。
 pub(crate) fn locale() -> &'static str {
     static LANG: OnceLock<&'static str> = OnceLock::new();
-    *LANG.get_or_init(|| match std::env::var("LLM_LOCALE") {
+    LANG.get_or_init(|| match std::env::var("LLM_LOCALE") {
         Ok(v) if v.eq_ignore_ascii_case("zh") => "zh",
         _ => "en",
     })
