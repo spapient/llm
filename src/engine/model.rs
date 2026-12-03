@@ -45,11 +45,17 @@ impl AssembledModel {
         Self { root, runner, ctx }
     }
 
-    /// 主机 native 参考轨便利构造：登记随仓参考内核到 CPU，上下文为 native 设备。
-    pub fn host_reference(root: Box<dyn Layer>) -> Self {
+    /// CPU native 参考轨：登记随仓参考内核到 CPU，上下文绑 native 设备。
+    fn cpu_reference() -> (Dispatcher, Context) {
         let mut runner = Dispatcher::new();
         register_reference(&mut runner, DeviceId::cpu());
         let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        (runner, ctx)
+    }
+
+    /// 主机 native 参考轨便利构造：登记随仓参考内核到 CPU，上下文为 native 设备。
+    pub fn host_reference(root: Box<dyn Layer>) -> Self {
+        let (runner, ctx) = Self::cpu_reference();
         Self { root, runner, ctx }
     }
 
@@ -86,9 +92,7 @@ impl AssembledModel {
 
     /// 参考轨便利装配：档案 + 权重袋 → 登记参考内核的 CPU native 上下文；供测试与本机参考对拍。
     pub fn host_reference_archive(archive: &NnArchive, bag: &WeightBag) -> Result<Self> {
-        let mut runner = Dispatcher::new();
-        register_reference(&mut runner, DeviceId::cpu());
-        let ctx = Context::new(DeviceId::cpu(), Framework::native());
+        let (runner, ctx) = Self::cpu_reference();
         Self::from_archive(archive, bag, runner, ctx)
     }
 
