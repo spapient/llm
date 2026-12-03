@@ -183,6 +183,8 @@
 
 ## 10. 下一步
 
+> P1 减码轮已执行完毕，轮次台账、五数对照、停机判定与残余负债见 §11；减码方向无正收益假设，后续转入 L1 架构跨层清理轮。
+
 1. **P0.5 已完成**：`xtask/src/audit.rs` 采集器落地，冻结基线 `docs/audit/2026-12-04.json`（五数见 §0.2）。
 2. P1 按 S2-1/2 落地 registry 四族 get/merge 泛型容器（低风险，独立域）；每轮复跑 `audit --json` 对照基线五数。
 3. P1 复核 api 四 trait 实现/消费点，裁决 S4-3/4/5 去留；处置 13 条跨层边（11 条 DeviceId 归属下沉、2 条 nn→pipeline 真反向）。
@@ -191,3 +193,62 @@
 ### 采集器命令与字段
 
 `cargo xtask audit --json [--write]`；输出字段以 `docs/audit/2026-12-04.json` 为准。`clippy_warnings` / `coverage_pct` 留 null，由 clippy / cov 门禁阶段回填，采集器不重复 spawn。
+
+## 11. P1 减码轮执行记录（R20-P1-1 … P1-4）
+
+### 11.1 轮次台账（详见 `docs/refactor-log.tsv` / `.cargo/agent/ledger.tsv`）
+
+| 轮次 | 假设（S 类） | 预测 ΔL | 实测 ΔL | 结论 | 触及文件 |
+| --- | --- | --- | --- | --- | --- |
+| P1-1 | 两 `Platform` 三直通方法 S2 同构，抽 `ports()` 默认委托 | ≈-15 | code 35567→35556（numstat +14/−27 净 −13） | 保留 | `src/device/framework.rs` |
+| P1-2 | `VendorDriver`/`ConfigDriver` 的 `open` S2 同构，上提 trait 默认门控体 | ≈-6 | code 35556→35548（driver +9/−9、framework 0/−8） | 保留 | `src/device/driver.rs`, `src/device/framework.rs` |
+| P1-3 | `ArchiveIndex`/`Archive` 的 `entry_where` S2 同构，抽 `find_entry` 自由函数 | ≈-9 | code 35548→35552（**+4**，numstat +14/−8 净 +6） | **回滚**（违反 C5 净增≤0） | `src/std/zip.rs`（已复原，零入库） |
+| P1-4 | 三处 KL 元素项闭包 S2 同构，抽 `kl_term` 纯函数 | ≈-12 | code 35548→35537（numstat +12/−21 净 −9） | 保留 | `src/train/loss.rs` |
+
+### 11.2 五数对照（基线 `2026-12-04.json` → 终点 `2026-12-04-r3.json`，均命令产出）
+
+| 维度 | 字段 | 基线 | 终点 | 判定 |
+| --- | --- | --- | --- | --- |
+| L | code / files | 35567 / 153 | 35537 / 153 | 净 −30，文件数不变 |
+| D | clusters / duplicated_lines / pct | 2064 / 44 / 0.0012 | 2058 / 44 / 0.0012 | 簇降 6，去重冗余行持平 |
+| R | shared / total / ratio | 594 / 1059 / 0.5609 | 594 / 1060 / 0.5604 | 持平微降（total+1 口径副作用，非假复用） |
+| A | cycles / cross_layer_refs / pub_items | 0 / 13 / 1059 | 0 / 13 / 1060 | 环 0；跨层 13 未清；pub +1 |
+| Q | unwrap_expect / panic / unsafe / error_enum | 60 / 7 / 70 / 1 | 60 / 7 / 70 / 1 | 全持平 |
+
+门禁：lib 1116 passed / 7 ignored / 0 failed；testkit 172 / 22 / 0；clippy 0 warning；fmt 净。用例数未降（C1）。
+
+### 11.3 准入否决汇总（本轮逐条复核，未动手）
+
+- **registry 四族 get/merge/from_table 泛型**：薄壳泛型净增，round61 §7.2 已实测 from_table 泛型净 +21 行回退；C5 负收益否决。
+- **api `contract.rs`/`dispatch.rs` 碎片合并**：跨端口基座标记与选核/执行端口职责分立，违反一文件一概念。
+- **行级跨文件重复**：标识符/类型名归一为 `_` 的假阳性，抽公共代码属假复用（F10）。
+- **Json/AttrMap/Storage 类型化枚举访问器**：变体与映射类型各异，抽泛型助手净增；`AttrMap` 已复用公共 `pick` 壳。
+- **Sgd/AdamW 构造器、`from_table` 字段映射**：类型不同无反射通道，宏折叠非法（F4）。
+- **Dispatcher → KernelSelector/Runner trait 桥接**：`&dyn KernelSelector/Runner` 端口真实存在（registry.rs:661/662），impl 桥接必需，非 S4 可删层。
+- **`VendorKernel::sgemm` / `DevBuf::upload/download` / `list_devices`**：driver FFI 桥 unsafe 边界，ADR-19-3 不参与本轮减码。
+- **`DeviceId::new` / `BlockTile::new`**：三字段构造器 AST 同构假阳性，类型语义不同。
+- **跨 testkit 对照组**（`Kind`/`Snapshot::at`/`BenchKind::from_label`）：生产侧单消费点，testkit 资产不进减量分母。
+- **nn/engine/weight/reference 段**：隔离清单，未复核。
+
+### 11.4 停机判定（§7）
+
+| 判据 | 状态 |
+| --- | --- |
+| ① 连续 ΔL/L < 2% | 达标：四轮 ΔL 占比 0.02%–0.03%，P1-3 为 0 入库 |
+| ② R 不再上升 | 达标：0.5609→0.5604，持平微降 |
+| ③ D 命中趋零 | 去重冗余行 44 持平；剩余簇为合法访问器/端口桥/FFI 边界/测试夹具 |
+| ④ A 无环无跨层 | 环 0 达标；**跨层 13 边未清**，转残余负债 L1 |
+| ⑤ Q 全绿 | 达标：clippy 0 warning，红线计数持平，Error 出口 1 |
+| ⑥ 边际成本 ≤50 行/项 | 本轮未新增后端/算子，不适用 |
+| ⑦ 无待删旧路径 | 达标：残留 `#[allow(dead_code)]` 均为 feature 门控/接线预留切口 |
+
+减码方向已无有效正收益假设，停止磨码；以下项转入残余负债清单，不在本轮强行抽象。
+
+### 11.5 残余负债清单
+
+- **L1 架构跨层 13 边**：11 条底层模块引用 `device::DeviceId`（类型归属错位，宜下沉中立标识模块）；2 条 `nn → pipeline` 真反向。需独立架构轮处置，触碰面大，减码轮未动。
+- **L2 采集器口径收紧**：M3 为 pub 名跨文件引用近似（非行级复用归因）；M2 为规范化窗口簇（缺语义同构判定）；M4 concern 按类型定义数（未判无关概念）；M5 unsafe 为词面计数（含 `unsafe impl`/注释）。`clippy_warnings`/`coverage_pct` 待门禁阶段回填。
+- **L3 driver 七栈 FFI 桥**：unsafe 边界按 ADR-19-3 不参与减码；缓冲族/桥符号随真机栈落地回填。
+- **L4 隔离在途段**：`reference.rs`、`engine/*`、`weight/*`、`nn/*`、并行在途 docs 未做减码复核。
+- **L5 transport 服务入口**：HTTP/SSE 接线属 P2；`InferenceService` 单实现预留端口待接线后再复核去留。
+
