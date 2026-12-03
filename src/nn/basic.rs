@@ -645,3 +645,377 @@ impl Module for Residual {
         vec![self.inner.as_mut() as &mut (dyn Module + '_)]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Recorder;
+    use crate::nn::kind::LayerKind;
+    use crate::nn::layer::{Layer, LayerFactory};
+    use crate::nn::registry::builtin_registry;
+    use crate::nn::spec::LayerSpec;
+    use crate::nn::stub::StubLayer;
+    use crate::prof::operator::AttrMap;
+    use crate::prof::parameter::{Parameter, ParameterSet};
+    use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
+    use crate::train::{gradient_view, LossConfig, Trace};
+    use std::sync::Arc;
+
+    /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`；工厂可装箱为 `dyn LayerFactory`。
+    fn assert_layer_object_safe<T: Layer + ?Sized>() {}
+
+    fn spec(kind: LayerKind, name: &str) -> LayerSpec {
+        LayerSpec {
+            kind,
+            name: name.into(),
+            inputs: 1,
+            outputs: 1,
+            attrs: AttrMap::default(),
+            params: Vec::new(),
+            children: Vec::new(),
+            op_chain: Vec::new(),
+        }
+    }
+
+    crate::rstest!(layer_object_safe, [] {
+        assert_layer_object_safe::<Linear>();
+        // 类型级装箱：`Box<dyn Layer>` 合法即证明 trait 无泛型方法 / 非对象安全约束。
+        let _: Option<Box<dyn Layer>> = None;
+        let _: Option<Arc<dyn LayerFactory>> = None;
+    });
+
+    crate::rstest!(sequential_collects_params_recursively, [] {
+        let mut seq = Sequential::new("seq");
+        seq.push(Box::new(StubLayer::new("a")));
+        seq.push(Box::new(StubLayer::new("b")));
+
+        assert_eq!(seq.len(), 2);
+        assert_eq!(seq.children().len(), 2);
+
+        let state = seq.state_dict();
+        assert!(state.contains_key("seq.a.w"));
+        assert!(state.contains_key("seq.b.w"));
+    });
+
+    crate::rstest!(sequential_forward_chains_identity, [] {
+        let mut seq = Sequential::new("seq");
+        seq.push(Box::new(StubLayer::new("a")));
+        seq.push(Box::new(StubLayer::new("b")));
+
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = seq
+            .forward_one(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
+            .expect("chain forward");
+        assert_eq!(read_f32(&out), vec![1.0, 2.0]);
+    });
+
+    crate::rstest!(residual_wraps_inner_and_adds, [] {
+        let residual = Residual::new("res", Box::new(StubLayer::new("inner")));
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+
+        let out = residual
+            .forward_one(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
+            .expect("residual forward");
+        // y = x + f(x) = x + x。
+        assert_eq!(read_f32(&out), vec![2.0, 4.0]);
+        assert_eq!(residual.children().len(), 1);
+    });
+
+    crate::rstest!(nn_layernorm_forwards_through_registry, [] {
+        let weight = Parameter::trainable("w", fixture_f32(&[3], &[1.0, 1.0, 1.0]));
+        let layer = LayerNorm::new("ln", weight, 1e-5);
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = layer
+            .forward_one(&ctx, &registry, &fixture_f32(&[3], &[3.0, 4.0, 5.0]))
+            .expect("layernorm forward");
+        let values = read_f32(&out);
+        assert!((values[0] + 1.2247449).abs() < 1e-5);
+        assert!(values[1].abs() < 1e-5);
+        assert!((values[2] - 1.2247449).abs() < 1e-5);
+        assert_eq!(layer.attrs().and_then(|a| a.f32("eps")), Some(1e-5));
+    });
+
+    crate::rstest!(nn_softmax_forwards_through_registry, [] {
+        let layer = Softmax::new("sm");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = layer
+            .forward_one(&ctx, &registry, &fixture_f32(&[3], &[1.0, 2.0, 3.0]))
+            .expect("softmax forward");
+        let values = read_f32(&out);
+        assert!(values.iter().sum::<f32>() - 1.0 < 1e-5);
+        assert!(values[2] > values[1] && values[1] > values[0]);
+        assert!(layer.attrs().is_none());
+    });
+
+    crate::rstest!(nn_gelu_forwards_through_registry, [] {
+        let layer = Gelu::new("gelu");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = layer
+            .forward_one(&ctx, &registry, &fixture_f32(&[3], &[0.0, 1.0, -1.0]))
+            .expect("gelu forward");
+        let values = read_f32(&out);
+        assert!(values[0].abs() < 1e-6);
+        assert!((values[1] - 0.8413447).abs() < 1e-5);
+        assert!((values[2] + 0.1586553).abs() < 1e-5);
+    });
+
+    crate::rstest!(linear_forward_without_bias_and_dimensions, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2, 3], &[1.0; 6]));
+        let linear = Linear::new("lin", weight, None).expect("linear");
+        assert_eq!(linear.in_dim(), 2);
+        assert_eq!(linear.out_dim(), 3);
+        assert_eq!(linear.attrs().and_then(|a| a.bool("bias")), Some(false));
+
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = linear
+            .forward_one(&ctx, &registry, &fixture_f32(&[1, 2], &[2.0, 3.0]))
+            .expect("linear no bias");
+        assert_eq!(out.shape().dims(), &[1, 3]);
+        assert_eq!(read_f32(&out), vec![5.0, 5.0, 5.0]);
+    });
+
+    crate::rstest!(linear_forward_adds_bias, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2, 3], &[1.0; 6]));
+        let bias = Parameter::trainable("bias", fixture_f32(&[3], &[1.0; 3]));
+        let linear = Linear::new("lin", weight, Some(bias)).expect("linear");
+        assert_eq!(linear.attrs().and_then(|a| a.bool("bias")), Some(true));
+
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = linear
+            .forward_one(&ctx, &registry, &fixture_f32(&[1, 2], &[2.0, 3.0]))
+            .expect("linear with bias");
+        assert_eq!(read_f32(&out), vec![6.0, 6.0, 6.0]);
+    });
+
+    crate::rstest!(linear_tracked_registers_tape_nodes_and_matches_forward, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]));
+        let bias = Parameter::trainable("bias", fixture_f32(&[2], &[0.5, -0.5]));
+        let linear = Linear::new("lin", weight, Some(bias)).expect("linear");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+
+        let mut trace = Trace::new();
+        let x_edge = trace.constant().node;
+        let (tracked, out_edge) = linear
+            .forward_one_tracked(&ctx, &registry, &mut trace, &x, x_edge)
+            .expect("tracked forward");
+        let plain = linear
+            .forward_one(&ctx, &registry, &x)
+            .expect("plain forward");
+        // 训练轨前向结果与推理轨逐元素一致。
+        assert_eq!(read_f32(&tracked), read_f32(&plain));
+        // 常量输入边 + 权重 / 偏置两叶子 + matmul + bias add 两算子节点。
+        assert_eq!(trace.node_count(), 5);
+        assert!(out_edge < trace.node_count());
+    });
+
+    crate::rstest!(linear_tracked_backward_imports_grads_back_into_layer, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2, 2], &[1.0, 3.0, 2.0, 4.0]));
+        let bias = Parameter::trainable("bias", fixture_f32(&[2], &[0.5, -0.5]));
+        let mut linear = Linear::new("lin", weight, Some(bias)).expect("linear");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+        let target = fixture_f32(&[2], &[1.0, 2.0]);
+
+        // 层参数汇集进独立参数集：反传落梯度不借用层实例可变句柄。
+        let mut params = linear.collect_parameters();
+
+        let mut trace = Trace::new();
+        let x_edge = trace.constant().node;
+        let (out, out_edge) = linear
+            .forward_one_tracked(&ctx, &registry, &mut trace, &x, x_edge)
+            .expect("tracked forward");
+        Recorder::set_root(&mut trace, out_edge);
+
+        let pred = read_f32(&out);
+        let target_v = read_f32(&target);
+        let loss = LossConfig::default();
+        let grad = loss.regression_grad(&pred, &target_v).expect("mse root grad");
+        let root = gradient_view(&[1, 2], grad, ctx.device()).expect("root view");
+
+        let graph = trace.into_graph();
+        graph
+            .backward(&[root], &mut params, &ctx, &registry)
+            .expect("backward");
+
+        // 反传落进参数集后，按名回填回层实例自身参数梯度槽。
+        linear.import_grads(&params).expect("import grads");
+
+        fn layer_param<'a>(layer: &'a Linear, name: &str) -> &'a Parameter {
+            layer
+                .parameters()
+                .into_iter()
+                .find(|p| p.name() == name)
+                .expect(name)
+        }
+
+        // dY = y − t = [4.5, 8.5]；dW[k,j] = x[k]·dY[j]，db[j] = dY[j]。
+        let dw = read_f32(layer_param(&linear, "weight").grad().expect("weight grad"));
+        assert_eq!(dw, &[4.5, 8.5, 9.0, 17.0]);
+        let db = read_f32(layer_param(&linear, "bias").grad().expect("bias grad"));
+        assert_eq!(db, &[4.5, 8.5]);
+    });
+
+    crate::rstest!(linear_rejects_non_rank2_weight, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[2], &[1.0, 2.0]));
+        assert!(Linear::new("lin", weight, None).is_err());
+    });
+
+    crate::rstest!(embedding_dimensions_and_rank_reject, [] {
+        let weight = Parameter::trainable("weight", fixture_f32(&[3, 4], &[0.0; 12]));
+        let embedding = Embedding::new("emb", weight).expect("embedding");
+        assert_eq!(embedding.vocab_size(), 3);
+        assert_eq!(embedding.dim(), 4);
+
+        let bad = Parameter::trainable("weight", fixture_f32(&[4], &[0.0; 4]));
+        assert!(Embedding::new("emb", bad).is_err());
+    });
+
+    crate::rstest!(rmsnorm_forward_shape_eps_and_attrs, [] {
+        let weight = Parameter::trainable("w", fixture_f32(&[3], &[1.0, 1.0, 1.0]));
+        let layer = RmsNorm::new("rms", weight, 1e-2);
+        assert_eq!(layer.eps(), 1e-2);
+        assert_eq!(layer.attrs().and_then(|a| a.f32("eps")), Some(1e-2));
+
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = layer
+            .forward_one(&ctx, &registry, &fixture_f32(&[3], &[3.0, 4.0, 5.0]))
+            .expect("rmsnorm forward");
+        assert_eq!(out.shape().dims(), &[3]);
+        assert!(read_f32(&out).iter().all(|v| v.is_finite()));
+    });
+
+    crate::rstest!(sequential_is_empty_and_passthrough, [] {
+        let seq = Sequential::new("seq");
+        assert!(seq.is_empty());
+        assert_eq!(seq.len(), 0);
+
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let input = fixture_f32(&[2], &[1.0, 2.0]);
+        let out = seq
+            .forward_one(&ctx, &registry, &input)
+            .expect("empty seq passthrough");
+        assert_eq!(out.shape(), input.shape());
+    });
+
+    crate::rstest!(gated_mlp_forward_and_child_recursion, [] {
+        let gated = GatedMlp::new(
+            "mlp",
+            Box::new(StubLayer::new("gate")),
+            Box::new(StubLayer::new("up")),
+            Box::new(StubLayer::new("down")),
+        );
+        assert_eq!(gated.children().len(), 3);
+
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let out = gated
+            .forward_one(&ctx, &registry, &fixture_f32(&[2], &[1.0, 2.0]))
+            .expect("gated mlp forward");
+        assert_eq!(out.shape().dims(), &[2]);
+    });
+
+    crate::rstest!(factory_linear_missing_weight_rejected, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::Linear).expect("linear");
+        assert!(factory
+            .build(&spec(LayerKind::Linear, "lin"), &ParameterSet::new(Vec::new()), Vec::new())
+            .is_err());
+    });
+
+    crate::rstest!(factory_embedding_missing_weight_rejected, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::Embedding).expect("embedding");
+        assert!(factory
+            .build(
+                &spec(LayerKind::Embedding, "emb"),
+                &ParameterSet::new(Vec::new()),
+                Vec::new()
+            )
+            .is_err());
+    });
+
+    crate::rstest!(factory_gated_mlp_missing_child_rejected, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::GatedMlp).expect("gated mlp");
+        assert!(factory
+            .build(&spec(LayerKind::GatedMlp, "mlp"), &ParameterSet::new(Vec::new()), Vec::new())
+            .is_err());
+    });
+
+    crate::rstest!(factory_residual_missing_child_rejected, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::Residual).expect("residual");
+        assert!(factory
+            .build(
+                &spec(LayerKind::Residual, "res"),
+                &ParameterSet::new(Vec::new()),
+                Vec::new()
+            )
+            .is_err());
+    });
+
+    crate::rstest!(factory_rmsnorm_falls_back_to_default_eps, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::RmsNorm).expect("rmsnorm");
+        let params = ParameterSet::new(vec![Parameter::trainable(
+            "weight",
+            fixture_f32(&[3], &[1.0, 1.0, 1.0]),
+        )]);
+        let layer = factory
+            .build(&spec(LayerKind::RmsNorm, "rms"), &params, Vec::new())
+            .expect("build rmsnorm");
+        assert_eq!(layer.attrs().and_then(|a| a.f32("eps")), Some(1e-5));
+    });
+
+    crate::rstest!(factory_sequential_preserves_child_order, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::Sequential).expect("sequential");
+        let children = vec![
+            Box::new(StubLayer::new("a")) as Box<dyn Layer>,
+            Box::new(StubLayer::new("b")) as Box<dyn Layer>,
+        ];
+        let layer = factory
+            .build(&spec(LayerKind::Sequential, "seq"), &ParameterSet::new(Vec::new()), children)
+            .expect("build sequential");
+        let names: Vec<&str> = layer.children().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+    });
+
+    crate::rstest!(factory_gated_mlp_assembles_gate_up_down, [] {
+        let registry = builtin_registry();
+        let factory = registry.resolve(&LayerKind::GatedMlp).expect("gated mlp");
+        let children = vec![
+            Box::new(StubLayer::new("gate")) as Box<dyn Layer>,
+            Box::new(StubLayer::new("up")) as Box<dyn Layer>,
+            Box::new(StubLayer::new("down")) as Box<dyn Layer>,
+        ];
+        let layer = factory
+            .build(&spec(LayerKind::GatedMlp, "mlp"), &ParameterSet::new(Vec::new()), children)
+            .expect("build gated mlp");
+        let names: Vec<&str> = layer.children().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["gate", "up", "down"]);
+    });
+
+    crate::rstest!(factory_stateless_activations_build, [] {
+        let registry = builtin_registry();
+        for kind in [LayerKind::Softmax, LayerKind::Gelu] {
+            let factory = registry.resolve(&kind).expect("activation factory");
+            let layer = factory
+                .build(&spec(kind.clone(), "act"), &ParameterSet::new(Vec::new()), Vec::new())
+                .expect("build activation");
+            assert_eq!(layer.kind(), kind);
+        }
+    });
+}

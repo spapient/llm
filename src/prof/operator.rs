@@ -225,6 +225,14 @@ impl AttrMap {
         self.inner.insert(key.into(), value);
     }
 
+    /// 用族默认表回填缺失键：条目同键优先，默认表仅补条目未登记的属性（对标档案 overlay
+    /// 同键覆盖、新条目并入口径）。
+    pub fn merge_defaults(&mut self, defaults: &AttrMap) {
+        for (key, value) in defaults.entries() {
+            self.inner.entry(key.clone()).or_insert(value.clone());
+        }
+    }
+
     fn get(&self, key: &str) -> Option<&AttrValue> {
         self.inner.get(key)
     }

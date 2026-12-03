@@ -149,6 +149,12 @@ impl LayerRegistry {
     pub fn contains(&self, kind: &LayerKind) -> bool {
         self.factories.contains_key(kind)
     }
+
+    /// 按族剔除工厂：档案 `enabled = false` 的族不参与装配解析；缺失工厂由装配层回错，
+    /// 不静默构造空层。
+    pub fn disable(&mut self, kind: &LayerKind) {
+        self.factories.remove(kind);
+    }
 }
 
 #[cfg(test)]

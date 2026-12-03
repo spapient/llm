@@ -274,3 +274,56 @@ pub fn builtin_registry() -> LayerRegistry {
 
     registry
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::kind::LayerKind;
+    use crate::nn::spec::LayerSpec;
+    use crate::prof::parameter::{Parameter, ParameterSet};
+    use crate::test::fixture_f32;
+
+    crate::rstest!(builtin_registry_resolves_and_builds, [] {
+        let registry = builtin_registry();
+        for kind in [
+            LayerKind::Linear,
+            LayerKind::Embedding,
+            LayerKind::RmsNorm,
+            LayerKind::LayerNorm,
+            LayerKind::Softmax,
+            LayerKind::Gelu,
+            LayerKind::GatedMlp,
+            LayerKind::Sequential,
+            LayerKind::Residual,
+            LayerKind::MambaMixer,
+            LayerKind::MimoMixer,
+            LayerKind::MambaBlock,
+            LayerKind::MimoBlock,
+            LayerKind::MambaLayer,
+        ] {
+            assert!(registry.contains(&kind));
+        }
+
+        let spec = LayerSpec {
+            kind: LayerKind::Linear,
+            name: "mlp.down".into(),
+            inputs: 1,
+            outputs: 1,
+            attrs: crate::prof::operator::AttrMap::default(),
+            params: Vec::new(),
+            children: Vec::new(),
+            op_chain: Vec::new(),
+        };
+        let params = ParameterSet::new(vec![Parameter::trainable(
+            "weight",
+            fixture_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]),
+        )]);
+        let factory = registry.resolve(&LayerKind::Linear).expect("linear factory");
+        let layer = factory
+            .build(&spec, &params, Vec::new())
+            .expect("factory builds linear");
+        let state = layer.state_dict();
+        assert!(state.contains_key("mlp.down.weight"));
+        assert_eq!(layer.kind(), LayerKind::Linear);
+    });
+}

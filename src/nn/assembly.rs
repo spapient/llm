@@ -17,7 +17,7 @@ use crate::std::json::Json;
 use crate::weight::WeightBag;
 
 use super::layer::{Layer, LayerRegistry};
-use super::spec::{LayerSpec, ParamSpec};
+use super::spec::{LayerSpec, NnArchive, ParamSpec};
 
 /// 按蓝图树 + 权重袋递归装配顶层层。路径从根（空前缀）开始。
 pub fn assemble(
@@ -26,6 +26,51 @@ pub fn assemble(
     bag: &WeightBag,
 ) -> Result<Box<dyn Layer>> {
     assemble_into(registry, spec, bag, "")
+}
+
+/// 档案门面装配：族登记回灌注册表 → 族默认属性并入蓝图树 → 逐条顶层蓝图递归装箱。
+///
+/// 分工：`enabled = false` 的族从注册表剔除，装配到该族时回缺失工厂错误；族默认 attrs
+/// 只回填条目未登记的键（条目同键优先）；`prefix` 参数树前缀本轮仅登记于族条目，按名权重
+/// 前缀路径回填归 P2 VarBuilder 轨。
+pub fn assemble_archive(
+    registry: &mut LayerRegistry,
+    archive: &NnArchive,
+    bag: &WeightBag,
+) -> Result<Vec<Box<dyn Layer>>> {
+    apply_families(registry, archive);
+    archive.validate()?;
+    archive
+        .layers
+        .iter()
+        .map(|spec| {
+            let mut spec = spec.clone();
+            merge_family_defaults(&mut spec, archive);
+            spec.validate()?;
+            assemble(registry, &spec, bag)
+        })
+        .collect()
+}
+
+/// 按族登记条目门控注册表：停用族剔除工厂；启用族不改动常驻工厂（默认属性并入蓝图树）。
+fn apply_families(registry: &mut LayerRegistry, archive: &NnArchive) {
+    for family in &archive.families {
+        if !family.enabled {
+            registry.disable(&family.kind);
+        }
+    }
+}
+
+/// 递归把族默认属性并入蓝图树：条目同键优先，默认表仅补缺失键；子层递归合并。
+fn merge_family_defaults(spec: &mut LayerSpec, archive: &NnArchive) {
+    if let Some(family) = archive.family(&spec.kind) {
+        if family.enabled {
+            spec.attrs.merge_defaults(&family.attrs);
+        }
+    }
+    for child in &mut spec.children {
+        merge_family_defaults(child, archive);
+    }
 }
 
 fn assemble_into(
@@ -600,6 +645,85 @@ mod tests {
             fill_spec_bag(bag, child, &path);
         }
     }
+
+    use crate::nn::kind::LayerKind;
+    use crate::nn::spec::FamilySpec;
+
+    /// 无参叶子蓝图夹具：激活 / 归一化之外的纯函数族，空袋即可装箱。
+    fn leaf_spec(kind: LayerKind, name: &str) -> LayerSpec {
+        LayerSpec {
+            kind,
+            name: name.to_string(),
+            inputs: 1,
+            outputs: 1,
+            attrs: AttrMap::default(),
+            params: vec![],
+            children: vec![],
+            op_chain: vec![],
+        }
+    }
+
+    crate::rstest!(archive_assembles_top_level_leaves, [] {
+        let archive = NnArchive {
+            layers: vec![
+                leaf_spec(LayerKind::Gelu, "act"),
+                leaf_spec(LayerKind::Softmax, "prob"),
+            ],
+            families: vec![],
+        };
+        let mut registry = builtin_registry();
+        let bag = WeightBag::new(FormatKind::Torch);
+
+        let model = assemble_archive(&mut registry, &archive, &bag)
+            .expect("archive top-level leaves assemble");
+        assert_eq!(model.len(), 2);
+        assert_eq!(model[0].name(), "act");
+        assert_eq!(model[1].name(), "prob");
+    });
+
+    crate::rstest!(archive_disabled_family_drops_factory, [] {
+        let archive = NnArchive {
+            layers: vec![leaf_spec(LayerKind::Gelu, "act")],
+            families: vec![FamilySpec {
+                kind: LayerKind::Gelu,
+                enabled: false,
+                prefix: None,
+                attrs: AttrMap::default(),
+            }],
+        };
+        let mut registry = builtin_registry();
+        let bag = WeightBag::new(FormatKind::Torch);
+
+        let result = assemble_archive(&mut registry, &archive, &bag);
+        assert!(result.is_err(), "disabled family has no factory");
+        assert!(!registry.contains(&LayerKind::Gelu));
+    });
+
+    crate::rstest!(archive_family_default_attrs_fill_missing, [] {
+        let mut norm = rmsnorm_spec("norm", 2);
+        norm.attrs = AttrMap::default();
+        let archive = NnArchive {
+            layers: vec![norm],
+            families: vec![FamilySpec {
+                kind: LayerKind::RmsNorm,
+                enabled: true,
+                prefix: None,
+                attrs: rmsnorm_attrs(),
+            }],
+        };
+
+        // 族默认 eps 回填条目缺失键；合并后蓝图仍通过不变量对账。
+        let mut merged = archive.layers[0].clone();
+        merge_family_defaults(&mut merged, &archive);
+        assert_eq!(merged.attrs.f32("eps"), Some(1e-5));
+        merged.validate().expect("merged spec valid");
+
+        // 条目同键优先：条目自带 eps 不被族默认覆盖。
+        let mut entry = rmsnorm_attrs();
+        entry.set("eps", AttrValue::F32(2e-5));
+        entry.merge_defaults(&rmsnorm_attrs());
+        assert_eq!(entry.f32("eps"), Some(2e-5));
+    });
 
     crate::rstest!(stack_spec_assembles_full_tree_from_weight_bag, [] {
         // 小几何单层栈：embedding → mamba_layer(norm1/block/norm2/mlp) → final_norm → unembed。

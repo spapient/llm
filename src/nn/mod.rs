@@ -13,18 +13,21 @@ pub mod assembly;
 pub mod basic;
 pub mod kind;
 pub mod layer;
-mod layers;
 pub mod registry;
 pub mod spec;
 pub mod ssm;
 mod store;
+#[cfg(test)]
+mod stub;
 
-pub use assembly::{assemble, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit};
+pub use assembly::{
+    assemble, assemble_archive, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit,
+};
 pub use basic::{
     Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual, RmsNorm, Sequential, Softmax,
 };
 pub use kind::LayerKind;
 pub use layer::{Layer, LayerCore, LayerFactory, LayerRegistry};
 pub use registry::builtin_registry;
-pub use spec::{LayerSpec, OpStep, ParamSpec};
+pub use spec::{FamilySpec, LayerSpec, NnArchive, OpStep, ParamSpec};
 pub use ssm::{subset_state, MimoState};

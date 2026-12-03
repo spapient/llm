@@ -233,6 +233,61 @@ pub fn load_shipped_module_families() -> Result<Vec<FamilySpec>> {
     load_module_families(&path)
 }
 
+/// 层蓝图 + 族登记聚合档案：一份门面承接两层 TOML，装配链经此取树与族默认表，
+/// 不再分散调用两个裸装载函数。档案只声明事实，不绑内核 / 后端（对标
+/// [`DriverArchive`](crate::device::registry::DriverArchive) 聚合装载口径）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NnArchive {
+    /// 顶层层蓝图条目；嵌套子层随各条目 `children` 携带。
+    pub layers: Vec<LayerSpec>,
+    /// 族登记条目：启用开关 / 参数树前缀 / 默认属性。
+    pub families: Vec<FamilySpec>,
+}
+
+impl NnArchive {
+    /// 按布局锚点分列装载两层档案；档案缺失回退空清单（不抛错）。
+    pub fn from_paths(paths: &crate::meta::ArchivePaths) -> Result<Self> {
+        let nn_path = paths.nn.to_string_lossy().into_owned();
+        let module_path = paths.module.to_string_lossy().into_owned();
+        let layers = load_layer_specs(&nn_path)?;
+        let families = load_module_families(&module_path)?;
+        Ok(Self { layers, families })
+    }
+
+    /// 装载随仓 nn 蓝图档案与族登记档案。
+    pub fn load() -> Result<Self> {
+        Self::from_paths(crate::meta::archive_paths())
+    }
+
+    /// 按族标识取族登记条目。
+    pub fn family(&self, kind: &LayerKind) -> Option<&FamilySpec> {
+        self.families.iter().find(|f| &f.kind == kind)
+    }
+
+    /// 装配期不变量对账：族标识唯一、顶层层名唯一、每条蓝图递归通过校验。
+    pub fn validate(&self) -> Result<()> {
+        let family_kinds: Vec<&LayerKind> = self.families.iter().map(|f| &f.kind).collect();
+        unique_entries("family", &family_kinds)?;
+        let layer_names: Vec<&str> = self.layers.iter().map(|l| l.name.as_str()).collect();
+        unique_names("layer", &layer_names)?;
+        for layer in &self.layers {
+            layer.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// 族标识唯一对账；`LayerKind` 开放族含 `Custom`，按标识整体比较。
+fn unique_entries<T: Eq + std::hash::Hash>(label: &str, entries: &[T]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        if !seen.insert(entry) {
+            return Err(FrameError::InvalidState(format!("duplicate {label} entry")));
+        }
+    }
+    Ok(())
+}
+
 /// 层条目允许键；拼写漂移在解析期经 [`reject_unknown`] 暴露。
 const LAYER_KEYS: &[&str] = &[
     "kind", "name", "inputs", "outputs", "attrs", "params", "children", "op_chain",
@@ -606,5 +661,73 @@ mod tests {
         // eps 以非 f32 类型登记：数值对账只对 f32 生效，不按类型误拒。
         spec.attrs.set("eps", AttrValue::I64(0));
         assert!(spec.validate().is_ok());
+    });
+
+    crate::rstest!(spec_validates_invariants, [] {
+        let spec = LayerSpec {
+            kind: LayerKind::Linear,
+            name: "mlp.down".into(),
+            inputs: 1,
+            outputs: 1,
+            attrs: AttrMap::default(),
+            params: vec![ParamSpec {
+                name: "weight".into(),
+                rank: 2,
+                dims: vec![4096, 11008],
+                dtype: None,
+                trainable: true,
+            }],
+            children: Vec::new(),
+            op_chain: Vec::new(),
+        };
+        spec.validate().expect("valid spec");
+
+        let mut empty_name = spec.clone();
+        empty_name.name = " ".into();
+        assert!(empty_name.validate().is_err());
+
+        let mut duplicate = spec.clone();
+        duplicate.params.push(ParamSpec {
+            name: "weight".into(),
+            rank: 2,
+            dims: vec![4096, 11008],
+            dtype: None,
+            trainable: true,
+        });
+        assert!(duplicate.validate().is_err());
+
+        let mut bad_eps = spec.clone();
+        bad_eps.attrs.set("eps", AttrValue::F32(0.0));
+        assert!(bad_eps.validate().is_err());
+    });
+
+    fn family(kind: LayerKind) -> FamilySpec {
+        FamilySpec {
+            kind,
+            enabled: true,
+            prefix: None,
+            attrs: AttrMap::default(),
+        }
+    }
+
+    crate::rstest!(shipped_nn_archive_loads_and_validates, [] {
+        let archive = NnArchive::load().expect("shipped nn archive loads");
+        archive.validate().expect("shipped archive invariants hold");
+    });
+
+    crate::rstest!(archive_rejects_duplicate_family_kind, [] {
+        let archive = NnArchive {
+            layers: vec![],
+            families: vec![family(LayerKind::Gelu), family(LayerKind::Gelu)],
+        };
+        assert!(archive.validate().is_err());
+    });
+
+    crate::rstest!(archive_rejects_duplicate_top_level_layer_name, [] {
+        let archive = NnArchive {
+            layers: vec![baseline(), baseline()],
+            families: vec![],
+        };
+        assert!(archive.validate().is_err());
     });
 }

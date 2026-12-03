@@ -46,3 +46,33 @@ crate::open_enum!(LayerKind, Box<str>, Custom;
     MimoBlock => "mimo_block",
     MambaLayer => "mamba_layer"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::rstest!(layer_kind_roundtrip, [] {
+        for kind in [
+            LayerKind::Linear,
+            LayerKind::Embedding,
+            LayerKind::RmsNorm,
+            LayerKind::LayerNorm,
+            LayerKind::Softmax,
+            LayerKind::Gelu,
+            LayerKind::GatedMlp,
+            LayerKind::Sequential,
+            LayerKind::Residual,
+            LayerKind::MambaMixer,
+            LayerKind::MimoMixer,
+            LayerKind::MambaBlock,
+            LayerKind::MimoBlock,
+            LayerKind::MambaLayer,
+        ] {
+            assert_eq!(LayerKind::from_name(&kind.as_str()), kind);
+        }
+        assert_eq!(
+            LayerKind::from_name("my_custom"),
+            LayerKind::Custom("my_custom".into())
+        );
+    });
+}
