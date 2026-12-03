@@ -6,11 +6,15 @@
 [meta]
 schema_version = 1
 
-# 族登记示例：
-# [[family]]
-# kind = "rms_norm"
-# enabled = true
-# prefix = "norm"
-#
-# [family.attrs]
-# eps = 1e-5
+# 随仓蓝图用到的三族：enabled 常驻注册表；无参叶子无默认超参，`attrs` 留待带参数族回填。
+[[family]]
+kind = "sequential"
+enabled = true
+
+[[family]]
+kind = "gelu"
+enabled = true
+
+[[family]]
+kind = "softmax"
+enabled = true

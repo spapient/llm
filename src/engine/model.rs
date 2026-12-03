@@ -89,6 +89,13 @@ impl AssembledModel {
         Self::from_archive(archive, bag, runner, ctx)
     }
 
+    /// 随仓档案装配：装载 `.cargo/nn/nn.toml` 蓝图与 `module.toml` 族登记，参考轨装箱单根模型。
+    /// 调度器 / 设备上下文取本机 CPU native 参考轨；真实后端由上层画像装配后经 [`from_archive`] 注入。
+    pub fn from_shipped_archive(bag: &WeightBag) -> Result<Self> {
+        let archive = NnArchive::load()?;
+        Self::host_reference_archive(&archive, bag)
+    }
+
     /// 把整段 token id 编码为 I32 索引视图（嵌入查表读取口径，小端）。
     fn ids_view(ids: &[u32], device: &DeviceId) -> Result<TensorView> {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
@@ -226,5 +233,14 @@ mod tests {
         };
         let bag = WeightBag::new(FormatKind::Torch);
         assert!(AssembledModel::host_reference_archive(&archive, &bag).is_err());
+    });
+
+    crate::rstest!(shipped_archive_assembles_single_root, [] {
+        // 随仓 nn.toml + module.toml 经装载 → 校验 → 装配闭环，空袋装出单 root 参考轨模型。
+        let archive = NnArchive::load().expect("shipped archive loads");
+        assert_eq!(archive.layers.len(), 1);
+        assert_eq!(archive.layers[0].kind, LayerKind::Sequential);
+        let bag = WeightBag::new(FormatKind::Torch);
+        AssembledModel::from_shipped_archive(&bag).expect("shipped archive assembles");
     });
 }

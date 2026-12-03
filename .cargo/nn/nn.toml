@@ -14,25 +14,17 @@
 [meta]
 schema_version = 1
 
-# 示例条目（启用后由装配链解析为 LayerSpec 树；现阶段主栈仍走编程式蓝图，档案装载归 P1）。
-# [[layer]]
-# kind = "rms_norm"
-# name = "norm"
-#
-# [layer.attrs]
-# eps = 1e-5
-#
-# [[layer.params]]
-# name = "weight"
-# dims = [3]
-# dtype = "f32"
-# trainable = true
-#
-# [[layer.children]]
-# kind = "gelu"
-# name = "act"
-#
-# [[layer.op_chain]]
-# op = "rms_norm"
-# inputs = ["x"]
-# output = "y"
+# 随仓最小参考蓝图：单 root 顺序容器，挂两个无参叶子（激活 → softmax）。
+# 无权重参数，空权重袋即可经装配链装箱打通 `load → validate → assemble` 闭环；
+# 真实权重模型由上层画像档案回填 `[[layer.params]]` 与权重袋，本条目不绑定内核或设备。
+[[layer]]
+kind = "sequential"
+name = "root"
+
+[[layer.children]]
+kind = "gelu"
+name = "act"
+
+[[layer.children]]
+kind = "softmax"
+name = "prob"
