@@ -14,6 +14,7 @@ pub mod layer;
 pub mod layers;
 pub mod registry;
 pub mod spec;
+mod store;
 
 pub use assembly::{assemble, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit};
 pub use kind::LayerKind;

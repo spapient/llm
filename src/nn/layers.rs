@@ -9,6 +9,7 @@ use crate::device::DeviceId;
 use crate::dtype::DType;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
+use crate::nn::store::LeafStore;
 use crate::pipeline::run_one;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
@@ -26,11 +27,6 @@ use std::collections::HashMap;
 
 /// 存储持叶子层：模块名与参数遍历统一委托 [`ParamStore`]，各叶子层只实现本取出存储的视图，
 /// 不再重复四行 [`Module`] 委托样板；组合容器（带子层）不实现本轨，走显式 `children` 遍历。
-trait LeafStore {
-    fn store(&self) -> &ParamStore;
-    fn store_mut(&mut self) -> &mut ParamStore;
-}
-
 /// 为持 `store: ParamStore` 字段的叶子层生成 [`LeafStore`] 取出器实现；字段名固定 `store`。
 macro_rules! leaf_store {
     ($struct:ident) => {
@@ -177,20 +173,6 @@ macro_rules! norm_layer {
 
         leaf_store!($struct);
     };
-}
-
-impl<T: LeafStore + Send + Sync> Module for T {
-    fn name(&self) -> &str {
-        self.store().name()
-    }
-
-    fn parameters(&self) -> Vec<&Parameter> {
-        self.store().parameters()
-    }
-
-    fn parameters_mut(&mut self) -> Vec<&mut Parameter> {
-        self.store_mut().parameters_mut()
-    }
 }
 
 // ── 线性层 ──────────────────────────────────────────────────────────────
