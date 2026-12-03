@@ -5,17 +5,38 @@
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{self, extract, reject_unknown, required_str, table_array, Table};
+use crate::std::toml::{
+    self, extract, extract_array, reject_unknown, required_str, table_array, Table,
+};
 use crate::weight::adapter::{AdapterConfig, AdapterOp, AdapterRule};
+use crate::weight::naming::{FilterConfig, FilterRule, MoveMode, NamingConfig, RemapRule};
 use std::sync::OnceLock;
 
 /// 随仓档案编译期嵌入：运行期档案缺失时的内置层。
 const SHIPPED: &str = include_str!("../../.cargo/weight.toml");
 
-const ROOT_KEYS: &[&str] = &["meta", "shard", "adapter", "runtime", "lazy", "remote"];
+const ROOT_KEYS: &[&str] = &[
+    "meta", "shard", "adapter", "naming", "runtime", "lazy", "remote",
+];
 const SHARD_KEYS: &[&str] = &["max_shard_bytes"];
 const ADAPTER_KEYS: &[&str] = &["rules"];
-const RULE_KEYS: &[&str] = &["target", "op", "axis_a", "axis_b", "dtype"];
+const NAMING_KEYS: &[&str] = &["allow", "deny", "remap"];
+const FILTER_KEYS: &[&str] = &["prefix"];
+const REMAP_KEYS: &[&str] = &["kind", "from", "to", "anchor", "extra", "mode", "leaves"];
+const RULE_KEYS: &[&str] = &[
+    "target",
+    "rename",
+    "replace_anchor",
+    "op",
+    "axis_a",
+    "axis_b",
+    "dtype",
+    "axis",
+    "start",
+    "end",
+    "steps",
+    "match",
+];
 const RUNTIME_KEYS: &[&str] = &["max_resident_bytes"];
 const LAZY_KEYS: &[&str] = &["backend", "mmap_min_bytes", "mmap_max_bytes"];
 const REMOTE_KEYS: &[&str] = &[
@@ -102,14 +123,105 @@ pub struct WeightConfig {
     pub remote: crate::std::remote::RemoteConfig,
     /// 档案登记的适配器规则表，按顺序首中生效；随仓默认为空。
     pub adapter: Vec<AdapterRule>,
+    /// 档案登记的路径过滤 / 改名配置；随仓默认为直通（不过滤、不改名）。
+    pub naming: NamingConfig,
 }
 
-/// 解析单条适配器规则表：算子闭集 + 轴 / 精度字段随算子绑定；未知键 / 算子 / 精度装载期拒绝。
+/// 解析单条适配器规则表：源名 / 可选输出名 / 命中口径（`match`，缺省 `exact`）/ 算子链
+/// （`steps` 子表数组，或缺省单 `op`）；未知键 / 算子 / 精度装载期拒绝。
 fn parse_rule(table: &Table) -> Result<AdapterRule> {
     reject_unknown(table, RULE_KEYS, "adapter rule")?;
-    let target = required_str(table, "target", "adapter rule")?;
+    let source = required_str(table, "target", "adapter rule")?;
+    let match_mode = extract::<String>(table, "match").unwrap_or_else(|| "exact".to_string());
+    let steps = table_array(table, "steps");
+    let ops = if steps.is_empty() {
+        vec![parse_op(table)?]
+    } else {
+        steps
+            .into_iter()
+            .map(parse_op)
+            .collect::<Result<Vec<AdapterOp>>>()?
+    };
+    let rename = extract::<String>(table, "rename");
+    let replace_anchor = extract::<String>(table, "replace_anchor");
+    match match_mode.as_str() {
+        "exact" => {
+            let output = rename.unwrap_or(source.clone());
+            AdapterRule::with_ops(&source, &output, ops)
+        }
+        "segment" => match (rename.as_deref(), replace_anchor.as_deref()) {
+            (Some(output), None) => AdapterRule::segment(&source, output, ops),
+            (None, None) => AdapterRule::segment_inplace(&source, ops),
+            (None, Some(anchor)) => AdapterRule::segment_replace_anchor(&source, anchor, ops),
+            (Some(_), Some(_)) => Err(FrameError::Format(
+                "adapter rule: `rename` and `replace_anchor` are mutually exclusive".into(),
+            )),
+        },
+        "prefix" => {
+            let output = rename.unwrap_or(source.clone());
+            AdapterRule::prefix(&source, &output, ops)
+        }
+        other => Err(FrameError::Format(format!(
+            "adapter rule: unknown match mode '{other}'"
+        ))),
+    }
+}
+
+/// 解析单条命名过滤规则：后代前缀匹配；未知键装载期拒绝。
+fn parse_filter(table: &Table) -> Result<FilterRule> {
+    reject_unknown(table, FILTER_KEYS, "naming filter")?;
+    let prefix = required_str(table, "prefix", "naming filter")?;
+    FilterRule::prefix(&prefix)
+}
+
+/// 解析单条改名规则：`kind` 闭集 `exact / prefix / segment / segment_move`；
+/// 段结构重写另取 `anchor / extra / mode / leaves`；未知键 / 模式装载期拒绝。
+fn parse_remap(table: &Table) -> Result<RemapRule> {
+    reject_unknown(table, REMAP_KEYS, "naming remap")?;
+    let kind = required_str(table, "kind", "naming remap")?;
+    match kind.as_str() {
+        "exact" => {
+            let from = required_str(table, "from", "naming remap")?;
+            let to = required_str(table, "to", "naming remap")?;
+            RemapRule::exact(&from, &to)
+        }
+        "prefix" => {
+            let from = required_str(table, "from", "naming remap")?;
+            let to = required_str(table, "to", "naming remap")?;
+            RemapRule::prefix(&from, &to)
+        }
+        "segment" => {
+            let from = required_str(table, "from", "naming remap")?;
+            let to = required_str(table, "to", "naming remap")?;
+            RemapRule::segment(&from, &to)
+        }
+        "segment_move" => {
+            let anchor = required_str(table, "anchor", "naming remap")?;
+            let extra = required_str(table, "extra", "naming remap")?;
+            let mode_text = required_str(table, "mode", "naming remap")?;
+            let mode = match mode_text.as_str() {
+                "insert_before" => MoveMode::InsertBefore,
+                "replace" => MoveMode::Replace,
+                other => {
+                    return Err(FrameError::Format(format!(
+                        "naming remap: unknown move mode '{other}'"
+                    )))
+                }
+            };
+            let leaves: Vec<String> = extract_array(table, "leaves");
+            let leaves_ref: Vec<&str> = leaves.iter().map(String::as_str).collect();
+            RemapRule::segment_move(&anchor, &extra, mode, &leaves_ref)
+        }
+        other => Err(FrameError::Format(format!(
+            "naming remap: unknown kind '{other}'"
+        ))),
+    }
+}
+
+/// 解析单步算子表：算子闭集 + 轴 / 精度字段随算子绑定；未知键由规则表层白名单拦截。
+fn parse_op(table: &Table) -> Result<AdapterOp> {
     let op = required_str(table, "op", "adapter rule")?;
-    let adapter_op = match op.as_str() {
+    match op.as_str() {
         "transpose" => {
             let axis_a = extract(table, "axis_a").ok_or_else(|| {
                 FrameError::Format("adapter rule: transpose missing axis_a".into())
@@ -117,22 +229,28 @@ fn parse_rule(table: &Table) -> Result<AdapterRule> {
             let axis_b = extract(table, "axis_b").ok_or_else(|| {
                 FrameError::Format("adapter rule: transpose missing axis_b".into())
             })?;
-            AdapterOp::Transpose { axis_a, axis_b }
+            Ok(AdapterOp::Transpose { axis_a, axis_b })
         }
         "cast" => {
             let dtype_name = required_str(table, "dtype", "adapter rule")?;
             let dtype = DType::from_name(&dtype_name).ok_or_else(|| {
                 FrameError::Format(format!("adapter rule: unknown dtype {dtype_name}"))
             })?;
-            AdapterOp::Cast { dtype }
+            Ok(AdapterOp::Cast { dtype })
         }
-        other => {
-            return Err(FrameError::Format(format!(
-                "adapter rule: unknown op '{other}'"
-            )))
+        "slice" => {
+            let axis = extract(table, "axis")
+                .ok_or_else(|| FrameError::Format("adapter rule: slice missing axis".into()))?;
+            let start = extract(table, "start")
+                .ok_or_else(|| FrameError::Format("adapter rule: slice missing start".into()))?;
+            let end = extract(table, "end")
+                .ok_or_else(|| FrameError::Format("adapter rule: slice missing end".into()))?;
+            Ok(AdapterOp::Slice { axis, start, end })
         }
-    };
-    AdapterRule::exact(&target, adapter_op)
+        other => Err(FrameError::Format(format!(
+            "adapter rule: unknown op '{other}'"
+        ))),
+    }
 }
 
 /// 解析惰性后端偏好字符串：闭集 `file` / `mmap` / `auto`；未知值装载期拒绝。
@@ -243,12 +361,45 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         disk_dir,
     };
 
+    let adapter_base = extract::<&Table>(&shipped, "adapter").unwrap_or(&empty);
     let adapter_over = extract::<&Table>(&over, "adapter").unwrap_or(&empty);
     reject_unknown(adapter_over, ADAPTER_KEYS, "weight adapter")?;
+    // 规则表为整表覆盖口径：运行期提供非空 `rules` 即替换随仓基线，缺省回退内置层。
+    let adapter_source = if table_array(adapter_over, "rules").is_empty() {
+        adapter_base
+    } else {
+        adapter_over
+    };
     let mut adapter = Vec::new();
-    for rule in table_array(adapter_over, "rules") {
+    for rule in table_array(adapter_source, "rules") {
         adapter.push(parse_rule(rule)?);
     }
+
+    let naming_base = extract::<&Table>(&shipped, "naming").unwrap_or(&empty);
+    let naming_over = extract::<&Table>(&over, "naming").unwrap_or(&empty);
+    reject_unknown(naming_over, NAMING_KEYS, "weight naming")?;
+    // 命名规则同整表覆盖口径：运行期任一列非空即替换随仓基线，缺省回退内置层。
+    let naming_source = if table_array(naming_over, "allow").is_empty()
+        && table_array(naming_over, "deny").is_empty()
+        && table_array(naming_over, "remap").is_empty()
+    {
+        naming_base
+    } else {
+        naming_over
+    };
+    let allow = table_array(naming_source, "allow")
+        .into_iter()
+        .map(parse_filter)
+        .collect::<Result<Vec<_>>>()?;
+    let deny = table_array(naming_source, "deny")
+        .into_iter()
+        .map(parse_filter)
+        .collect::<Result<Vec<_>>>()?;
+    let remap = table_array(naming_source, "remap")
+        .into_iter()
+        .map(parse_remap)
+        .collect::<Result<Vec<_>>>()?;
+    let naming = NamingConfig::new(FilterConfig::new(allow, deny), remap);
 
     Ok(WeightConfig {
         shard: ShardConfig { max_shard_bytes },
@@ -256,6 +407,7 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         lazy,
         remote,
         adapter,
+        naming,
     })
 }
 
@@ -302,6 +454,12 @@ pub fn adapter_rules() -> &'static [AdapterRule] {
 #[must_use]
 pub fn adapter_config() -> AdapterConfig {
     AdapterConfig::new(archive().adapter.clone())
+}
+
+/// 档案规则装配的命名配置；装载后处理先套命名过滤 / 改名，再套适配链。
+#[must_use]
+pub fn naming_config() -> NamingConfig {
+    archive().naming.clone()
 }
 
 #[cfg(test)]
@@ -390,11 +548,73 @@ dtype = "i32"
 "#;
         let cfg = assemble(text).expect("adapter rules");
         assert_eq!(cfg.adapter.len(), 2);
-        assert_eq!(cfg.adapter[0].target(), "w.q");
+        assert_eq!(cfg.adapter[0].source(), "w.q");
         assert_eq!(
-            cfg.adapter[1].op(),
+            cfg.adapter[1].ops()[0],
             AdapterOp::Cast {
                 dtype: DType::I32
+            }
+        );
+    });
+
+    crate::rstest!(adapter_rules_parse_slice_interval, [] {
+        let text = r#"
+[[adapter.rules]]
+target = "w.fc1"
+op = "slice"
+axis = 1
+start = 0
+end = 3840
+"#;
+        let cfg = assemble(text).expect("adapter slice rule");
+        assert_eq!(cfg.adapter.len(), 1);
+        assert_eq!(cfg.adapter[0].source(), "w.fc1");
+        assert_eq!(
+            cfg.adapter[0].ops()[0],
+            AdapterOp::Slice {
+                axis: 1,
+                start: 0,
+                end: 3840,
+            }
+        );
+    });
+
+    crate::rstest!(adapter_rules_parse_rename_and_steps, [] {
+        let text = r#"
+[[adapter.rules]]
+target = "w.fc1"
+rename = "w.up"
+
+[[adapter.rules.steps]]
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules.steps]]
+op = "slice"
+axis = 1
+start = 0
+end = 3840
+"#;
+        let cfg = assemble(text).expect("adapter rename+steps rule");
+        assert_eq!(cfg.adapter.len(), 1);
+        let rule = &cfg.adapter[0];
+        assert_eq!(rule.source(), "w.fc1");
+        assert_eq!(rule.output(), "w.up");
+        assert_eq!(rule.ops().len(), 2);
+        assert_eq!(
+            rule.ops()[0],
+            AdapterOp::Transpose {
+                axis_a: 0,
+                axis_b: 1,
+            }
+        );
+        assert_eq!(
+            rule.ops()[1],
+            AdapterOp::Slice {
+                axis: 1,
+                start: 0,
+                end: 3840,
             }
         );
     });
@@ -468,8 +688,7 @@ dtype = "i32"
         assert_eq!(auto.select(150, false), LazyBackend::File);
     });
 
-    crate::rstest!(archive_rules_assemble_into_applied_config, [] {
-        // 档案文本 → 规则表 → AdapterConfig → 套用回路的端到端串链：非空规则在装载侧真实命中。
+    crate::rstest!(archive_rules_assemble_into_applied_config, [] {        // 档案文本 → 规则表 → AdapterConfig → 套用回路的端到端串链：非空规则在装载侧真实命中。
         use crate::test::fixture_f32;
         use crate::weight::{WeightBag, WeightEntry};
         let text = r#"
@@ -491,5 +710,14 @@ dtype = "i32"
             applied.get("w.q").expect("q").tensor.dtype(),
             DType::I32
         );
+    });
+
+    crate::rstest!(shipped_archive_loads_mamba3_mapping_rules, [] {
+        // 随仓档案基线：8 条 naming 改名 + 6 条 adapter 适配；门面与档案规则表一致。
+        let cfg = assemble("").expect("随仓档案装配");
+        assert_eq!(cfg.naming.remap().len(), 8);
+        assert_eq!(cfg.adapter.len(), 6);
+        assert_eq!(naming_config().remap().len(), 8);
+        assert_eq!(adapter_config().rules().len(), 6);
     });
 }

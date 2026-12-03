@@ -214,7 +214,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::engine::model::Model;
     use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
-    use crate::engine::tokenizer::Tokenizer;
+    use crate::engine::tokenizer::{Tokenizer, TokenizerConfig};
     use crate::shape::Shape;
     use crate::storage::Storage;
     use crate::tensor::TensorView;
@@ -366,6 +366,39 @@ mod tests {
         let out = engine.step().expect("step");
         assert_eq!(out[0].token, 7);
         assert!(out[0].finished, "命中 eos 即结束，不等上限");
+    });
+
+    crate::rstest!(engine_accepts_lookup_tokenizer_round_trip, [] {
+        let tokenizer = TokenizerConfig {
+            pieces: vec!["<unk>".into(), "the".into(), "dog".into(), "<eos>".into()],
+            eos: Some(3),
+            unk: Some(0),
+        }
+        .build()
+        .expect("tokenizer");
+        let kv = PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        });
+        let mut engine = Engine::new(
+            EngineConfig::default(),
+            kv,
+            Box::new(FixedModel { pick: 1 }),
+            Box::new(tokenizer),
+        );
+        let sampling = SamplingConfig {
+            max_new_tokens: 1,
+            ..SamplingConfig::default()
+        };
+        let _ = engine.submit("the dog", sampling).expect("submit");
+
+        let out = engine.step().expect("step");
+        assert_eq!(out[0].token, 1);
+        assert_eq!(out[0].text, "the", "输出片段经真实分词器解码");
     });
 
     crate::rstest!(submit_assigns_increasing_request_ids, [] {

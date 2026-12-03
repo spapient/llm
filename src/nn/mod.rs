@@ -14,11 +14,11 @@ pub mod layer;
 pub mod layers;
 pub mod spec;
 
-pub use assembly::{assemble, stack_spec, MambaArch};
+pub use assembly::{assemble, in_proj_width, proj_splits, stack_spec, MambaArch, ProjSplit};
 pub use kind::LayerKind;
 pub use layer::{Layer, LayerCore, LayerFactory, LayerRegistry};
 pub use layers::{
-    builtin_registry, subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, Residual,
-    RmsNorm, Sequential, Softmax,
+    builtin_registry, subset_state, Embedding, GatedMlp, Gelu, LayerNorm, Linear, MimoState,
+    Residual, RmsNorm, Sequential, Softmax,
 };
 pub use spec::{LayerSpec, OpStep, ParamSpec};

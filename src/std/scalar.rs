@@ -91,6 +91,9 @@ pub trait Float: Arithmetic + Comparable + Zero + One {
     /// 余弦。
     fn cos(self) -> Self;
 
+    /// 双曲正切 `tanh(x)`。
+    fn tanh(self) -> Self;
+
     /// 向上取整。
     fn ceil(self) -> Self;
 
@@ -168,6 +171,7 @@ macro_rules! float_impl {
                 fn sqrt(self) -> Self { <$ty>::sqrt(self) }
                 fn sin(self) -> Self { <$ty>::sin(self) }
                 fn cos(self) -> Self { <$ty>::cos(self) }
+                fn tanh(self) -> Self { <$ty>::tanh(self) }
                 fn ceil(self) -> Self { <$ty>::ceil(self) }
                 fn floor(self) -> Self { <$ty>::floor(self) }
                 fn round(self) -> Self { <$ty>::round(self) }

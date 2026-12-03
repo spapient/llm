@@ -1152,8 +1152,8 @@ llm lib 用例 495 → 525（+30）；全 workspace 668 → 698 passed / 0 faile
 - `MambaMixer` 叶子层权重槽：卷积核 `conv_w [C,C,K]`、可选 `conv_b [C]`、状态系数 `a [head,dim]`、跳连 `d [head,dim]`、步长偏置 `dt_bias [head,dim]`；`head/dim/kernel/rank` 进属性表。
 - 前向多槽接线（输入 `[x, dt, b, c]`，三维 `[L,H,D]`）：卷积沿通道维把 `[L,H,D]` 压平为 `[L,C]` 走 `Conv1dCausal`，再 view 还原 `[L,H,D]` → `Add(dt, dt_bias)` 广播加偏 → `SsmScan(z, dt_b, a, b, c, d)`；`forward_one` 对多槽层显式报错。视图重排走 `TensorView::view` 纯元数据共享存储，不复制字节。
 - 工厂经 `builtin_registry` 的 `FnFactory` 闭包登记，参数按名解析、超参从蓝图 attrs 取；无按层 `match` 派发。
-- 新层族 `LayerKind::MambaBlock`（规范名 `mamba_block`）容器：持 `in_proj / mixer / out_proj` 三子层，几何与段边界经 `MambaBlockConfig { head, dim, segs: [(lo,hi);4], residual }` 构造期绑定。对外单入单出；内部把 `in_proj` 输出 `[L,P]` 按 `segs` 切出 `x/dt/b/c` 四路列段，物化连续后 view 成 `[L,head,dim]` 喂 mixer，mixer 输出压回 `[L,C]` 过 `out_proj`，可选残差 `Add(x, out)`。工厂从蓝图 attrs 读 `head/dim/residual` 与四段 `seg_x/seg_dt/seg_b/seg_c`，children 按 `out_proj → mixer → in_proj` 逆序弹出。
-- 列切片在连续布局上是非连续视图，`TensorView::view` 重算连续步长会破坏寻址；本轮新增 `TensorView::to_contiguous()`：主机可读缓冲按步长逐元素物化同精度连续副本（量化块类型显式拒绝），连续视图直接返回自身。设备后端后续可替换为原生 split / 拷贝内核，调用方不变。
+- 新层族 `LayerKind::MambaBlock`（规范名 `mamba_block`）容器：持 `in_proj / mixer / out_proj` 三子层，几何与段边界经 `MambaBlockConfig { head, dim, segs: [(lo,hi);5], residual }` 构造期绑定（五段序 `x/dt/b/c/z`，见 §28.7 P0-B）。对外单入单出；内部把 `in_proj` 输出 `[L,P]` 按 `segs` 切出五路列段，物化连续后 view 成 `[L,head,dim]` 喂 mixer，`z` 经 `Gate` 门控，mixer 输出压回 `[L,C]` 过 `out_proj`，可选残差 `Add(x, out)`。工厂从蓝图 attrs 读 `head/dim/residual` 与五段 `seg_x/seg_dt/seg_b/seg_c/seg_z`，children 按 `out_proj → mixer → in_proj` 逆序弹出。
+- 列切片在连续布局上是非连续视图，`TensorView::view` 重算连续步长会破坏寻址；`TensorView::to_contiguous()` 为主机可读缓冲按步长逐元素物化同精度连续副本的通用工具（量化块类型显式拒绝）。生产切段已改走原生 `split` 算子族（见 §28.7 P2-B），`to_contiguous` 保留为兜底工具与其夹具。
 
 ### 28.3 配置档案（`.cargo/device/`）
 
@@ -1175,21 +1175,682 @@ llm lib 用例 495 → 525（+30）；全 workspace 668 → 698 passed / 0 faile
 
 | 闸门 | 结果 |
 | --- | --- |
-| llm lib（本机，无 feature） | 906 passed / 0 failed / 7 ignored |
-| llm lib（`--features opencl`） | 924 passed / 0 failed / 7 ignored |
+| llm lib（本机，无 feature） | 942 passed / 0 failed / 7 ignored |
+| llm lib（`--features opencl`） | 960 passed / 0 failed / 7 ignored |
 | 本轮 Mamba 文件 `rustfmt --check` | 干净 |
 | 本轮 Mamba 改动 clippy | 0 warning |
 
-> 注：并行 train 段（`src/train/scheduler.rs`）残留 1 个 unused-import 告警与 1 个可 derive 的 `Default` 实现告警，非本轮 Mamba 改动，未越权修改。
+> 注：并行 train 段（`src/train/scheduler.rs`）为工作树未跟踪半成品，本轮仅在编译阻断时做最小收尾（去重结构体、`factor_of` 改引用、夹具 `until` 值），未越权改其算法。
 
-### 28.6 边界保留（未达，不在本轮可达路径）
+### 28.7 第二轮闭环：状态维 N / z 门控 / 顶层堆叠 / 装配链 / 窄精度解码 / split 算子
 
-- **MIMO 状态维与五维结构**：B/C 秩维 `R` 已落地一阶求和；但金标准 `[headdim, rank, d_state]` 的状态维 `N=d_state`（状态 `h[H,D,N]`）、headdim 与 d_state 双维混合、`mimo_x/z/o` 三路秩分解投影未实现，当前状态维等于通道维 `D` 的简化子集。
-- **多路切分与顶层组合**：`MambaBlock` 容器与 `in_proj/mixer/out_proj` 列段切分、残差接线已建（H=1、R=1 退化子集）；但门控 `z` 支路与 SiLU 门控、前置 `Norm`、后接 MLP 的 `Norm → Mixer → Residual → MLP` 顶层组合未接。列段切分当前走主机 `to_contiguous` 物化兜底，尚无原生 split 算子族；`b/c` 带 rank 维时的 `[L,C]→[L,H,D,R]` 视图展开未纳入本轮。
-- **段布局映射**：四段列偏移（`x/dt/B/C`，真实模型另含 `z`）与头维排列以构造期 `segs` 显式传入；真实 checkpoint 的投影拼接布局到蓝图 attrs 的自动映射未拍板，留装配链环节。
-- **装配链路**：`WeightBag → Layer` 递归 assemble、config.json → 层蓝图映射仍属既有 D4 残余；本轮层只能手构参数直造，不能从真实 checkpoint 自动装配整网。
-- **参考档 dtype**：主机 oracle 仅 f32 / f64；真实样本权重为 BF16，进参考计算前的解码转换路径未接。
-- **后端内核**：CUDA / OpenCL / SYCL / Vulkan / MUSA / Metal 无对应厂商实现，全部走 native 参考兜底。
+承接 §28.1–28.6，本轮把 Mamba 子集沿 P0 → P1 → P2 全部闭环到主机可达边界；仍不依赖真实模型路径、不写后端厂商内核、不从真实 checkpoint 自动装配整网。
+
+**P0-A 状态维 `N=d_state` 完整扫描（`src/reference.rs`、`src/nn/layers.rs`、档案）**
+
+- `ssm_scan` 契约由状态维等于通道维 `D` 扩展为独立状态维 `N`：`a [H,N]`、`d [H,D]`、`b/c [L,H,R,N]`；状态 `state[H,N]` 独立递归，输出 `y[h,d] = Σ_n (Σ_r C[h,r,n])·state[h,n] + d[h,d]·x[h,d]`。旧三维 `[L,H,R]` 退化为 `N=1`，二维 `[L,C]` 退化为 `H=1/R=1/N=1`，向后兼容。
+- `MambaMixer::new` 签名插入 `state` 形参（新序 `name, conv_w, conv_b, a, d, dt_bias, head, dim, state, kernel, rank`）；`a` 校验 `[head,state]`，attrs 写 `state`；工厂从蓝图 attrs 读 `state`（缺省 1）。
+- 夹具 `reference_ssm_scan_sums_over_state_dimension`：N=2，`y0=1.0`、`y1≈1.6065307`，断言两个状态维独立递归后求和。
+
+**P0-B `z` 门控支路 + SiLU 接线（`src/nn/layers.rs`）**
+
+- `MambaBlockConfig.segs` 由四段扩为五段 `[(usize,usize);5]`（段序 `x/dt/b/c/z`）；构造校验五段宽均等于 `head*dim`。
+- forward 切出 `z` 段 view 多头，调 `OpKind::Gate`（输入 `[z, mixed]`，即 SwiGLU `silu(z)·mixed`），门控结果压平 `[L,C]` 进 `out_proj`，再可选残差；工厂新增读 `seg_z`。
+- 夹具 `mamba_block_wires_proj_mixer_proj_with_residual`（五段门控版）：`z=1 → silu(1)≈0.7310586`，断言门控残差输出 `[1.36553, 1.58723]`。
+
+**P1-A 顶层堆叠与 embed/unembed 编排（`src/nn/layers.rs`）**
+
+- 新层族 `LayerKind::MambaLayer`（规范名 `mamba_layer`）容器，持 `norm1/block/norm2/mlp` 四子层；两段预归一残差：`x ← x + block(norm1(x))`，再 `x ← x + mlp(norm2(x))`；children 递归四子层，工厂按 `mlp → norm2 → block → norm1` 逆序弹出。
+- 夹具 `mamba_layer_wires_two_pre_norm_residuals`：四子层恒等桩，断言两段残差 `out=4x`、子层递归收集为 4。
+- 夹具 `top_level_stack_chains_norm_layer_norm_linear`：`RmsNorm → MambaLayer → RmsNorm → Linear` 串联，二维 `[1,2]` 输入贯通到 `[1,3]`，验证层间形状衔接；`Embedding` 查表层与 `Linear` unembed 已在位，ids 进网路径随装配链 P1-B 接通。
+
+**P1-B 装配链：权重袋 → 层 + config → 蓝图（`src/nn/assembly.rs`，新模块）**
+
+- `assemble(registry, spec, bag)` 递归装配：按点分路径 `{parent}.{layer}.{param}` 从 `WeightBag` 解析参数成 `ParameterSet`（`ParamSpec.dims` 非空时对账形状，缺失/不符分别报 `InvalidState` / `ShapeMismatch`），子层递归 `build` 后交族工厂构造；无按层 `match` 派发。
+- `MambaArch` 超参结构 + `stack_spec(arch)` 生成顶层串联蓝图 `Embedding → N×MambaLayer → RmsNorm → Linear`；叶子参数规格按 `d_model/vocab/intermediate` 填实，SSM 子层段边界与偏差参数规格留权重装载口径回填，不臆造未拍板的 MIMO 头维排列。
+- 夹具：`assemble_resolves_nested_weights_and_forward`（嵌套路径取权 + 前向贯通）、`assemble_rejects_missing_weight`、`assemble_rejects_shape_mismatch`、`stack_spec_generates_n_layer_tree_and_validates`（N 层树 + 叶子形状对账 + `validate` 通过）。
+
+**P2-A 参考档窄精度解码进 f32 路径（`src/reference.rs`）**
+
+- `read_view::<E>` 改为 dtype 感知：存储 dtype 与 `E::HOST_DTYPE` 一致时走原批量块拷贝快速路径；否则按视图实际 dtype 经 `DType::decode_host_f64` 逐元素解到 f64 再窄化到 `E`，不再按 `E` 宽度误读窄字节。连续与非连续坐标两条路径统一接入。
+- 夹具 `read_view_decodes_bf16_and_f16_to_f32`：BF16 / F16 可精确表示值 `1.0/0.5/2.0/-1.0` 往返零误差，`0.1` 按各自窄精度容差核对。
+
+**P2-B split 算子族替换主机物化兜底（`src/prof/operator.rs`、`src/reference.rs`、`src/nn/layers.rs`、双档案）**
+
+- 新算子族 `OpKind::Split`（规范名 `split`）：输入 `[x, bounds]`，`bounds` i32 `[axis, lo, hi]`；参考内核 `RefSplit`（工厂键 `ref-split`）经 `split_slice` 按轴取 `[lo,hi)` 段物化连续副本，输出维度仅该轴变为 `hi−lo`。
+- `MambaBlock::segment` 由 `proj.slice(...) → to_contiguous()` 兜底改为经 `run_one(OpKind::Split, [proj, bounds])`；段边界以 i32 边界张量进算子，层内不再做非连续物化。`to_contiguous()` 方法保留为通用物化工具与其夹具。
+- 夹具 `reference_split_slices_segment_along_axis_contiguously`：轴 1 取列 `[1,3)` → `[2,2]` `[2,3,6,7]`，轴 0 取行 `[0,1)` → `[1,4]` 行 0 整体。
+
+**P2-C 档案槽位与双闸门回归**
+
+- `operators.toml` 增 `split` 签名条目（f32，row_major，reference/vendor 链；`bounds` 为 i32 规格输入不进精度集合）；`registry.toml` 增 `ref-split` native 兜底（`fallback=true`，f32）。
+- 档案计数断言同步：operators 加载 27→28；registry 总条目 27→28、native 20→21、native fallback 18→19、native 精确键 2 不变。
+- 覆盖集合锁定测试 `reference_native_coverage_matches_implemented_kinds` 已把 `Split` 列入已落地族；未落地族仍显式 `Dispatch` 报错，不静默回退。
+
+### 28.8 第三轮：Mamba-3 MIMO 投影段布局蓝图映射（`src/nn/assembly.rs`）
+
+取证上游 `mamba_ssm/modules/mamba3.py` 前向切分口径后，把 `in_proj` 列段布局从构造期手写边界改为超参推导的蓝图事实层；本轮只落地布局画像与对账，不接 scan 前向、不写厂商内核。
+
+- **几何超参**：`MambaArch` 补 `expand / headdim / ngroups / rope_fraction`；推导方法 `d_inner = expand·d_model`、`nheads = d_inner / headdim`、`rope_angles = (floor(d_state·rope_fraction) 向下取偶) / 2`。`heads` 保留为兼容镜像，`kernel` 为旧因果卷积占位（Mamba-3 已移除短卷积，不参与段布局）。
+- **八段段表**：`proj_splits(&arch)` 按上游段序 `[z, x, B, C, dd_dt, dd_A, trap, angles]` 产出 `ProjSplit { name, lo, hi, width }`；段宽 `z/x = d_inner`，`B/C = d_state·ngroups·rank`，`dd_dt/dd_A/trap = nheads`，`angles = rope_angles`；`in_proj_width` 取末段右端即投影总宽。
+- **蓝图消费**：`mamba_block_spec` 的 `in_proj` 输出宽取 `in_proj_width`、`out_proj` 输入取 `d_inner`；attrs 写入 `inner/headdim/ngroups/rope_angles` 与逐段 `seg_<name>` / `seg_<name>_hi` 边界；`mamba_mixer_spec` 同步几何 attrs。工厂暂不消费新段键，段表作为装配/装载期事实画像。
+- **1.5B 对账夹具** `proj_splits_match_mamba3_mimo_1_5b_layout`：金标准超参（d_model 2048 / expand 2 / headdim 64 / ngroups 1 / rank 4 / d_state 128 / rope 0.5）断言 `d_inner=4096`、`nheads=64`、`rope_angles=32`，八段区间 `z[0,4096) x[4096,8192) B[8192,8704) C[8704,9216) dt[9216,9280) A[9280,9344) trap[9344,9408) angles[9408,9440)`，总宽 **9440**（与金标准 `in_proj.weight [9440,2048]` 一致）；蓝图 `validate` 通过，`in_proj` 权重 `[2048,9440]`、`out_proj` `[4096,2048]`（仓内 Linear 口径 `[in,out]`）。
+- **口径备注**：上游 `A` 由 `dd_A` 投影经 heavy-tail 激活逐 token 数据依赖生成（无独立 A 权重），`DT = softplus(dd_dt + dt_bias)`，另有 `trap` 两端点权重、`angles` RoPE、`B_norm/C_norm`；这些 Mamba-3 新机制的前向接线属后续边界，本轮段表已为其预留段槽位。
+
+### 28.9 第四轮：Mamba-3 预处理算子族 / config 解析 / 预处理链贯通
+
+承接 §28.8 段表口径，本轮把可在主机参考档闭环的 Mamba-3 预处理算子、配置装载与段间衔接补齐；scan 本体的 MIMO 矩阵更新、RoPE 旋转与两端点混合仍属边界（见 §28.6）。
+
+- **新算子族（`src/prof/operator.rs`、`src/reference.rs`、双档案）**：
+  - `Softplus`（`softplus`）：`ln(1+e^x)`，`DT` 离散化；
+  - `HeavyTail`（`heavy_tail`）：`x≥0 → 1+x`，`x<0 → 1/(1−x)`，数据依赖 `A` 的激活；
+  - `Sigmoid`（`sigmoid`）：`trap` 两端点门；
+  - `MimoRankProj`（`mimo_rank_proj`）：秩展开 `[L,H,P]×[H,R,P]→[L,R,H,P]`（外积乘）与秩压缩 `[L,R,H,P]×[H,R,P]→[L,H,P]`（沿 `R` 乘加），方向由输入秩判定，无属性分支。
+  - 三个一元激活经 kernels 内局部 `unary_activation!` 骨架复用同一解包/读视图/写回路径，数学 helper 收口在 host mod；秩投影手写坐标循环，形状不符显式对账。
+- **档案计数**：operators 条目 28→32；registry 总条目 28→32、native 21→25、native fallback 19→23、native 精确键 2 不变。覆盖锁定清单 `reference_native_coverage_matches_implemented_kinds` 同步纳入四族，未落地族仍显式 `Dispatch` 报错。
+- **config.json → 架构超参（`src/nn/assembly.rs`、`src/std/json.rs`）**：`MambaArch::from_json(&Json)` 取顶层 `d_model/vocab_size/n_layer/d_intermediate` 与 `ssm_cfg` 的 `d_state/expand/headdim/ngroups/mimo_rank/rope_fraction`，缺省对齐出厂口径（expand 2 / headdim 64 / ngroups 1 / rank 1 / rope 0.5）；`heads` 由 `d_inner/headdim` 推导，内宽不可按头维整除时报错。`Json` 补 `as_f64` 取值。夹具：1.5B 配置对账 `d_inner 4096 / heads 64 / angles 32 / proj 9440`；最小配置回填缺省；缺必需字段拒绝。
+- **预处理链贯通夹具** `reference_mamba3_preprocess_chain_wires_segments`：`dd_dt+bias → Softplus`、`dd_A → HeavyTail → 取负`、`B → RmsNorm`、`dd_trap → Sigmoid`、`x → MimoRankProj` 秩展开，逐段数值与形状对账，验证可算子衔接；不串入未具备的 scan 内核。
+
+### 28.10 第五轮：A 阈值截断 / 两端点混合参考算子 / 蓝图参数规格对账
+
+承接 §28.9，本轮把上游公式明确、可在主机参考档对账的两个扫描前置算子补齐，并把 Mamba-3 mixer 子层参数规格回填进蓝图、装配期形状对账。扫描本体的 MIMO 矩阵递归与 RoPE 递推仍属边界（见 §28.6）。
+
+- **`ClampMax` 上限截断（`clamp_max`）**：`out = min(x, cap)`，`cap` 标量或同形广播。对应上游 `_A = clamp_max(-heavy_tail(dd_A), -A_floor)`。复用二元逐元素骨架，参考内核 + 工厂键 `ref-clamp-max` + 双档案条目；夹具 `reference_clamp_max_truncates_to_cap` 验证比上限更接近 0 的元素被截到 `cap`。
+- **`TrapMix` 两端点混合（`trap_mix`）**：`out = trap·cur + (1−trap)·prev`，三输入尾部维度广播对齐。对应 Mamba-3 trapezoidal 双端点插值；参考内核 + 工厂键 `ref-trap-mix` + 双档案条目；夹具 `reference_trap_mix_blends_two_endpoints` 验证 `trap∈{0,0.5,1}` 三档端点权重。**口径备注**：参考档采用标准双端点线性插值；与上游 TileLang/CUDA DSL kernel 内 `k_state` 滑动混合的配对次序待内核对账，不宣称逐元素一致。
+- **蓝图 mixer 参数规格回填（`src/nn/assembly.rs`）**：`mamba3_mixer_params(arch)` 按超参推导九项子层参数规格——`dt_bias/D [nheads]`、`B_bias/C_bias [nheads, rank, d_state]`、`mimo_x/z/o [nheads, rank, headdim]`、`B_norm/C_norm.weight [d_state]`；旧 SISO 卷积核 / 静态 `A` 槽不纳入本规格。夹具 `mamba3_mixer_spec_params_match_arch_geometry` 对账 1.5B 几何（64 头 / rank 4 / state 128 / headdim 64）；夹具 `mamba3_mixer_params_reconcile_bag_shapes` 验证装配期形状对账通过、末维错配返回 `ShapeMismatch`。
+- **档案计数**：operators 32→**34**；registry 总条目 32→**34**、native 25→**27**、native fallback 23→**25**、native 精确键 2 不变。覆盖锁定清单同步纳入 `ClampMax/TrapMix`。
+- **闸门**：lib **936 passed / 0 failed / 7 ignored**；opencl **954 passed / 0 failed / 7 ignored**；clippy 0 warning；rustfmt 干净。
+
+### 28.11 Mamba-3 scan 标量递归公式（取证锚点，供参考档 oracle 升级对账）
+
+公式取自上游作者随 kernel 发布的 PyTorch reference 实现（与 CUDA/Triton kernel 逐元素对拍），并与论文 Proposition 1/2/3/4 互证。**形状记法**：`B`=batch，`N`=nheads，`H`=headdim，`S`=d_state，`R`=mimo_rank，`Rd`=rope_angles。
+
+- **张量契约（对齐 `selective_state_update_fused_ref_v2`）**：
+  - `state [B,N,H,S]` 递归状态；`B/C [B,R,N,S]`；`x/z [B,N,H]`；
+  - `xproj/zproj/outproj [R,N,H]`（即 `mimo_x / mimo_z / mimo_o`）；
+  - `Bstate [B,R,N,S]`（上一 token 的 B，K_state）；`Xstate [B,N,H]`（上一 token 的 x，V_state）；
+  - `A/dt/trap [B,N]`；`D [N]`；`angle_state/angle_proj [B,N,Rd]`。
+
+**① 每 token 预处理**（上游 `Mamba3.forward/_preprocess`，§28.9/§28.10 算子已就位）：
+```
+A     = clamp_max(−heavy_tail(dd_A), −A_floor)     # [B,N]
+DT    = softplus(dd_dt + dt_bias)                   # [B,N]
+trap  = sigmoid(dd_trap)                            # [B,N], λ_t ∈ [0,1]
+B     = B_norm(B + B_bias)；C = C_norm(C + C_bias) # bias 先加、再 RMSNorm，再旋转
+```
+
+**② RoPE 角度累积与成对旋转**（`apply_rotary_qk_inference_reference`）：
+```
+angle_j = angle_state_j + tanh(angle_proj_j) · DT · π        # 新 angle_state [B,N,Rd]
+cos_j, sin_j = cos(angle_j), sin(angle_j)
+# 对 Q=C、K=B（加 bias 后）只旋转前 rotary_dim=2·Rd 维，其余直通：
+# pairwise（SISO）：交错对 (2j,2j+1)；halved（MIMO，rotate_pairwise=False）：前半对后半配对
+q0' = q0·cos − q1·sin；  q1' = q0·sin + q1·cos
+# conjugate 时 sin 取负；旋转后的 B/C 即 Prop.3/4 的 (∏Rᵀ)B、(∏Rᵀ)C。
+```
+> 口径备注：kernel 角度增益用 `sigmoid(2a)·2−1`（≈tanh(2a)），reference 用 `tanh(a)`；主机 oracle 以 reference 为准，差值留对拍台账。MIMO 走 halved 配对（`rotate_pairwise = not is_mimo`）。
+
+**③ 梯形三项状态递归**（Prop.1；`ref_v2` 主体）：
+```
+alpha = exp(A · dt)                                  # [B,N] 标量衰减（A 按 head 标量）
+beta  = (1 − trap) · dt · alpha                     # [B,N] 上一端点权重
+gamma = trap · dt                                    # [B,N] 当前端点权重
+
+x_vals[r,n,h]  = x[n,h]  · xproj[r,n,h]             # 当前 x 经 mimo_x 秩外积
+xs_vals[r,n,h]  = Xstate[n,h] · xproj[r,n,h]         # 上一 x 经 mimo_x 秩外积
+
+state'[n,h,s] = alpha[n]·state[n,h,s]
+              + Σ_r gamma[n]·x_vals[r,n,h]  · B[r,n,s]      # 当前端点 γ·B_t·x_t
+              + Σ_r beta[n] · xs_vals[r,n,h] · Bstate[r,n,s]  # 上一端点 β·B_{t-1}·x_{t-1}
+```
+对应论文式 (5)/(6)：`h_t = α_t h_{t-1} + β_t B_{t-1} x_{t-1} + γ_t B_t x_t`；`λ_t=trap`，`α=e^{ΔA}`，`β=(1−λ)Δ e^{ΔA}`，`γ=λΔ`。`λ=1` 退化为 Mamba-2 Euler，`λ=1/2` 为经典梯形。
+
+**④ 读出、门控、秩压缩**（`ref_v2` 尾部）：
+```
+out_r[r,n,h] = Σ_s state'[n,h,s] · C[r,n,s] + D[n]·x_vals[r,n,h]
+z_vals[r,n,h] = z[n,h] · zproj[r,n,h]
+out_r[r,n,h] = out_r · z_vals · sigmoid(z_vals)     # SiLU(z_vals)
+out[n,h]      = Σ_r out_r[r,n,h] · outproj[r,n,h]    # mimo_o 秩压缩；无 outproj 时保留 out_r [B,R,N,H]
+```
+
+**与现有 `RefSsmScan`（Mamba-1/2 Euler 子集）的差距映射**：
+| 维度 | 现有参考档 | Mamba-3 标量公式 |
+| --- | --- | --- |
+| 递归项 | 两项：`decay·state + dt·b·x` | 梯形三项：多上一端点 `β·Bstate·Xstate` |
+| A 口径 | 静态 `[H,N]` 衰减矩阵 | 逐 token 数据依赖 `[B,N]` 标量 `A`，`decay=exp(A·dt)` |
+| MIMO 秩 | B/C rank 维求和；无 x 秩外积 | x 先经 `mimo_x` 外积到 R；B/C 带 R；读出经 `mimo_z` SiLU、`mimo_o` 压缩 |
+| D skip | `D·x` 通道直连 | `D·x_vals`（乘秩展开 x） |
+| RoPE | 无 | B/C 成对旋转 + angle_state 逐 token 累积 |
+| B/C bias/norm | 无 | `+bias` 后 RMSNorm，再旋转 |
+
+**出处**：状态递归 reference `selective_state_update_fused_ref_v2`（`mamba_ssm/ops/cute/mamba3/mamba3_step_fn.py`）；旋转 reference `apply_rotary_qk_inference_reference`（`mamba_ssm/ops/triton/mamba3/mamba3_mimo_rotary_step.py`）；解析公式论文 arXiv:2603.15569v1 Proposition 1/2/3/4。
+
+### 28.12 第六轮：Mamba-3 MIMO 梯形扫描参考档 oracle 落地
+
+按 §28.11 ③④把扫描本体的状态递归与读出落到主机参考档；旧 SISO `RefSsmScan`/六槽契约与三段夹具保持不动，新增独立族，不改动既有递归。
+
+- **`MimoScan` 族（`mimo_scan`）**：新增 `OpKind::MimoScan`、host `mimo_scan`、参考内核 `RefMimoScan`、工厂键 `ref-mimo-scan`。单 token 步进，十一槽 `[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d]`，维度 `N`=head / `H`=headdim / `S`=d_state / `R`=rank。逐分量实现 §28.11：`α=exp(a·dt)`、`β=(1−trap)·dt·α`、`γ=trap·dt`；`x_vals=x·xproj`、`xs_vals=x_prev·xproj`；`new_state=α·state+Σ_r γ·x_vals·b+Σ_r β·xs_vals·b_prev`；`out_r=Σ_s new_state·c+d·x_vals`。输出 `new_state [N,H,S]` 与未门控、未压缩的 `out_r [R,N,H]`。
+- **职责切分**：内核只做状态更新 + 秩内积读出 + D skip；z 支路 SiLU 门控（`out_r·SiLU(z·zproj)`）与 `mimo_o` 沿秩压缩交由既有 `Silu`/`Mul`/`MimoRankProj` 在层前向编排，扫描内核不重复实现门控与压缩。
+- **档案与计数**：双档案各增一条 `mimo_scan`/`ref-mimo-scan`（f32、row_major、native fallback）；operators 34→**35**，registry 总 34→**35**、native 27→**28**、native fallback 25→**26**、native 精确键 2 不变；覆盖锁定清单 implemented 纳入 `MimoScan`。
+- **对拍夹具**：`reference_mimo_scan_trapezoidal_three_terms_with_skip`（R=1）对账梯形三项（当前端点 `γ·x·b`、上一端点 `β·xs·b_prev`）与 D skip；`reference_mimo_scan_sums_over_rank_and_reads_per_rank`（R=2，`trap=1` 使 `β=0` 退化为当前端点 Euler）对账状态更新沿秩求和、读出分秩保留。
+- **闸门**：lib **938 passed / 0 failed / 7 ignored**；opencl **956 passed / 0 failed / 7 ignored**；clippy 0 warning；rustfmt 干净。
+- **残余边界**：① ~~RoPE 成对旋转 + 角度累积参考内核未落地~~ 已由 §28.13 闭环；② z 门控与 `mimo_o` 秩压缩尚未在层前向真正编排进 scan 输出；③ 未与上游 reference 在 1.5B 几何（64 头 × headdim 64 × state 128 × rank 4）大形状下逐元素对拍。
+
+### 28.13 第七轮：RoPE 成对旋转 + 角度状态累积参考档闭环
+
+按上游 `apply_rotary_qk_inference_reference` 与 §28.11 ②，把 Q/K 旋转与角度递推落到主机参考档；`OpKind::RoPE` 由 unimplemented 移入覆盖锁定清单。
+
+- **host `rope`**：五槽 `[q, k, angle_state, angle_proj, dt]`，B=1 退化形状 `q/k [R,N,D]`、`angle_state/angle_proj [N,S]`、`dt [N]`；输出 `[q_out, k_out, angle_new]`。角度累积 `angle = angle_state + tanh(angle_proj)·dt·π`，`cos/sin` 由 angle 求；`conjugate` 口径就位（`sin` 取负），当前内核固定 `false`。
+- **双配对内核**：`RefRopePairwise`（交错 `(2j,2j+1)`，SISO 口径）与 `RefRopeHalved`（前半 `j` × 后半 `half+j`，MIMO 口径）。pairwise 仅前 `2S` 维旋转、其余直通；halved 对整个 headdim 分半配对，超出 `S` 的维垫 `cos=1, sin=0` 恒等。
+- **标量边界**：`Float` trait 补 `tanh`（f32/f64 blanket 到标准库），消除在 helper 内拼 sigmoid 的重复实现。
+- **档案与计数**：operators `rope` 画像条目早已存在（旧 attention 口径），本轮更新为 QK 五槽 `inputs` 与 `heads/headdim/rope_angles` attrs，**族计数不变（operators 35）**；registry 增两条内核——`ref-rope-halved` native fallback（族兜底，MIMO 主口径）、`ref-rope-pairwise` native 精确键（按名选核）。registry 总 **37**、native **30**、fallback **27**、exact **3**。
+- **对拍夹具**：`reference_rope_pairwise_rotates_interleaved_pairs`（π/2 角，交错对 `(x0,x1)→(−x1,x0)`，角度直通）；`reference_rope_halved_pairs_halves_with_passthrough`（半段配对 + 垫恒等维保留原值，角度累积按 `tanh(0.5)·2·π` 现算 cos/sin 期望对账）。
+- **闸门**：lib **940 passed / 0 failed / 7 ignored**；opencl **958 passed / 0 failed / 7 ignored**；clippy 0 warning；rustfmt 干净。
+- **残余边界**：① `bias_q/bias_k` 前置加法未入槽（由层外预处理完成）；② `conjugate` 固定 `false`，K 侧共轭待属性通道透传后接线；③ 未在 1.5B 几何大形状下与上游 reference 逐元素对拍。
+
+### 28.14 第八轮：MIMO z 门控 + `mimo_o` 秩压缩组合参考档闭环
+
+上游 `mamba3.py` 非 `outproj_norm` fused 路径（step_fn `z/zproj/outproj` 三参）：scan 未门控输出先经 `mimo_z` 秩展开、SiLU 门控，再由 `mimo_o` 沿秩乘加压缩回通道维。本轮把这条纯函数编排链固化为一个参考组合族 `MimoGate`，与 `MimoScan` 的 `out_r [R,N,H]` 输出对接。
+
+- **host `mimo_gate`**：四槽 `[out_r, z, zproj, oproj]`，形状 `out_r/zproj/oproj [R,N,H]`、`z [N,H]`，输出 `out [N,H]`。逐分量（固定 `r,n,h`）：`z_r = z[n,h]·zproj[r,n,h]`；`gate = silu(z_r)`；`gated = out_r[r,n,h]·gate`；`out[n,h] = Σ_r gated[r,n,h]·oproj[r,n,h]`。形状不符返回对账错误，不静默广播；`outproj_norm` 路径下的 gated RMSNorm 门控不在本槽。
+- **内核 `RefMimoGate`**：工厂键 `ref-mimo-gate`，native fallback（族唯一兜底）。
+- **复用与去重**：抽出私有标量闭式 `silu_value(v)=v/(1+exp(−v))`，既有 `silu(&Slice)` 委托该函数，组合内核共用，不在门控编排里拼第二份激活实现；未改动既有 `silu` 数值行为。
+- **档案与计数**：operators 新增 `mimo_gate` 画像条目（四槽 inputs + `heads/headdim/rank` attrs），族计数 **35→36**；registry 增一条 native fallback，总 **38**、native **31**、fallback **28**、exact **3**（不变）。
+- **对拍夹具**：`reference_mimo_gate_fuses_z_gate_and_rank_compress`（R=N=H=1，z_r=0.5，按 `silu(0.5)` 手算 `out=2.0·gate·0.25`）；`reference_mimo_gate_sums_across_rank`（R=2，两路同 `silu(2.0)`，`out=3.0·gate·0.5+4.0·gate·2.0` 沿秩求和对账）。
+- **闸门**：lib **942 passed / 0 failed / 7 ignored**；opencl **960 passed / 0 failed / 7 ignored**；clippy 0 warning；rustfmt 干净。
+- **残余边界**：① 该组合内核尚未编进 `Layer` 层前向——单 token 状态循环、八段段名映射、`mimo_z/mimo_o/B_bias/C_bias` 权重槽入层仍待装配；② `outproj_norm` 的 gated RMSNorm 门控路径未入本槽；③ 未在 1.5B 几何大形状下与上游 reference 逐元素对拍。
+
+### 28.15 第九轮：MIMO mixer 装配层族实例落槽（构造期形状对账 + 参数树遍历）
+
+承接 §28.10 蓝图参数规格已是 Mamba-3 九槽，但工厂实例侧仍持旧 SISO `MambaMixer`（取 `conv_w/a/d/dt_bias`），装配 MIMO 蓝图必然 `missing weight`。本轮把可达子集闭环到**构造期装配落槽**：新增独立层族 `LayerKind::MimoMixer`（规范名 `mimo_mixer`），与旧 SISO `MambaMixer` 分族，避免两套口径混在同一结构；旧 SISO 工厂与三段夹具原样保留不动。
+
+- **结构体与去重**：`MimoMixer` 仅持 `ParamStore` + `AttrMap`，不缓存 `add_param` 返回下标与几何副本——参数遍历走 `ParamStore`，几何超参落 attrs，消除未读字段的 `dead_code`，也不重复持有参数实例。`new` 构造期按上游形状对账九槽：`dt_bias/D [head]`、`B_bias/C_bias [head,rank,state]`、`mimo_x/mimo_z/mimo_o [head,rank,headdim]`、`B_norm.weight/C_norm.weight [state]`；维度不符返回 `ShapeMismatch`，不静默兜底。
+- **工厂**：从参数袋取九槽名 `dt_bias, D, B_bias, C_bias, mimo_x, mimo_z, mimo_o, B_norm.weight, C_norm.weight`；attrs 读 `head/rank/state/headdim/rope_angles`（缺省 1/1/1/1/0），构造后装箱 `Box<dyn Layer>`。
+- **蓝图切族**：`mamba_mixer_spec` 的 kind 由旧 `MambaMixer` 切到 `MimoMixer`；参数规格仍由 `mamba3_mixer_params` 推导，attrs 不动。
+- **前向口径（未接如实标注）**：`forward` / `forward_one` 统一返回 `InvalidState("mimo_mixer: recurrent state pipeline not wired (see §28.6)")`。`Layer` 契约只收 `&[TensorView]`，无递归状态缓存入出参通道；`MimoScan/MimoGate` 是单 token 步进槽，跨 token 的 ssm/k/v/angle 状态保持通道未接。本轮只闭环构造期装配落槽与形状对账，**不编伪前向用例**。
+- **对拍夹具**：
+  - `mimo_mixer_assembles_nine_slots_and_exports_tree`：小几何（H=2/R=2/S=4/headdim=4）装配成功，九参数名序与 attrs 对账，`forward_one` 返回未接 `InvalidState`；
+  - `mimo_mixer_assemble_rejects_missing_weight`：权重袋缺槽返回 `InvalidState`；
+  - `mimo_mixer_constructor_reconciles_nine_slots`：直调 `new` 落槽，`heads()`/attrs 对账；
+  - `mimo_mixer_constructor_rejects_slot_shape_mismatch`：`mimo_o` 末维 headdim 4 误填 3，构造期 `ShapeMismatch` 拒绝。
+- **档案与计数**：本轮只新增 `LayerKind` 层族（走 `LayerRegistry`），不进 operator / KernelArchive 计数——operators 仍 **36**，registry 总 **38** / native **31** / fallback **28** / exact **3** 不变；覆盖锁定清单不涉及内核族。
+- **闸门**：lib **946 passed / 0 failed / 7 ignored**（基线 942 +4）；opencl **964 passed / 0 failed / 7 ignored**（基线 960 +4）；clippy 0 warning；rustfmt 干净。
+- **残余边界**：① 序列递归状态通道未接（`Layer` 契约无状态入出参），单 token scan/gate 无法跨 token 保持状态；② 真实 checkpoint 权重名前缀回填、`stack_spec` 子层偏差/参数规格补齐与整网自动构建未接；③ 未在 1.5B 几何（64 头 × headdim 64 × state 128 × rank 4）大形状下与上游 reference 逐元素对拍。
+
+### 28.16 第十轮：递归状态缓存契约 + 上游 `step()` 一手编排取证勘误
+
+回上游 `mamba3.py` 的 `step()` / `_preprocess` / `allocate_inference_cache` 逐行核对单 token 编排与四件递归状态形状，把序列前向所需的状态缓存结构先行落地为契约接缝；序列循环本体留待下一轮（P1），本轮不编伪前向用例。
+
+**① 四件递归状态（对齐 `allocate_inference_cache`，形状记法 N=head, H=headdim, S=d_state, R=mimo_rank, Rd=rope_angles）**：
+
+| 槽 | 上游字段 | 形状 | 含义 |
+| --- | --- | --- | --- |
+| `angle` | `angle_dt_state` | `[N, Rd]` | RoPE 角度逐 token 累积 |
+| `ssm` | `ssm_state` | `[N, H, S]` | SSM 梯形三项递归状态 |
+| `k` | `k_state` | `[R, N, S]` | 上一 token 旋转后 B |
+| `v` | `v_state` | `[N, H]` | 上一 token 的 x |
+
+**② 单 token 编排顺序（`step()` 一手源码，非 `outproj_norm` 路径）**：
+1. `in_proj` 拆八段 `z / x / B / C / dd_dt / dd_A / trap / angles`；
+2. `_preprocess`：`A = −heavy_tail(dd_A)` 截断到 `−A_floor`；`DT = softplus(dd_dt + dt_bias)`；`trap = sigmoid(dd_trap)`；`B/C` rearrange 后过 `B_norm/C_norm`（归一化维 = `d_state`），expand 到 `[R,N,S]`；`x/z [N,H]`；`angles [N,Rd]`；
+3. RoPE：`q=C, k=B`，`angle_state`、`angle_proj=angles`、`dt=DT`、`bias_q=C_bias`、`bias_k=B_bias` → `C', B', nxt_angle_state`（MIMO 走 halved 配对，`conjugate=false`）；
+4. `v_state = x`（当前 x）、`k_state = B'`（当前旋转后 B）；
+5. scan：`ssm_state/k_state/v_state` + `A/B'/C'/D/x/DT/trap/xpj=mimo_x` + `z/zpj=mimo_z/oproj=mimo_o` → `y [N,H]`（上游内核内 scan + 门控 + 秩压缩一体；仓内拆 `MimoScan` 出 `out_r`、`MimoGate` 门控压缩两槽串联）；
+6. 状态回写：`angle ← nxt_angle`、`k ← B'`、`v ← x`、`ssm` 原地更新；
+7. `y [N,H] → [N·H]` 后交 `out_proj`（`MambaBlock` 层职责，非 mixer）。
+
+**③ 口径勘误（以一手源码为准，§28.11 历史锚点保留）**：
+- §28.11 ① 原写 `B = B_norm(B + B_bias)`：源码实为**先** `B_norm(B)`，`B_bias/C_bias` 在 RoPE 内核内作 `bias_k/bias_q` 前置加，并非 norm 之前相加；
+- RoPE 旋转对象是 **`C(Q)`、`B(K)` 的 state 维**，不是 x 通道维；仓内 `rope` helper 末维形参名 `d` 注释为 headdim，对 B/C 槽实参是 `d_state=S`，helper 维度泛化、数值口径正确，注释维度名随槽位理解；
+- `B_norm/C_norm` 归一化维是 `d_state`（RMSNormGated(`d_state`)），非 headdim。
+
+**④ 本轮落地契约**：`MimoState`（`src/nn/layers.rs`）持四件主机 f32 连续视图，`zero(head, rank, state, headdim, rope_angles)` 按上表形状零初始化，只读访问器 `angle/ssm/k/v`。序列前向从零状态起、栈上逐 token 流转；增量推理由外部缓存读入/回写（P2）。本结构不内嵌递归算子，不改 `Layer` 契约签名。
+
+- **夹具**：`mimo_state_zero_initializes_four_recurrent_slots`（N=2/R=2/S=4/H=4/Rd=1，四槽形状对账，初值全零）。
+- **档案与计数**：`MimoState` 是 nn 辅助结构，不进 operator / KernelArchive 计数——operators 仍 **36**，registry 总 **38** / native **31** / fallback **28** / exact **3** 不变。
+- **闸门**：lib **947 passed / 0 failed / 7 ignored**（基线 946 +1）；opencl **965 passed / 0 failed / 7 ignored**（基线 964 +1）；clippy 0 warning；rustfmt 干净。
+
+**P0/P1/P2 拆解**：
+- **P0（本轮已闭环）**：四件递归状态形状锚定 + 零初始化契约 + 上游编排顺序与口径勘误固化。
+- **P1（下一轮可达子集，不改 `Layer` 签名）**：`MimoMixer` 内逐 token 栈上序列循环——预处理链（`HeavyTail/ClampMax/Softplus/Sigmoid` + `dt_bias` 加、B/C RMSNorm over S）→ RoPE 旋转 B/C（halved）→ `MimoScan` 步进 → `MimoGate` 门控压缩 → 收集 `[L,N,H]`；状态在 `MimoState` 栈上流转，复用旧 SISO 序列前向的多路 `[L,...]` 输入口径。前置核对：B/C norm 作用维、八段 slice 非连续视图经 host helper 步长寻址、RoPE bias 槽未入（先按无 bias 口径对账）。
+- **P2（阻塞 / 未达）**：增量推理跨调用状态缓存入出参（需扩展 `Layer` 契约状态通道）；`bias_q/bias_k` 入 RoPE 槽；K 侧 `conjugate` 属性通道；`outproj_norm` 的 gated RMSNorm 门控路径；1.5B 几何大形状与上游 reference 逐元素对拍；真实 checkpoint 权重名前缀回填与整网自动构建。
+
+### 28.17 P1 序列循环前置取证：轴序映射、算子口径与依赖拆分
+
+落地层内逐 token 循环前，把上游 `step()` 张量轴序、仓内算子槽位形状与预处理口径逐条核对钉死，避免凭记忆重建维度。本轮只做取证与接缝对账，不改生产前向；P1 代码按依赖步分批落地。
+
+**① 参数 / 状态轴序映射**（`N`=head，`R`=rank，`H`=headdim，`S`=d_state，`Rd`=rope_angles）：
+
+| 项 | 蓝图 / 物理形状 | 算子槽位形状 | 层内转换 |
+| --- | --- | --- | --- |
+| `mimo_x / mimo_z / mimo_o` | `[N,R,H]` | `[R,N,H]`（scan `xproj`；gate `zproj/oproj`） | transpose 轴 0↔1 |
+| `B_bias / C_bias` | `[N,R,S]` | `[R,N,S]` | transpose 轴 0↔1 |
+| B / C 激活段 | `[R,N,S]` | `[R,N,S]`（RoPE q/k；scan b/c） | 同形直通 |
+| x / z | `[N,H]` | `[N,H]`（scan `x`；gate `z`） | 同形直通 |
+| `angles` | `[N,Rd]` | `[N,Rd]`（RoPE `angle_proj`） | 同形直通 |
+| `ssm` | `[N,H,S]` | `[N,H,S]`（scan `state`） | 同形直通 |
+| `k_state` | `[R,N,S]` | `[R,N,S]`（scan `b_prev`） | 同形直通 |
+| `v_state` | `[N,H]` | `[N,H]`（scan `x_prev`） | 同形直通 |
+| A / DT / trap / D | `[N]` | `[N]` | 同形直通 |
+
+> 上游 `xpj = rearrange(mimo_x, "h r p -> r h p")`、`bias_k = rearrange(B_bias, "h r n -> r h n")`：物理参数秩维在第 1 轴，喂内核前秩维提到第 0 轴。仓内 `TensorView::transpose(0,1)` 可出非连续视图，元素不复制。
+
+**② 预处理 / 归一化口径核对（仓内算子在位）**：
+- `A = ClampMax(−HeavyTail(dd_A), −A_floor)`：`RefClampMax(l,r)=min(l,r)` 封顶口径匹配；`HeavyTail` 逐元素；
+- `DT = Softplus(Add(dd_dt, dt_bias))`：`Add` 广播 + `Softplus`；
+- `trap = Sigmoid(dd_trap)`；
+- `B/C = RmsNorm(B/C)`：`rms_norm` 按**最后一维**归约、weight 一维对齐末维；B/C `[R,N,S]` 末维 = `S`，`B_norm.weight/C_norm.weight [S]` 匹配；
+- RoPE halved 配对：q=C、k=B，`2·Rd ≤ S`；`RefRopeHalved` 在位；
+- `MimoScan` 十一槽、`MimoGate` 四槽契约见 §28.12 / §28.14。
+
+**③ P1 依赖拆分（按顺序落地，前一步对账通过再进下一步）**：
+- **P1-A Block 八段切段**：旧 `MambaBlock` 五段 `segs` 结构与三段 SISO 夹具保持不动；MIMO 路径需独立八段段表（`z/x/B/C/dd_dt/dd_A/trap/angles`，对齐 `proj_splits`），把八路序列张量喂到 mixer。
+- **P1-B Mixer 单 token 链编排**：预处理三槽 → B/C RmsNorm → RoPE 旋转 B/C → 参数轴序 transpose → `MimoScan` 步进 → `MimoGate` 门控压缩；状态经 `MimoState` 读入 / 回写。先落成纯 host 编排函数 + 极简退化形状手算夹具，暂不接 `Layer::forward`。
+- **P1-C L 循环包装**：层内对 `[L,...]` 逐 token `slice`，栈上流转 `MimoState`，收集 `[L,N,H]` 输出，交 `MambaBlock` 的 `out_proj`。
+
+**④ 未决 / 风险边界**：
+- `bias_q/bias_k` 未入 RoPE 槽（P2）；P1-B 先按无 bias 口径对账，`B_bias/C_bias` 参数槽在位但运算暂不接入；
+- `A_floor` 截断阈值当前蓝图 attrs 未带配置来源，落地 P1-B 时需补配置项或固定上游默认 `1e-4`；
+- 非连续单 token slice 经 host helper 步长寻址（`read_view` 通用坐标路径已支持），留 P1-C 实测；
+- 无上游 f32 序列参考输出，全链数值先靠退化形状手算对账；1.5B 大形状逐元素对拍留 P2。
+- 本轮无新生产算子 / 层族，算子与档案计数不变（operators **36**、registry **38/31/28/3**）；闸门沿用 §28.16 基线 lib **947**、opencl **965**。
+
+### 28.18 P1-B 单 token 全链 host 编排落地
+
+在 `src/reference.rs` host 层落地单 token 全链编排原型 `mimo_step`，把 §28.17 取证的预处理 → norm → RoPE → scan → gate 串联成一条可手算对账的主机参考链；**暂不接 `Layer::forward`**，供 P1-C 层内逐 token 循环调用。
+
+**① 落地符号**（host 模块，非新算子族 / 不进 KernelArchive）：
+- `MimoWeights<E>`：权重聚合槽 `dt_bias/d/b_norm_w/c_norm_w/mimo_x/mimo_z/mimo_o`；
+- `MimoStateHost<E>`：递归状态四件 `angle/ssm/k/v`（对应 `MimoState` 主机 Slice 口径）；
+- `transpose_01_3d`（私有）：`[N,R,H] → [R,N,H]` 秩维轴置换，元素落新连续行主序；
+- `mimo_step`：编排主函数，八段输入 + 权重槽 + 状态槽 + `a_floor` 参数。
+
+**② 编排链（对齐上游 `step()` 非 outproj_norm 路径）**：
+1. 预处理：`A = clamp_max(−HeavyTail(dd_a), −a_floor)`；`DT = Softplus(dd_dt + dt_bias)`；`trap = Sigmoid(dd_trap)`；
+2. B/C `RmsNorm`（归一化末维 = d_state，eps `1e-5`）；
+3. RoPE halved：`q=C`、`k=B`，`pairwise=false`、`conjugate=false`，产出 `C'/B'/angle_new`；
+4. `mimo_x/z/o` 秩维轴序置换到 `[R,N,H]`；
+5. `mimo_scan` 十一槽步进，产出 `new_ssm` 与 `out_r`；
+6. `mimo_gate` 门控压缩产出 `y [N,H]`；
+7. 状态回写：`angle←angle_new`、`ssm←new_ssm`、`k←B'`、`v←x`。
+
+**③ 夹具** `reference_mimo_step_chains_preprocess_norm_rope_scan_gate`：`N=R=H=1、S=2、Rd=1`，全 1 输入 + 零初态退化手算——RoPE 角度增量为 0 直通；scan 上一端点项因 `x_prev=0` 消去；gate 单秩压缩。断言 `y`、新 `ssm`（两维 = γ）、`k`（RMSNorm 输出带 eps，容差断言）、`v=x`、`angle=0`。
+
+**④ 手算对账两点勘误**：
+- `out_r = Σ_s new_state·c + d·x_vals` 沿 **state 维 s 求和**（S=2），首版手算漏此维，已按 scan 内核口径修正；
+- `k` 是 `RmsNorm` 输出（带 eps `1e-5`），相对全 1 输入非精确 1，夹具用 `1e-4` 容差而非精确相等。
+
+**⑤ 边界保留**：未接 `Layer::forward/forward_one`；`bias_q/bias_k` 仍未入 RoPE 槽（P2）；`A_floor` 由编排形参传入（夹具取 `1e-4`，上游默认）；仅 host f32 组合，窄精度回写 / 1.5B 大形状逐元素对拍留 P2。
+
+**⑥ 计数与闸门**：编排是 host 组合函数，不登记新算子族 / 档案，operators **36**、registry **38/31/28/3** 不变。lib **948 passed / 0 failed**、opencl **966 passed / 0 failed**、clippy **0 warning**、fmt 干净。下一步 **P1-C**：层内对 `[L,...]` 逐 token `slice`，栈上流转 `MimoState`，收集 `[L,N,H]` 输出交 `out_proj`。
+
+### 28.19 P1-C 序列 L 循环包装落地
+
+在 `src/reference.rs` host 层落地序列循环编排 `mimo_step_seq`：对整段序列逐 token 切片，栈上 owned 流转 `MimoStateHost`，逐位调用 `mimo_step`，收集 `y [L,N,H]` 并返回末态。循环逻辑在 host 参考层闭环可单测；**仍不接 `Layer::forward/forward_one`**（八段输入由 MIMO Block 切段路径提供，属前置依赖）。
+
+**① 落地符号**（host 模块，非新算子族 / 不进 KernelArchive）：
+- `token`（私有）：取 `[L, ...]` 第 `ti` 个 token 的行主序连续子块、去掉首轴；
+- `mimo_step_seq`：序列循环主函数，八段序列 + 权重槽 + 初始状态（owned 移入）+ `a_floor`。
+
+**② 序列形状**：`x/z [L,N,H]`、`b_raw/c_raw [L,R,N,S]`、`dd_dt/dd_a/trap_raw [L,N]`、`angles [L,N,Rd]`；权重槽与初始状态同 §28.18 单 token 口径。状态在函数内 owned 替换（`state = nxt`），不跨调用持有缓存。
+
+**③ 夹具** `reference_mimo_step_seq_loops_tokens_and_carries_state`：`L=2、N=R=H=1、S=2、Rd=1`，两段全 1 + 零初态起步。token0 退化为单 token 手算基准（同 §28.18 期望）；token1 承接递归状态，断言输出有限且为正、末态 `v=x`、`k≈1`（RMSNorm 容差）、`angle=0`、两维 ssm 对称相等。跨 token 含上一端点 β 项的闭式数值留大形状对拍。
+
+**④ 边界保留**：
+- 层 trait 未接：`Layer` 契约无递归状态入出参通道；整段序列在层内 `MimoState::zero` 起状态跑完整段的接线，依赖 MIMO Block 八段切段路径（P1-A，尚未落地）；
+- 本轮切片是 host Slice 行主序连续行块；`TensorView` 非连续 `slice(axis,...)` 经 `read_view` 通用坐标步长路径读取，留层前向接线时实测；
+- 增量推理跨调用状态缓存读入 / 回写仍属 P2；窄精度回写、1.5B 几何逐元素对拍留 P2。
+
+**⑤ 计数与闸门**：序列编排是 host 组合函数，不登记新算子族 / 档案，operators **36**、registry **38/31/28/3** 不变。lib **949 passed / 0 failed**、opencl **967 passed / 0 failed**、clippy **0 warning**、fmt 干净。
+
+### 28.20 P1-A MIMO Block 八段切段容器族落地（分族，旧五段 SISO 保留不动）
+
+为 MIMO 路径新建独立八段 Block 容器族；旧 `MambaBlock` 五段 SISO 结构、`MambaBlockConfig` 工厂与三段 SISO 夹具保持不动。
+
+**① 层族登记**（`src/nn/kind.rs`）：新增变体 `LayerKind::MimoBlock`，名表 `mimo_block`；旧 `MambaBlock => "mamba_block"` 保留。层族清单（名往返 `from_name`、`registry.contains`）两处均在 `MambaBlock` 后插入 `MimoBlock`。
+
+**② 容器结构**（`src/nn/layers.rs`）：
+- 段名序常量 `MIMO_BLOCK_SEGS = ["z","x","B","C","dd_dt","dd_A","trap","angles"]`；
+- `MimoBlock { store, in_proj, mixer, out_proj: Box<dyn Layer>, segs: Vec<(usize,usize)>, residual: bool, attrs: AttrMap }`；
+- `new(name, in_proj, mixer, out_proj, segs, residual, attrs)` 构造期对账：段数 = 8、每段 `hi > lo`、相邻段连续（前段 `hi` = 后段 `lo`）；访问器 `segments() -> &[(usize,usize)]`、`residual() -> bool`；
+- `impl Layer`：kind = `MimoBlock`，`attrs()` 回传槽内；`forward/forward_one` 均返回 `InvalidState("mimo_block: recurrent state pipeline not wired (see §28.6)")`，与 `MimoMixer` 现状同口径，不伪装跑通；
+- `impl Module`：name 委托 store，children/children_mut 返回 `[in_proj, mixer, out_proj]`；
+- 工厂（`builtin_registry()` 内）：按 `seg_<name>` / `seg_<name>_hi` i64 属性读八段边界，children 弹出序 `out_proj → mixer → in_proj`；`residual` 取 `attrs.bool("residual")`，缺省 `true`；`spec.attrs.clone()` 传入实例。
+
+**③ 蓝图切族**（`src/nn/assembly.rs`）：`mamba_block_spec` kind 由 `MambaBlock` 切到 `MimoBlock`；attrs 八段 `seg_<name>/seg_<name>_hi` 边界与 `proj_splits(arch)` 逐段一致。既有 1.5B 装配夹具只核对 spec 树 children/params 形状、不走工厂实例化，切族不影响它。
+
+**④ 夹具**（本轮新增 4 枚，基线 949/967 → 953/971）：
+- `mimo_block_spec_carries_eight_proj_splits`（assembly）：小几何 `d_model 8 / d_state 4 / heads 2 / rank 2 / headdim 4 / ngroups 1 / rope 0.5`，断言 kind = `MimoBlock`、children 三枚名序 `in_proj / mixer(MimoMixer) / out_proj`，八段 lo/hi 与 `proj_splits` 逐段相等；
+- `mimo_block_constructor_holds_eight_segments_and_reports_unwired`（layers）：直造三桩 + 八段连续区间，断言 `segments()`、`residual()`、children 名序；`forward_one` 返回 `InvalidState`；
+- `mimo_block_constructor_rejects_bad_segment_table`（layers）：7 段（段数不符）与第二段起点间隙（非连续）两种坏段表均被构造期拒绝；
+- `factory_mimo_block_builds_from_eight_attr_segments`（layers）：factory `resolve(MimoBlock) + build`，attrs 填连续八段边界，断言实例 kind = `MimoBlock`。
+
+**⑤ 计数与闸门**：层族与 host 辅助结构走 `LayerRegistry` / nn，不计入 operator / `KernelArchive`；operators **36**、registry **38/31/28/3** 不变。lib **953 passed / 0 failed / 7 ignored**、opencl **971 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+**⑥ 边界保留**：
+- `Layer` 契约仍无递归状态入出参通道；host 编排 `mimo_step/mimo_step_seq` 在 reference.rs host 层，未登记进 registry / 算子族，也未被任何 `Layer::forward` 调用；`MimoMixer` / `MimoBlock` 前向均返回未接 `InvalidState`；
+- 层前向序列递归落点未定：host 编排留 reference.rs host 层 vs 下沉为层内私有方法；`MimoBlock` 前向如何拿八段序列张量并调 `mimo_step_seq`，受 Layer 无状态通道阻塞，本轮不编伪前向数值用例；
+- RoPE `bias_q/bias_k` 前置加法未入槽、`conjugate` 固定 `false`；`A_floor` 阈值由编排形参传入；大形状逐元素对拍、真实 checkpoint 权重前缀回填与整网自动构建留 P2。
+
+### 28.21 P1-D 层前向递归状态通道取证：阻塞分解与可达顺序
+
+本轮只取证不改生产代码：在无可验证上游 f32 序列参考输出前，不接伪前向；既有 `MimoBlock` / `MimoMixer` 前向仍返回未接 `InvalidState`。
+
+**① 契约现状**：`Layer::forward/forward_one(&self, ctx, registry, inputs/x)`（`src/nn/layer.rs:24-56`）共享引用入参，无递归状态入出参通道；`LayerCore<B,E>` 为后端单态预留轨，当前无生产实现。层侧 `MimoState` 四件 TensorView（`src/nn/layers.rs:846`）；host 编排 `mimo_step/mimo_step_seq` 吃 `MimoStateHost<Slice<E>>`（`src/reference.rs:417/455/583`），均为 `#[allow(dead_code)]` 原型。
+
+**② 四件状态形状逐一对应（已对账）**：
+
+| 状态件 | host `MimoStateHost` | 层侧 `MimoState` | 形状 `N=head, H=headdim, S=state, R=rank, Rd=rope_angles` |
+| --- | --- | --- | --- |
+| angle | `angle` Slice | `angle` TensorView | `[N, Rd]` |
+| ssm | `ssm` Slice | `ssm` TensorView | `[N, H, S]`（`mimo_scan` state `[n,h,s]`） |
+| k | `k` Slice（RoPE 后 B `b_rot`） | `k` TensorView | `[R, N, S]` |
+| v | `v` Slice（上一 token x） | `v` TensorView | `[N, H]` |
+
+`MimoState::zero(head, rank, state, headdim, rope_angles)` 各槽维度与 host 状态一致；当前缺四件 `read_view/write_view` 层侧 ↔ host 转换桥。
+
+**③ 阻塞链路（由近及远）**：
+1. **trait 通道**：纯序列前向可在方法内 `MimoState::zero` 起状态、栈上流转，无需可变入参；增量推理跨调用缓存读入 / 回写属 P2，需另开 stateful trait 默认方法（新增方法 + 默认实现，不破坏既有 `forward/forward_one` 签名）。
+2. **模块依赖方向**：`nn/layers.rs` 现不依赖 `reference::host`；既有层前向经 `KernelRunner` 算子注册表派内核。host 编排原型接线落点二选一：下沉为层内私有方法 / 拆成算子族登记进 `KernelRunner`；尚未拍板。
+3. **权重槽桥**：`MimoMixer` 九槽 Parameter 存 `ParamStore`；前向需按名取 TensorView → `read_view` 转 Slice → 组 `MimoWeights<f32>`。mixer 在 `MimoBlock` 内为 `Box<dyn Layer>`，只能经 `Module` 参数树按名遍历取槽，取不到具体 `MimoMixer` 类型下行。
+4. **八段切段 + 轴序重排**：in_proj 输出拼接宽向量 `[L, W]` 按 `segs` 切八段；B/C `[L,R,N,S]`、dd_* `[L,N]`、angles `[L,N,Rd]` 的形状重排口径须以上游 `mamba3.py` `forward` 源码对账为准。
+5. **可验证性**：无上游 f32 序列参考输出，既有夹具均为小形状退化手算；1.5B 几何（64 头 ×64×128×4）逐元素对拍留 P2。
+
+**④ 可达顺序（下一轮起按 D1→D4 推进，D5 留 P2）**：
+- **D1 状态桥**：`MimoState ↔ MimoStateHost` 四件形状对账 + 转换函数，独立可单测，不依赖前向；
+- **D2 权重槽桥**：参数树按名取九槽 → `MimoWeights` host Slice，形状对账夹具；
+- **D3 切段与形状重排**：宽向量八段切片 helper + 轴序形状对账（口径以上游源码为准）；
+- **D4 编排落点拍板**：下沉层内私有方法 vs 算子族注册；接 `MimoBlock` 序列前向（zero 状态栈上流转）；
+- **D5 增量缓存**：stateful trait 通道，跨调用状态读入 / 回写（P2）。
+
+**⑤ 计数与闸门**：本轮无生产代码改动，operators **36**、registry **38/31/28/3** 不变；基线 lib **953 passed**、opencl **971 passed**、clippy **0 warning**、fmt 干净。
+
+### 28.22 D1 `MimoState ↔ MimoStateHost` 状态桥落地
+
+按 §28.21 D1 顺序，先固化层侧视图与 host 物化 Slice 之间的双向类型桥；不接前向、不改既有契约签名。
+
+**① 桥接方法**（`src/nn/layers.rs` `MimoState` impl，`pub(crate)`）：
+- `to_host::<E: HostScalar>(&self) -> Result<MimoStateHost<E>>`：四件 TensorView 经 `read_view` 读出 host Slice（angle/ssm/k/v）；
+- `from_host::<E: HostScalar>(host: MimoStateHost<E>, device: DeviceId) -> Result<Self>`：四件 Slice 经 `write_view` 编码回连续视图。`DeviceId` 仅 `Clone` 不 `Copy`，四次写视图前三次 `device.clone()`、末次 move。
+- 两方法带注释 `#[allow(dead_code)]`（P1-D4 序列前向接线时由编排调用，当前仅夹具引用）；签名含 `pub(crate)` 的 `HostScalar` / `MimoStateHost`，方法可见性定 `pub(crate)`，不把私有边界泄到 `pub`。`to_host` 只借用 `&self`（视图仍需保留），命名避开 clippy `into_*` 按值吃 self 的约定。
+
+**② 夹具**（本轮新增 2 枚，基线 953/971 → 955/973）：
+- `mimo_state_bridge_to_host_carries_slot_shapes_and_zeros`：`zero(2,2,4,4,1)` → `to_host::<f32>`，四件 dims `[2,1] / [2,4,4] / [2,2,4] / [2,4]` 对账 + 元素全零；
+- `mimo_state_bridge_round_trips_host_slots`：非零 host 四件 → `from_host(cpu)` → `to_host`，维度与元素逐件往返一致（同精度 f32 编解码无损）。
+
+**③ 计数与闸门**：桥为 nn ↔ host 类型转换，不登记新算子族 / 档案；operators **36**、registry **38/31/28/3** 不变。lib **955 passed / 0 failed / 7 ignored**、opencl **973 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+**④ 边界保留**：`to_host` 不做几何形状对账（形状由 `MimoState::zero` 契约锚定，调用方几何对账留编排层）；`from_host` 按 Slice.dims 编码；窄精度状态回写、增量缓存跨调用读入 / 回写通道留 P2。
+
+### 28.23 D2 `MimoMixer` 九槽 → `MimoWeights` 权重槽桥落地
+
+按 §28.21 D2 顺序，把 mixer 参数树九槽 Parameter 解码为 host 参考层七权重 Slice 包；不接前向、不改既有契约签名。
+
+**① 桥接方法**（`src/nn/layers.rs` `MimoMixer` impl，`pub(crate)`）：`weights_host::<E: HostScalar>(&self) -> Result<MimoWeights<E>>`。遍历 `parameters()` 按名取槽、`read_view` 解码：
+
+| Parameter 名 | `MimoWeights` 槽 | 形状 |
+| --- | --- | --- |
+| `dt_bias` | `dt_bias` | `[head]` |
+| `D` | `d` | `[head]` |
+| `B_norm.weight` | `b_norm_w` | `[state]` |
+| `C_norm.weight` | `c_norm_w` | `[state]` |
+| `mimo_x` | `mimo_x` | `[head, rank, headdim]` |
+| `mimo_z` | `mimo_z` | `[head, rank, headdim]` |
+| `mimo_o` | `mimo_o` | `[head, rank, headdim]` |
+
+- `B_bias / C_bias` 是上游 bias 前置加法槽，当前 host 编排未入权重包（P2 残余），不在此装配；
+- 缺槽返回 `InvalidState`；权重形状对账由 `MimoMixer::new` 构造期保证，本桥只做按名取 + 解码；
+- 带注释 `#[allow(dead_code)]`，P1-D4 序列前向编排装配时调用，当前仅夹具引用。
+
+**② 夹具**（本轮新增 1 枚，基线 955/973 → 956/974）：`mimo_mixer_weights_host_maps_seven_weight_slots`，小几何 `h=2, r=2, s=4, hd=4`，七槽填辨识值（dt_bias `0.1/0.2`、D `0.3/0.4`、B_norm `0.5`、C_norm `0.6`、mimo_x `0.7`、mimo_z `0.8`、mimo_o `0.9`），断言七槽 dims 与元素值；九槽参数在位、B/C_bias 未进权重包。
+
+**③ 计数与闸门**：桥为参数树 → host 权重包的类型转换，不登记新算子族 / 档案；operators **36**、registry **38/31/28/3** 不变。lib **956 passed / 0 failed / 7 ignored**、opencl **974 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+**④ 边界保留**：`B_bias/C_bias` bias 前置加法未入编排；窄精度权重解码进 f32 计算轨；1.5B 几何大形状逐元素对拍留 P2。
+
+### 28.24 D3 八段列切 helper 落地 + 上游段内重排口径取证
+
+按 §28.21 D3 顺序：先取上游 `mamba3.py` `forward/step/_preprocess` 一手口径固化形状契约，再落地段表驱动列切 helper；段内 reshape / 头维广播留 D4 编排接线。
+
+**① 上游前向口径（一手源码对账）**：
+- 输入：`forward u (batch, seqlen, hidden_dim)`；`step u (batch, d_model)`；`in_proj` 无 bias。
+- 八段切分（`dim=-1`，顺序 `[z, x, B, C, dd_dt, dd_A, trap, angle]`）段宽：`z/x = d_inner`；`B/C = d_state · ngroups · mimo_rank`；`dd_dt/dd_A/trap = nheads`；`angles = num_rope_angles`——与仓内 `proj_splits` 公式逐项一致。
+- 段内重排（`forward`，batch 维 `b`）：
+  - `z/x`: `b l (h p) -> b l h p`（p=headdim）→ `[B,L,N,H]`；
+  - `B/C`: `b l (r g n) -> b l r g n`（r=rank, g=ngroups）→ `[B,L,R,G,S]`；
+  - `trap`: `b l h -> b h l`；`DT/ADT`: `b l n -> b n l`（头在前、序列在后）；
+  - `angles`: `(B,L,Rd) unsqueeze(-2).expand N` → `[B,L,N,Rd]`。
+- `step` 单 token `_preprocess`：B/C `b (r g s) -> b r g s` → RMSNorm(state 维) → `expand(-1,-1,nheads,-1)` → `[B,R,N,S]`；x/z `b (h p) -> b h p` → `[B,N,H]`；angles expand N → `[B,N,Rd]`。
+- bias：`bias_q = C_bias: h r n -> r h n`、`bias_k = B_bias: h r n -> r h n`，入 RoPE 前置加法；本仓未入槽（P2 残余）。
+- RoPE：MIMO `rotate_pairwise=False`、`conjugate=False`，与仓内 halved 口径一致；秩投影权重 `mimo_x/z/o: h r p -> r h p` → `[R,N,H]`，与仓内 `transpose_01_3d` 一致。
+
+**② D3a 落地**（`src/reference.rs` host）：`split_projections(src: &Slice<E>, segs: &[(usize,usize)]) -> Result<Vec<Slice<E>>>`。二维 `[rows, width]` 按段表列区间逐段物化，循环复用 `split_slice(axis=1)`；输出顺序对齐段表，各段保持 `[rows, hi−lo]` 展平形态，段内 head/rank/state 维 reshape 与头维广播由编排层重排；非二维输入报错。带注释 `#[allow(dead_code)]`（D4 序列前向接线时调用）。
+
+**③ 夹具**（本轮新增 1 枚，基线 956/974 → 957/975）：`reference_split_projections_cuts_eight_column_segments`，宽向量 `[2,10]` 行主序 0..19，八段宽 `[2,2,1,1,1,1,1,1]`，断言段数 8、首/中/末段 dims 与元素；一维输入拒绝。
+
+**④ 残余未接（留 D4）**：B/C 段内 `(r g n) → [R,G,S]` reshape 与 `G→N` 头维 expand 广播；angles `Rd→N` 头维 expand；trap/DT/ADT 头维转置（序列口径 `[L,N]→[N,L]`）；bias_q/bias_k 前置加法。这些重排 / 广播缺上游 f32 大形状参考输出，结合小形状手算基准在 D4 编排接线时落地。
+
+**⑤ 计数与闸门**：列切为 host 纯 helper，不登记新算子族 / 档案；operators **36**、registry **38/31/28/3** 不变。lib **957 passed / 0 failed / 7 ignored**、opencl **975 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.25 D3c 段内重排 helper + D4 序列装配编排 + D5 stateful 元数据接缝
+
+按 §28.21 D3c→D4→D5 顺序推进：段内 reshape / 头维广播先独立落地为 host 纯 helper；再把八段展平段装配到既有 `mimo_step_seq` 契约形状；状态族识别走既有属性通道，跨调用状态入出参 trait 通道留 P2。层 `forward_one` 全程保持未接 `InvalidState`，不伪装跑通。
+
+**① D3c 落地**（`src/reference.rs` host，两个纯 Slice helper）：
+- `reshape(src, dims)`：元素守恒重排，行主序元素顺序不变，仅重设维度；复用 `Shape::reshape` 做 numel 守恒校验。支撑 x/z `[L,N·H]→[L,N,H]`、B/C `[L,R·G·S]→[L,R,G,S]`。
+- `expand_axis(src, axis, size)`：沿 `axis` 把头维（源维 = 1）复制到 `size`；源维已等于 `size` 直通，其余不符拒绝。对齐上游 `expand(-1,-1,nheads,-1)`：B/C group 维、angles head 维按头数广播。
+- 夹具：`reference_reshape_preserves_rowmajor_elements`（`[2,6]→[2,3,2]` 元素不变；numel 不符拒绝）；`reference_expand_axis_copies_head_dim`（`[2,1,3]` 沿 axis=1 复制到 4，每组原样复制；直通；源维既非 1 也非目标拒绝）。
+
+**② D4 编排落点拍板**：编排链落在 `reference::host` 自由函数层，不下沉进 nn 层内私有方法、也不拆算子族登记进 `KernelRunner`。理由：① 旧 SISO `MambaBlock` 组合路径经 `dyn Layer::forward` + registry 派核，MIMO 递归链（norm/rope/scan/gate）当前只在 reference host 编排，未登记后端内核；② `MimoBlock.mixer` 是 `Box<dyn Layer>`，运行时取不到 `MimoMixer::weights_host` 具体槽，层内私接会破坏擦除组合范式；③ host 编排是底层参考档，`nn/device` 可引 `crate::reference::host`，反向不依赖，无循环。
+
+**③ D4 落地**：`mimo_block_seq(parts, head, rank, state, headdim, rope_angles, w, init, a_floor)`（`src/reference.rs` host）。段序对齐 `MIMO_BLOCK_SEGS`（`z,x,B,C,dd_dt,dd_A,trap,angles`）；函数内先对账八段宽度（z/x=`head·headdim`、B/C=`rank·state`、dd_dt/dd_A/trap=`head`、angles=`rope_angles`），再按 ngroups=1 口径重排：z/x reshape `[L,N,H]`；B/C reshape `[L,R,1,S]` 后 group 维复制到 N → `[L,R,N,S]`；angles reshape `[L,1,Rd]` 后头维复制到 N → `[L,N,Rd]`；dd 段直通；最后调 `mimo_step_seq` 跑整段递归扫描与门控压缩，返回 `y [L,N,H]` 与末态。段数不符（≠8）报错。段数本地常量 `MIMO_BLOCK_SEG_COUNT=8`（reference 不反向依赖 nn，段序约定在函数注释固化）。
+
+**④ D4 夹具**：`reference_mimo_block_seq_rearranges_segments_and_runs_scan`，L=2、N=R=H=1、S=2、Rd=1 退化几何，八段展平二维喂入；断言输出 `y [2,1,1]`、token0 与既有序列编排闭式基准一致、末态 `v=[1]`；七段错误路径单独重读一份零状态后拒绝。重排后与直接喂三维段的 `mimo_step_seq` 等价，不另编新数值基准。
+
+**⑤ D5 可达接缝**：状态族识别元数据走既有 `attrs` 通道，不新增 trait、不引循环依赖。`MimoMixer::new` 与 `MimoBlock::new` 的属性表写入 `recurrent=true`，并各暴露 `is_recurrent(&self) -> bool`（默认 `false`）；既有 mixer / block 构造夹具补断言 `is_recurrent()==true`。
+
+**⑥ D5 残余阻塞（P2，不在本轮可达路径）**：
+- `Layer` trait `forward/forward_one` 均为 `&self`，无递归状态入出参通道；增量推理跨调用读入 / 回写四件缓存需独立 stateful 契约，随后端单态轨 `LayerCore`（`src/nn/layer.rs` 预留）落地时一并设计；擦除态 `dyn Layer` 下转具体状态层需 `Any` 通道，当前未引。
+- 缓存挂载位（层实例字段 vs 外部 Context）未定；序列前向状态在 host 编排栈上 owned 流转（`mimo_step_seq`），不需要 trait 通道；增量缓存字段挂载随前向数值链接层后落地。
+- ngroups > 1 的 group-head 对齐（非复制口径）、`bias_q/bias_k` 前置加法、`conjugate` K 侧共轭属性透传、`outproj_norm` gated RMSNorm 门控路径仍未入槽。
+
+**⑦ 计数与闸门**：本轮新增 3 枚 host 夹具（reshape / expand / block_seq），既有夹具补断言不增计数；未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **960 passed / 0 failed / 7 ignored**、opencl **978 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.26 整树装配闭环：`stack_spec → assemble` 实例树打通 + checkpoint 键名映射取证
+
+§28.6 "整网真实装配" 残余之一是蓝图规格树只做结构 / 形状校验、未跑通整树递归装配。本轮补齐该闭环：小几何单层栈经 `assemble` 递归装配成功，点分路径解析、形状对账、各子层工厂 build 全链路验证；同时取证上游 checkpoint 键名与蓝图路径的映射差异，登记残余映射层边界。
+
+**① 落地**（`src/nn/assembly.rs` tests）：
+- 夹具 helper `bag_from_spec(spec)`：递归遍历规格树，按 `join_path(parent, name)` 为每个 [`ParamSpec`] 生成全 1.0 权重条目；条目维度直接取 `ps.dims`（numel 行主序乘积），夹具不手算几何维数。路径口径与 [`resolve_params`] 完全一致，键对不上即在装配期 `missing weight` 拒绝。
+- 夹具 `stack_spec_assembles_full_tree_from_weight_bag`：小几何（d_model 8 / d_state 4 / rank 2 / vocab 16 / layers 1 / intermediate 12 / expand 1 / headdim 4 / ngroups 1），`stack_spec` 校验通过后整树 `assemble`；断言实例名 `model`、顶层子层数 `1+layers+2`、名序 `embedding / layer.0 / final_norm / unembed`，block 子层名序 `in_proj / mixer / out_proj`。
+
+**② 上游 checkpoint 键模板取证**（`docs/mamba3-mimo-1.5b-gold.json`，363 张量，17 种模板）：
+
+| 上游 torch 键 | 仓内蓝图路径 | 差异 |
+| --- | --- | --- |
+| `backbone.embedding.weight` | `embedding.weight` | 剥 `backbone.` 前缀 |
+| `backbone.layers.{i}.norm.weight` | `layer.{i}.norm1.weight` | 前缀剥离 + 层名 `norm→norm1` |
+| `backbone.layers.{i}.norm2.weight` | `layer.{i}.norm2.weight` | 前缀剥离 |
+| `backbone.layers.{i}.mixer.in_proj.weight` | `layer.{i}.block.in_proj.weight` | mixer 段上提到 block，插 `block` |
+| `backbone.layers.{i}.mixer.out_proj.weight` | `layer.{i}.block.out_proj.weight` | 同上 |
+| `backbone.layers.{i}.mixer.<九槽>` | `layer.{i}.block.mixer.<九槽>` | 插 `block`；槽名一致 |
+| `backbone.layers.{i}.mlp.fc1.weight` | `layer.{i}.mlp.up.weight` + `.gate.weight` | 宽矩阵沿列切两半：前半 up、后半 gate（见 §28.27 取证） |
+| `backbone.layers.{i}.mlp.fc2.weight` | `layer.{i}.mlp.down.weight` | 改名 |
+| `backbone.norm_f.weight` | `final_norm.weight` | 改名 |
+| `lm_head.weight` | `unembed.weight` | 改名 |
+
+九槽名 `dt_bias / D / B_bias / C_bias / mimo_x / mimo_z / mimo_o / B_norm.weight / C_norm.weight` 上下游一致；`fc1` 形状 `[2·intermediate, d_model]`（1.5B 实测 `[7680, 2048]`，intermediate **3840**），确认是 gate+up 拼接宽矩阵。注意 `config.json` 的 `d_intermediate=3824` 与权重实测 3840 差 16，装载形状对账以权重形状为准，上游配置口径待核（§28.27 ③）。
+
+**③ 残余映射层（P2，本轮不落地）**：
+- 仓内 [`NamingConfig`] 改名规则为编译期闭集（`Exact` 精确表 / `Prefix` 段级前缀替换，无正则、无插件回调）；`mixer→block` 的段上移与 `block` 段插入超出现有 Prefix 表达能力（只能前缀整体替换，不能删段 / 上移 / 中段插入）。
+- `fc1→gate/up` 是矩阵列切片适配，不是纯改名；切片算子、一对多拆分与转置→切片算子链回路已落地（§28.27），前半 up / 后半 gate 口径经上游 `mlp.py` 取证；残余多步惰性 Cast 链重放（§28.27 ⑤）。
+- 真实 `pytorch_model.bin` 装载（BF16 解码 → 权重袋 → 命名映射 → 整树装配）链路在本机样本上的端到端对账未接；CI 夹具不引用本机模型路径。
+
+**④ 计数与闸门**：本轮新增 1 枚装配夹具，未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **961 passed / 0 failed / 7 ignored**、opencl **979 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.27 适配链闭环：单轴 `Slice` 算子 + 一对多拆分 + 算子链回路落地
+
+§28.26 ③ 把 `fc1→gate/up` 宽矩阵列切片登记为需走 [`AdapterConfig`] 张量切片规则。本轮先给 Adapter 算子闭集补单轴 `Slice` 变体，再把规则回路从一进一出单算子扩为「源名 → 输出名 → 算子链」的一进多出结构，作为宽矩阵切分的通用前置件；纯仓内可达、小形状视图元数据对账。
+
+**① 落地**：
+- `src/weight/adapter.rs`：`AdapterOp` 新增 `Slice { axis, start, end }`；`apply` 调 `TensorView::slice(axis, start, end)`。切片是纯视图元数据（形状 / 步长 / 偏移），字节仍共享同一份存储，不触发物化，与 `Transpose` 同类立即应用（区别于 `Cast` 的解码重排）。
+- `src/weight/config.rs`：`RULE_KEYS` 补 `axis / start / end`；`parse_rule` match 新增 `"slice"` 分支，`extract::<usize>` 取三轴值，缺键由既有 `FrameError::Format` 拒绝，轴 / 区间越界由 `TensorView::slice` 端口给类别。
+
+**② 夹具**：
+- `adapter_slice_takes_axis_interval`：`[2,3]` 沿 axis=1 取 `[1,3)` → `[2,2]`，断言形状 `[2,2]`、步长 `[3,1]`、`elem_offset=1`（start×stride）；元素寻址由 `TensorView::slice` 既有物化夹具（`to_contiguous_materializes_non_contiguous_slice`）覆盖，adapter 层不重复读非连续视图元素。
+- `adapter_slice_out_of_range_propagates`：axis=1 end=5 超过该轴维，`apply` 返回错误，类别由视图端口透传。
+- `adapter_rules_parse_slice_interval`：TOML `op="slice" axis=1 start=0 end=3840` 解析为 `AdapterOp::Slice { axis: 1, start: 0, end: 3840 }`。
+
+**②′ 上游 MLP 布局取证**（`mamba_ssm/modules/mlp.py` `GatedMLP`，raw 200；`modules/blocks.py` 404 确认 dead，经典 `mixer_seq_simple.py` 无 MLP）：
+- `fc1 = Linear(in, 2·hidden)`；`forward`: `y, gate = self.fc1(x).chunk(2, dim=-1); y = y * self.activation(gate); y = self.fc2(y)`，激活 `F.silu`。`chunk` 沿末维对半：**前半 = `y`（up 支路，不过激活），后半 = `gate`（过 silu）**；输出口径 `up ⊙ silu(gate)`。
+- 仓内 [`GatedMlp`] 前向 `down(silu(gate) ⊙ up)`（`src/nn/layers.rs:369-373`）：`gate` 支路过 silu、`up` 支路不过激活，乘法可交换，语义与上游一致。装载映射：上游 fc1 **后半 → 仓内 `gate`**，**前半 → 仓内 `up`**。
+- 权重实测（`docs/mamba3-mimo-1.5b-gold.json`）：fc1 `[7680, 2048]`、fc2 `[2048, 3840]`（PyTorch `[out, in]`），hidden = intermediate = **3840**。仓内 Linear 口径 `[in, out]`：fc1 转置 0/1 → `[2048, 7680]`，沿 out 轴（轴 1）切 `up [0, 3840)`、`gate [3840, 7680)`；fc2 转置 → `[3840, 2048]` 即 `down [in=3840, out=2048]`。
+- 配置勘误：`config.json` `d_intermediate=3824`，与权重实测 3840 差 16；蓝图几何当前按 `d_intermediate` 解析（`from_json`），装载形状对账以权重形状为准，上游配置/权重不一致原因待核。
+
+**③ 一对多拆分 + 算子链回路落地**：
+- `src/weight/adapter.rs`：`AdapterRule` 结构由 `target/op` 改为 `source / output / ops: Vec<AdapterOp>`。`exact(source, op)` 保留（`output=source`、单算子，既有一进一出夹具与行为不变）；新增 `with_ops(source, output, ops)` 通用构造，源名 / 输出名均经 [`validate_name`] 校验。
+- `apply` 回路：按 `source` 收集**全部**命中规则（不再首中）；无命中条目原名原样入袋；有命中则每条规则按 `ops` 折叠出一条 `output` 条目，源原名不再回写——多条规则命中同一源即一对多拆分（`fc1 → gate / up`）。
+- `fold_ops`：立即算子（`Transpose` / `Slice`）直接套视图；惰性条目上的尾部 `Cast` 登记 `pending`，物化后重放；链中至多一个尾部惰性 `Cast`。
+- `src/weight/config.rs`：规则表支持可选 `rename`（输出名，缺省 = `target`）与 `[[steps]]` 子表数组（算子链）；单 `op` 为单步简写。`parse_op` 抽出供单步与 steps 逐条复用；`RULE_KEYS` 补 `rename / steps`。
+
+**④ 夹具**：
+- `adapter_split_one_source_into_two_outputs`：`fc1 [2,4]` 沿轴 1 切 `up [0,2)` / `gate [2,4)` 各 `[2,2]`，断言源 `w.fc1` 不回写、两条目标条目落袋。
+- `adapter_chain_folds_transpose_then_slice`：先转置 `[2,3]→[3,2]`，再沿轴 0 取 `[0,2)` → `[2,2]`，对账链序折叠后的形状。
+- `adapter_rename_writes_to_distinct_output`：单规则改名，源名不回写，算子输出落到 `rename` 指定的新条目名。
+- `adapter_rules_parse_rename_and_steps`：TOML `rename="w.up"` + 两步 `[[steps]]`（transpose → slice）解析为 `source=w.fc1 / output=w.up / ops[2]`。
+
+**⑤ 边界保留**：
+- **多步惰性链（P2）**：`WeightEntry.pending` 为单 `Option<AdapterOp>`，链中多个惰性 `Cast` 后者覆盖前者，未做多步惰性重放；真实装载链的惰性精度重排若与转置 / 切片串联，待 pending 扩为链后再闭环。
+- **输出名碰撞**：[`WeightBag::insert`] 现状同名覆盖，不做碰撞拒绝；一对多目标名互异由配置侧保证。
+- **steps 子表键校验**：`reject_unknown` 只在规则表层拦白名单，steps 子表内未知键不二次拦截。
+- **naming 段重排（P2）**：`mixer→block` 段上移、`block` 段插入仍超出现有 `Exact / Prefix` 闭集（§28.26 ③）。
+- 单轴 `Slice` 只做区间子视图；多轴切片、按比例切分不在闭集内。
+
+**⑥ 计数与闸门**：回路为 Adapter 层配置驱动结构，不登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **968 passed / 0 failed / 7 ignored**、opencl **986 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.28 改名闭集补中段段名替换：`Segment` 规则落地
+
+§28.26 ③ 登记 naming 段重排缺口：既有 [`RemapRule`] 仅 `Exact`（整路径相等）与 `Prefix`（前缀段整体替换），中段段名改不到。本轮在闭集内补段边界精确替换变体，覆盖 `norm→norm1`、`fc2→down` 这类中段改名；不引正则、不设插件回调。
+
+**① 落地**（`src/weight/naming.rs`）：
+- `RemapRule::Segment { from: String, to: String }`：路径切段后，所有与 `from` 段名精确相等的段替换为 `to`，其余段原样重组；按段边界匹配，不误伤同名子串（`norm` 不命中 `norm2`）；无匹配段时不命中。
+- 构造器 `RemapRule::segment(from, to)`，两侧段名经 [`validate_name`] 校验，与 `exact` / `prefix` 共用 `validated` 口径。
+- `apply` 段替换分支：`split('.')` → 判定任一段命中 → `map` 替换 → `join('.')`；未命中返回 `None`，沿规则表首中链落到原名保留。
+
+**② 夹具**：
+- `naming_segment_rule_renames_middle_segment`：`fc2→down`，`layer.0.mlp.fc2.weight` → `layer.0.mlp.down.weight`；未命中的 `fc1` 段保留。
+- `naming_segment_matches_boundary_not_substring`：`norm→norm1`，`layer.0.norm.weight` → `layer.0.norm1.weight`，`layer.0.norm2.weight` 段名不等、原样保留。
+
+**③ 边界保留**：
+- **段插入 / 删除 / 上移（P2）**：`Segment` 只做同名段替换，不新增、不删除、不上移段。上游 `mixer.<九槽> → block.mixer.<九槽>`（mixer 前插 `block` 段）与 `mixer.in_proj/out_proj → block.in_proj/out_proj`（父段 `mixer` 上提为 `block`）属段结构重排，需段模板重写规则（带后缀锚点区分九槽与投影支路），未在本轮闭集内。
+- **同名段全替换**：`Segment` 对路径内所有同名段生效，不带后缀锚点；`mixer` 一类两段路径（投影支路 vs 九槽）的歧义由此未解。
+- **配置侧未接**：naming 规则当前仅 Rust 侧构造，未走 TOML 解析（与现状一致）；TOML 规则表装配随真实装载链一起补。
+
+**④ 计数与闸门**：`Segment` 是 naming 闭集变体，不登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **970 passed / 0 failed / 7 ignored**、opencl **988 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.29 P0-a 规则装配闭环：naming/adapter 接档案 + 真实样本映射对账
+
+§28.28 ④ 登记的「naming 规则仅 Rust 侧构造、未走 TOML；装载后处理只套 adapter」本轮接通：映射规则由随仓 `weight.toml` 数据驱动，装载回路先 naming 后 adapter，真实 1.5B checkpoint 键名 / 形状对齐仓内蓝图路径。
+
+**① 落地**：
+- `src/weight/naming.rs`：新增 `RemapRule::SegmentMove { anchor, extra, mode, leaves }` 段结构重写变体——`InsertBefore` 在锚点段前插 `extra` 段（九槽支路），`Replace` 把锚点段替换为 `extra` 段（投影支路）；`leaves` 为紧邻后段白名单（空 = 任意），后缀锚点区分同名段两类支路；`InsertBefore` 检测前一段已是 `extra` 则不重复插入。`renamed` 由单轮首中改为**多轮收敛**：一轮改写后再次过表，直至无命中或达轮次上限，使前缀剥离 → 段改名 → 段重排可链式累积。
+- `src/weight/adapter.rs`：命中口径 `AdapterMatch` 扩 `Exact / Prefix / Segment`（段级命中一条规则覆盖整模型同族，不必逐层号手写）；输出名 `OutputName` 扩 `Static / Source（原地）/ ReplaceAnchor`——`ReplaceAnchor` 把命中锚点段替换为目标段、保留其余路径段（`fc1` → `up` / `gate`，保留 `weight` 末段），支撑跨层族一对多拆分。
+- `src/weight/config.rs`：naming 段 TOML 解析接通（`[[naming.allow]] / [[naming.deny]]` 前缀过滤、`[[naming.remap]]` 的 `kind = exact/prefix/segment/segment_move` 及 `anchor/extra/mode/leaves`）；adapter 规则解析补 `match`（exact/segment/prefix）与 `replace_anchor`；`WeightConfig` 聚 `NamingConfig`，门面 `naming_config()`；adapter/naming 规则表为整表覆盖口径，运行期非空即替换随仓基线，缺省回退内置层。
+- `src/format/mod.rs`：`after_load` 顺序改为先套 `naming_config()`（过滤 / 改名），再套 `adapter_config()`（转置 / cast / slice）。
+- `.cargo/weight.toml`：落 Mamba-3 MIMO 映射基线——8 条 naming（`norm_f→final_norm`、`lm_head→unembed`、`backbone.embedding→model.embedding`、`backbone.layers→model.layer`、`norm→norm1`、九槽 `mixer` 前插 `block`、投影 `mixer→block`、`fc2→down`）+ 6 条 adapter（`unembed/in_proj/out_proj/down` 段级原地转置；`fc1` 段级锚点替换拆 `up`/`gate`，转置后沿列切 3840 区间）。
+
+**② 夹具**：
+- `shipped_archive_loads_mamba3_mapping_rules`：随仓档案装配断言 8 条 naming + 6 条 adapter，门面规则表与档案一致。
+- `upstream_checkpoint_bag_maps_and_assembles_full_tree`（`assembly.rs`）：上游 torch 口径袋（小几何缩放，不引用本机路径）经 naming → adapter 回路后按仓内蓝图路径整树 `assemble`，形状零错配；断言 `in_proj [8,39]`、`up/gate [8,12]`、`down [12,8]`、`unembed [8,16]`。
+- 既有 naming segment_move 夹具：九槽前插 `block`、投影上提 `block`，后缀锚点互斥。
+
+**③ 真实样本实测**（`examples/inspect_model.rs`，路径经 argv 传入，CI 不引用本机路径）：`read_file` 经 `after_load` 回路装载 `pytorch_model.bin`，**entries=387**（363 + 24 层 `fc1` 一对多净增），无越界 / 形状报错。关键键对账：`embedding [128256,2048]`、`norm1/norm2 [2048]`、`block.in_proj [2048,9440]`、`block.out_proj [4096,2048]`、`mixer.dt_bias [64]`、`B_norm.weight [128]`、`mlp.up/gate [2048,3840]`、`mlp.down [3840,2048]`、`final_norm [2048]`、`unembed [2048,128256]`，全部落到仓内 Linear 口径。
+
+**④ 残余边界**：
+- 装载袋条目 dtype 仍为 BF16，未在装载侧 cast 到 f32；窄精度解码进 f32 计算路径随层前向 / 后端消费时处理（P0-b/P1）。
+- 多步惰性 Cast 链重放仍为单 `pending`（§28.27 ⑤）。
+- `config.json` `d_intermediate=3824` 与权重实测 3840 差 16，装载形状对账以权重形状为准；档案 slice 区间按 1.5B 实测 3840 写死，其他几何需运行期覆盖档案。
+- 1.5B 大形状逐元素数值对拍、实例前向出 logits 仍未接（§28.6 边界段）。
+
+**⑤ 计数与闸门**：本轮扩 weight 规则闭集，未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **974 passed / 0 failed / 7 ignored**、opencl **992 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.30 P0-b MIMO Block 序列前向状态递归通道接线
+
+§28.25 ⑥ 登记的「层前向未消费八段激活、scan 状态循环未接进 `MimoBlock`」本轮在序列前向轨接通：整段序列 `[L, d_model]` 经输入投影 → 八段列切 → host `mimo_block_seq` 栈上递归扫描与门控压缩 → 输出投影回模型维。既有 `Layer` trait 签名不动，递归状态在编排内 owned 流转，不跨调用持久化。
+
+**① 落地**（`src/nn/layers.rs` `MimoBlock`）：
+- `forward`（序列入口）：`in_proj.forward_one` 得 `[L, P]` → `read_view::<f32>` 解码 → `split_projections` 按构造期段表切八段 → `mimo_block_seq`（几何取自 attrs `head/rank/state/headdim/rope_angles`，`a_floor` 取 attr 缺省 `1e-4`）→ 输出 `y [L,N,H]` 经 `reshape` 展平 `[L, N·H]` → `write_view` 回主机连续视图 → `out_proj.forward_one` 回 `[L, d_model]`。
+- 权重桥 `weights_host::<E>()`：从 `mixer` 子树 `flatten_parameters()` 按七槽名（`dt_bias/D/B_norm.weight/C_norm.weight/mimo_x/mimo_z/mimo_o`）取参数解码为 `MimoWeights<E>`；不向下 downcast、不为擦除 trait 引入 `Any` 对象边界。`B_bias/C_bias` 仍不入 host 权重包（P2 残余）。
+- 状态通道：序列前向由 `MimoState::zero(...)` 起四件零状态，`to_host::<f32>()` 喂编排；末态 `_end` 随函数栈丢弃，不回写层缓存。
+- `forward_one`（增量单 token）保留 `InvalidState`：跨调用递归缓存入出参需扩展 trait 状态通道，属 P2；本入口不伪装跑通。`MimoMixer` 叶子仍为权重槽持有者，scan 编排落在容器 Block，其 `forward/forward_one` 未单独接线。
+
+**② 夹具**：
+- `mimo_block_forward_runs_sequence_scan_with_host_oracle`：小几何 N=1/R=1/S=2/H=1/Rd=1，手工装配 `Linear in_proj` + 九槽 `MimoMixer` + `Linear out_proj`，序列 `[2, 2]` 跑 `forward`，断言单输出形状 `[2, 2]` 贯通、零状态起流转。
+- 既有 `mimo_block_constructor_holds_eight_segments_and_reports_unwired` 仍断言 `forward_one` 返回未接状态；`mimo_mixer_constructor_reconciles_nine_slots` 仍断言 mixer 叶子前向未接。
+
+**③ 残余边界**：
+- 增量推理：`forward_one` 无跨调用状态读入 / 回写通道；trait 需新增状态入出参（或单态 `LayerCore` 轨）才能接 KV/SSM 缓存复用（P2）。
+- 编排未覆盖：RoPE `bias_q/bias_k` 前置加法、K 侧 `conjugate`、`ngroups>1` group-head 对齐、`outproj_norm` gated RMSNorm 门控路径、`A_floor` 配置从 `config.json` 贯通（当前 attr 缺省 1e-4）。
+- 整网序列轨：`MambaLayer` 仍经 `block.forward_one` 调子层，序列 `forward` 通道尚未上提进层栈与 `engine::Model` 出口（P0-c）。
+- 数值对拍：本夹具只验形状贯通与链路跑通，未与上游 f32 序列参考逐元素对账（P1）。
+
+**④ 计数与闸门**：编排复用既有 host oracle 与算子族，未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **975 passed / 0 failed / 7 ignored**、opencl **993 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.31 P0-c engine::Model 出口接装配树与推理链
+
+§28.30 残余的「序列通道未上提层栈、`engine::Model` 出口无真实实现」本轮闭环：序列 `forward` 通道上提到 `Sequential` / `MambaLayer`，新增 `AssembledModel` 包住装配树实现 `Model` trait，ids 编码入口与末位序列行连续物化接通 `Engine.step → sampler` 链。`Engine` / `Model` / `Tokenizer` trait 既有签名不动。
+
+**① 序列通道上提**（`src/nn/layers.rs`）：
+- `Sequential::forward`：沿子层序列前向逐节点调 `Layer::forward`，每节点取首输出视图串联；`forward_one`（增量单 token）保留原逐子层 `forward_one` 路径不动。
+- `MambaLayer::forward`：`norm1 → block` 序列前向，`OpKind::Add` 残差相加；`norm2 → mlp` 序列前向，二次残差相加；残差归属仍在层容器，`MimoBlock` 内不含残差。`forward_one` 保留原单 token 路径。
+- 无状态叶子（Embedding / Linear / RmsNorm 等）走 trait 默认 `forward` 包装自身 `forward_one`，无需逐叶覆写。
+
+**② `AssembledModel`**（`src/engine/model.rs`）：
+- 结构自持 `root: Box<dyn Layer>`、`runner: Dispatcher`、`ctx: Context`；`Layer: Send + Sync + 'static`，`Dispatcher` / `Context` 均 Clone 且 Send+Sync，装箱后满足 `Model: Send + Sync` 上界。
+- `new(root, runner, ctx)`：后端内核登记与设备档由上层画像装配注入；`host_reference(root)`：主机 native 参考轨便利构造，`Dispatcher::new` + `register_reference(.., DeviceId::cpu())` + `Context::new(cpu, Framework::native())`。
+- `ids_view`：整段 `&[u32]` 按小端编 I32 字节，`Storage::from_host(.., DType::I32, device)` → 一维连续视图（与嵌入查表 `read_ids` I32 口径一致）。
+- `last_row_logits`：整树输出秩 1 直接物化对账 vocab；秩 2 取末位序列行 `slice(0, L-1, L)` → `to_contiguous()` 物化非连续切片 → `view([vocab])`；元素数与 vocab 不符返回 `shape_mismatch`；其他秩报不支持。采样器 `read_logits` 要求一维连续 F32/F64，故末行必须物化，不交非连续 slice。
+
+**③ 夹具**：
+- `assembled_model_forward_returns_last_row_vocab_logits`：最小树 `Embedding [V,D] → Linear [D,V]`（V=4、D=3），`host_reference` 构造 `AssembledModel`，`forward(&[0,2], V)` 断言返回秩 1、numel=V、F32、连续；数值不参与对账，只验接缝形状与链路贯通。
+
+**④ 残余边界**：
+- Tokenizer 真实 BPE：仓内仅 `Tokenizer` trait 与测试桩，Engine 经 trait 调用；样本为 HF fast ByteLevel BPE（vocab 128000 + 256 added、merges 280147、ByteLevel regex 预分词 + TemplateProcessing 后处理）。仓内无 regex 依赖（硬约束不引新依赖），pre-tokenizer 正则切分、字节级映射、merge 优先级贪心、special-token 优先匹配与后处理模板未实现，属 P1；本轮不编半吊子 BPE 数值用例。
+- 增量推理：`forward_one` 跨调用状态缓存通道仍未接（同 §28.30 残余，P2）。
+- 数值对拍：本夹具只验形状贯通与链路跑通，未与上游 f32 序列参考逐元素对账（P1）。
+
+**⑤ 计数与闸门**：复用既有算子族 / host helper，未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **976 passed / 0 failed / 7 ignored**、opencl **994 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+### 28.32 真实 1.5B 权重探针：整树装配对账 + 单 token 前向贯通
+
+§28.31 出口闭环后，用本机样本 `mamba3-mimo-1.5b`（`config.json` + `pytorch_model.bin`，BF16，387 映射条目）跑独立 example 探针 `examples/run_model.rs`（路径经 argv 传入，CI 不引用本机路径），分阶段验证：架构解析 → 权重装载 → 整树装配对账 → 单 token 前向 → logits 健康检查。
+
+**① 实证结果**（release、主机 native 参考轨、单 token）：
+- 架构解析：`d_model=2048 d_state=128 heads=64 rank=4 headdim=64 vocab=128256 layers=24 expand=2 d_inner=4096 rope_angles=32`，与金标准几何一致。
+- 权重装载：`bag entries=387`（363 原始 + 24 层 fc1 一对多净增）。
+- 整树装配：`assemble ok`——`stack_spec` 蓝图经 `assemble` 递归装配，全槽路径命中、形状对账零错配。
+- 前向出口：单 token ids 经 `AssembledModel::host_reference` 跑完整树，输出 logits `[128256]`、F32、连续；有限性统计 `finite=128256 nan=0 inf=0 max=15.0081`，无爆 NaN / Inf。
+
+**② 本轮暴露并修复的两处装配 / 分发缺口**：
+- **MLP 隐层宽漂移对账**：`config.json` `d_intermediate=3824`，权重实测 `[2048, 3840]`（差 16）。蓝图对账口径改为隐层轴任意：`ParamSpec::dims` 单轴置 `0` 表示该维以权重实测形状为准（输入 / 输出模型维仍严格相等）；`check_param_shape` 跳过 `expected==0` 轴；`ParamSpec::validate` 放开零维拒绝；夹具袋生成把 `0` 轴以 `1` 填充。空表（整层任意）约定保留不变。
+- **窄浮点选槽**：参考分发 `HostKernel::forward` 原只在输入中找 `F32/F64` 浮点槽单态化；BF16 权重模型找不到浮点槽，回退到首槽 I32 ids 报 `UnsupportedDtype("i32")`。选槽枚举纳入 `F16/BF16`，窄浮点经 `read_view` 解码进 f32 计算轨（`decode_host_f64` 中转窄化）；F64 仍走 f64 轨。
+
+**③ 残余边界**：
+- 数值对拍：本轮只验链路贯通与有限性，未与上游 f32 序列参考逐元素对账（P1，#142）；logits 取值正确性待大形状对拍确认。
+- 性能：debug 档主机参考档三重循环 matmul 跑 1.5B 大矩阵不可行；release 单 token 可贯通，多 token / 长序列与厂商后端内核未落地（P1，#142）。
+- Tokenizer 真实 ByteLevel BPE 未接（§28.31），探针 ids 手工给定；跨调用增量状态缓存未接（P2）。
+
+**④ 计数与闸门**：未登记新算子族 / 工厂，operators **36**、registry **38/31/28/3** 不变。lib **976 passed / 0 failed / 7 ignored**、opencl **994 passed / 0 failed / 7 ignored**、clippy **0 warning**、fmt 干净。
+
+
+
+- **MIMO 秩投影入扫描**：`mimo_x` 秩外积已接进 `MimoScan` 状态写回（§28.12）；`mimo_z` SiLU 门控 + `mimo_o` 沿秩压缩的参考组合族已落地（§28.14 `MimoGate`）；九项子层参数槽已在构造期落进 `MimoMixer` 实例并遍历参数树（§28.15）；四件递归状态（angle/ssm/k/v）形状锚定与零初始化契约已落地（§28.16 `MimoState`）。残余是该组合族在层前向真正编进 scan 输出路径，以及 headdim × rank 混合进整层递归——组合内核当前只吃单 token 的 `out_r [R,N,H]`，层内逐 token 状态循环本体未接（P1）。
+- **段布局前向消费**：八段列偏移已由超参推导进蓝图段表（§28.8，1.5B 对账 9440），预处理算子在参考档串联贯通（§28.9），mixer 参数规格已回填蓝图并通过装配形状对账（§28.10），九槽实例已落进 `MimoMixer`（§28.15）；旧五段 `MambaBlock` 仍按旧五段段名 `seg_x/seg_dt/seg_b/seg_c/seg_z` 读 attrs 且保留不动，MIMO 八段独立容器族 `MimoBlock` 已落地（§28.20：八段段表构造期对账、工厂按 `seg_<name>/seg_<name>_hi` 读边界、蓝图 `mamba_block_spec` 已切族）；段表驱动列切 helper `split_projections` 已落地（§28.24 D3a），段内 reshape / 头维广播 helper `reshape` / `expand_axis` 已落地（§28.25 D3c），host 序列装配 `mimo_block_seq` 已把切段→重排→`mimo_step_seq` scan-gate 串成可单测纯函数链（§28.25 D4）；**序列前向**已接进 `MimoBlock::forward`：in_proj → 八段列切 → `mimo_block_seq` 栈上递归 → out_proj，零状态起流转、形状贯通夹具验证（§28.30）。残余：`forward_one` 增量单 token 跨调用缓存通道未接（trait 无状态入出参）；`B_norm/C_norm` 子层运行时挂接与 mixer 叶子单独前向未接；头维排列与工厂段名映射的运行时对账仍靠构造期规格。
+- **扫描本体 Mamba-3 机制**：梯形三项 + MIMO 秩外积写/秩读出 + D skip 的参考档 oracle 已落地（§28.12 `MimoScan`）；RoPE 成对旋转 + 角度状态累积参考档已落地（§28.13 `RefRopePairwise/RefRopeHalved`）；旧 `RefSsmScan` 仍为 Mamba-1/2 Euler 两项子集，保留不动。残余：① RoPE `bias_q/bias_k` 前置加法未入槽、`conjugate` 固定 `false`（K 侧共轭待属性通道）；② z SiLU 门控与 `mimo_o` 秩压缩参考 oracle 已落地（§28.14 `MimoGate`），尚未在层前向编进 scan；③ 未与上游 reference 在 1.5B 几何大形状下逐元素对拍；`ClampMax/TrapMix` 前置算子已落地，递归内的 `A/dt/trap` 数值仍由层外预处理产出。
+- **秩维视图展开**：`b/c` 带 rank 维时 `[L,C] → [L,H,D,R,N]` 的层级视图展开未纳入；参考档 helper 已支持四维输入，层侧接线未覆盖。
+- **整网真实装配**：`config.json → MambaArch` 解析与蓝图参数规格对账已闭环（§28.9、§28.10）；Mamba-3 九槽 mixer 实例已能按蓝图规格在构造期装配落槽、形状对账并进参数树（§28.15）；递归状态缓存契约已落地（§28.16）；`stack_spec` 整树规格经 `assemble` 递归装配打通（§28.26：路径解析、形状对账、工厂 build 全链路夹具验证）。真实 checkpoint 键名映射、`fc1→gate/up` 一对多拆分与转置 / slice 算子链已由随仓 `weight.toml` 规则驱动装配闭环，1.5B 本机样本装载键名 / 形状对账通过（§28.29）。残余：装载侧 BF16→f32 cast、多步惰性 Cast 链重放、1.5B 大形状数值逐元素对拍；`MimoBlock` 序列前向已接通（§28.30），序列 `forward` 通道已上提 `Sequential` / `MambaLayer` 层栈并由 `AssembledModel` 包住装配树接通 `Engine.step → sampler` 出口（§28.31）；真实 1.5B 样本整树装配对账通过、单 token 前向 logits 全 finite（§28.32）。残余为 Tokenizer 真实 ByteLevel BPE 编码、跨调用增量状态缓存（§28.15、§28.16、§28.25 ⑥）与大形状逐元素对拍。
+- **窄精度写出与梯度**：BF16/F16 存储已能解码进 f32 计算路径（P2-A）；窄精度结果回写、窄精度激活/梯度档仍未接，参考档写出固定 `E::HOST_DTYPE`。
+- **后端厂商内核**：CUDA / OpenCL / SYCL / Vulkan / MUSA / Metal 无对应 Mamba 族厂商实现，全部走 native 参考兜底；`split` / 新激活 / 秩投影 / clamp / trap 等族厂商槽位仅登记策略偏好，未落地原生内核。
 
 
 

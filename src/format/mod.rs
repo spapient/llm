@@ -415,8 +415,10 @@ pub fn read_as(kind: FormatKind, bytes: &[u8]) -> Result<WeightBag> {
     after_load(codec_of(kind)?.read(bytes)?)
 }
 
-/// 装载后处理：套用档案 adapter 规则（transpose / cast）；规则表为空时原样返回，不克隆条目。
+/// 装载后处理：先套档案 naming 规则（过滤 / 改名），再套 adapter 规则（transpose / cast / slice）；
+/// 两段规则表均为空时原样返回，不克隆条目。
 fn after_load(bag: WeightBag) -> Result<WeightBag> {
+    let bag = crate::weight::config::naming_config().apply(&bag)?;
     apply_adapters(bag, &crate::weight::config::adapter_config())
 }
 

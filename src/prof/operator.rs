@@ -24,12 +24,18 @@ pub enum OpKind {
     Sqrt,
     Recip,
     Maximum,
+    /// 上限截断：`out = min(x, cap)`，`cap` 为标量或同形张量（广播）。对应 Mamba-3
+    /// `A = clamp_max(-heavy_tail(dd_A), -A_floor)` 的阈值截断。
+    ClampMax,
     // 归一化 / 激活
     RmsNorm,
     LayerNorm,
     Softmax,
     Silu,
     Gelu,
+    Softplus,
+    HeavyTail,
+    Sigmoid,
     // 注意力 / 位置
     Attention,
     RoPE,
@@ -37,6 +43,27 @@ pub enum OpKind {
     // 序列状态模型（Mamba 族）
     Conv1dCausal,
     SsmScan,
+    /// Mamba-3 MIMO 梯形三项状态扫描（单 token 步进）：输入 `[state, x, xproj, b, b_prev,
+    /// x_prev, c, a, dt, trap, d]`；`state [N,H,S]`、`x/x_prev [N,H]`、`xproj [R,N,H]`、
+    /// `b/b_prev/c [R,N,S]`、`a/dt/trap/d [N]`。输出 `new_state [N,H,S]` 与未压缩门控的
+    /// `out_r [R,N,H]`；z 门控（SiLU）与秩压缩（`mimo_o`）交由既有算子编排。
+    MimoScan,
+    /// 沿指定轴按偏移段切分：输入 `[x, bounds]`，`bounds = [axis, lo, hi]`（i32），
+    /// 输出 `[lo, hi)` 段的连续物化副本。
+    Split,
+    /// MIMO 秩投影：输入 `[x, weight]`。`x` 为 3 维 `[L,H,P]` 时按秩展开（外积乘）到
+    /// `[L,R,H,P]`；`x` 为 4 维 `[L,R,H,P]` 时沿秩维 `R` 乘加压缩回 `[L,H,P]`。
+    /// 权重 `weight [H,R,P]` 对应 `mimo_x / mimo_z / mimo_o`。
+    MimoRankProj,
+    /// MIMO 门控压缩组合（单 token 步进，对齐上游非 outproj_norm fused 路径）：输入
+    /// `[out_r, z, zproj, oproj]`；`out_r [R,N,H]` 为扫描未门控输出，`z [N,H]`，
+    /// `zproj [R,N,H]`（`mimo_z`），`oproj [R,N,H]`（`mimo_o`）。
+    /// `z_r = z·zproj` → `gate = silu(z_r)` → `gated = out_r·gate` →
+    /// `out[n,h] = Σ_r gated[r,n,h]·oproj[r,n,h]`，输出 `[N,H]`。
+    MimoGate,
+    /// 两端点线性混合（Mamba-3 trapezoidal 双端点）：输入 `[trap, cur, prev]`，
+    /// `out = trap·cur + (1−trap)·prev`；三输入按尾部维度广播对齐。`trap ∈ [0,1]`。
+    TrapMix,
     // 混合专家
     Gate,
     RouteTopK,
@@ -62,16 +89,25 @@ crate::open_enum!(OpKind, String, Custom;
     Sqrt => "sqrt",
     Recip => "recip",
     Maximum => "maximum",
+    ClampMax => "clamp_max",
     RmsNorm => "rms_norm",
     LayerNorm => "layer_norm",
     Softmax => "softmax",
     Silu => "silu",
     Gelu => "gelu",
+    Softplus => "softplus",
+    HeavyTail => "heavy_tail",
+    Sigmoid => "sigmoid",
     Attention => "attention",
     RoPE => "rope",
     Embedding => "embedding",
     Conv1dCausal => "conv1d_causal",
     SsmScan => "ssm_scan",
+    MimoScan => "mimo_scan",
+    Split => "split",
+    MimoRankProj => "mimo_rank_proj",
+    MimoGate => "mimo_gate",
+    TrapMix => "trap_mix",
     Gate => "gate",
     RouteTopK => "route_topk",
     Quantize => "quantize",
@@ -294,6 +330,9 @@ mod tests {
             OpKind::Embedding,
             OpKind::Conv1dCausal,
             OpKind::SsmScan,
+            OpKind::MimoScan,
+            OpKind::MimoRankProj,
+            OpKind::MimoGate,
             OpKind::Gate,
             OpKind::RouteTopK,
             OpKind::Quantize,

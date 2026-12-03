@@ -9,6 +9,7 @@ pub mod loss;
 pub mod metric;
 pub mod optimizer;
 pub mod scheduler;
+pub mod trace;
 pub mod trainer;
 
 pub use autodiff::{GradEdge, GradFn, GradGraph};
@@ -24,6 +25,7 @@ pub use optimizer::{
     OptimizerSnapshot, Sgd, SgdConfig,
 };
 pub use scheduler::{CombineOp, LrScheduleKind, LrScheduler, LrSchedulerConfig, SegmentConfig};
+pub use trace::{gradient_view, Trace};
 pub use trainer::{TrainStep, Trainer};
 
 /// 训练子系统配置：损失（单族 + 可选组合器）、优化器档案与可选学习率调度器。

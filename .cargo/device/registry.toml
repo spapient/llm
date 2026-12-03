@@ -179,6 +179,94 @@ backend = "native"
 fallback = true
 dtypes = ["f32"]
 
+[[kernels]]
+name = "ref-split"
+kind = "split"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-softplus"
+kind = "softplus"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-heavy-tail"
+kind = "heavy_tail"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-sigmoid"
+kind = "sigmoid"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-mimo-rank-proj"
+kind = "mimo_rank_proj"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-clamp-max"
+kind = "clamp_max"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-trap-mix"
+kind = "trap_mix"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-mimo-scan"
+kind = "mimo_scan"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-mimo-gate"
+kind = "mimo_gate"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-rope-pairwise"
+kind = "rope"
+strategy = "reference"
+backend = "native"
+fallback = false
+dtypes = ["f32"]
+
+[[kernels]]
+name = "ref-rope-halved"
+kind = "rope"
+strategy = "reference"
+backend = "native"
+fallback = true
+dtypes = ["f32"]
+
 # ── Apple Metal GPU 内核：声明式厂商预置内核（MPS），挂 gpu:apple:0 ──
 # 仅 apple target + metal-mps feature 编译期登记。不手写任何着色器语言：
 # `mps` 字段声明 Apple Metal Performance Shaders 的预置内核类名，主机侧纯 Rust FFI

@@ -44,8 +44,10 @@
 
 pub mod alloc;
 pub mod api;
+pub mod comm;
 pub mod compress;
 pub mod context;
+pub mod data;
 pub mod device;
 pub mod dtype;
 pub mod engine;
@@ -78,6 +80,10 @@ pub mod prelude {
         KernelRegistry, KernelRunner, KernelSelector, OpKey, Operator, P2PCommunicator, ReduceOp,
     };
     pub use crate::context::Context;
+    pub use crate::comm::{CommBackend, CommConfig, LocalCommunicator, RpcCommunicator, TensorFrame};
+    pub use crate::data::{
+        Batch, BatchConfig, DataLoader, Dataset, DistributedSampler, VecDataset,
+    };
     pub use crate::device::framework::{Framework, FrameworkRegistry};
     pub use crate::device::{
         DeviceArchive, DeviceEntry, DeviceId, DeviceKind, FrameworkArchive, FrameworkEntry, Vendor,

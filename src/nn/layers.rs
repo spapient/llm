@@ -5,6 +5,8 @@
 //! 核心契约与注册表不写按层分支。
 
 use crate::api::{ExecutionContext, KernelRunner};
+use crate::device::DeviceId;
+use crate::dtype::DType;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::{Layer, LayerFactory, LayerRegistry};
 use crate::nn::spec::LayerSpec;
@@ -13,8 +15,13 @@ use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::prof::store::ParamStore;
+use crate::reference::host::{
+    mimo_block_seq, read_view, reshape, split_projections, write_view, HostScalar, MimoStateHost,
+    MimoWeights,
+};
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
+use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -183,20 +190,20 @@ impl Linear {
         })
     }
 
-    fn weight(&self) -> &Parameter {
+    pub fn weight_param(&self) -> &Parameter {
         self.store.param(self.weight)
     }
 
-    fn bias(&self) -> Option<&Parameter> {
+    pub fn bias_param(&self) -> Option<&Parameter> {
         self.bias.map(|i| self.store.param(i))
     }
 
     pub fn in_dim(&self) -> usize {
-        self.weight().tensor().shape().dim(0)
+        self.weight_param().tensor().shape().dim(0)
     }
 
     pub fn out_dim(&self) -> usize {
-        self.weight().tensor().shape().dim(1)
+        self.weight_param().tensor().shape().dim(1)
     }
 }
 
@@ -219,10 +226,10 @@ impl Layer for Linear {
             ctx,
             registry,
             OpKind::Matmul,
-            &[x.clone(), self.weight().tensor().clone()],
+            &[x.clone(), self.weight_param().tensor().clone()],
             "matmul",
         )?;
-        if let Some(bias) = self.bias() {
+        if let Some(bias) = self.bias_param() {
             return run_one(
                 ctx,
                 registry,
@@ -420,6 +427,23 @@ impl Sequential {
 impl Layer for Sequential {
     fn kind(&self) -> LayerKind {
         LayerKind::Sequential
+    }
+
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        let mut x = inputs
+            .first()
+            .cloned()
+            .ok_or_else(|| FrameError::InvalidState("sequential: empty inputs".into()))?;
+        for layer in &self.layers {
+            let outs = layer.forward(ctx, registry, std::slice::from_ref(&x))?;
+            x = crate::tensor::first_view(outs, "sequential")?;
+        }
+        Ok(vec![x])
     }
 
     fn forward_one(
@@ -721,6 +745,242 @@ impl Layer for MambaMixer {
 
 leaf_store!(MambaMixer);
 
+// ── Mamba-3 MIMO mixer 装配实例 ──────────────────────────────────────────
+
+/// Mamba-3 MIMO mixer：持九项子层参数槽与几何超参，构造期按上游 `Mamba3` 形状对账，
+/// 参数经 [`ParamStore`] 进 `state_dict` 递归。
+///
+/// 槽位对齐蓝图 `mamba3_mixer_params`：`dt_bias/D [head]`、`B_bias/C_bias
+/// [head,rank,state]`、`mimo_x/mimo_z/mimo_o [head,rank,headdim]`、`B_norm.weight/
+/// C_norm.weight [state]`。序列步进所需的跨 token 递归状态（ssm/k/v/angle 状态缓存）
+/// 尚未接入 [`Layer`] 契约，前向统一返回未接状态；本层只闭环装配落槽与形状对账，不编
+/// 伪前向用例（见台账 §28.6）。
+pub struct MimoMixer {
+    store: ParamStore,
+    attrs: AttrMap,
+}
+
+impl MimoMixer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: impl Into<String>,
+        dt_bias: Parameter,
+        d: Parameter,
+        b_bias: Parameter,
+        c_bias: Parameter,
+        mimo_x: Parameter,
+        mimo_z: Parameter,
+        mimo_o: Parameter,
+        b_norm: Parameter,
+        c_norm: Parameter,
+        head: usize,
+        rank: usize,
+        state: usize,
+        headdim: usize,
+        rope_angles: usize,
+    ) -> Result<Self> {
+        let check = |p: &Parameter, dims: &[usize]| -> Result<()> {
+            let got = p.tensor().shape().dims();
+            if got != dims {
+                return Err(FrameError::shape_mismatch(dims, got));
+            }
+            Ok(())
+        };
+        check(&dt_bias, &[head])?;
+        check(&d, &[head])?;
+        check(&b_bias, &[head, rank, state])?;
+        check(&c_bias, &[head, rank, state])?;
+        check(&mimo_x, &[head, rank, headdim])?;
+        check(&mimo_z, &[head, rank, headdim])?;
+        check(&mimo_o, &[head, rank, headdim])?;
+        check(&b_norm, &[state])?;
+        check(&c_norm, &[state])?;
+
+        let mut store = ParamStore::new(name);
+        for param in [
+            dt_bias, d, b_bias, c_bias, mimo_x, mimo_z, mimo_o, b_norm, c_norm,
+        ] {
+            store.add_param(param);
+        }
+
+        let mut attrs = AttrMap::default();
+        attrs.set("head", AttrValue::I64(head as i64));
+        attrs.set("rank", AttrValue::I64(rank as i64));
+        attrs.set("state", AttrValue::I64(state as i64));
+        attrs.set("headdim", AttrValue::I64(headdim as i64));
+        attrs.set("rope_angles", AttrValue::I64(rope_angles as i64));
+        attrs.set("recurrent", AttrValue::Bool(true));
+        Ok(Self { store, attrs })
+    }
+
+    /// 几何头数（`nheads` 兼容镜像，取自属性表）。
+    pub fn heads(&self) -> usize {
+        self.attrs.i64("head").unwrap_or(1) as usize
+    }
+
+    /// 是否携带逐 token 递归状态缓存（MIMO SSM 族为 `true`；无状态层默认 `false`）。
+    ///
+    /// 这是状态族识别元数据，挂在既有属性通道上；跨调用状态读入 / 回写的 trait 入出参
+    /// 通道仍属 P2（随后端单态轨 `LayerCore` 落地，台账 §28.25）。
+    pub fn is_recurrent(&self) -> bool {
+        self.attrs.bool("recurrent").unwrap_or(false)
+    }
+
+    /// 九槽参数 → host 参考层七权重 Slice（D2 权重槽桥，台账 §28.21 D2）。
+    ///
+    /// 按名取 `dt_bias / D / B_norm.weight / C_norm.weight / mimo_x / mimo_z / mimo_o`
+    /// 解码为 [`MimoWeights`]；`B_bias / C_bias` 是上游 bias 前置加法槽，当前 host 编排
+    /// 未入权重包（P2 残余），不在此装配。序列前向接线时由编排调用，当前仅夹具引用。
+    #[allow(dead_code)] // D2 权重槽桥；P1-D4 层内序列前向编排装配时调用。
+    pub(crate) fn weights_host<E: HostScalar>(&self) -> Result<MimoWeights<E>> {
+        let params = self.parameters();
+        let take = |name: &str| {
+            let slot = params.iter().find(|q| q.name() == name).ok_or_else(|| {
+                FrameError::InvalidState(format!("mimo_mixer: weight slot `{name}` missing"))
+            })?;
+            read_view::<E>(slot.tensor())
+        };
+        Ok(MimoWeights {
+            dt_bias: take("dt_bias")?,
+            d: take("D")?,
+            b_norm_w: take("B_norm.weight")?,
+            c_norm_w: take("C_norm.weight")?,
+            mimo_x: take("mimo_x")?,
+            mimo_z: take("mimo_z")?,
+            mimo_o: take("mimo_o")?,
+        })
+    }
+}
+
+impl Layer for MimoMixer {
+    fn kind(&self) -> LayerKind {
+        LayerKind::MimoMixer
+    }
+
+    fn attrs(&self) -> Option<&AttrMap> {
+        Some(&self.attrs)
+    }
+
+    fn forward(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        _inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        Err(FrameError::InvalidState(
+            "mimo_mixer: recurrent state pipeline not wired (see §28.6)".into(),
+        ))
+    }
+
+    fn forward_one(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        _x: &TensorView,
+    ) -> Result<TensorView> {
+        Err(FrameError::InvalidState(
+            "mimo_mixer: recurrent state pipeline not wired (see §28.6)".into(),
+        ))
+    }
+}
+
+leaf_store!(MimoMixer);
+
+// ── Mamba-3 MIMO 递归状态缓存 ────────────────────────────────────────────
+
+/// Mamba-3 MIMO 逐 token 递归状态缓存（对齐上游 `Mamba3.allocate_inference_cache` 四件）。
+///
+/// 形状记法：`N`=head，`H`=headdim，`S`=d_state，`R`=mimo_rank，`Rd`=rope_angles。
+/// - `angle [N, Rd]`：RoPE 角度累积状态（`angle_dt_state`）；
+/// - `ssm [N, H, S]`：SSM 梯形三项递归状态（`ssm_state`）；
+/// - `k [R, N, S]`：上一 token 旋转后的 B（`k_state`）；
+/// - `v [N, H]`：上一 token 的 x（`v_state`）。
+///
+/// 序列前向从零状态起、在层内栈上逐 token 流转；增量推理由外部缓存读入 / 回写。本结构
+/// 只持有四件主机 f32 视图并锚定形状，不内嵌递归算子（序列循环接线见台账 §28.16）。
+pub struct MimoState {
+    angle: TensorView,
+    ssm: TensorView,
+    k: TensorView,
+    v: TensorView,
+}
+
+impl MimoState {
+    /// 按几何零初始化四件状态。
+    pub fn zero(
+        head: usize,
+        rank: usize,
+        state: usize,
+        headdim: usize,
+        rope_angles: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            angle: zero_f32(&[head, rope_angles])?,
+            ssm: zero_f32(&[head, headdim, state])?,
+            k: zero_f32(&[rank, head, state])?,
+            v: zero_f32(&[head, headdim])?,
+        })
+    }
+
+    /// RoPE 角度累积状态 `[N, Rd]`。
+    pub fn angle(&self) -> &TensorView {
+        &self.angle
+    }
+
+    /// SSM 递归状态 `[N, H, S]`。
+    pub fn ssm(&self) -> &TensorView {
+        &self.ssm
+    }
+
+    /// 上一 token 旋转后 B `[R, N, S]`。
+    pub fn k(&self) -> &TensorView {
+        &self.k
+    }
+
+    /// 上一 token x `[N, H]`。
+    pub fn v(&self) -> &TensorView {
+        &self.v
+    }
+
+    /// 层侧四件视图 → host 参考层物化 Slice（D1 状态桥，台账 §28.21 D1）。
+    ///
+    /// 形状由 [`MimoState::zero`] 契约锚定；读出的 Slice 供 `mimo_step` /
+    /// `mimo_step_seq` 编排读取。序列前向接线时由编排调用，当前仅夹具引用。
+    #[allow(dead_code)] // D1 状态桥；P1-D4 层内序列前向接线时由编排装配。
+    pub(crate) fn to_host<E: HostScalar>(&self) -> Result<MimoStateHost<E>> {
+        Ok(MimoStateHost {
+            angle: read_view::<E>(self.angle())?,
+            ssm: read_view::<E>(self.ssm())?,
+            k: read_view::<E>(self.k())?,
+            v: read_view::<E>(self.v())?,
+        })
+    }
+
+    /// host 参考层四件物化 Slice → 层侧视图（D1 状态桥反向）。
+    ///
+    /// 回写状态时按各 Slice 维度编码到 `device` 上的连续视图；形状一致性由调用方
+    /// 几何对账。序列前向回写递归状态时调用，当前仅夹具引用。
+    #[allow(dead_code)] // D1 状态桥；P1-D4 层内序列前向回写状态时调用。
+    pub(crate) fn from_host<E: HostScalar>(
+        host: MimoStateHost<E>,
+        device: DeviceId,
+    ) -> Result<Self> {
+        let angle = write_view(&host.angle.dims, &host.angle.elems, device.clone())?;
+        let ssm = write_view(&host.ssm.dims, &host.ssm.elems, device.clone())?;
+        let k = write_view(&host.k.dims, &host.k.elems, device.clone())?;
+        let v = write_view(&host.v.dims, &host.v.elems, device)?;
+        Ok(Self { angle, ssm, k, v })
+    }
+}
+
+/// 装配一块全零主机 f32 连续视图（状态缓存零初始化用）。
+fn zero_f32(dims: &[usize]) -> Result<TensorView> {
+    let shape = Shape::new(dims);
+    let numel = shape.numel_checked()?;
+    let storage = Storage::from_host_f32(vec![0.0; numel], DeviceId::cpu());
+    TensorView::contiguous(storage, shape)
+}
+
 // ── Mamba block 容器 ────────────────────────────────────────────────────
 
 /// Mamba 块：输入投影 → 多路列段切分 → mixer → SwiGLU 门控 → 输出投影，可选残差连接。
@@ -789,13 +1049,36 @@ impl MambaBlock {
         })
     }
 
-    /// 投影输出列段切分：列切片是非连续视图，物化出连续二维 `[L, channels]` 副本。
-    fn segment(&self, proj: &TensorView, seg: (usize, usize), seq: usize) -> Result<TensorView> {
+    /// 投影输出列段切分：经 [`OpKind::Split`] 沿轴 1 取 `[lo, hi)` 段，输出连续二维
+    /// `[L, channels]` 副本；段边界以 i32 边界张量传入算子，不在层内做非连续物化兜底。
+    fn segment(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        proj: &TensorView,
+        seg: (usize, usize),
+        seq: usize,
+    ) -> Result<TensorView> {
         let (lo, hi) = seg;
-        let sliced = proj.slice(1, lo, hi)?;
-        debug_assert_eq!(sliced.shape().dim(0), seq);
-        sliced.to_contiguous()
+        let bounds = bounds_view(1, lo, hi, ctx.device())?;
+        let out = run_one(
+            ctx,
+            registry,
+            OpKind::Split,
+            &[proj.clone(), bounds],
+            "mamba split",
+        )?;
+        debug_assert_eq!(out.shape().dim(0), seq);
+        Ok(out)
     }
+}
+
+/// 构造 `[axis, lo, hi]` i32 边界视图（split 算子的段规格输入）。
+fn bounds_view(axis: usize, lo: usize, hi: usize, device: DeviceId) -> Result<TensorView> {
+    let values = [axis as i32, lo as i32, hi as i32];
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let storage = Storage::from_host(bytes, DType::I32, device);
+    TensorView::contiguous(storage, Shape::new(&[3]))
 }
 
 impl Layer for MambaBlock {
@@ -820,11 +1103,11 @@ impl Layer for MambaBlock {
         let to_head = |view: TensorView| -> Result<TensorView> {
             view.view(Shape::new(&[seq, self.head, self.dim]))
         };
-        let xs = to_head(self.segment(&proj, self.segs[0], seq)?)?;
-        let dt = to_head(self.segment(&proj, self.segs[1], seq)?)?;
-        let b = to_head(self.segment(&proj, self.segs[2], seq)?)?;
-        let c = to_head(self.segment(&proj, self.segs[3], seq)?)?;
-        let z = to_head(self.segment(&proj, self.segs[4], seq)?)?;
+        let xs = to_head(self.segment(ctx, registry, &proj, self.segs[0], seq)?)?;
+        let dt = to_head(self.segment(ctx, registry, &proj, self.segs[1], seq)?)?;
+        let b = to_head(self.segment(ctx, registry, &proj, self.segs[2], seq)?)?;
+        let c = to_head(self.segment(ctx, registry, &proj, self.segs[3], seq)?)?;
+        let z = to_head(self.segment(ctx, registry, &proj, self.segs[4], seq)?)?;
         let mixed = self.mixer.forward(ctx, registry, &[xs, dt, b, c])?;
         let gated = run_one(
             ctx,
@@ -850,6 +1133,200 @@ impl Layer for MambaBlock {
 }
 
 impl Module for MambaBlock {
+    fn name(&self) -> &str {
+        self.store.name()
+    }
+
+    fn children(&self) -> Vec<&dyn Module> {
+        vec![&*self.in_proj, &*self.mixer, &*self.out_proj]
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
+        vec![&mut *self.in_proj, &mut *self.mixer, &mut *self.out_proj]
+    }
+}
+
+// ── Mamba-3 MIMO block 容器（八段列切） ──────────────────────────────────
+
+/// MIMO `in_proj` 八段段名序，对齐上游 `proj_splits`：
+/// `[z, x, B, C, dd_dt, dd_A, trap, angles]`。
+const MIMO_BLOCK_SEGS: [&str; 8] = ["z", "x", "B", "C", "dd_dt", "dd_A", "trap", "angles"];
+
+/// MIMO block 容器：输入投影 → 八段列切 → MIMO mixer → 输出投影，可选残差。
+///
+/// 与旧 SISO 五段 [`MambaBlock`] 分族：段表为八段左闭右开区间 `(lo, hi)`，构造期对账
+/// 段数、非负与左右连续；序列递归状态通道未接，前向返回未接状态（见台账 §28.6）。
+pub struct MimoBlock {
+    store: ParamStore,
+    in_proj: Box<dyn Layer>,
+    mixer: Box<dyn Layer>,
+    out_proj: Box<dyn Layer>,
+    segs: Vec<(usize, usize)>,
+    residual: bool,
+    attrs: AttrMap,
+}
+
+impl MimoBlock {
+    /// 装配 MIMO block；`segs` 段序对齐 [`MIMO_BLOCK_SEGS`]，`attrs` 承载几何与残差配置。
+    pub fn new(
+        name: impl Into<String>,
+        in_proj: Box<dyn Layer>,
+        mixer: Box<dyn Layer>,
+        out_proj: Box<dyn Layer>,
+        segs: Vec<(usize, usize)>,
+        residual: bool,
+        attrs: AttrMap,
+    ) -> Result<Self> {
+        if segs.len() != MIMO_BLOCK_SEGS.len() {
+            return Err(FrameError::shape_mismatch(
+                &[MIMO_BLOCK_SEGS.len()],
+                &[segs.len()],
+            ));
+        }
+        let mut prev_hi: Option<usize> = None;
+        for &(lo, hi) in &segs {
+            if hi <= lo {
+                return Err(FrameError::shape_mismatch(&[lo], &[hi]));
+            }
+            if let Some(ph) = prev_hi {
+                if ph != lo {
+                    return Err(FrameError::InvalidState(
+                        "mimo_block: projection segments must be contiguous".into(),
+                    ));
+                }
+            }
+            prev_hi = Some(hi);
+        }
+        let mut attrs = attrs;
+        attrs.set("recurrent", AttrValue::Bool(true));
+        Ok(Self {
+            store: ParamStore::new(name),
+            in_proj,
+            mixer,
+            out_proj,
+            segs,
+            residual,
+            attrs,
+        })
+    }
+
+    /// 八段列切区间（段名序见 [`MIMO_BLOCK_SEGS`]）。
+    pub fn segments(&self) -> &[(usize, usize)] {
+        &self.segs
+    }
+
+    /// 残差连接开关（前向残差分支接线时读取）。
+    pub fn residual(&self) -> bool {
+        self.residual
+    }
+
+    /// 是否携带逐 token 递归状态缓存（MIMO Block 为 `true`）；状态族识别元数据走属性通道，
+    /// 跨调用状态入出参 trait 通道仍属 P2（台账 §28.25）。
+    pub fn is_recurrent(&self) -> bool {
+        self.attrs.bool("recurrent").unwrap_or(false)
+    }
+
+    /// 几何属性读取；缺失即对账错误（蓝图构造期已回填，前向只做取出）。
+    fn geom(&self, key: &str) -> Result<usize> {
+        self.attrs
+            .i64(key)
+            .map(|v| v as usize)
+            .ok_or_else(|| FrameError::InvalidState(format!("mimo_block: attr `{key}` missing")))
+    }
+
+    /// mixer 子树七槽参数 → host 参考权重（复用 D2 权重桥，台账 §28.21 D2）。
+    ///
+    /// `B_bias / C_bias` 是上游 bias 前置加法槽，host 编排未入权重包（P2 残余）；权重经
+    /// 子树参数树按名取出，不向下 downcast，避免擦除 trait 引入 `Any` 对象边界。
+    fn weights_host<E: HostScalar>(&self) -> Result<MimoWeights<E>> {
+        let params = self.mixer.flatten_parameters();
+        let take = |name: &str| -> Result<_> {
+            let slot = params.iter().find(|p| p.name() == name).ok_or_else(|| {
+                FrameError::InvalidState(format!("mimo_block: mixer slot `{name}` missing"))
+            })?;
+            read_view::<E>(slot.tensor())
+        };
+        Ok(MimoWeights {
+            dt_bias: take("dt_bias")?,
+            d: take("D")?,
+            b_norm_w: take("B_norm.weight")?,
+            c_norm_w: take("C_norm.weight")?,
+            mimo_x: take("mimo_x")?,
+            mimo_z: take("mimo_z")?,
+            mimo_o: take("mimo_o")?,
+        })
+    }
+}
+
+impl Layer for MimoBlock {
+    fn kind(&self) -> LayerKind {
+        LayerKind::MimoBlock
+    }
+
+    fn attrs(&self) -> Option<&AttrMap> {
+        Some(&self.attrs)
+    }
+
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        let x = inputs
+            .first()
+            .ok_or_else(|| FrameError::InvalidState("mimo_block: empty inputs".into()))?;
+        let head = self.geom("head")?;
+        let rank = self.geom("rank")?;
+        let state = self.geom("state")?;
+        let headdim = self.geom("headdim")?;
+        let rope_angles = self.geom("rope_angles")?;
+        let a_floor = self.attrs.f32("a_floor").unwrap_or(1e-4);
+
+        // 输入投影 → 八段列切（段表来自构造期蓝图，台账 §28.24 D3a）。
+        let proj = self.in_proj.forward_one(ctx, registry, x)?;
+        let proj_s = read_view::<f32>(&proj)?;
+        let parts = split_projections(&proj_s, &self.segs)?;
+
+        // 递归状态序列前向从零状态起，在 host 编排内栈上逐 token 流转；末态不跨调用回写
+        // （增量推理缓存入出参属 P2，`Layer` trait 无状态通道）。
+        let weights = self.weights_host::<f32>()?;
+        let init = MimoState::zero(head, rank, state, headdim, rope_angles)?.to_host::<f32>()?;
+        let (y, _end) = mimo_block_seq(
+            &parts,
+            head,
+            rank,
+            state,
+            headdim,
+            rope_angles,
+            &weights,
+            init,
+            a_floor,
+        )?;
+
+        // scan 输出 `[L, N, H]` 展平回 `[L, N·H]`，经输出投影回模型维。
+        let l = y.dims[0];
+        let y_flat = reshape(&y, &[l, head * headdim])?;
+        let y_view = write_view(&y_flat.dims, &y_flat.elems, x.device())?;
+        let out = self.out_proj.forward_one(ctx, registry, &y_view)?;
+        Ok(vec![out])
+    }
+
+    fn forward_one(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        _x: &TensorView,
+    ) -> Result<TensorView> {
+        // 增量单 token 跨调用缓存入出参仍属 P2（`Layer` trait 无状态通道）；整段序列前向
+        // 经 [`Layer::forward`] 栈上流转，本入口保留未接状态。
+        Err(FrameError::InvalidState(
+            "mimo_block: incremental recurrent cache not wired (see §28.6)".into(),
+        ))
+    }
+}
+
+impl Module for MimoBlock {
     fn name(&self) -> &str {
         self.store.name()
     }
@@ -896,6 +1373,52 @@ impl MambaLayer {
 impl Layer for MambaLayer {
     fn kind(&self) -> LayerKind {
         LayerKind::MambaLayer
+    }
+
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        let x = inputs
+            .first()
+            .cloned()
+            .ok_or_else(|| FrameError::InvalidState("mamba layer: empty inputs".into()))?;
+        let h1 = crate::tensor::first_view(
+            self.norm1
+                .forward(ctx, registry, std::slice::from_ref(&x))?,
+            "norm1",
+        )?;
+        let y1 = crate::tensor::first_view(
+            self.block
+                .forward(ctx, registry, std::slice::from_ref(&h1))?,
+            "block",
+        )?;
+        let x = run_one(
+            ctx,
+            registry,
+            OpKind::Add,
+            &[x, y1],
+            "mamba layer residual 1",
+        )?;
+        let h2 = crate::tensor::first_view(
+            self.norm2
+                .forward(ctx, registry, std::slice::from_ref(&x))?,
+            "norm2",
+        )?;
+        let y2 = crate::tensor::first_view(
+            self.mlp.forward(ctx, registry, std::slice::from_ref(&h2))?,
+            "mlp",
+        )?;
+        let out = run_one(
+            ctx,
+            registry,
+            OpKind::Add,
+            &[x, y2],
+            "mamba layer residual 2",
+        )?;
+        Ok(vec![out])
     }
 
     fn forward_one(
@@ -1083,6 +1606,43 @@ pub fn builtin_registry() -> LayerRegistry {
         }),
     ));
     registry.register(factory(
+        LayerKind::MimoMixer,
+        Box::new(|spec, params, _| {
+            let dt_bias = require_param(params, "dt_bias")?;
+            let d = require_param(params, "D")?;
+            let b_bias = require_param(params, "B_bias")?;
+            let c_bias = require_param(params, "C_bias")?;
+            let mimo_x = require_param(params, "mimo_x")?;
+            let mimo_z = require_param(params, "mimo_z")?;
+            let mimo_o = require_param(params, "mimo_o")?;
+            let b_norm = require_param(params, "B_norm.weight")?;
+            let c_norm = require_param(params, "C_norm.weight")?;
+            let head = spec.attrs.i64("head").unwrap_or(1) as usize;
+            let rank = spec.attrs.i64("rank").unwrap_or(1) as usize;
+            let state = spec.attrs.i64("state").unwrap_or(1) as usize;
+            let headdim = spec.attrs.i64("headdim").unwrap_or(1) as usize;
+            let rope_angles = spec.attrs.i64("rope_angles").unwrap_or(0) as usize;
+            MimoMixer::new(
+                &spec.name,
+                dt_bias,
+                d,
+                b_bias,
+                c_bias,
+                mimo_x,
+                mimo_z,
+                mimo_o,
+                b_norm,
+                c_norm,
+                head,
+                rank,
+                state,
+                headdim,
+                rope_angles,
+            )
+            .map(|l| Box::new(l) as Box<dyn Layer>)
+        }),
+    ));
+    registry.register(factory(
         LayerKind::MambaBlock,
         Box::new(|spec, _params, mut children| {
             let out_proj = children.pop().ok_or_else(|| {
@@ -1121,6 +1681,41 @@ pub fn builtin_registry() -> LayerRegistry {
             };
             MambaBlock::new(&spec.name, in_proj, mixer, out_proj, config)
                 .map(|l| Box::new(l) as Box<dyn Layer>)
+        }),
+    ));
+    registry.register(factory(
+        LayerKind::MimoBlock,
+        Box::new(|spec, _params, mut children| {
+            let out_proj = children.pop().ok_or_else(|| {
+                FrameError::InvalidState("mimo_block: out_proj child missing".into())
+            })?;
+            let mixer = children.pop().ok_or_else(|| {
+                FrameError::InvalidState("mimo_block: mixer child missing".into())
+            })?;
+            let in_proj = children.pop().ok_or_else(|| {
+                FrameError::InvalidState("mimo_block: in_proj child missing".into())
+            })?;
+            let residual = spec.attrs.bool("residual").unwrap_or(true);
+            let mut segs = Vec::with_capacity(MIMO_BLOCK_SEGS.len());
+            for name in MIMO_BLOCK_SEGS {
+                let lo = spec.attrs.i64(&format!("seg_{name}")).ok_or_else(|| {
+                    FrameError::InvalidState(format!("mimo_block: attr `seg_{name}` missing"))
+                })? as usize;
+                let hi = spec.attrs.i64(&format!("seg_{name}_hi")).ok_or_else(|| {
+                    FrameError::InvalidState(format!("mimo_block: attr `seg_{name}_hi` missing"))
+                })? as usize;
+                segs.push((lo, hi));
+            }
+            MimoBlock::new(
+                &spec.name,
+                in_proj,
+                mixer,
+                out_proj,
+                segs,
+                residual,
+                spec.attrs.clone(),
+            )
+            .map(|l| Box::new(l) as Box<dyn Layer>)
         }),
     ));
     registry.register(factory(
@@ -1170,6 +1765,7 @@ pub fn subset_state(
 mod tests {
     use super::*;
     use crate::nn::spec::ParamSpec;
+    use crate::reference::host::Slice;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
 
     /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`；工厂可装箱为 `dyn LayerFactory`。
@@ -1225,7 +1821,9 @@ mod tests {
             LayerKind::Sequential,
             LayerKind::Residual,
             LayerKind::MambaMixer,
+            LayerKind::MimoMixer,
             LayerKind::MambaBlock,
+            LayerKind::MimoBlock,
             LayerKind::MambaLayer,
         ] {
             assert_eq!(LayerKind::from_name(&kind.as_str()), kind);
@@ -1367,7 +1965,9 @@ mod tests {
             LayerKind::Sequential,
             LayerKind::Residual,
             LayerKind::MambaMixer,
+            LayerKind::MimoMixer,
             LayerKind::MambaBlock,
+            LayerKind::MimoBlock,
             LayerKind::MambaLayer,
         ] {
             assert!(registry.contains(&kind));
@@ -1776,5 +2376,357 @@ mod tests {
                 .expect("build activation");
             assert_eq!(layer.kind(), kind);
         }
+    });
+
+    crate::rstest!(mimo_mixer_constructor_reconciles_nine_slots, [] {
+        // 小几何 H=2, R=2, S=4, headdim=4；九槽形状对账通过，参数树导出九项，前向未接递归通道。
+        let (h, r, s, hd) = (2, 2, 4, 4);
+        let p = |name: &str, dims: &[usize], n: usize| {
+            Parameter::frozen(name, fixture_f32(dims, &vec![1.0; n]))
+        };
+        let mixer = MimoMixer::new(
+            "mixer",
+            p("dt_bias", &[h], h),
+            p("D", &[h], h),
+            p("B_bias", &[h, r, s], h * r * s),
+            p("C_bias", &[h, r, s], h * r * s),
+            p("mimo_x", &[h, r, hd], h * r * hd),
+            p("mimo_z", &[h, r, hd], h * r * hd),
+            p("mimo_o", &[h, r, hd], h * r * hd),
+            p("B_norm.weight", &[s], s),
+            p("C_norm.weight", &[s], s),
+            h,
+            r,
+            s,
+            hd,
+            1,
+        )
+        .expect("mimo mixer constructs");
+        assert_eq!(mixer.heads(), h);
+        assert_eq!(mixer.parameters().len(), 9);
+        let attrs = mixer.attrs().expect("attrs");
+        assert_eq!(attrs.i64("rank"), Some(r as i64));
+        assert_eq!(attrs.i64("state"), Some(s as i64));
+        assert_eq!(attrs.i64("headdim"), Some(hd as i64));
+        assert!(mixer.is_recurrent());
+
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let err = match mixer.forward_one(
+            &ctx,
+            &registry,
+            &fixture_f32(&[1, 8], &[0.0; 8]),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("forward must report unwired recurrent state"),
+        };
+        assert!(matches!(err, FrameError::InvalidState(_)));
+    });
+
+    crate::rstest!(mimo_mixer_weights_host_maps_seven_weight_slots, [] {
+        // 小几何 h=2, r=2, s=4, hd=4；七槽映射到 host MimoWeights，B/C_bias 不入权重包。
+        let (h, r, s, hd) = (2, 2, 4, 4);
+        let slot = |name: &str, dims: &[usize], elems: Vec<f32>| {
+            Parameter::frozen(name, fixture_f32(dims, &elems))
+        };
+        let mixer = MimoMixer::new(
+            "mixer",
+            slot("dt_bias", &[h], vec![0.1, 0.2]),
+            slot("D", &[h], vec![0.3, 0.4]),
+            slot("B_bias", &[h, r, s], vec![1.0; h * r * s]),
+            slot("C_bias", &[h, r, s], vec![1.0; h * r * s]),
+            slot("mimo_x", &[h, r, hd], vec![0.7; h * r * hd]),
+            slot("mimo_z", &[h, r, hd], vec![0.8; h * r * hd]),
+            slot("mimo_o", &[h, r, hd], vec![0.9; h * r * hd]),
+            slot("B_norm.weight", &[s], vec![0.5; s]),
+            slot("C_norm.weight", &[s], vec![0.6; s]),
+            h,
+            r,
+            s,
+            hd,
+            1,
+        )
+        .expect("mimo mixer constructs");
+
+        let w = mixer.weights_host::<f32>().expect("weights host");
+        assert_eq!(w.dt_bias.dims, &[h]);
+        assert_eq!(w.dt_bias.elems, vec![0.1, 0.2]);
+        assert_eq!(w.d.elems, vec![0.3, 0.4]);
+        assert_eq!(w.b_norm_w.dims, &[s]);
+        assert_eq!(w.b_norm_w.elems, vec![0.5; s]);
+        assert_eq!(w.c_norm_w.elems, vec![0.6; s]);
+        assert_eq!(w.mimo_x.dims, &[h, r, hd]);
+        assert!(w.mimo_x.elems.iter().all(|v| *v == 0.7));
+        assert!(w.mimo_z.elems.iter().all(|v| *v == 0.8));
+        assert!(w.mimo_o.elems.iter().all(|v| *v == 0.9));
+        // 九槽参数在位；B/C_bias 未进 host 权重包。
+        assert_eq!(mixer.parameters().len(), 9);
+    });
+
+    crate::rstest!(mimo_mixer_constructor_rejects_slot_shape_mismatch, [] {
+        let (h, r, s, hd) = (2, 2, 4, 4);
+        let p = |name: &str, dims: &[usize], n: usize| {
+            Parameter::frozen(name, fixture_f32(dims, &vec![1.0; n]))
+        };
+        // mimo_o 末维 headdim 4 误填 3，构造期形状对账必须拒绝。
+        let bad_o = Parameter::frozen(
+            "mimo_o",
+            fixture_f32(&[h, r, 3], &vec![1.0; h * r * 3]),
+        );
+        let err = match MimoMixer::new(
+            "mixer",
+            p("dt_bias", &[h], h),
+            p("D", &[h], h),
+            p("B_bias", &[h, r, s], h * r * s),
+            p("C_bias", &[h, r, s], h * r * s),
+            p("mimo_x", &[h, r, hd], h * r * hd),
+            p("mimo_z", &[h, r, hd], h * r * hd),
+            bad_o,
+            p("B_norm.weight", &[s], s),
+            p("C_norm.weight", &[s], s),
+            h,
+            r,
+            s,
+            hd,
+            1,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("shape mismatch should reject"),
+        };
+        assert!(matches!(err, FrameError::ShapeMismatch { .. }));
+    });
+
+    crate::rstest!(mimo_block_constructor_holds_eight_segments_and_reports_unwired, [] {
+        let segs: Vec<(usize, usize)> = vec![
+            (0, 2),
+            (2, 4),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+            (9, 10),
+        ];
+        let block = MimoBlock::new(
+            "block",
+            Box::new(StubLayer::new("in_proj")),
+            Box::new(StubLayer::new("mixer")),
+            Box::new(StubLayer::new("out_proj")),
+            segs.clone(),
+            true,
+            AttrMap::default(),
+        )
+        .expect("mimo block constructs");
+        assert_eq!(block.kind(), LayerKind::MimoBlock);
+        assert_eq!(block.segments(), &segs[..]);
+        assert!(block.residual());
+        assert!(block.is_recurrent());
+        let names: Vec<&str> = block.children().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["in_proj", "mixer", "out_proj"]);
+
+        // 递归状态通道未接：前向必须返回明确未接状态，不伪装跑通。
+        let ctx = fixture_cpu_ctx();
+        let kernels = fixture_reference_registry();
+        let err = match block.forward_one(
+            &ctx,
+            &kernels,
+            &fixture_f32(&[1, 8], &vec![0.0; 8]),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("mimo block forward must report unwired recurrent state"),
+        };
+        assert!(matches!(err, FrameError::InvalidState(_)));
+    });
+
+    crate::rstest!(mimo_block_forward_runs_sequence_scan_with_host_oracle, [] {
+        // 小几何 N=1, R=1, S=2, H=1, Rd=1；整段序列 `[L, d_model]` 经 in_proj → 八段列切
+        // → host `mimo_block_seq` 栈上递归扫描 → out_proj 回模型维，形状贯通、零状态起流转。
+        let (head, rank, state, hd, rd) = (1, 1, 2, 1, 1);
+        let (d_model, l) = (2, 2);
+        let widths = [head * hd, head * hd, rank * state, rank * state, head, head, head, rd];
+        let mut segs = Vec::with_capacity(8);
+        let mut cursor = 0usize;
+        for w in widths {
+            segs.push((cursor, cursor + w));
+            cursor += w;
+        }
+        let proj_w = cursor;
+
+        let p = |name: &str, dims: &[usize], elems: Vec<f32>| {
+            Parameter::frozen(name, fixture_f32(dims, &elems))
+        };
+        let mixer = MimoMixer::new(
+            "mixer",
+            p("dt_bias", &[head], vec![0.0; head]),
+            p("D", &[head], vec![1.0; head]),
+            p("B_bias", &[head, rank, state], vec![1.0; head * rank * state]),
+            p("C_bias", &[head, rank, state], vec![1.0; head * rank * state]),
+            p("mimo_x", &[head, rank, hd], vec![1.0; head * rank * hd]),
+            p("mimo_z", &[head, rank, hd], vec![1.0; head * rank * hd]),
+            p("mimo_o", &[head, rank, hd], vec![1.0; head * rank * hd]),
+            p("B_norm.weight", &[state], vec![1.0; state]),
+            p("C_norm.weight", &[state], vec![1.0; state]),
+            head,
+            rank,
+            state,
+            hd,
+            rd,
+        )
+        .expect("mimo mixer");
+
+        let in_proj = Linear::new(
+            "in_proj",
+            p("weight", &[d_model, proj_w], vec![1.0; d_model * proj_w]),
+            None,
+        )
+        .expect("in proj");
+        let out_proj = Linear::new(
+            "out_proj",
+            p("weight", &[head * hd, d_model], vec![1.0; head * hd * d_model]),
+            None,
+        )
+        .expect("out proj");
+
+        let mut attrs = AttrMap::default();
+        attrs.set("head", AttrValue::I64(head as i64));
+        attrs.set("rank", AttrValue::I64(rank as i64));
+        attrs.set("state", AttrValue::I64(state as i64));
+        attrs.set("headdim", AttrValue::I64(hd as i64));
+        attrs.set("rope_angles", AttrValue::I64(rd as i64));
+
+        let block = MimoBlock::new(
+            "block",
+            Box::new(in_proj),
+            Box::new(mixer),
+            Box::new(out_proj),
+            segs,
+            false,
+            attrs,
+        )
+        .expect("mimo block");
+
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let input = fixture_f32(&[l, d_model], &vec![1.0; l * d_model]);
+        let outs = block
+            .forward(&ctx, &registry, &[input])
+            .expect("sequence forward runs");
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].shape().dims(), &[l, d_model]);
+    });
+
+    crate::rstest!(mimo_block_constructor_rejects_bad_segment_table, [] {
+        let mk = |segs: Vec<(usize, usize)>| {
+            MimoBlock::new(
+                "block",
+                Box::new(StubLayer::new("in_proj")),
+                Box::new(StubLayer::new("mixer")),
+                Box::new(StubLayer::new("out_proj")),
+                segs,
+                true,
+                AttrMap::default(),
+            )
+        };
+        // 段数不符（7 段，应为 8）。
+        let seven = vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)];
+        assert!(mk(seven).is_err());
+        // 左右不连续：第二段起点 3 ≠ 前段终点 2。
+        let gap = vec![
+            (0, 2),
+            (3, 4),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+            (9, 10),
+        ];
+        assert!(mk(gap).is_err());
+    });
+
+    crate::rstest!(factory_mimo_block_builds_from_eight_attr_segments, [] {
+        let registry = builtin_registry();
+        let mut spec = spec(LayerKind::MimoBlock, "block");
+        let names = ["z", "x", "B", "C", "dd_dt", "dd_A", "trap", "angles"];
+        let widths = [2, 2, 1, 1, 1, 1, 1, 1];
+        let mut cursor = 0usize;
+        for (name, w) in names.iter().zip(widths.iter()) {
+            let lo = cursor;
+            cursor += w;
+            let hi = cursor;
+            spec.attrs.set(format!("seg_{name}"), AttrValue::I64(lo as i64));
+            spec.attrs
+                .set(format!("seg_{name}_hi"), AttrValue::I64(hi as i64));
+        }
+        let children = vec![
+            Box::new(StubLayer::new("in_proj")) as Box<dyn Layer>,
+            Box::new(StubLayer::new("mixer")) as Box<dyn Layer>,
+            Box::new(StubLayer::new("out_proj")) as Box<dyn Layer>,
+        ];
+        let layer = registry
+            .resolve(&LayerKind::MimoBlock)
+            .expect("mimo block factory")
+            .build(&spec, &ParameterSet::new(Vec::new()), children)
+            .expect("build mimo block");
+        assert_eq!(layer.kind(), LayerKind::MimoBlock);
+    });
+
+    crate::rstest!(mimo_state_zero_initializes_four_recurrent_slots, [] {
+        // N=2, R=2, S=4, H=4, Rd=1；四件状态形状对齐上游 `allocate_inference_cache`，初值全零。
+        let state = MimoState::zero(2, 2, 4, 4, 1).expect("mimo state zero");
+        assert_eq!(state.angle().shape().dims(), &[2, 1]);
+        assert_eq!(state.ssm().shape().dims(), &[2, 4, 4]);
+        assert_eq!(state.k().shape().dims(), &[2, 2, 4]);
+        assert_eq!(state.v().shape().dims(), &[2, 4]);
+        for slot in [state.angle(), state.ssm(), state.k(), state.v()] {
+            assert!(read_f32(slot).iter().all(|v| *v == 0.0));
+        }
+    });
+
+    crate::rstest!(mimo_state_bridge_to_host_carries_slot_shapes_and_zeros, [] {
+        // D1 状态桥：zero 四件视图读出 host Slice，维度与零值一致。
+        let state = MimoState::zero(2, 2, 4, 4, 1).expect("mimo state zero");
+        let host = state.to_host::<f32>().expect("into host state");
+        assert_eq!(host.angle.dims, &[2, 1]);
+        assert_eq!(host.ssm.dims, &[2, 4, 4]);
+        assert_eq!(host.k.dims, &[2, 2, 4]);
+        assert_eq!(host.v.dims, &[2, 4]);
+        assert!(host.angle.elems.iter().all(|v| *v == 0.0));
+        assert!(host.ssm.elems.iter().all(|v| *v == 0.0));
+        assert!(host.k.elems.iter().all(|v| *v == 0.0));
+        assert!(host.v.elems.iter().all(|v| *v == 0.0));
+    });
+
+    crate::rstest!(mimo_state_bridge_round_trips_host_slots, [] {
+        // D1 状态桥：host 非零四件 → 层侧视图 → 回 host Slice，维度与元素逐件往返一致。
+        let host = MimoStateHost {
+            angle: Slice {
+                dims: vec![2, 1],
+                elems: vec![0.5, -0.25],
+            },
+            ssm: Slice {
+                dims: vec![2, 4, 4],
+                elems: vec![0.25; 32],
+            },
+            k: Slice {
+                dims: vec![2, 2, 4],
+                elems: vec![0.75; 16],
+            },
+            v: Slice {
+                dims: vec![2, 4],
+                elems: vec![1.5; 8],
+            },
+        };
+        let state =
+            MimoState::from_host::<f32>(host, DeviceId::cpu()).expect("from host state");
+        let back = state.to_host::<f32>().expect("into host round trip");
+        assert_eq!(back.angle.dims, vec![2, 1]);
+        assert_eq!(back.ssm.dims, vec![2, 4, 4]);
+        assert_eq!(back.k.dims, vec![2, 2, 4]);
+        assert_eq!(back.v.dims, vec![2, 4]);
+        assert_eq!(back.angle.elems, vec![0.5, -0.25]);
+        assert_eq!(back.ssm.elems, vec![0.25; 32]);
+        assert_eq!(back.k.elems, vec![0.75; 16]);
+        assert_eq!(back.v.elems, vec![1.5; 8]);
     });
 }

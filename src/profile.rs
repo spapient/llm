@@ -1438,7 +1438,7 @@ mod tests {
     crate::rstest!(shipped_operator_loader_loads, [] {
         let profile = ProfileConfig::load_shipped()
             .expect("shipped device + operator archives load and validate");
-        assert_eq!(profile.operators.ops.len(), 27);
+        assert_eq!(profile.operators.ops.len(), 36);
 
         let matmul = profile.operators.get("matmul").expect("matmul present");
         assert!(matmul.enabled);

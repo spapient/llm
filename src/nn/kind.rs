@@ -16,7 +16,15 @@ pub enum LayerKind {
     Sequential,
     Residual,
     MambaMixer,
+    /// Mamba-3 MIMO mixer 装配实例：持 `dt_bias/D/B_bias/C_bias/mimo_x/mimo_z/mimo_o/
+    /// B_norm.weight/C_norm.weight` 九槽与几何 attrs；构造期形状对账。序列递归状态通道
+    /// 未接，前向返回未接状态（见台账 §28.6）。
+    MimoMixer,
     MambaBlock,
+    /// Mamba-3 MIMO block 容器：持 `in_proj / mixer(MimoMixer) / out_proj` 与八段列切区间
+    /// `[z, x, B, C, dd_dt, dd_A, trap, angles]`；构造期连续 / 非负对账。序列递归状态通道
+    /// 未接，前向返回未接状态（见台账 §28.6）。旧 SISO 五段 `MambaBlock` 族保持独立。
+    MimoBlock,
     MambaLayer,
     /// 配置声明的自定义层（名字唯一标识，进按名注册表）。
     Custom(Box<str>),
@@ -33,6 +41,8 @@ crate::open_enum!(LayerKind, Box<str>, Custom;
     Sequential => "sequential",
     Residual => "residual",
     MambaMixer => "mamba_mixer",
+    MimoMixer => "mimo_mixer",
     MambaBlock => "mamba_block",
+    MimoBlock => "mimo_block",
     MambaLayer => "mamba_layer"
 );

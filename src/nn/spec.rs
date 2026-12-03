@@ -7,7 +7,8 @@ use crate::nn::kind::LayerKind;
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::std::error::{FrameError, Result};
 
-/// 单条参数规格：秩 / 维度画像 / 精度 / 可训练标记。`dims` 空表表示该轴任意。
+/// 单条参数规格：秩 / 维度画像 / 精度 / 可训练标记。`dims` 空表表示整层任意；
+/// 单轴置 `0` 表示该维以权重实测形状为准（配置隐层宽与权重漂移时不硬对账），其余轴严格相等。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamSpec {
     pub name: String,
@@ -28,12 +29,6 @@ impl ParamSpec {
                 self.name,
                 self.rank,
                 self.dims.len()
-            )));
-        }
-        if self.dims.contains(&0) {
-            return Err(FrameError::InvalidState(format!(
-                "param `{}` has zero dim",
-                self.name
             )));
         }
         Ok(())
@@ -213,7 +208,8 @@ mod tests {
         assert!(spec.validate().is_err());
     });
 
-    crate::rstest!(param_zero_dim_rejected, [] {
+    crate::rstest!(param_zero_dim_is_any_axis, [] {
+        // `0` 为任意轴：该维以权重实测形状为准，校验通过；非零轴仍按画像对账。
         let mut spec = baseline();
         spec.params = vec![ParamSpec {
             name: "w".to_string(),
@@ -222,7 +218,7 @@ mod tests {
             dtype: None,
             trainable: true,
         }];
-        assert!(spec.validate().is_err());
+        assert!(spec.validate().is_ok());
     });
 
     crate::rstest!(param_empty_name_rejected, [] {

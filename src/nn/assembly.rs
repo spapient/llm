@@ -13,6 +13,7 @@
 use crate::prof::operator::{AttrMap, AttrValue};
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
+use crate::std::json::Json;
 use crate::weight::WeightBag;
 
 use super::layer::{Layer, LayerRegistry};
@@ -78,7 +79,9 @@ fn check_param_shape(ps: &ParamSpec, key: &str, actual: &[usize]) -> Result<()> 
         return Err(FrameError::shape_mismatch(&ps.dims, actual));
     }
     for (expected, got) in ps.dims.iter().zip(actual) {
-        if expected != got {
+        // `expected == 0` 为任意轴：该维以权重实测形状为准（配置隐层宽与权重漂移时
+        // 不硬对账）；其余轴严格相等。
+        if *expected != 0 && expected != got {
             return Err(FrameError::shape_mismatch(&ps.dims, actual));
         }
     }
@@ -95,8 +98,37 @@ fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// 读取必需非负整数字段；缺失 / 非整数归到配置错误。
+fn req_usize(obj: &Json, key: &str) -> Result<usize> {
+    obj.get(key).and_then(Json::as_usize).ok_or_else(|| {
+        FrameError::InvalidState(format!(
+            "config: `{key}` missing or not a non-negative integer"
+        ))
+    })
+}
+
+/// 读取可选整数字段，缺省回填 `default`；存在但类型错误仍拒绝。
+fn opt_usize(obj: &Json, key: &str, default: usize) -> Result<usize> {
+    match obj.get(key) {
+        Some(v) => v.as_usize().ok_or_else(|| {
+            FrameError::InvalidState(format!("config: `{key}` not a non-negative integer"))
+        }),
+        None => Ok(default),
+    }
+}
+
+/// 读取可选浮点字段，缺省回填 `default`；类型错误回退缺省（比例字段容错）。
+fn opt_f64(obj: &Json, key: &str, default: f64) -> f64 {
+    obj.get(key).and_then(Json::as_f64).unwrap_or(default)
+}
+
 /// Mamba 顶层栈架构超参：纯事实数值，不绑权重 dtype / 设备。
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// 几何口径对齐 Mamba-3 MIMO 配置（`d_model / expand / headdim / ngroups /
+/// mimo_rank / d_state / rope_fraction`）；`heads` 保留为 `nheads` 的兼容镜像，
+/// 实际头数由 [`MambaArch::nheads`] 推导。`kernel` 为旧因果卷积占位，Mamba-3 已
+/// 移除短卷积，蓝图期不参与段布局计算。
+#[derive(Clone, Debug, PartialEq)]
 pub struct MambaArch {
     pub d_model: usize,
     pub d_state: usize,
@@ -106,6 +138,125 @@ pub struct MambaArch {
     pub vocab: usize,
     pub layers: usize,
     pub intermediate: usize,
+    pub expand: usize,
+    pub headdim: usize,
+    pub ngroups: usize,
+    pub rope_fraction: f32,
+}
+
+impl MambaArch {
+    /// 投影内宽 `d_inner = expand · d_model`，即 `x / z` 两段各自的通道宽。
+    pub fn d_inner(&self) -> usize {
+        self.expand * self.d_model
+    }
+
+    /// SSM 头数 `nheads = d_inner / headdim`。
+    pub fn nheads(&self) -> usize {
+        self.d_inner() / self.headdim
+    }
+
+    /// RoPE 角度数：`split = floor(d_state · rope_fraction)` 向下取偶，角度数 `split / 2`。
+    pub fn rope_angles(&self) -> usize {
+        let mut split = (self.d_state as f32 * self.rope_fraction) as usize;
+        if split % 2 == 1 {
+            split -= 1;
+        }
+        split / 2
+    }
+
+    /// 从模型配置 JSON（`config.json`）装载架构超参。
+    ///
+    /// 顶层取 `d_model / vocab_size / n_layer / d_intermediate`；`ssm_cfg` 子对象取
+    /// `d_state / expand / headdim / ngroups / mimo_rank / rope_fraction`，缺省值对齐
+    /// Mamba-3 出厂口径。`heads` 由 `d_inner / headdim` 推导，不从配置直读。
+    /// 必需字段缺失 / 非整数 / 内宽不可按头维整除时返回对账错误，不静默兜底。
+    pub fn from_json(value: &Json) -> Result<Self> {
+        let d_model = req_usize(value, "d_model")?;
+        let vocab = req_usize(value, "vocab_size")?;
+        let layers = req_usize(value, "n_layer")?;
+        let intermediate = opt_usize(value, "d_intermediate", d_model)?;
+
+        let ssm = value
+            .get("ssm_cfg")
+            .ok_or_else(|| FrameError::InvalidState("config: missing `ssm_cfg`".into()))?;
+        let d_state = opt_usize(ssm, "d_state", 128)?;
+        let expand = opt_usize(ssm, "expand", 2)?;
+        let headdim = opt_usize(ssm, "headdim", 64)?;
+        let ngroups = opt_usize(ssm, "ngroups", 1)?;
+        let rank = opt_usize(ssm, "mimo_rank", 1)?;
+        let rope_fraction = opt_f64(ssm, "rope_fraction", 0.5) as f32;
+
+        let d_inner = expand * d_model;
+        if headdim == 0 || d_inner % headdim != 0 {
+            return Err(FrameError::shape_mismatch(&[d_inner], &[headdim]));
+        }
+        let heads = d_inner / headdim;
+
+        Ok(Self {
+            d_model,
+            d_state,
+            heads,
+            rank,
+            kernel: 0,
+            vocab,
+            layers,
+            intermediate,
+            expand,
+            headdim,
+            ngroups,
+            rope_fraction,
+        })
+    }
+}
+
+/// `in_proj` 单段列切片：段名、左闭右开列区间与段宽。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjSplit {
+    pub name: &'static str,
+    pub lo: usize,
+    pub hi: usize,
+    pub width: usize,
+}
+
+/// Mamba-3 `in_proj` 输出列段切分（段序对齐上游实现）：
+/// `[z, x, B, C, dd_dt, dd_A, trap, angles]`。
+///
+/// 段宽公式：`z/x = d_inner`；`B/C = d_state · ngroups · mimo_rank`；
+/// `dd_dt/dd_A/trap = nheads`；`angles = rope_angles`。各段区间连续拼接，末段
+/// 右端即 `in_proj` 输出维。纯事实布局，不消费权重、不接前向扫描。
+pub fn proj_splits(arch: &MambaArch) -> Vec<ProjSplit> {
+    let d_inner = arch.d_inner();
+    let nheads = arch.nheads();
+    let angles = arch.rope_angles();
+    let bc = arch.d_state * arch.ngroups * arch.rank;
+    let widths: [(&'static str, usize); 8] = [
+        ("z", d_inner),
+        ("x", d_inner),
+        ("B", bc),
+        ("C", bc),
+        ("dd_dt", nheads),
+        ("dd_A", nheads),
+        ("trap", nheads),
+        ("angles", angles),
+    ];
+    let mut splits = Vec::with_capacity(widths.len());
+    let mut cursor = 0usize;
+    for (name, width) in widths {
+        let lo = cursor;
+        cursor += width;
+        splits.push(ProjSplit {
+            name,
+            lo,
+            hi: cursor,
+            width,
+        });
+    }
+    splits
+}
+
+/// `in_proj` 输出总宽（八段宽度之和）。
+pub fn in_proj_width(arch: &MambaArch) -> usize {
+    proj_splits(arch).last().map(|s| s.hi).unwrap_or(0)
 }
 
 /// 由架构超参生成顶层串联蓝图：`Embedding → N×MambaLayer → RmsNorm → Linear(unembed)`。
@@ -202,20 +353,36 @@ fn mamba_layer_spec(name: &str, arch: &MambaArch) -> LayerSpec {
 }
 
 fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
-    let in_proj = linear_spec("in_proj", arch.d_model, arch.d_model * 2, false);
+    let inner = arch.d_inner();
+    let proj_width = in_proj_width(arch);
+    let in_proj = linear_spec("in_proj", arch.d_model, proj_width, false);
     let mixer = mamba_mixer_spec("mixer", arch);
-    let out_proj = linear_spec("out_proj", arch.d_model * 2, arch.d_model, false);
+    let out_proj = linear_spec("out_proj", inner, arch.d_model, false);
 
     let mut attrs = AttrMap::default();
-    attrs.set("head", AttrValue::I64(arch.heads as i64));
-    attrs.set("dim", AttrValue::I64(arch.d_model as i64));
+    attrs.set("head", AttrValue::I64(arch.nheads() as i64));
+    attrs.set("dim", AttrValue::I64(arch.headdim as i64));
     attrs.set("state", AttrValue::I64(arch.d_state as i64));
     attrs.set("rank", AttrValue::I64(arch.rank as i64));
     attrs.set("kernel", AttrValue::I64(arch.kernel as i64));
     attrs.set("residual", AttrValue::Bool(true));
+    attrs.set("inner", AttrValue::I64(inner as i64));
+    attrs.set("headdim", AttrValue::I64(arch.headdim as i64));
+    attrs.set("ngroups", AttrValue::I64(arch.ngroups as i64));
+    attrs.set("rope_angles", AttrValue::I64(arch.rope_angles() as i64));
+    for split in proj_splits(arch) {
+        attrs.set(
+            format!("seg_{}", split.name),
+            AttrValue::I64(split.lo as i64),
+        );
+        attrs.set(
+            format!("seg_{}_hi", split.name),
+            AttrValue::I64(split.hi as i64),
+        );
+    }
 
     LayerSpec {
-        kind: super::kind::LayerKind::MambaBlock,
+        kind: super::kind::LayerKind::MimoBlock,
         name: name.to_string(),
         inputs: 1,
         outputs: 1,
@@ -228,27 +395,55 @@ fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
 
 fn mamba_mixer_spec(name: &str, arch: &MambaArch) -> LayerSpec {
     let mut attrs = AttrMap::default();
-    attrs.set("head", AttrValue::I64(arch.heads as i64));
-    attrs.set("dim", AttrValue::I64(arch.d_model as i64));
+    attrs.set("head", AttrValue::I64(arch.nheads() as i64));
+    attrs.set("dim", AttrValue::I64(arch.headdim as i64));
     attrs.set("state", AttrValue::I64(arch.d_state as i64));
     attrs.set("rank", AttrValue::I64(arch.rank as i64));
     attrs.set("kernel", AttrValue::I64(arch.kernel as i64));
+    attrs.set("headdim", AttrValue::I64(arch.headdim as i64));
+    attrs.set("ngroups", AttrValue::I64(arch.ngroups as i64));
+    attrs.set("rope_angles", AttrValue::I64(arch.rope_angles() as i64));
     LayerSpec {
-        kind: super::kind::LayerKind::MambaMixer,
+        kind: super::kind::LayerKind::MimoMixer,
         name: name.to_string(),
         inputs: 1,
         outputs: 1,
         attrs,
-        params: vec![],
+        params: mamba3_mixer_params(arch),
         children: vec![],
         op_chain: vec![],
     }
 }
 
+/// Mamba-3 mixer 子层参数规格：维度全部由架构超参推导，装配期按 [`ParamSpec::dims`]
+/// 对账权重袋条目形状。参数名对齐上游 `Mamba3`：`dt_bias/D [nheads]`、`B/C_bias
+/// [nheads, rank, d_state]`、`mimo_x/z/o [nheads, rank, headdim]`、`B/C_norm.weight
+/// [d_state]`。旧 SISO 卷积核 / 静态 `A` 槽为 Mamba-1/2 口径，不在本规格内。
+fn mamba3_mixer_params(arch: &MambaArch) -> Vec<ParamSpec> {
+    let heads = arch.nheads();
+    let rank = arch.rank;
+    let state = arch.d_state;
+    let headdim = arch.headdim;
+    vec![
+        weight_param("dt_bias", 1, vec![heads], true),
+        weight_param("D", 1, vec![heads], true),
+        weight_param("B_bias", 3, vec![heads, rank, state], true),
+        weight_param("C_bias", 3, vec![heads, rank, state], true),
+        weight_param("mimo_x", 3, vec![heads, rank, headdim], true),
+        weight_param("mimo_z", 3, vec![heads, rank, headdim], true),
+        weight_param("mimo_o", 3, vec![heads, rank, headdim], true),
+        weight_param("B_norm.weight", 1, vec![state], true),
+        weight_param("C_norm.weight", 1, vec![state], true),
+    ]
+}
+
 fn gated_mlp_spec(name: &str, d_model: usize, intermediate: usize) -> LayerSpec {
-    let gate = linear_spec("gate", d_model, intermediate, false);
-    let up = linear_spec("up", d_model, intermediate, false);
-    let down = linear_spec("down", intermediate, d_model, false);
+    // 隐层宽轴置 0（任意）：以权重实测形状为准；config `d_intermediate` 与权重漂移
+    // 时不硬对账，输入 / 输出模型维仍严格相等。`intermediate` 保留供画像 / 探测使用。
+    let _ = intermediate;
+    let gate = linear_spec("gate", d_model, 0, false);
+    let up = linear_spec("up", d_model, 0, false);
+    let down = linear_spec("down", 0, d_model, false);
     LayerSpec {
         kind: super::kind::LayerKind::GatedMlp,
         name: name.to_string(),
@@ -281,7 +476,10 @@ fn rmsnorm_attrs() -> AttrMap {
 mod tests {
     use super::*;
     use crate::nn::builtin_registry;
+    use crate::std::json::parse;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
+    use crate::weight::adapter::{AdapterConfig, AdapterOp, AdapterRule};
+    use crate::weight::naming::{FilterConfig, MoveMode, NamingConfig, RemapRule};
     use crate::weight::{FormatKind, WeightEntry};
 
     fn bag_with(entries: Vec<(&str, Vec<usize>, Vec<f32>)>) -> WeightBag {
@@ -357,10 +555,14 @@ mod tests {
             d_state: 4,
             heads: 2,
             rank: 2,
-            kernel: 2,
+            kernel: 0,
             vocab: 32,
             layers: 3,
             intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
         };
         let spec = stack_spec(&arch);
         spec.validate().expect("stack spec valid");
@@ -374,5 +576,487 @@ mod tests {
 
         let layer = &spec.children[1];
         assert_eq!(layer.children.len(), 4);
+    });
+
+    /// 递归遍历蓝图规格树，按点分路径为每个参数规格生成全 1.0 权重条目；条目维度直接取
+    /// [`ParamSpec::dims`]，避免夹具手算几何维数。整树装配时路径口径与 [`resolve_params`]
+    /// 完全一致，键对不上即装配期 `missing weight` 拒绝。
+    fn bag_from_spec(spec: &LayerSpec) -> WeightBag {
+        let mut bag = WeightBag::new(FormatKind::Torch);
+        fill_spec_bag(&mut bag, spec, "");
+        bag
+    }
+
+    fn fill_spec_bag(bag: &mut WeightBag, spec: &LayerSpec, parent: &str) {
+        let path = join_path(parent, &spec.name);
+        for ps in &spec.params {
+            let key = join_path(&path, &ps.name);
+            // 任意轴（0）在夹具袋里以 1 填充，避免空视图；装配对账仍以实测权重形状为准。
+            let concrete: Vec<usize> = ps.dims.iter().map(|&d| d.max(1)).collect();
+            let numel: usize = concrete.iter().product();
+            let view = fixture_f32(&concrete, &vec![1.0; numel]);
+            bag.insert(key, WeightEntry::new(view)).expect("bag insert");
+        }
+        for child in &spec.children {
+            fill_spec_bag(bag, child, &path);
+        }
+    }
+
+    crate::rstest!(stack_spec_assembles_full_tree_from_weight_bag, [] {
+        // 小几何单层栈：embedding → mamba_layer(norm1/block/norm2/mlp) → final_norm → unembed。
+        // 整树经 `assemble` 递归装配：点分路径解析、形状对账、各子层工厂 build 全链路打通。
+        let arch = MambaArch {
+            d_model: 8,
+            d_state: 4,
+            heads: 2,
+            rank: 2,
+            kernel: 0,
+            vocab: 16,
+            layers: 1,
+            intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        };
+        let spec = stack_spec(&arch);
+        spec.validate().expect("stack spec valid");
+        let bag = bag_from_spec(&spec);
+        let registry = builtin_registry();
+
+        let model = assemble(&registry, &spec, &bag).expect("full tree assembles");
+        assert_eq!(model.name(), "model");
+        assert_eq!(model.children().len(), 1 + arch.layers + 2);
+
+        // 顶层子层名序：embedding / layer.0 / final_norm / unembed。
+        let names: Vec<&str> = model.children().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["embedding", "layer.0", "final_norm", "unembed"]);
+
+        // block 子层名序：in_proj / mixer / out_proj。
+        let layer_zero = &model.children()[1];
+        let block = &layer_zero.children()[1];
+        let block_names: Vec<&str> = block.children().iter().map(|c| c.name()).collect();
+        assert_eq!(block_names, vec!["in_proj", "mixer", "out_proj"]);
+    });
+
+    crate::rstest!(upstream_checkpoint_bag_maps_and_assembles_full_tree, [] {
+        // 上游 torch 口径袋（名字 / 形状对齐 mamba3-mimo 模板，小几何缩放），经
+        // naming（前缀剥离 / 段改名 / 段重排）→ adapter（转置 / fc1 一对多切片）回路后，
+        // 按仓内蓝图路径整树装配，形状零错配。CI 不引用本机模型路径，几何由超参推导。
+        let arch = MambaArch {
+            d_model: 8,
+            d_state: 4,
+            heads: 2,
+            rank: 2,
+            kernel: 0,
+            vocab: 16,
+            layers: 1,
+            intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        };
+
+        let slots = [
+            "dt_bias", "D", "B_bias", "C_bias", "mimo_x", "mimo_z", "mimo_o", "B_norm",
+            "C_norm",
+        ];
+        let remap = vec![
+            RemapRule::exact("backbone.norm_f.weight", "model.final_norm.weight").expect("rule"),
+            RemapRule::exact("lm_head.weight", "model.unembed.weight").expect("rule"),
+            RemapRule::prefix("backbone.embedding", "model.embedding").expect("rule"),
+            RemapRule::prefix("backbone.layers", "model.layer").expect("rule"),
+            RemapRule::segment("norm", "norm1").expect("rule"),
+            RemapRule::segment_move("mixer", "block", MoveMode::InsertBefore, &slots).expect("rule"),
+            RemapRule::segment_move("mixer", "block", MoveMode::Replace, &["in_proj", "out_proj"])
+                .expect("rule"),
+            RemapRule::segment("fc2", "down").expect("rule"),
+        ];
+        let naming = NamingConfig::new(FilterConfig::default(), remap);
+
+        let transpose = AdapterOp::Transpose { axis_a: 0, axis_b: 1 };
+        let rules = vec![
+            AdapterRule::segment_inplace("unembed", vec![transpose]).expect("rule"),
+            AdapterRule::segment_inplace("in_proj", vec![transpose]).expect("rule"),
+            AdapterRule::segment_inplace("out_proj", vec![transpose]).expect("rule"),
+            AdapterRule::segment_inplace("down", vec![transpose]).expect("rule"),
+            AdapterRule::segment_replace_anchor(
+                "fc1",
+                "up",
+                vec![transpose, AdapterOp::Slice { axis: 1, start: 0, end: 12 }],
+            )
+            .expect("rule"),
+            AdapterRule::segment_replace_anchor(
+                "fc1",
+                "gate",
+                vec![transpose, AdapterOp::Slice { axis: 1, start: 12, end: 24 }],
+            )
+            .expect("rule"),
+        ];
+        let adapter = AdapterConfig::new(rules);
+
+        let upstream: [(&str, Vec<usize>); 18] = [
+            ("backbone.embedding.weight", vec![16, 8]),
+            ("backbone.layers.0.norm.weight", vec![8]),
+            ("backbone.layers.0.norm2.weight", vec![8]),
+            ("backbone.layers.0.mixer.in_proj.weight", vec![39, 8]),
+            ("backbone.layers.0.mixer.out_proj.weight", vec![8, 8]),
+            ("backbone.layers.0.mixer.dt_bias", vec![2]),
+            ("backbone.layers.0.mixer.D", vec![2]),
+            ("backbone.layers.0.mixer.B_bias", vec![2, 2, 4]),
+            ("backbone.layers.0.mixer.C_bias", vec![2, 2, 4]),
+            ("backbone.layers.0.mixer.mimo_x", vec![2, 2, 4]),
+            ("backbone.layers.0.mixer.mimo_z", vec![2, 2, 4]),
+            ("backbone.layers.0.mixer.mimo_o", vec![2, 2, 4]),
+            ("backbone.layers.0.mixer.B_norm.weight", vec![4]),
+            ("backbone.layers.0.mixer.C_norm.weight", vec![4]),
+            ("backbone.layers.0.mlp.fc1.weight", vec![24, 8]),
+            ("backbone.layers.0.mlp.fc2.weight", vec![8, 12]),
+            ("backbone.norm_f.weight", vec![8]),
+            ("lm_head.weight", vec![16, 8]),
+        ];
+        let mut bag = WeightBag::new(FormatKind::Torch);
+        for (name, dims) in upstream {
+            let numel: usize = dims.iter().product();
+            bag.insert(
+                name,
+                WeightEntry::new(fixture_f32(&dims, &vec![1.0; numel])),
+            )
+            .expect("insert");
+        }
+
+        let mid = naming.apply(&bag).expect("naming pass");
+        let loaded = adapter.apply(&mid).expect("adapter pass");
+
+        let spec = stack_spec(&arch);
+        spec.validate().expect("spec valid");
+        let registry = builtin_registry();
+        let model = assemble(&registry, &spec, &loaded).expect("upstream bag maps and assembles");
+        assert_eq!(model.name(), "model");
+
+        // 关键映射后条目形状对账：转置 / 一对多切片落到仓内 Linear 口径。
+        let in_proj = loaded.get("model.layer.0.block.in_proj.weight").expect("in_proj");
+        assert_eq!(in_proj.tensor.shape().dims(), &[8, 39]);
+        let up = loaded.get("model.layer.0.mlp.up.weight").expect("up");
+        assert_eq!(up.tensor.shape().dims(), &[8, 12]);
+        let gate = loaded.get("model.layer.0.mlp.gate.weight").expect("gate");
+        assert_eq!(gate.tensor.shape().dims(), &[8, 12]);
+        let down = loaded.get("model.layer.0.mlp.down.weight").expect("down");
+        assert_eq!(down.tensor.shape().dims(), &[12, 8]);
+        let unembed = loaded.get("model.unembed.weight").expect("unembed");
+        assert_eq!(unembed.tensor.shape().dims(), &[8, 16]);
+    });
+
+    crate::rstest!(proj_splits_match_mamba3_mimo_1_5b_layout, [] {
+        // 金标准超参（mamba3-mimo-1.5b）：d_model 2048 / expand 2 / headdim 64 /
+        // ngroups 1 / mimo_rank 4 / d_state 128 / rope_fraction 0.5。
+        let arch = MambaArch {
+            d_model: 2048,
+            d_state: 128,
+            heads: 64,
+            rank: 4,
+            kernel: 0,
+            vocab: 128256,
+            layers: 24,
+            intermediate: 3840,
+            expand: 2,
+            headdim: 64,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        };
+        assert_eq!(arch.d_inner(), 4096);
+        assert_eq!(arch.nheads(), 64);
+        assert_eq!(arch.rope_angles(), 32);
+
+        let splits = proj_splits(&arch);
+        let expected: [(&str, usize, usize, usize); 8] = [
+            ("z", 0, 4096, 4096),
+            ("x", 4096, 8192, 4096),
+            ("B", 8192, 8704, 512),
+            ("C", 8704, 9216, 512),
+            ("dd_dt", 9216, 9280, 64),
+            ("dd_A", 9280, 9344, 64),
+            ("trap", 9344, 9408, 64),
+            ("angles", 9408, 9440, 32),
+        ];
+        assert_eq!(splits.len(), expected.len());
+        for (got, (name, lo, hi, width)) in splits.iter().zip(expected.iter()) {
+            assert_eq!(got.name, *name);
+            assert_eq!((got.lo, got.hi, got.width), (*lo, *hi, *width));
+        }
+        assert_eq!(in_proj_width(&arch), 9440);
+
+        let spec = stack_spec(&arch);
+        spec.validate().expect("1.5b stack spec valid");
+        let layer = &spec.children[1];
+        let block = &layer.children[1];
+        let in_proj = &block.children[0];
+        let out_proj = &block.children[2];
+        // 仓内 Linear 权重口径为 [in, out]：in_proj [d_model, proj_width]，
+        // out_proj [d_inner, d_model]。
+        assert_eq!(in_proj.params[0].dims, vec![2048, 9440]);
+        assert_eq!(out_proj.params[0].dims, vec![4096, 2048]);
+    });
+
+    crate::rstest!(from_json_parses_mamba3_mimo_config, [] {
+        let text = r#"{
+            "d_model": 2048,
+            "d_intermediate": 3824,
+            "n_layer": 24,
+            "vocab_size": 128256,
+            "ssm_cfg": {
+                "d_state": 128,
+                "expand": 2,
+                "headdim": 64,
+                "ngroups": 1,
+                "mimo_rank": 4,
+                "rope_fraction": 0.5
+            }
+        }"#;
+        let value = parse(text).expect("config json parses");
+        let arch = MambaArch::from_json(&value).expect("arch from config");
+
+        assert_eq!(arch.d_model, 2048);
+        assert_eq!(arch.vocab, 128256);
+        assert_eq!(arch.layers, 24);
+        assert_eq!(arch.intermediate, 3824);
+        assert_eq!(arch.d_state, 128);
+        assert_eq!(arch.expand, 2);
+        assert_eq!(arch.headdim, 64);
+        assert_eq!(arch.ngroups, 1);
+        assert_eq!(arch.rank, 4);
+        assert_eq!(arch.rope_fraction, 0.5);
+        assert_eq!(arch.d_inner(), 4096);
+        assert_eq!(arch.heads, 64);
+        assert_eq!(arch.nheads(), 64);
+        assert_eq!(arch.rope_angles(), 32);
+        assert_eq!(in_proj_width(&arch), 9440);
+    });
+
+    crate::rstest!(from_json_fills_ssm_defaults, [] {
+        let text = r#"{
+            "d_model": 8, "vocab_size": 32, "n_layer": 2,
+            "ssm_cfg": { "headdim": 4 }
+        }"#;
+        let value = parse(text).expect("minimal config parses");
+        let arch = MambaArch::from_json(&value).expect("arch defaults");
+        assert_eq!(arch.expand, 2);
+        assert_eq!(arch.headdim, 4);
+        assert_eq!(arch.ngroups, 1);
+        assert_eq!(arch.rank, 1);
+        assert_eq!(arch.rope_fraction, 0.5);
+        assert_eq!(arch.d_inner(), 16);
+        assert_eq!(arch.heads, 4);
+    });
+
+    crate::rstest!(from_json_rejects_missing_required_field, [] {
+        let text = r#"{ "vocab_size": 32, "n_layer": 2, "ssm_cfg": {} }"#;
+        let value = parse(text).expect("json parses");
+        assert!(MambaArch::from_json(&value).is_err());
+    });
+
+    fn mimo_1_5b_arch() -> MambaArch {
+        MambaArch {
+            d_model: 2048,
+            d_state: 128,
+            heads: 64,
+            rank: 4,
+            kernel: 0,
+            vocab: 128256,
+            layers: 24,
+            intermediate: 3840,
+            expand: 2,
+            headdim: 64,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        }
+    }
+
+    crate::rstest!(mamba3_mixer_spec_params_match_arch_geometry, [] {
+        // 蓝图 mixer 参数规格维度由架构超参推导，对齐上游 Mamba-3 子层形状（1.5B 对账）。
+        let arch = mimo_1_5b_arch();
+        let spec = stack_spec(&arch);
+        let mixer = &spec.children[1].children[1].children[1];
+        assert_eq!(mixer.kind, super::super::kind::LayerKind::MimoMixer);
+
+        let dims: std::collections::HashMap<&str, &[usize]> = mixer
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.dims.as_slice()))
+            .collect();
+        assert_eq!(dims["dt_bias"], &[64]);
+        assert_eq!(dims["D"], &[64]);
+        assert_eq!(dims["B_bias"], &[64, 4, 128]);
+        assert_eq!(dims["C_bias"], &[64, 4, 128]);
+        assert_eq!(dims["mimo_x"], &[64, 4, 64]);
+        assert_eq!(dims["mimo_z"], &[64, 4, 64]);
+        assert_eq!(dims["mimo_o"], &[64, 4, 64]);
+        assert_eq!(dims["B_norm.weight"], &[128]);
+        assert_eq!(dims["C_norm.weight"], &[128]);
+        spec.validate().expect("stack spec with mixer params valid");
+    });
+
+    crate::rstest!(mamba3_mixer_params_reconcile_bag_shapes, [] {
+        // 装配期按参数规格对账权重袋形状：维度匹配通过；任一维不符返回形状错误，不静默兜底。
+        let arch = mimo_1_5b_arch();
+        let mixer = mamba_mixer_spec("mixer", &arch);
+
+        let good = bag_with(vec![
+            ("dt_bias", vec![64], vec![0.0; 64]),
+            ("D", vec![64], vec![1.0; 64]),
+            ("B_bias", vec![64, 4, 128], vec![1.0; 32768]),
+            ("C_bias", vec![64, 4, 128], vec![1.0; 32768]),
+            ("mimo_x", vec![64, 4, 64], vec![1.0; 16384]),
+            ("mimo_z", vec![64, 4, 64], vec![1.0; 16384]),
+            ("mimo_o", vec![64, 4, 64], vec![1.0; 16384]),
+            ("B_norm.weight", vec![128], vec![1.0; 128]),
+            ("C_norm.weight", vec![128], vec![1.0; 128]),
+        ]);
+        resolve_params(&mixer, &good, "").expect("mixer params reconcile");
+
+        let mut bad = good;
+        // mimo_o 末维错配（headdim 64 → 误填 32）。
+        bad.insert(
+            "mimo_o",
+            WeightEntry::new(fixture_f32(&[64, 4, 32], &[1.0; 8192])),
+        )
+        .expect("bag insert");
+        let err = match resolve_params(&mixer, &bad, "") {
+            Err(e) => e,
+            Ok(_) => panic!("shape mismatch should reject"),
+        };
+        assert!(matches!(err, FrameError::ShapeMismatch { .. }));
+    });
+
+    crate::rstest!(mimo_mixer_assembles_nine_slots_and_exports_tree, [] {
+        // 小几何：d_model 8 / expand 1 / headdim 4 → nheads 2；rank 2 / d_state 4 / rope 1。
+        let arch = MambaArch {
+            d_model: 8,
+            d_state: 4,
+            heads: 2,
+            rank: 2,
+            kernel: 0,
+            vocab: 16,
+            layers: 1,
+            intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        };
+        let spec = mamba_mixer_spec("mixer", &arch);
+        spec.validate().expect("mimo spec valid");
+
+        let (h, r, s, hd) = (arch.nheads(), arch.rank, arch.d_state, arch.headdim);
+        let bag = bag_with(vec![
+            ("mixer.dt_bias", vec![h], vec![1.0; h]),
+            ("mixer.D", vec![h], vec![1.0; h]),
+            ("mixer.B_bias", vec![h, r, s], vec![1.0; h * r * s]),
+            ("mixer.C_bias", vec![h, r, s], vec![1.0; h * r * s]),
+            ("mixer.mimo_x", vec![h, r, hd], vec![1.0; h * r * hd]),
+            ("mixer.mimo_z", vec![h, r, hd], vec![1.0; h * r * hd]),
+            ("mixer.mimo_o", vec![h, r, hd], vec![1.0; h * r * hd]),
+            ("mixer.B_norm.weight", vec![s], vec![1.0; s]),
+            ("mixer.C_norm.weight", vec![s], vec![1.0; s]),
+        ]);
+
+        let registry = builtin_registry();
+        let layer = assemble(&registry, &spec, &bag).expect("assemble mimo mixer");
+        assert_eq!(
+            layer.kind(),
+            super::super::kind::LayerKind::MimoMixer
+        );
+
+        let names: Vec<&str> = layer.parameters().iter().map(|p| p.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "dt_bias",
+                "D",
+                "B_bias",
+                "C_bias",
+                "mimo_x",
+                "mimo_z",
+                "mimo_o",
+                "B_norm.weight",
+                "C_norm.weight",
+            ]
+        );
+
+        let attrs = layer.attrs().expect("mimo attrs");
+        assert_eq!(attrs.i64("head"), Some(h as i64));
+        assert_eq!(attrs.i64("rank"), Some(r as i64));
+        assert_eq!(attrs.i64("state"), Some(s as i64));
+        assert_eq!(attrs.i64("headdim"), Some(hd as i64));
+        assert_eq!(attrs.i64("rope_angles"), Some(arch.rope_angles() as i64));
+
+        // 递归状态通道未接：前向必须返回明确未接状态，不伪装跑通。
+        let ctx = fixture_cpu_ctx();
+        let kernels = fixture_reference_registry();
+        let err = match layer.forward_one(
+            &ctx,
+            &kernels,
+            &fixture_f32(&[1, arch.d_model], &vec![0.0; arch.d_model]),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("mimo mixer forward must report unwired recurrent state"),
+        };
+        assert!(matches!(err, FrameError::InvalidState(_)));
+    });
+
+    crate::rstest!(mimo_mixer_assemble_rejects_missing_weight, [] {
+        let arch = mimo_1_5b_arch();
+        let spec = mamba_mixer_spec("mixer", &arch);
+        let bag = WeightBag::new(FormatKind::Torch);
+        let registry = builtin_registry();
+        let err = match assemble(&registry, &spec, &bag) {
+            Err(e) => e,
+            Ok(_) => panic!("missing weight should reject"),
+        };
+        assert!(matches!(err, FrameError::InvalidState(_)));
+    });
+
+    crate::rstest!(mimo_block_spec_carries_eight_proj_splits, [] {
+        // 小几何：d_model 8 / expand 1 / headdim 4 → nheads 2；rank 2 / d_state 4 / rope 1。
+        let arch = MambaArch {
+            d_model: 8,
+            d_state: 4,
+            heads: 2,
+            rank: 2,
+            kernel: 0,
+            vocab: 16,
+            layers: 1,
+            intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        };
+        let spec = mamba_block_spec("block", &arch);
+        spec.validate().expect("mimo block spec valid");
+
+        assert_eq!(spec.kind, super::super::kind::LayerKind::MimoBlock);
+        assert_eq!(spec.children.len(), 3);
+        assert_eq!(spec.children[0].name, "in_proj");
+        assert_eq!(
+            spec.children[1].kind,
+            super::super::kind::LayerKind::MimoMixer
+        );
+        assert_eq!(spec.children[2].name, "out_proj");
+
+        let splits = proj_splits(&arch);
+        for split in &splits {
+            let lo = spec
+                .attrs
+                .i64(&format!("seg_{}", split.name))
+                .expect("seg lo attr");
+            let hi = spec
+                .attrs
+                .i64(&format!("seg_{}_hi", split.name))
+                .expect("seg hi attr");
+            assert_eq!(lo as usize, split.lo);
+            assert_eq!(hi as usize, split.hi);
+        }
     });
 }

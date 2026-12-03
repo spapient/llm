@@ -21,3 +21,115 @@ mmap_max_bytes = 0
 max_retries = 2
 # 单次连接与读写超时（毫秒）。
 timeout_ms = 10000
+
+# ── Mamba-3 MIMO 1.5B checkpoint → 仓内蓝图路径映射 ──────────────────────────────
+# 先套 naming（过滤 / 改名），再套 adapter（转置 / 列切片）；规则表为整表覆盖口径，
+# 运行期档案提供同名段即替换本基线。几何区间对齐本机实测权重（intermediate 3840）。
+
+[naming]
+
+[[naming.remap]]
+kind = "exact"
+from = "backbone.norm_f.weight"
+to = "model.final_norm.weight"
+
+[[naming.remap]]
+kind = "exact"
+from = "lm_head.weight"
+to = "model.unembed.weight"
+
+[[naming.remap]]
+kind = "prefix"
+from = "backbone.embedding"
+to = "model.embedding"
+
+[[naming.remap]]
+kind = "prefix"
+from = "backbone.layers"
+to = "model.layer"
+
+[[naming.remap]]
+kind = "segment"
+from = "norm"
+to = "norm1"
+
+[[naming.remap]]
+kind = "segment_move"
+anchor = "mixer"
+extra = "block"
+mode = "insert_before"
+leaves = ["dt_bias", "D", "B_bias", "C_bias", "mimo_x", "mimo_z", "mimo_o", "B_norm", "C_norm"]
+
+[[naming.remap]]
+kind = "segment_move"
+anchor = "mixer"
+extra = "block"
+mode = "replace"
+leaves = ["in_proj", "out_proj"]
+
+[[naming.remap]]
+kind = "segment"
+from = "fc2"
+to = "down"
+
+[adapter]
+
+[[adapter.rules]]
+target = "unembed"
+match = "segment"
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules]]
+target = "in_proj"
+match = "segment"
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules]]
+target = "out_proj"
+match = "segment"
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules]]
+target = "down"
+match = "segment"
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules]]
+target = "fc1"
+match = "segment"
+replace_anchor = "up"
+
+[[adapter.rules.steps]]
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules.steps]]
+op = "slice"
+axis = 1
+start = 0
+end = 3840
+
+[[adapter.rules]]
+target = "fc1"
+match = "segment"
+replace_anchor = "gate"
+
+[[adapter.rules.steps]]
+op = "transpose"
+axis_a = 0
+axis_b = 1
+
+[[adapter.rules.steps]]
+op = "slice"
+axis = 1
+start = 3840
+end = 7680

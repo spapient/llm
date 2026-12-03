@@ -52,6 +52,14 @@ impl Json {
         }
         Some(n as usize)
     }
+
+    /// 浮点取值；非数值返回 `None`。
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
 }
 
 /// 序列化 JSON 文本。

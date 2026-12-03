@@ -17,6 +17,10 @@ pub(crate) mod host {
     //! 参考内核在 [`HostScalar`] 边界上单态化；视图解码为连续 [`Slice`]，数学 helper 只吃
     //! 物化向量，计算后再编码回 [`TensorView`]。设备侧不透明存储在此边界显式拒绝。
 
+    /// MIMO 投影八段计数；对齐 `nn::layers::MIMO_BLOCK_SEGS`（reference 不反向依赖 nn，
+    /// 段序约定在 [`mimo_block_seq`] 注释固化）。
+    pub(crate) const MIMO_BLOCK_SEG_COUNT: usize = 8;
+
     use crate::device::DeviceId;
     use crate::dtype::DType;
     use crate::shape::Shape;
@@ -253,6 +257,506 @@ pub(crate) mod host {
         }
     }
 
+    /// 沿 `axis` 取 `[lo, hi)` 段，物化连续行主序副本；输出维度仅该轴变为 `hi − lo`。
+    pub(crate) fn split_slice<E: HostScalar>(
+        src: &Slice<E>,
+        axis: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Slice<E>> {
+        if axis >= src.dims.len() {
+            return Err(FrameError::InvalidState(format!(
+                "split: axis {axis} out of rank {}",
+                src.dims.len()
+            )));
+        }
+        if lo > hi || hi > src.dims[axis] {
+            return Err(FrameError::shape_mismatch(&[src.dims[axis]], &[hi - lo]));
+        }
+        let mut out_dims = src.dims.clone();
+        out_dims[axis] = hi - lo;
+        let out_numel = out_dims.iter().product();
+        let mut coord = vec![0usize; src.dims.len()];
+        let mut elems = Vec::with_capacity(out_numel);
+        for flat in 0..out_numel {
+            unroll_into(&out_dims, flat, &mut coord);
+            coord[axis] += lo;
+            let src_flat = row_major_index(&src.dims, &coord);
+            elems.push(src.elems[src_flat]);
+            coord[axis] -= lo;
+        }
+        Ok(Slice {
+            dims: out_dims,
+            elems,
+        })
+    }
+
+    /// 段表驱动列切：二维宽向量 `[rows, width]` 按八段 `(lo, hi)` 列区间逐段物化。
+    ///
+    /// 输出顺序对齐段表（`MIMO_BLOCK_SEGS`）；各段保持 `[rows, hi − lo]` 展平形态，
+    /// 段内 head / rank / state 维 reshape 与头维广播由编排层重排（D3b 口径见台账）。
+    #[allow(dead_code)] // D3a 八段列切前置件；P1-D4 序列前向编排接线时调用。
+    pub(crate) fn split_projections<E: HostScalar>(
+        src: &Slice<E>,
+        segs: &[(usize, usize)],
+    ) -> Result<Vec<Slice<E>>> {
+        if src.dims.len() != 2 {
+            return Err(mismatch(&[2], &src.dims));
+        }
+        segs.iter()
+            .map(|&(lo, hi)| split_slice(src, 1, lo, hi))
+            .collect()
+    }
+
+    /// 元素守恒重排：行主序元素顺序不变，仅重设维度；元素总数不符拒绝。
+    ///
+    /// 支撑 x/z `[L, d_inner] → [L, N, H]`、B/C `[L, R·G·S] → [L, R, G, S]` 等段内 reshape。
+    #[allow(dead_code)] // D3c 段内重排前置件；P1-D4 序列前向编排接线时调用。
+    pub(crate) fn reshape<E: HostScalar>(src: &Slice<E>, dims: &[usize]) -> Result<Slice<E>> {
+        Shape::new(&src.dims).reshape(dims)?;
+        Ok(Slice {
+            dims: dims.to_vec(),
+            elems: src.elems.clone(),
+        })
+    }
+
+    /// 沿 `axis` 把头维（源维 = 1）复制到 `size`；源维已等于 `size` 直通，其余不符拒绝。
+    ///
+    /// 对齐上游 `expand(-1, -1, nheads, -1)`：B/C 的 group 维、angles 的 head 维按头数广播。
+    #[allow(dead_code)] // D3c 头维广播前置件；P1-D4 序列前向编排接线时调用。
+    pub(crate) fn expand_axis<E: HostScalar>(
+        src: &Slice<E>,
+        axis: usize,
+        size: usize,
+    ) -> Result<Slice<E>> {
+        if axis >= src.dims.len() {
+            return Err(FrameError::InvalidState(format!(
+                "expand: axis {axis} out of rank {}",
+                src.dims.len()
+            )));
+        }
+        let cur = src.dims[axis];
+        if cur != 1 && cur != size {
+            return Err(FrameError::shape_mismatch(&[size], &[cur]));
+        }
+        if cur == size {
+            return Ok(Slice {
+                dims: src.dims.clone(),
+                elems: src.elems.clone(),
+            });
+        }
+        let mut out_dims = src.dims.clone();
+        out_dims[axis] = size;
+        let out_numel = out_dims.iter().product::<usize>();
+        let mut coord = vec![0usize; src.dims.len()];
+        let mut elems = Vec::with_capacity(out_numel);
+        for flat in 0..out_numel {
+            unroll_into(&out_dims, flat, &mut coord);
+            let mut src_coord = coord.clone();
+            src_coord[axis] = 0;
+            let src_flat = row_major_index(&src.dims, &src_coord);
+            elems.push(src.elems[src_flat]);
+        }
+        Ok(Slice {
+            dims: out_dims,
+            elems,
+        })
+    }
+
+    /// MIMO 秩投影（权重 `w [H,R,P]`，对应 `mimo_x / mimo_z / mimo_o`）。
+    ///
+    /// - 展开：`x [L,H,P] → out [L,R,H,P]`，`out[l,r,h,p] = x[l,h,p]·w[h,r,p]`（秩维外积乘）。
+    /// - 压缩：`x [L,R,H,P] → out [L,H,P]`，`out[l,h,p] = Σ_r x[l,r,h,p]·w[h,r,p]`（沿秩维乘加）。
+    ///
+    /// 输入秩决定方向；形状不符返回对账错误，不静默广播。
+    pub(crate) fn mimo_rank_proj<E: HostScalar>(x: &Slice<E>, w: &Slice<E>) -> Result<Slice<E>> {
+        if w.dims.len() != 3 {
+            return Err(mismatch(&[3], &w.dims));
+        }
+        let (h, r, p) = (w.dims[0], w.dims[1], w.dims[2]);
+        match x.dims.len() {
+            3 => {
+                let (l, xh, xp) = (x.dims[0], x.dims[1], x.dims[2]);
+                if (xh, xp) != (h, p) {
+                    return Err(mismatch(&[l, h, p], &x.dims));
+                }
+                let out_dims = vec![l, r, h, p];
+                let mut coord = vec![0usize; 4];
+                let mut elems = Vec::with_capacity(out_dims.iter().product());
+                for flat in 0..elems.capacity() {
+                    unroll_into(&out_dims, flat, &mut coord);
+                    let [ll, rr, hh, pp] = coord[..] else {
+                        unreachable!()
+                    };
+                    let xv = x.elems[row_major_index(&x.dims, &[ll, hh, pp])];
+                    let wv = w.elems[row_major_index(&w.dims, &[hh, rr, pp])];
+                    elems.push(xv * wv);
+                }
+                Ok(Slice {
+                    dims: out_dims,
+                    elems,
+                })
+            }
+            4 => {
+                let (l, xr, xh, xp) = (x.dims[0], x.dims[1], x.dims[2], x.dims[3]);
+                if (xr, xh, xp) != (r, h, p) {
+                    return Err(mismatch(&[l, r, h, p], &x.dims));
+                }
+                let out_dims = vec![l, h, p];
+                let mut coord = vec![0usize; 3];
+                let mut elems = Vec::with_capacity(out_dims.iter().product());
+                for flat in 0..elems.capacity() {
+                    unroll_into(&out_dims, flat, &mut coord);
+                    let [ll, hh, pp] = coord[..] else {
+                        unreachable!()
+                    };
+                    let mut acc = E::zero();
+                    for rr in 0..r {
+                        let xv = x.elems[row_major_index(&x.dims, &[ll, rr, hh, pp])];
+                        let wv = w.elems[row_major_index(&w.dims, &[hh, rr, pp])];
+                        acc = acc + xv * wv;
+                    }
+                    elems.push(acc);
+                }
+                Ok(Slice {
+                    dims: out_dims,
+                    elems,
+                })
+            }
+            rank => Err(FrameError::shape_mismatch(&[3, 4], &[rank])),
+        }
+    }
+
+    /// MIMO 门控压缩组合（单 token 步进，对齐上游非 outproj_norm fused 路径）。
+    ///
+    /// - 输入：`out_r [R,N,H]`（扫描未门控输出）、`z [N,H]`、`zproj [R,N,H]`（`mimo_z`）、
+    ///   `oproj [R,N,H]`（`mimo_o`）。
+    /// - 逐分量（固定 `r,n,h`）：`z_r = z[n,h]·zproj[r,n,h]`；`gate = silu(z_r)`；
+    ///   `gated = out_r[r,n,h]·gate`；`out[n,h] = Σ_r gated[r,n,h]·oproj[r,n,h]`。
+    ///
+    /// z 的秩展开、SiLU 门控与 `mimo_o` 沿秩压缩在此固化为一个参考 oracle；形状不符返回
+    /// 对账错误，不静默广播。outproj_norm 路径下的 gated RMSNorm 门控不在本槽。
+    pub(crate) fn mimo_gate<E: HostScalar>(
+        out_r: &Slice<E>,
+        z: &Slice<E>,
+        zproj: &Slice<E>,
+        oproj: &Slice<E>,
+    ) -> Result<Slice<E>> {
+        if out_r.dims.len() != 3 {
+            return Err(mismatch(&[3], &out_r.dims));
+        }
+        let (r, n, h) = (out_r.dims[0], out_r.dims[1], out_r.dims[2]);
+        if z.dims != vec![n, h] {
+            return Err(mismatch(&[n, h], &z.dims));
+        }
+        for (name, tens) in [("zproj", zproj), ("oproj", oproj)] {
+            if tens.dims != vec![r, n, h] {
+                return Err(mismatch(&[r, n, h], &tens.dims));
+            }
+            let _ = name;
+        }
+        let idx3 = |rr: usize, nn: usize, hh: usize| (rr * n + nn) * h + hh;
+        let idx2 = |nn: usize, hh: usize| nn * h + hh;
+        let mut elems = vec![E::zero(); n * h];
+        for nn in 0..n {
+            for hh in 0..h {
+                let mut acc = E::zero();
+                for rr in 0..r {
+                    let z_r = z.elems[idx2(nn, hh)] * zproj.elems[idx3(rr, nn, hh)];
+                    let gate = silu_value(z_r);
+                    let gated = out_r.elems[idx3(rr, nn, hh)] * gate;
+                    acc = acc + gated * oproj.elems[idx3(rr, nn, hh)];
+                }
+                elems[idx2(nn, hh)] = acc;
+            }
+        }
+        Ok(Slice {
+            dims: vec![n, h],
+            elems,
+        })
+    }
+
+    /// MIMO 单 token 步进权重槽（物理轴序 `[N,R,*]` 由编排内置换到内核槽位 `[R,N,*]`）。
+    #[allow(dead_code)] // P1-B host 编排聚合槽；P1-C 层内逐 token 循环接线时由 nn 层实例装配。
+    pub(crate) struct MimoWeights<E> {
+        pub dt_bias: Slice<E>,
+        pub d: Slice<E>,
+        pub b_norm_w: Slice<E>,
+        pub c_norm_w: Slice<E>,
+        pub mimo_x: Slice<E>,
+        pub mimo_z: Slice<E>,
+        pub mimo_o: Slice<E>,
+    }
+
+    /// MIMO 递归状态四件（读入 / 产出），形状见台账 §28.16。
+    #[allow(dead_code)] // P1-B host 编排状态槽；P1-C 层内逐 token 循环栈上流转时装配。
+    pub(crate) struct MimoStateHost<E> {
+        pub angle: Slice<E>,
+        pub ssm: Slice<E>,
+        pub k: Slice<E>,
+        pub v: Slice<E>,
+    }
+
+    /// 三维 `[N,R,H] → [R,N,H]` 秩维轴置换：物理参数秩维在第 1 轴，喂 scan / gate 内核前
+    /// 秩维提到第 0 轴（对齐上游 `rearrange "h r p -> r h p"`）。元素落新连续行主序。
+    fn transpose_01_3d<E: HostScalar>(src: &Slice<E>) -> Result<Slice<E>> {
+        if src.dims.len() != 3 {
+            return Err(mismatch(&[3], &src.dims));
+        }
+        let (n, r, h) = (src.dims[0], src.dims[1], src.dims[2]);
+        let mut elems = vec![E::zero(); n * r * h];
+        for ni in 0..n {
+            for ri in 0..r {
+                for hi in 0..h {
+                    let from = (ni * r + ri) * h + hi;
+                    let to = (ri * n + ni) * h + hi;
+                    elems[to] = src.elems[from];
+                }
+            }
+        }
+        Ok(Slice {
+            dims: vec![r, n, h],
+            elems,
+        })
+    }
+
+    /// P1-B 单 token 全链 host 编排（台账 §28.17）：预处理三槽 → B/C RMSNorm → RoPE halved
+    /// → 秩维轴序置换 → [`mimo_scan`] 步进 → [`mimo_gate`] 门控压缩；状态经 `st` 读入并回写。
+    ///
+    /// 输入段（单 token）：`x [N,H]`、`z [N,H]`、`b_raw [R,N,S]`、`c_raw [R,N,S]`、
+    /// `dd_dt [N]`、`dd_a [N]`、`trap_raw [N]`、`angles [N,Rd]`。
+    /// 输出：`y [N,H]` 与新四件状态。`bias_q/bias_k` 未入 RoPE 槽（P2），本编排按无 bias 口径。
+    #[allow(dead_code)] // P1-B 单 token host 编排原型；P1-C 接层内逐 token 循环前仅夹具引用。
+    #[allow(clippy::too_many_arguments)] // 八段输入 + 权重槽 + 状态槽按上游 step() 契约固定拆槽。
+    pub(crate) fn mimo_step<E: HostScalar>(
+        x: &Slice<E>,
+        z: &Slice<E>,
+        b_raw: &Slice<E>,
+        c_raw: &Slice<E>,
+        dd_dt: &Slice<E>,
+        dd_a: &Slice<E>,
+        trap_raw: &Slice<E>,
+        angles: &Slice<E>,
+        w: &MimoWeights<E>,
+        st: &MimoStateHost<E>,
+        a_floor: E,
+    ) -> Result<(Slice<E>, MimoStateHost<E>)> {
+        let n = x.dims[0];
+
+        // 预处理：A = clamp_max(−heavy_tail(dd_a), −a_floor)；DT = softplus(dd_dt + dt_bias)；
+        // trap = sigmoid(dd_trap)。
+        let heavy = heavy_tail(dd_a);
+        let neg_floor = -a_floor;
+        let a: Vec<E> = heavy
+            .iter()
+            .map(|&ht| {
+                let neg = -ht;
+                if neg > neg_floor {
+                    neg_floor
+                } else {
+                    neg
+                }
+            })
+            .collect();
+        let dt_pre: Vec<E> = dd_dt
+            .elems
+            .iter()
+            .zip(w.dt_bias.elems.iter())
+            .map(|(&dv, &bias)| dv + bias)
+            .collect();
+        let dt_pre = Slice {
+            dims: dd_dt.dims.clone(),
+            elems: dt_pre,
+        };
+        let dt = softplus(&dt_pre);
+        let trap = sigmoid(trap_raw);
+
+        // B/C RMSNorm（归一化末维 = d_state）。
+        let eps = E::from_f64(1e-5);
+        let b_e = rms_norm(b_raw, &w.b_norm_w, eps)?;
+        let c_e = rms_norm(c_raw, &w.c_norm_w, eps)?;
+        let b_norm = Slice {
+            dims: b_raw.dims.clone(),
+            elems: b_e,
+        };
+        let c_norm = Slice {
+            dims: c_raw.dims.clone(),
+            elems: c_e,
+        };
+
+        // RoPE halved：q=C、k=B；MIMO 不走 pairwise，K 侧无 conjugate（P2 待属性通道透传）。
+        let dt_s = Slice {
+            dims: vec![n],
+            elems: dt,
+        };
+        let (c_rot, b_rot, angle_new) =
+            rope(&c_norm, &b_norm, &st.angle, angles, &dt_s, false, false)?;
+
+        // 秩维轴序置换：mimo_x/z/o `[N,R,H] → [R,N,H]`。
+        let xproj = transpose_01_3d(&w.mimo_x)?;
+        let zproj = transpose_01_3d(&w.mimo_z)?;
+        let oproj = transpose_01_3d(&w.mimo_o)?;
+
+        // scan 梯形三项步进。
+        let a_s = Slice {
+            dims: vec![n],
+            elems: a,
+        };
+        let trap_s = Slice {
+            dims: vec![n],
+            elems: trap,
+        };
+        let ((ssm_dims, ssm_e), (out_dims, out_r_e)) = mimo_scan(
+            &st.ssm, x, &xproj, &b_rot, &st.k, &st.v, &c_rot, &a_s, &dt_s, &trap_s, &w.d,
+        )?;
+        let out_r = Slice {
+            dims: out_dims,
+            elems: out_r_e,
+        };
+        let y = mimo_gate(&out_r, z, &zproj, &oproj)?;
+
+        // 状态回写：angle←angle_new、ssm←new_ssm、k←b_rot、v←x。
+        let new_st = MimoStateHost {
+            angle: angle_new,
+            ssm: Slice {
+                dims: ssm_dims,
+                elems: ssm_e,
+            },
+            k: b_rot,
+            v: Slice {
+                dims: x.dims.clone(),
+                elems: x.elems.clone(),
+            },
+        };
+        Ok((y, new_st))
+    }
+
+    /// 取序列张量 `[L, ...]` 第 `ti` 个 token 的连续子块，去掉首轴；行主序下该行元素连续。
+    fn token<E: HostScalar>(src: &Slice<E>, ti: usize) -> Result<Slice<E>> {
+        if src.dims.is_empty() {
+            return Err(mismatch(&[1], &[]));
+        }
+        let row: usize = src.dims[1..].iter().product();
+        if ti >= src.dims[0] {
+            return Err(FrameError::InvalidState("token slice out of range".into()));
+        }
+        let start = ti * row;
+        let elems = src.elems[start..start + row].to_vec();
+        Ok(Slice {
+            dims: src.dims[1..].to_vec(),
+            elems,
+        })
+    }
+
+    /// P1-C 序列循环编排（台账 §28.17 P1-C）：对整段序列 `[L, ...]` 逐 token 切片，栈上流转
+    /// [`MimoStateHost`] 调 [`mimo_step`]，收集 `y [L,N,H]` 并返回末态。状态在函数内 owned
+    /// 流转，不改 `Layer` 契约；增量推理跨调用缓存入出参仍属 P2。
+    ///
+    /// 序列段形状：`x/z [L,N,H]`、`b_raw/c_raw [L,R,N,S]`、`dd_dt/dd_a/trap_raw [L,N]`、
+    /// `angles [L,N,Rd]`；权重槽与初始状态同 [`mimo_step`]。
+    #[allow(dead_code)] // P1-C 序列循环原型；层前向接线随 MIMO Block 八段切段路径落地。
+    #[allow(clippy::too_many_arguments)] // 八段序列 + 权重槽 + 初始状态按上游 step() 序列契约固定拆槽。
+    pub(crate) fn mimo_step_seq<E: HostScalar>(
+        x: &Slice<E>,
+        z: &Slice<E>,
+        b_raw: &Slice<E>,
+        c_raw: &Slice<E>,
+        dd_dt: &Slice<E>,
+        dd_a: &Slice<E>,
+        trap_raw: &Slice<E>,
+        angles: &Slice<E>,
+        w: &MimoWeights<E>,
+        init: MimoStateHost<E>,
+        a_floor: E,
+    ) -> Result<(Slice<E>, MimoStateHost<E>)> {
+        let l = x.dims[0];
+        let n = x.dims[1];
+        let h = x.dims[2];
+        let mut y_elems = Vec::with_capacity(l * n * h);
+        let mut state = init;
+        for ti in 0..l {
+            let xt = token(x, ti)?;
+            let zt = token(z, ti)?;
+            let bt = token(b_raw, ti)?;
+            let ct = token(c_raw, ti)?;
+            let ddt = token(dd_dt, ti)?;
+            let dda = token(dd_a, ti)?;
+            let trt = token(trap_raw, ti)?;
+            let ang = token(angles, ti)?;
+            let (yt, nxt) = mimo_step(
+                &xt, &zt, &bt, &ct, &ddt, &dda, &trt, &ang, w, &state, a_floor,
+            )?;
+            y_elems.extend_from_slice(&yt.elems);
+            state = nxt;
+        }
+        Ok((
+            Slice {
+                dims: vec![l, n, h],
+                elems: y_elems,
+            },
+            state,
+        ))
+    }
+
+    /// D4 序列前向装配（台账 §28.21 D4）：把八段展平 `[L, width]` 投影段按上游口径重排到
+    /// [`mimo_step_seq`] 契约形状，跑完整段递归扫描与门控压缩。
+    ///
+    /// 段序对齐 `MIMO_BLOCK_SEGS`：`z, x, B, C, dd_dt, dd_A, trap, angles`。重排口径
+    /// （ngroups = 1）：
+    /// - z/x `[L, N·H] → [L, N, H]`；
+    /// - B/C `[L, R·S] → [L, R, 1, S]` 再 group 维复制到 N → `[L, R, N, S]`；
+    /// - dd_dt/dd_A/trap `[L, N]` 直通；
+    /// - angles `[L, Rd] → [L, 1, Rd]` 再头维复制到 N → `[L, N, Rd]`。
+    ///
+    /// `w` 权重槽与初始状态同 [`mimo_step`]；返回 `y [L, N, H]` 与末态。ngroups > 1 的
+    /// group-head 对齐、`bias_q/bias_k` 前置加法仍属 P2 残余，不在本装配内展开。
+    #[allow(dead_code)] // D4 序列前向装配；层 forward_one stateful 通道（D5）落地后接线。
+    #[allow(clippy::too_many_arguments)] // 八段 + 几何 + 权重 + 状态按上游 step() 序列契约固定拆槽。
+    pub(crate) fn mimo_block_seq<E: HostScalar>(
+        parts: &[Slice<E>],
+        head: usize,
+        rank: usize,
+        state: usize,
+        headdim: usize,
+        rope_angles: usize,
+        w: &MimoWeights<E>,
+        init: MimoStateHost<E>,
+        a_floor: E,
+    ) -> Result<(Slice<E>, MimoStateHost<E>)> {
+        if parts.len() != MIMO_BLOCK_SEG_COUNT {
+            return Err(FrameError::shape_mismatch(
+                &[MIMO_BLOCK_SEG_COUNT],
+                &[parts.len()],
+            ));
+        }
+        let l = parts[0].dims[0];
+        let widths = [
+            head * headdim,
+            head * headdim,
+            rank * state,
+            rank * state,
+            head,
+            head,
+            head,
+            rope_angles,
+        ];
+        for (part, &want) in parts.iter().zip(widths.iter()) {
+            if part.dims.len() != 2 || part.dims[1] != want {
+                return Err(FrameError::shape_mismatch(&[want], &part.dims));
+            }
+        }
+
+        let z = reshape(&parts[0], &[l, head, headdim])?;
+        let x = reshape(&parts[1], &[l, head, headdim])?;
+        let b = expand_axis(&reshape(&parts[2], &[l, rank, 1, state])?, 2, head)?;
+        let c = expand_axis(&reshape(&parts[3], &[l, rank, 1, state])?, 2, head)?;
+        let angles = expand_axis(&reshape(&parts[7], &[l, 1, rope_angles])?, 1, head)?;
+
+        mimo_step_seq(
+            &x, &z, &b, &c, &parts[4], &parts[5], &parts[6], &angles, w, init, a_floor,
+        )
+    }
+
     /// 从视图解码为物化向量；尊重步长与元素偏移。设备侧不透明存储在此显式拒绝。
     pub(crate) fn read_view<E: HostScalar>(view: &TensorView) -> Result<Slice<E>> {
         let bytes = view.storage().host_bytes().ok_or_else(|| {
@@ -436,10 +940,16 @@ pub(crate) mod host {
         Ok((out_dims, av, bv))
     }
 
+    /// SiLU 标量闭式：`x · sigmoid(x) = x / (1 + exp(−x))`。逐元素 helper 与组合内核共用，
+    /// 避免在门控编排里拼第二份激活实现。
+    pub(crate) fn silu_value<E: Float>(v: E) -> E {
+        let one = E::one();
+        v / (one + (-v).exp())
+    }
+
     /// SiLU：`x · sigmoid(x)`。
     pub(crate) fn silu<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
-        let one = E::one();
-        x.elems.iter().map(|&v| v / (one + (-v).exp())).collect()
+        x.elems.iter().map(|&v| silu_value(v)).collect()
     }
 
     /// SiLU 反传：`∂out/∂x = σ(x)·(1 + x·(1 − σ(x)))`；`grad_x = grad_out · 该导数`。
@@ -454,6 +964,56 @@ pub(crate) mod host {
                 g * deriv
             })
             .collect()
+    }
+
+    /// Softplus：`ln(1 + e^x)`，用于 `DT = softplus(dd_dt + dt_bias)`。
+    pub(crate) fn softplus<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
+        x.elems.iter().map(|&v| v.exp().ln_1p()).collect()
+    }
+
+    /// Sigmoid：`1 / (1 + e^{-x})`，用于 Mamba-3 `trap` 两端点门。
+    pub(crate) fn sigmoid<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
+        let one = E::one();
+        x.elems.iter().map(|&v| one / (one + (-v).exp())).collect()
+    }
+
+    /// Heavy-tail 激活（Mamba-3 数据依赖 `A`）：`x ≥ 0 → 1 + x`；`x < 0 → 1 / (1 − x)`。
+    pub(crate) fn heavy_tail<E: HostScalar>(x: &Slice<E>) -> Vec<E> {
+        let one = E::one();
+        x.elems
+            .iter()
+            .map(|&v| {
+                if v >= E::zero() {
+                    one + v
+                } else {
+                    one / (one - v)
+                }
+            })
+            .collect()
+    }
+
+    /// 两端点线性混合（Mamba-3 trapezoidal 双端点）：`out = trap·cur + (1−trap)·prev`。
+    /// 三输入按尾部维度广播对齐；`trap ∈ [0,1]`（上游经 sigmoid 产出）。与上游 TileLang
+    /// kernel 的配对次序以参考档标准双端点插值为准，内核对账见台账边界登记。
+    pub(crate) fn trap_mix<E: HostScalar>(
+        trap: &Slice<E>,
+        cur: &Slice<E>,
+        prev: &Slice<E>,
+    ) -> Result<(Vec<usize>, Vec<E>)> {
+        let out_dims = broadcast_dims(&trap.dims, &cur.dims)?;
+        let out_dims = broadcast_dims(&out_dims, &prev.dims)?;
+        let numel = out_dims.iter().product();
+        let one = E::one();
+        let mut out = Vec::with_capacity(numel);
+        let mut coord = vec![0usize; out_dims.len()];
+        for flat in 0..numel {
+            unroll_into(&out_dims, flat, &mut coord);
+            let t = index_broadcast(trap, &coord)?;
+            let c = index_broadcast(cur, &coord)?;
+            let p = index_broadcast(prev, &coord)?;
+            out.push(t * c + (one - t) * p);
+        }
+        Ok((out_dims, out))
     }
 
     /// 归一化缺省 ε：层结构可在属性表配 eps，但擦除态内核接缝尚未透传属性（P2 类型化缓冲
@@ -968,6 +1528,240 @@ pub(crate) mod host {
         }
         Ok((out_dims, out))
     }
+
+    /// 一组参考输出缓冲：形状 + 物化元素（状态 / 输出各一份）。
+    pub(crate) type ScanBuffers<E> = (Vec<usize>, Vec<E>);
+
+    /// Mamba-3 MIMO 梯形三项状态扫描（单 token 步进，主机 oracle，对齐台账 §28.11）。
+    ///
+    /// 维度记法：`N`=head，`H`=headdim，`S`=d_state，`R`=mimo_rank。
+    /// - `state [N,H,S]` 当前递归状态；`x [N,H]` 当前 token x；`xproj [R,N,H]`（`mimo_x`）；
+    /// - `b [R,N,S]` 当前 B（已加 bias / RMSNorm / RoPE）；`b_prev [R,N,S]` 上一 token B
+    ///   （K_state）；`x_prev [N,H]` 上一 token x（V_state）；`c [R,N,S]` 当前 C；
+    /// - `a/dt/trap/d [N]`：状态系数、步长、梯形权重 λ、D skip 增益。
+    ///
+    /// 逐分量（固定 `n,h,s,r`）：
+    /// ```text
+    /// alpha = exp(a[n]·dt[n])；beta = (1−trap[n])·dt[n]·alpha；gamma = trap[n]·dt[n]
+    /// x_vals[r,n,h]  = x[n,h]·xproj[r,n,h]；xs_vals[r,n,h] = x_prev[n,h]·xproj[r,n,h]
+    /// new_state[n,h,s] = alpha·state[n,h,s]
+    ///   + Σ_r gamma·x_vals[r,n,h]·b[r,n,s]
+    ///   + Σ_r beta·xs_vals[r,n,h]·b_prev[r,n,s]
+    /// out_r[r,n,h] = Σ_s new_state[n,h,s]·c[r,n,s] + d[n]·x_vals[r,n,h]
+    /// ```
+    /// 输出 `new_state [N,H,S]` 与未门控、未压缩的 `out_r [R,N,H]`；z 门控（SiLU）与
+    /// `mimo_o` 秩压缩由上层经 `Silu`/`Mul`/`MimoRankProj` 编排。形状不符返回对账错误，
+    /// 不静默广播。
+    // 十一槽对齐上游 `selective_state_update_fused_ref_v2` 单 token 步进契约（状态 / 当前与
+    // 上一 token 的 x、B、C、秩投影、a/dt/trap/d），槽位由公式固定，不合并打包。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mimo_scan<E: HostScalar>(
+        state: &Slice<E>,
+        x: &Slice<E>,
+        xproj: &Slice<E>,
+        b: &Slice<E>,
+        b_prev: &Slice<E>,
+        x_prev: &Slice<E>,
+        c: &Slice<E>,
+        a: &Slice<E>,
+        dt: &Slice<E>,
+        trap: &Slice<E>,
+        d: &Slice<E>,
+    ) -> Result<(ScanBuffers<E>, ScanBuffers<E>)> {
+        if state.dims.len() != 3 {
+            return Err(mismatch(&[3], &state.dims));
+        }
+        let (n, h, s) = (state.dims[0], state.dims[1], state.dims[2]);
+        if x.dims != vec![n, h] || x_prev.dims != vec![n, h] {
+            return Err(mismatch(&[n, h], &x.dims));
+        }
+        if xproj.dims.len() != 3 {
+            return Err(mismatch(&[3], &xproj.dims));
+        }
+        let r = xproj.dims[0];
+        if xproj.dims[1] != n || xproj.dims[2] != h {
+            return Err(mismatch(&[r, n, h], &xproj.dims));
+        }
+        for (name, tens) in [("b", b), ("b_prev", b_prev), ("c", c)] {
+            if tens.dims != vec![r, n, s] {
+                return Err(mismatch(&[r, n, s], &tens.dims));
+            }
+            let _ = name;
+        }
+        for (name, tens) in [("a", a), ("dt", dt), ("trap", trap), ("d", d)] {
+            if tens.dims != vec![n] {
+                return Err(mismatch(&[n], &tens.dims));
+            }
+            let _ = name;
+        }
+
+        let zero = E::zero();
+        let one = E::one();
+        let mut new_state = vec![zero; n * h * s];
+        let mut out_r = vec![zero; r * n * h];
+
+        let idx_state = |nn: usize, hh: usize, ss: usize| (nn * h + hh) * s + ss;
+        let idx_x = |nn: usize, hh: usize| nn * h + hh;
+        let idx_xproj = |rr: usize, nn: usize, hh: usize| (rr * n + nn) * h + hh;
+        let idx_b = |rr: usize, nn: usize, ss: usize| (rr * n + nn) * s + ss;
+
+        for nn in 0..n {
+            let alpha = (a.elems[nn] * dt.elems[nn]).exp();
+            let beta = (one - trap.elems[nn]) * dt.elems[nn] * alpha;
+            let gamma = trap.elems[nn] * dt.elems[nn];
+
+            // 当前 / 上一 token 的秩展开 x_vals、xs_vals（按 head·headdim 缓存，避免重复外积）。
+            let mut x_vals = vec![zero; r * h];
+            let mut xs_vals = vec![zero; r * h];
+            for rr in 0..r {
+                for hh in 0..h {
+                    let xv = x.elems[idx_x(nn, hh)] * xproj.elems[idx_xproj(rr, nn, hh)];
+                    x_vals[rr * h + hh] = xv;
+                    xs_vals[rr * h + hh] =
+                        x_prev.elems[idx_x(nn, hh)] * xproj.elems[idx_xproj(rr, nn, hh)];
+                }
+            }
+
+            for hh in 0..h {
+                for ss in 0..s {
+                    let mut v = alpha * state.elems[idx_state(nn, hh, ss)];
+                    for rr in 0..r {
+                        v = v + gamma * x_vals[rr * h + hh] * b.elems[idx_b(rr, nn, ss)];
+                        v = v + beta * xs_vals[rr * h + hh] * b_prev.elems[idx_b(rr, nn, ss)];
+                    }
+                    new_state[idx_state(nn, hh, ss)] = v;
+                }
+            }
+
+            for rr in 0..r {
+                for hh in 0..h {
+                    let mut acc = zero;
+                    for ss in 0..s {
+                        acc = acc + new_state[idx_state(nn, hh, ss)] * c.elems[idx_b(rr, nn, ss)];
+                    }
+                    out_r[idx_xproj(rr, nn, hh)] = acc + d.elems[nn] * x_vals[rr * h + hh];
+                }
+            }
+        }
+
+        Ok(((vec![n, h, s], new_state), (vec![r, n, h], out_r)))
+    }
+
+    /// RoPE 成对旋转 + 角度状态累积（Mamba-3 Q/K 旋转，主机 oracle，对齐台账 §28.11 ②）。
+    ///
+    /// 维度：`R`=mimo_rank，`N`=head，`D`=headdim，`S`=rope_angles（`rotary_dim/2`）。
+    /// - `q/k [R,N,D]`；`angle_state/angle_proj [N,S]`；`dt [N]`。
+    /// - `angle = angle_state + tanh(angle_proj)·dt·π`；`cos/sin` 由 angle 求；`conjugate` 时
+    ///   `sin` 取负。
+    /// - `pairwise=true`：交错配对 `(2j,2j+1)`，仅前 `2S` 维旋转，其余直通；
+    ///   `pairwise=false`（halved）：前半 `j` 与后半 `half+j` 配对，超出 `S` 的维垫
+    ///   `cos=1, sin=0` 恒等。
+    ///
+    /// 输出 `(q_out, k_out, angle_new)`，形状同输入。bias 前置加法（`bias_q/bias_k`）未纳入
+    /// 本槽，由层外预处理完成；`conjugate` 口径就位，当前内核固定 `false`（K 侧共轭待属性通道接线）。
+    pub(crate) fn rope<E: HostScalar>(
+        q: &Slice<E>,
+        k: &Slice<E>,
+        angle_state: &Slice<E>,
+        angle_proj: &Slice<E>,
+        dt: &Slice<E>,
+        pairwise: bool,
+        conjugate: bool,
+    ) -> Result<(Slice<E>, Slice<E>, Slice<E>)> {
+        if q.dims.len() != 3 || k.dims != q.dims {
+            return Err(mismatch(&[3], &q.dims));
+        }
+        let (r, n, d) = (q.dims[0], q.dims[1], q.dims[2]);
+        if d % 2 != 0 {
+            return Err(FrameError::InvalidState(
+                "rope: headdim must be even".into(),
+            ));
+        }
+        if angle_state.dims.len() != 2 || angle_proj.dims != angle_state.dims {
+            return Err(mismatch(&[2], &angle_state.dims));
+        }
+        let s = angle_state.dims[1];
+        if angle_state.dims[0] != n || dt.dims != vec![n] {
+            return Err(mismatch(&[n], &dt.dims));
+        }
+        if 2 * s > d {
+            return Err(mismatch(&[d], &[2 * s]));
+        }
+
+        let pi = E::from_f64(std::f64::consts::PI);
+        let mut cos: Vec<Vec<E>> = vec![vec![E::zero(); s]; n];
+        let mut sin: Vec<Vec<E>> = vec![vec![E::zero(); s]; n];
+        let mut angle_new = vec![E::zero(); n * s];
+        for nn in 0..n {
+            for ss in 0..s {
+                let ap = angle_proj.elems[nn * s + ss].tanh();
+                let ang = angle_state.elems[nn * s + ss] + ap * dt.elems[nn] * pi;
+                angle_new[nn * s + ss] = ang;
+                let sn = if conjugate {
+                    E::zero() - ang.sin()
+                } else {
+                    ang.sin()
+                };
+                cos[nn][ss] = ang.cos();
+                sin[nn][ss] = sn;
+            }
+        }
+
+        let half = d / 2;
+        let rotate = |xx: &Slice<E>| -> Vec<E> {
+            let mut out = vec![E::zero(); r * n * d];
+            for rr in 0..r {
+                for nn in 0..n {
+                    if pairwise {
+                        for dd in 0..d {
+                            let flat = (rr * n + nn) * d + dd;
+                            if dd < 2 * s {
+                                let j = dd / 2;
+                                let c = cos[nn][j];
+                                let sg = sin[nn][j];
+                                let x0 = xx.elems[(rr * n + nn) * d + 2 * j];
+                                let x1 = xx.elems[(rr * n + nn) * d + 2 * j + 1];
+                                out[flat] = if dd % 2 == 0 {
+                                    x0 * c - x1 * sg
+                                } else {
+                                    x0 * sg + x1 * c
+                                };
+                            } else {
+                                out[flat] = xx.elems[flat];
+                            }
+                        }
+                    } else {
+                        for j in 0..half {
+                            let c = if j < s { cos[nn][j] } else { E::one() };
+                            let sg = if j < s { sin[nn][j] } else { E::zero() };
+                            let x0 = xx.elems[(rr * n + nn) * d + j];
+                            let x1 = xx.elems[(rr * n + nn) * d + half + j];
+                            out[(rr * n + nn) * d + j] = x0 * c - x1 * sg;
+                            out[(rr * n + nn) * d + half + j] = x0 * sg + x1 * c;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let q_out = rotate(q);
+        let k_out = rotate(k);
+        Ok((
+            Slice {
+                dims: q.dims.clone(),
+                elems: q_out,
+            },
+            Slice {
+                dims: k.dims.clone(),
+                elems: k_out,
+            },
+            Slice {
+                dims: angle_state.dims.clone(),
+                elems: angle_new,
+            },
+        ))
+    }
 }
 
 mod kernels {
@@ -977,10 +1771,11 @@ mod kernels {
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
 
     use super::host::{
-        arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv, layer_norm,
-        layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, read_ids, read_view, reduce_to,
-        rms_norm, rms_norm_grad, silu, silu_grad, softmax, softmax_grad, ssm_scan, unary,
-        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        arity, binary, conv1d_causal, embedding, embedding_grad, gelu, gelu_grad, gemv, heavy_tail,
+        layer_norm, layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate,
+        mimo_rank_proj, mimo_scan, read_ids, read_view, reduce_to, rms_norm, rms_norm_grad, rope,
+        sigmoid, silu, silu_grad, softmax, softmax_grad, softplus, split_slice, ssm_scan, trap_mix,
+        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -1302,6 +2097,12 @@ mod kernels {
     } else {
         r
     });
+    ref_binary!(
+        RefClampMax,
+        OpKind::ClampMax,
+        "clamp_max",
+        |l, r| if l > r { r } else { l }
+    );
     ref_unary!(RefRecip, OpKind::Recip, "recip", |v| E::one() / v);
 
     /// Add 反向：两输入梯度均为上游梯度；广播维按分量求和归约到输入形状。
@@ -1732,6 +2533,35 @@ mod kernels {
         }
     }
 
+    macro_rules! unary_activation {
+        ($struct:ident, $kind:expr, $name:expr, $helper:ident) => {
+            pub(crate) struct $struct;
+
+            impl ReferenceKernel for $struct {
+                fn kind(&self) -> OpKind {
+                    $kind
+                }
+
+                fn run_typed<E: HostScalar>(
+                    &self,
+                    inputs: &[TensorView],
+                    ctx: &dyn ExecutionContext,
+                ) -> Result<Vec<TensorView>> {
+                    let [x] = inputs else {
+                        return Err(arity($name, 1, inputs.len()));
+                    };
+                    let a = read_view::<E>(x)?;
+                    let out = $helper(&a);
+                    Ok(vec![write_view(&a.dims, &out, ctx.device())?])
+                }
+            }
+        };
+    }
+
+    unary_activation!(RefSoftplus, OpKind::Softplus, "softplus", softplus);
+    unary_activation!(RefSigmoid, OpKind::Sigmoid, "sigmoid", sigmoid);
+    unary_activation!(RefHeavyTail, OpKind::HeavyTail, "heavy_tail", heavy_tail);
+
     /// GELU 反向：`grad_x = grad_out · (0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π))`，saved 为前向输入 `x`。
     pub(crate) struct GeluAdjoint;
 
@@ -1817,15 +2647,216 @@ mod kernels {
             Ok(vec![write_view(&dims, &out, ctx.device())?])
         }
     }
+
+    /// Mamba-3 MIMO 梯形三项扫描参考内核：十一槽 `[state, x, xproj, b, b_prev, x_prev,
+    /// c, a, dt, trap, d]`，输出 `[new_state, out_r]`；形状见 [`mimo_scan`]。
+    pub(crate) struct RefMimoScan;
+
+    impl ReferenceKernel for RefMimoScan {
+        fn kind(&self) -> OpKind {
+            OpKind::MimoScan
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d] = inputs else {
+                return Err(arity("mimo_scan", 11, inputs.len()));
+            };
+            let state = read_view::<E>(state)?;
+            let x = read_view::<E>(x)?;
+            let xproj = read_view::<E>(xproj)?;
+            let b = read_view::<E>(b)?;
+            let b_prev = read_view::<E>(b_prev)?;
+            let x_prev = read_view::<E>(x_prev)?;
+            let c = read_view::<E>(c)?;
+            let a = read_view::<E>(a)?;
+            let dt = read_view::<E>(dt)?;
+            let trap = read_view::<E>(trap)?;
+            let d = read_view::<E>(d)?;
+            let ((st_dims, st), (out_dims, out)) = mimo_scan(
+                &state, &x, &xproj, &b, &b_prev, &x_prev, &c, &a, &dt, &trap, &d,
+            )?;
+            let st_view = write_view(&st_dims, &st, ctx.device())?;
+            let out_view = write_view(&out_dims, &out, ctx.device())?;
+            Ok(vec![st_view, out_view])
+        }
+    }
+
+    /// RoPE 成对旋转参考内核（交错 pairwise，SISO 口径）：五槽
+    /// `[q, k, angle_state, angle_proj, dt]`，输出 `[q_out, k_out, angle_new]`；形状见 [`rope`]。
+    pub(crate) struct RefRopePairwise;
+
+    impl ReferenceKernel for RefRopePairwise {
+        fn kind(&self) -> OpKind {
+            OpKind::RoPE
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [q, k, angle_state, angle_proj, dt] = inputs else {
+                return Err(arity("rope", 5, inputs.len()));
+            };
+            let q = read_view::<E>(q)?;
+            let k = read_view::<E>(k)?;
+            let angle_state = read_view::<E>(angle_state)?;
+            let angle_proj = read_view::<E>(angle_proj)?;
+            let dt = read_view::<E>(dt)?;
+            let (q_out, k_out, angle_new) =
+                rope(&q, &k, &angle_state, &angle_proj, &dt, true, false)?;
+            let qv = write_view(&q_out.dims, &q_out.elems, ctx.device())?;
+            let kv = write_view(&k_out.dims, &k_out.elems, ctx.device())?;
+            let av = write_view(&angle_new.dims, &angle_new.elems, ctx.device())?;
+            Ok(vec![qv, kv, av])
+        }
+    }
+
+    /// RoPE 成对旋转参考内核（halved 半段配对，MIMO 口径）：槽序与输出同 [`RefRopePairwise`]。
+    pub(crate) struct RefRopeHalved;
+
+    impl ReferenceKernel for RefRopeHalved {
+        fn kind(&self) -> OpKind {
+            OpKind::RoPE
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [q, k, angle_state, angle_proj, dt] = inputs else {
+                return Err(arity("rope", 5, inputs.len()));
+            };
+            let q = read_view::<E>(q)?;
+            let k = read_view::<E>(k)?;
+            let angle_state = read_view::<E>(angle_state)?;
+            let angle_proj = read_view::<E>(angle_proj)?;
+            let dt = read_view::<E>(dt)?;
+            let (q_out, k_out, angle_new) =
+                rope(&q, &k, &angle_state, &angle_proj, &dt, false, false)?;
+            let qv = write_view(&q_out.dims, &q_out.elems, ctx.device())?;
+            let kv = write_view(&k_out.dims, &k_out.elems, ctx.device())?;
+            let av = write_view(&angle_new.dims, &angle_new.elems, ctx.device())?;
+            Ok(vec![qv, kv, av])
+        }
+    }
+
+    /// 段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 `[lo, hi)` 连续副本。
+    pub(crate) struct RefSplit;
+
+    impl ReferenceKernel for RefSplit {
+        fn kind(&self) -> OpKind {
+            OpKind::Split
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [x, bounds] = inputs else {
+                return Err(arity("split", 2, inputs.len()));
+            };
+            let ids = read_ids(bounds)?;
+            let [axis, lo, hi] = ids[..] else {
+                return Err(FrameError::InvalidState(
+                    "split bounds must be [axis, lo, hi]".into(),
+                ));
+            };
+            let src = read_view::<E>(x)?;
+            let out = split_slice(&src, axis, lo, hi)?;
+            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+        }
+    }
+
+    /// MIMO 秩投影参考内核：`[x, weight]`，方向由 `x` 秩决定（展开 3D→4D / 压缩 4D→3D）。
+    pub(crate) struct RefMimoRankProj;
+
+    impl ReferenceKernel for RefMimoRankProj {
+        fn kind(&self) -> OpKind {
+            OpKind::MimoRankProj
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [x, weight] = inputs else {
+                return Err(arity("mimo_rank_proj", 2, inputs.len()));
+            };
+            let x = read_view::<E>(x)?;
+            let w = read_view::<E>(weight)?;
+            let out = mimo_rank_proj(&x, &w)?;
+            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+        }
+    }
+
+    /// MIMO 门控压缩参考内核：四槽 `[out_r, z, zproj, oproj]`，输出 `[out]`；形状见
+    /// [`mimo_gate`]。z 秩展开 → SiLU 门控 → `mimo_o` 沿秩压缩。
+    pub(crate) struct RefMimoGate;
+
+    impl ReferenceKernel for RefMimoGate {
+        fn kind(&self) -> OpKind {
+            OpKind::MimoGate
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [out_r, z, zproj, oproj] = inputs else {
+                return Err(arity("mimo_gate", 4, inputs.len()));
+            };
+            let out_r = read_view::<E>(out_r)?;
+            let z = read_view::<E>(z)?;
+            let zproj = read_view::<E>(zproj)?;
+            let oproj = read_view::<E>(oproj)?;
+            let out = mimo_gate(&out_r, &z, &zproj, &oproj)?;
+            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
+        }
+    }
+
+    /// 两端点线性混合参考内核：`[trap, cur, prev] → trap·cur + (1−trap)·prev`。
+    pub(crate) struct RefTrapMix;
+
+    impl ReferenceKernel for RefTrapMix {
+        fn kind(&self) -> OpKind {
+            OpKind::TrapMix
+        }
+
+        fn run_typed<E: HostScalar>(
+            &self,
+            inputs: &[TensorView],
+            ctx: &dyn ExecutionContext,
+        ) -> Result<Vec<TensorView>> {
+            let [trap, cur, prev] = inputs else {
+                return Err(arity("trap_mix", 3, inputs.len()));
+            };
+            let trap = read_view::<E>(trap)?;
+            let cur = read_view::<E>(cur)?;
+            let prev = read_view::<E>(prev)?;
+            let out = trap_mix(&trap, &cur, &prev)?;
+            Ok(vec![write_view(&out.0, &out.1, ctx.device())?])
+        }
+    }
 }
 
 mod bridge {
     //! 装配桥：把单态 [`ReferenceKernel`] 接到擦除态 [`Kernel`] 注册表，并登记参考档回退实现。
 
     use super::kernels::{
-        RefAdd, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv,
-        RefLayerNorm, RefMatmul, RefMaximum, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
-        RefScale, RefSilu, RefSoftmax, RefSqrt, RefSsmScan, RefSub, ReferenceKernel,
+        RefAdd, RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu,
+        RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
+        RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
+        RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
+        RefSub, RefTrapMix, ReferenceKernel,
     };
     use crate::api::ExecutionContext;
     use crate::api::{Kernel, OpKey, Operator};
@@ -1872,16 +2903,17 @@ mod bridge {
             inputs: &[TensorView],
         ) -> Result<Vec<TensorView>> {
             // 标量类型取首个浮点槽位：embedding 等算子首槽是 I32 索引，权重槽才是 HostScalar；
+            // 窄浮点（F16 / BF16）一并视为可解码槽，由 `read_view` 按存储 dtype 解进 f32 轨；
             // 全非标量时回退首输入，保留原不支持 dtype 报错口径。
             let scalar = inputs
                 .iter()
                 .map(TensorView::dtype)
-                .find(|&d| matches!(d, DType::F32 | DType::F64))
+                .find(|&d| matches!(d, DType::F32 | DType::F64 | DType::F16 | DType::BF16))
                 .or_else(|| inputs.first().map(TensorView::dtype))
                 .unwrap_or(DType::F32);
             match scalar {
-                DType::F32 => self.op.run_typed::<f32>(inputs, ctx),
                 DType::F64 => self.op.run_typed::<f64>(inputs, ctx),
+                DType::F32 | DType::F16 | DType::BF16 => self.op.run_typed::<f32>(inputs, ctx),
                 other => Err(FrameError::UnsupportedDtype(other.as_str())),
             }
         }
@@ -1937,6 +2969,7 @@ mod bridge {
             ("ref-sqrt", RefSqrt),
             ("ref-recip", RefRecip),
             ("ref-maximum", RefMaximum),
+            ("ref-clamp-max", RefClampMax),
             ("ref-silu", RefSilu),
             ("ref-rms-norm", RefRmsNorm),
             ("ref-layer-norm", RefLayerNorm),
@@ -1945,6 +2978,16 @@ mod bridge {
             ("ref-embedding", RefEmbedding),
             ("ref-conv1d-causal", RefConv1dCausal),
             ("ref-ssm-scan", RefSsmScan),
+            ("ref-mimo-scan", RefMimoScan),
+            ("ref-rope-pairwise", RefRopePairwise),
+            ("ref-rope-halved", RefRopeHalved),
+            ("ref-split", RefSplit),
+            ("ref-softplus", RefSoftplus),
+            ("ref-heavy-tail", RefHeavyTail),
+            ("ref-sigmoid", RefSigmoid),
+            ("ref-mimo-rank-proj", RefMimoRankProj),
+            ("ref-mimo-gate", RefMimoGate),
+            ("ref-trap-mix", RefTrapMix),
         )
     }
 
@@ -2137,10 +3180,10 @@ mod compare {
 
     #[cfg(test)]
     mod tests {
-        use crate::reference::host::read_view;
         use super::*;
         use crate::device::DeviceId;
         use crate::dtype::DType;
+        use crate::reference::host::read_view;
         use crate::shape::Shape;
         use crate::storage::Storage;
 
@@ -2286,12 +3329,18 @@ pub use compare::{allclose, compare, CompareReport, Mismatch};
 mod tests {
     use super::bridge::{reference_factory, register_kernels, register_reference, HostKernel};
     use super::host::read_view;
+    use super::host::{
+        expand_axis, mimo_block_seq, mimo_step, mimo_step_seq, reshape, split_projections,
+        MimoStateHost, MimoWeights,
+    };
     use super::kernels::ReferenceKernel;
     use super::kernels::{
         AddAdjoint, EmbeddingAdjoint, LayerNormAdjoint, MatmulAdjoint, MulAdjoint, RefAdd,
-        RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv, RefLayerNorm,
-        RefMatmul, RefMaximum, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefScale, RefSilu,
-        RefSoftmax, RefSqrt, RefSsmScan, RefSub, RmsNormAdjoint, SoftmaxAdjoint,
+        RefClampMax, RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv,
+        RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj,
+        RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise,
+        RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
+        RefSub, RefTrapMix, RmsNormAdjoint, SoftmaxAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -2397,14 +3446,24 @@ mod tests {
             OpKind::Sqrt,
             OpKind::Recip,
             OpKind::Maximum,
+            OpKind::ClampMax,
             OpKind::Silu,
             OpKind::RmsNorm,
             OpKind::LayerNorm,
             OpKind::Softmax,
             OpKind::Gelu,
             OpKind::Embedding,
+            OpKind::RoPE,
             OpKind::Conv1dCausal,
             OpKind::SsmScan,
+            OpKind::MimoScan,
+            OpKind::Split,
+            OpKind::Softplus,
+            OpKind::HeavyTail,
+            OpKind::Sigmoid,
+            OpKind::MimoRankProj,
+            OpKind::MimoGate,
+            OpKind::TrapMix,
         ];
         for kind in implemented {
             assert!(
@@ -2418,7 +3477,6 @@ mod tests {
 
         let unimplemented = [
             OpKind::Attention,
-            OpKind::RoPE,
             OpKind::RouteTopK,
             OpKind::Quantize,
             OpKind::Dequantize,
@@ -2741,6 +3799,29 @@ mod tests {
         assert_eq!(read_f32(&out[0]), &[5.0, 7.0, 2.0]);
     });
 
+    crate::rstest!(reference_clamp_max_truncates_to_cap, [] {
+        // A 阈值截断：A ≤ −A_floor（cap 为负上限）；比 cap 更接近 0 的元素被截到 cap。
+        let x = view_f32(&[3], &[-1.0, -0.00005, -0.5]);
+        let cap = view_f32(&[1], &[-0.0001]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefClampMax
+            .run_typed::<f32>(&[x, cap], &ctx)
+            .expect("clamp_max runs");
+        assert_eq!(read_f32(&out[0]), &[-1.0, -0.0001, -0.5]);
+    });
+
+    crate::rstest!(reference_trap_mix_blends_two_endpoints, [] {
+        // 双端点插值：trap=0 取 prev，trap=1 取 cur，trap=0.5 等权。
+        let trap = view_f32(&[3], &[0.5, 0.0, 1.0]);
+        let cur = view_f32(&[3], &[2.0, 4.0, 6.0]);
+        let prev = view_f32(&[3], &[10.0, 20.0, 30.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefTrapMix
+            .run_typed::<f32>(&[trap, cur, prev], &ctx)
+            .expect("trap_mix runs");
+        assert_eq!(read_f32(&out[0]), &[6.0, 20.0, 6.0]);
+    });
+
     crate::rstest!(reference_silu_matches_sigmoid_gate, [] {
         let x = view_f32(&[2], &[0.0, 1.0]);
         let ctx = crate::test::fixture_cpu_ctx();
@@ -2881,22 +3962,572 @@ mod tests {
         assert!((values[1] - 1.606_530_7).abs() < 1e-5);
     });
 
+    crate::rstest!(reference_mimo_scan_trapezoidal_three_terms_with_skip, [] {
+        // N=H=S=R=1；α=e^{-0.5}，β=(1−λ)Δα=0.25α，γ=λΔ=0.25，D skip=0.25·x_vals。
+        // new_state = α·0.5 + γ·x·b + β·xs·b_prev；out_r = new_state·c + d·x_vals。
+        let state = view_f32(&[1, 1, 1], &[0.5]);
+        let x = view_f32(&[1, 1], &[2.0]);
+        let xproj = view_f32(&[1, 1, 1], &[1.0]);
+        let b = view_f32(&[1, 1, 1], &[3.0]);
+        let b_prev = view_f32(&[1, 1, 1], &[4.0]);
+        let x_prev = view_f32(&[1, 1], &[5.0]);
+        let c = view_f32(&[1, 1, 1], &[6.0]);
+        let a = view_f32(&[1], &[-1.0]);
+        let dt = view_f32(&[1], &[0.5]);
+        let trap = view_f32(&[1], &[0.5]);
+        let d = view_f32(&[1], &[0.25]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefMimoScan
+            .run_typed::<f32>(
+                &[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d],
+                &ctx,
+            )
+            .expect("mimo_scan runs");
+        assert_eq!(out[0].shape().dims(), &[1, 1, 1]);
+        assert_eq!(out[1].shape().dims(), &[1, 1, 1]);
+        let new_state = read_f32(&out[0]);
+        let out_r = read_f32(&out[1]);
+        let alpha = (-0.5_f32).exp();
+        let expect_state = alpha * 0.5 + 0.25 * 2.0 * 3.0 + 0.25 * alpha * 5.0 * 4.0;
+        let expect_out = expect_state * 6.0 + 0.25 * 2.0;
+        assert!((new_state[0] - expect_state).abs() < 1e-5);
+        assert!((out_r[0] - expect_out).abs() < 1e-4);
+    });
+
+    crate::rstest!(reference_mimo_scan_sums_over_rank_and_reads_per_rank, [] {
+        // N=H=S=1、R=2；trap=1 → β=0，上一端点项消去退化为当前端点 Euler。
+        // new_state = Σ_r x_vals_r·b_r = 2+3 = 5；out_r[r] = new_state·c_r = 20 / 25。
+        let state = view_f32(&[1, 1, 1], &[0.0]);
+        let x = view_f32(&[1, 1], &[1.0]);
+        let xproj = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let b = view_f32(&[2, 1, 1], &[2.0, 3.0]);
+        let b_prev = view_f32(&[2, 1, 1], &[0.0, 0.0]);
+        let x_prev = view_f32(&[1, 1], &[0.0]);
+        let c = view_f32(&[2, 1, 1], &[4.0, 5.0]);
+        let a = view_f32(&[1], &[0.0]);
+        let dt = view_f32(&[1], &[1.0]);
+        let trap = view_f32(&[1], &[1.0]);
+        let d = view_f32(&[1], &[0.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefMimoScan
+            .run_typed::<f32>(
+                &[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d],
+                &ctx,
+            )
+            .expect("mimo_scan rank runs");
+        let new_state = read_f32(&out[0]);
+        let out_r = read_f32(&out[1]);
+        assert_eq!(out[1].shape().dims(), &[2, 1, 1]);
+        assert!((new_state[0] - 5.0).abs() < 1e-6);
+        assert_eq!(out_r, &[20.0, 25.0]);
+    });
+
+    crate::rstest!(reference_mimo_gate_fuses_z_gate_and_rank_compress, [] {
+        // R=N=H=1；z_r = z·zproj = 1.0·0.5 = 0.5；gate = silu(0.5)；
+        // out = out_r·gate·oproj = 2.0·silu(0.5)·0.25。
+        let out_r = view_f32(&[1, 1, 1], &[2.0]);
+        let z = view_f32(&[1, 1], &[1.0]);
+        let zproj = view_f32(&[1, 1, 1], &[0.5]);
+        let oproj = view_f32(&[1, 1, 1], &[0.25]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefMimoGate
+            .run_typed::<f32>(&[out_r, z, zproj, oproj], &ctx)
+            .expect("mimo_gate runs");
+        assert_eq!(out[0].shape().dims(), &[1, 1]);
+        let gate = 0.5 / (1.0 + (-0.5_f32).exp());
+        let expect = 2.0 * gate * 0.25;
+        assert!((read_f32(&out[0])[0] - expect).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_mimo_gate_sums_across_rank, [] {
+        // N=H=1、R=2；两路 z_r = 2.0·1.0 = 2.0，gate = silu(2.0)。
+        // out = Σ_r out_r[r]·gate·oproj[r] = 3.0·gate·0.5 + 4.0·gate·2.0。
+        let out_r = view_f32(&[2, 1, 1], &[3.0, 4.0]);
+        let z = view_f32(&[1, 1], &[2.0]);
+        let zproj = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let oproj = view_f32(&[2, 1, 1], &[0.5, 2.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefMimoGate
+            .run_typed::<f32>(&[out_r, z, zproj, oproj], &ctx)
+            .expect("mimo_gate rank runs");
+        assert_eq!(out[0].shape().dims(), &[1, 1]);
+        let gate = 2.0 / (1.0 + (-2.0_f32).exp());
+        let expect = 3.0 * gate * 0.5 + 4.0 * gate * 2.0;
+        assert!((read_f32(&out[0])[0] - expect).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_mimo_step_chains_preprocess_norm_rope_scan_gate, [] {
+        // N=R=H=1、S=2、Rd=1；全 1 输入 + 零初态退化手算：rope 角度增量为 0 直通，
+        // scan 退化为当前端点（x_prev=0 → 上一端点项消去），gate 单秩压缩。
+        let x = view_f32(&[1, 1], &[1.0]);
+        let z = view_f32(&[1, 1], &[1.0]);
+        let b_raw = view_f32(&[1, 1, 2], &[1.0, 1.0]);
+        let c_raw = view_f32(&[1, 1, 2], &[1.0, 1.0]);
+        let dd_dt = view_f32(&[1], &[0.0]);
+        let dd_a = view_f32(&[1], &[0.0]);
+        let trap_raw = view_f32(&[1], &[0.0]);
+        let angles = view_f32(&[1, 1], &[0.0]);
+        let dt_bias = view_f32(&[1], &[0.0]);
+        let d = view_f32(&[1], &[1.0]);
+        let b_w = view_f32(&[2], &[1.0, 1.0]);
+        let c_w = view_f32(&[2], &[1.0, 1.0]);
+        let mimo_x = view_f32(&[1, 1, 1], &[1.0]);
+        let mimo_z = view_f32(&[1, 1, 1], &[1.0]);
+        let mimo_o = view_f32(&[1, 1, 1], &[1.0]);
+        let angle = view_f32(&[1, 1], &[0.0]);
+        let ssm = view_f32(&[1, 1, 2], &[0.0, 0.0]);
+        let k = view_f32(&[1, 1, 2], &[0.0, 0.0]);
+        let v = view_f32(&[1, 1], &[0.0]);
+
+        let sl = |view: &TensorView| read_view::<f32>(view).expect("host slice");
+        let w = MimoWeights {
+            dt_bias: sl(&dt_bias),
+            d: sl(&d),
+            b_norm_w: sl(&b_w),
+            c_norm_w: sl(&c_w),
+            mimo_x: sl(&mimo_x),
+            mimo_z: sl(&mimo_z),
+            mimo_o: sl(&mimo_o),
+        };
+        let st = MimoStateHost {
+            angle: sl(&angle),
+            ssm: sl(&ssm),
+            k: sl(&k),
+            v: sl(&v),
+        };
+        let (y, nxt) = mimo_step(
+            &sl(&x),
+            &sl(&z),
+            &sl(&b_raw),
+            &sl(&c_raw),
+            &sl(&dd_dt),
+            &sl(&dd_a),
+            &sl(&trap_raw),
+            &sl(&angles),
+            &w,
+            &st,
+            1e-4_f32,
+        )
+        .expect("mimo_step runs");
+
+        assert_eq!(y.dims, &[1, 1]);
+        // softplus(0)=ln2；trap=0.5 → γ=λ·Δ；初态/上一端点消去；
+        // out_r = Σ_s new_state·c + d·x_vals（S=2、c=1、d=1、x_vals=1）。
+        let dt = 2.0_f32.ln();
+        let gamma = 0.5 * dt;
+        let out_r = 2.0 * gamma + 1.0;
+        let gate = 1.0 / (1.0 + (-1.0_f32).exp());
+        let expect = out_r * gate;
+        assert!((y.elems[0] - expect).abs() < 1e-3);
+
+        assert_eq!(nxt.ssm.dims, &[1, 1, 2]);
+        assert!((nxt.ssm.elems[0] - gamma).abs() < 1e-5);
+        assert!((nxt.ssm.elems[1] - gamma).abs() < 1e-5);
+        assert!((nxt.k.elems[0] - 1.0).abs() < 1e-4);
+        assert!((nxt.k.elems[1] - 1.0).abs() < 1e-4);
+        assert_eq!(nxt.v.elems, &[1.0]);
+        assert_eq!(nxt.angle.elems, &[0.0]);
+    });
+
+    crate::rstest!(reference_mimo_step_seq_loops_tokens_and_carries_state, [] {
+        // L=2、N=R=H=1、S=2、Rd=1；两段全 1，零初态起步。token0 退化为单 token 手算基准；
+        // token1 承接递归状态，只断言有限性与状态回写一致性（跨端点项闭式留大形状对拍）。
+        let x = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let z = view_f32(&[2, 1, 1], &[1.0, 1.0]);
+        let b_raw = view_f32(&[2, 1, 1, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let c_raw = view_f32(&[2, 1, 1, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let dd_dt = view_f32(&[2, 1], &[0.0, 0.0]);
+        let dd_a = view_f32(&[2, 1], &[0.0, 0.0]);
+        let trap_raw = view_f32(&[2, 1], &[0.0, 0.0]);
+        let angles = view_f32(&[2, 1, 1], &[0.0, 0.0]);
+        let dt_bias = view_f32(&[1], &[0.0]);
+        let d = view_f32(&[1], &[1.0]);
+        let b_w = view_f32(&[2], &[1.0, 1.0]);
+        let c_w = view_f32(&[2], &[1.0, 1.0]);
+        let mimo_x = view_f32(&[1, 1, 1], &[1.0]);
+        let mimo_z = view_f32(&[1, 1, 1], &[1.0]);
+        let mimo_o = view_f32(&[1, 1, 1], &[1.0]);
+        let angle = view_f32(&[1, 1], &[0.0]);
+        let ssm = view_f32(&[1, 1, 2], &[0.0, 0.0]);
+        let k = view_f32(&[1, 1, 2], &[0.0, 0.0]);
+        let v = view_f32(&[1, 1], &[0.0]);
+
+        let sl = |view: &TensorView| read_view::<f32>(view).expect("host slice");
+        let w = MimoWeights {
+            dt_bias: sl(&dt_bias),
+            d: sl(&d),
+            b_norm_w: sl(&b_w),
+            c_norm_w: sl(&c_w),
+            mimo_x: sl(&mimo_x),
+            mimo_z: sl(&mimo_z),
+            mimo_o: sl(&mimo_o),
+        };
+        let init = MimoStateHost {
+            angle: sl(&angle),
+            ssm: sl(&ssm),
+            k: sl(&k),
+            v: sl(&v),
+        };
+        let (y, nxt) = mimo_step_seq(
+            &sl(&x),
+            &sl(&z),
+            &sl(&b_raw),
+            &sl(&c_raw),
+            &sl(&dd_dt),
+            &sl(&dd_a),
+            &sl(&trap_raw),
+            &sl(&angles),
+            &w,
+            init,
+            1e-4_f32,
+        )
+        .expect("mimo_step_seq runs");
+
+        assert_eq!(y.dims, &[2, 1, 1]);
+        let dt = 2.0_f32.ln();
+        let gamma = 0.5 * dt;
+        let out_r = 2.0 * gamma + 1.0;
+        let gate = 1.0 / (1.0 + (-1.0_f32).exp());
+        let expect0 = out_r * gate;
+        assert!((y.elems[0] - expect0).abs() < 1e-3);
+        assert!(y.elems[1].is_finite() && y.elems[1] > 0.0);
+        assert_eq!(nxt.v.elems, &[1.0]);
+        assert!((nxt.k.elems[0] - 1.0).abs() < 1e-4);
+        assert!((nxt.k.elems[1] - 1.0).abs() < 1e-4);
+        assert_eq!(nxt.angle.elems, &[0.0]);
+        assert_eq!(nxt.ssm.elems[0], nxt.ssm.elems[1]);
+    });
+
+    crate::rstest!(reference_mimo_block_seq_rearranges_segments_and_runs_scan, [] {
+        // L=2、N=R=H=1、S=2、Rd=1：八段展平二维 `[L, width]`，重排口径与既有序列编排等价。
+        let z = view_f32(&[2, 1], &[1.0, 1.0]);
+        let x = view_f32(&[2, 1], &[1.0, 1.0]);
+        let b = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let c = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
+        let dd_dt = view_f32(&[2, 1], &[0.0, 0.0]);
+        let dd_a = view_f32(&[2, 1], &[0.0, 0.0]);
+        let trap = view_f32(&[2, 1], &[0.0, 0.0]);
+        let angles = view_f32(&[2, 1], &[0.0, 0.0]);
+        let dt_bias = view_f32(&[1], &[0.0]);
+        let d = view_f32(&[1], &[1.0]);
+        let b_w = view_f32(&[2], &[1.0, 1.0]);
+        let c_w = view_f32(&[2], &[1.0, 1.0]);
+        let mimo_x = view_f32(&[1, 1, 1], &[1.0]);
+        let mimo_z = view_f32(&[1, 1, 1], &[1.0]);
+        let mimo_o = view_f32(&[1, 1, 1], &[1.0]);
+        let angle = view_f32(&[1, 1], &[0.0]);
+        let ssm = view_f32(&[1, 1, 2], &[0.0, 0.0]);
+        let k = view_f32(&[1, 1, 2], &[0.0, 0.0]);
+        let v = view_f32(&[1, 1], &[0.0]);
+
+        let sl = |view: &TensorView| read_view::<f32>(view).expect("host slice");
+        let parts = vec![
+            sl(&z), sl(&x), sl(&b), sl(&c), sl(&dd_dt), sl(&dd_a), sl(&trap), sl(&angles),
+        ];
+        let w = MimoWeights {
+            dt_bias: sl(&dt_bias),
+            d: sl(&d),
+            b_norm_w: sl(&b_w),
+            c_norm_w: sl(&c_w),
+            mimo_x: sl(&mimo_x),
+            mimo_z: sl(&mimo_z),
+            mimo_o: sl(&mimo_o),
+        };
+        let init = MimoStateHost {
+            angle: sl(&angle),
+            ssm: sl(&ssm),
+            k: sl(&k),
+            v: sl(&v),
+        };
+        // 段数不符拒绝：错误路径单独重读一份零状态，正常调用再 move `init`。
+        let rejected = MimoStateHost {
+            angle: sl(&angle),
+            ssm: sl(&ssm),
+            k: sl(&k),
+            v: sl(&v),
+        };
+        assert!(mimo_block_seq(&parts[..7], 1, 1, 2, 1, 1, &w, rejected, 1e-4_f32).is_err());
+
+        let (y, nxt) = mimo_block_seq(
+            &parts, 1, 1, 2, 1, 1, &w, init, 1e-4_f32,
+        )
+        .expect("mimo_block_seq runs");
+
+        assert_eq!(y.dims, &[2, 1, 1]);
+        let dt = 2.0_f32.ln();
+        let gamma = 0.5 * dt;
+        let gate = 1.0 / (1.0 + (-1.0_f32).exp());
+        let expect0 = (2.0 * gamma + 1.0) * gate;
+        assert!((y.elems[0] - expect0).abs() < 1e-3);
+        assert!(y.elems[1].is_finite() && y.elems[1] > 0.0);
+        assert_eq!(nxt.v.elems, &[1.0]);
+    });
+
+    crate::rstest!(reference_rope_pairwise_rotates_interleaved_pairs, [] {
+        // angle=π/2 → cos=0, sin=1；pairwise 交错对 (q0,q1)/(q2,q3)：(x0,x1)→(−x1,x0)。
+        // q=[1,0,1,0] → q_out=[0,1,0,1]；angle_proj=0，angle_new=angle_state=π/2。
+        let q = view_f32(&[1, 1, 4], &[1.0, 0.0, 1.0, 0.0]);
+        let k = view_f32(&[1, 1, 4], &[1.0, 0.0, 1.0, 0.0]);
+        let ang = std::f32::consts::FRAC_PI_2;
+        let angle_state = view_f32(&[1, 2], &[ang, ang]);
+        let angle_proj = view_f32(&[1, 2], &[0.0, 0.0]);
+        let dt = view_f32(&[1], &[1.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefRopePairwise
+            .run_typed::<f32>(&[q, k, angle_state, angle_proj, dt], &ctx)
+            .expect("rope pairwise runs");
+        assert_eq!(out[0].shape().dims(), &[1, 1, 4]);
+        assert_eq!(out[2].shape().dims(), &[1, 2]);
+        let q_out = read_f32(&out[0]);
+        let angle_new = read_f32(&out[2]);
+        let expect = [0.0_f32, 1.0, 0.0, 1.0];
+        for (a, b) in q_out.iter().zip(expect.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        for v in &angle_new {
+            assert!((v - ang).abs() < 1e-5);
+        }
+    });
+
+    crate::rstest!(reference_rope_halved_pairs_halves_with_passthrough, [] {
+        // D=4, half=2, S=1；j=0 旋转，j=1 垫 cos=1/sin=0 恒等。q0=[1,2], q1=[3,4]。
+        // 实际角度 ang=π/2+tanh(0.5)·dt·π；按 c=cos(ang), s=sin(ang) 现算配对期望，
+        // 恒等维保留原值：out=[1·c−3·s, 2, 1·s+3·c, 4]。
+        let q = view_f32(&[1, 1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let k = view_f32(&[1, 1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let ang0 = std::f32::consts::FRAC_PI_2;
+        let angle_state = view_f32(&[1, 1], &[ang0]);
+        let angle_proj = view_f32(&[1, 1], &[0.5]);
+        let dt = view_f32(&[1], &[2.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefRopeHalved
+            .run_typed::<f32>(&[q, k, angle_state, angle_proj, dt], &ctx)
+            .expect("rope halved runs");
+        let q_out = read_f32(&out[0]);
+        let angle_new = read_f32(&out[2]);
+        let ang = ang0 + (0.5_f32).tanh() * 2.0 * std::f32::consts::PI;
+        let (c, s) = (ang.cos(), ang.sin());
+        let expect = [1.0 * c - 3.0 * s, 2.0, 1.0 * s + 3.0 * c, 4.0];
+        for (a, b) in q_out.iter().zip(expect.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        assert!((angle_new[0] - ang).abs() < 1e-5);
+    });
+
+    crate::rstest!(reference_split_slices_segment_along_axis_contiguously, [] {
+        // x [2, 4]：行0 [1,2,3,4]，行1 [5,6,7,8]。沿轴 1 取列 [1,3) → [2,2]：[2,3,6,7]。
+        let x = view_f32(&[2, 4], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let bounds = view_i32(&[3], &[1, 1, 3]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSplit
+            .run_typed::<f32>(&[x.clone(), bounds], &ctx)
+            .expect("split runs");
+        assert_eq!(out[0].shape().dims(), &[2, 2]);
+        assert_eq!(read_f32(&out[0]), &[2.0, 3.0, 6.0, 7.0]);
+
+        // 沿轴 0 取行 [0,1) → [1,4]：行0 整体。
+        let row = view_i32(&[3], &[0, 0, 1]);
+        let head = RefSplit
+            .run_typed::<f32>(&[x.clone(), row], &ctx)
+            .expect("split axis 0 runs");
+        assert_eq!(head[0].shape().dims(), &[1, 4]);
+        assert_eq!(read_f32(&head[0]), &[1.0, 2.0, 3.0, 4.0]);
+    });
+
+    crate::rstest!(reference_split_projections_cuts_eight_column_segments, [] {
+        // 宽向量 [2,10]，行主序 0..19；八段连续列区间宽 [2,2,1,1,1,1,1,1]。
+        let elems: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let src = read_view::<f32>(&view_f32(&[2, 10], &elems)).expect("host read");
+        let segs = vec![
+            (0, 2),
+            (2, 4),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+            (9, 10),
+        ];
+        let parts = split_projections(&src, &segs).expect("split projections");
+        assert_eq!(parts.len(), 8);
+        assert_eq!(parts[0].dims, &[2, 2]);
+        assert_eq!(parts[0].elems, vec![0.0, 1.0, 10.0, 11.0]);
+        assert_eq!(parts[1].elems, vec![2.0, 3.0, 12.0, 13.0]);
+        assert_eq!(parts[2].dims, &[2, 1]);
+        assert_eq!(parts[2].elems, vec![4.0, 14.0]);
+        assert_eq!(parts[7].elems, vec![9.0, 19.0]);
+
+        // 非二维宽向量拒绝。
+        let flat = read_view::<f32>(&view_f32(&[3], &[1.0, 2.0, 3.0])).expect("flat read");
+        assert!(split_projections(&flat, &segs).is_err());
+    });
+
+    crate::rstest!(reference_reshape_preserves_rowmajor_elements, [] {
+        // [2,6] → [2,3,2]：元素顺序不变，仅重设维度。
+        let elems: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let src = read_view::<f32>(&view_f32(&[2, 6], &elems)).expect("host read");
+        let out = reshape(&src, &[2, 3, 2]).expect("reshape");
+        assert_eq!(out.dims, &[2, 3, 2]);
+        assert_eq!(out.elems, elems);
+
+        // 元素总数不符拒绝。
+        assert!(reshape(&src, &[3, 3]).is_err());
+    });
+
+    crate::rstest!(reference_expand_axis_copies_head_dim, [] {
+        // [2,1,3] 沿 axis=1 复制到 4：group 维 1→4，每份元素原样复制。
+        let elems = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let src = read_view::<f32>(&view_f32(&[2, 1, 3], &elems)).expect("host read");
+        let out = expand_axis(&src, 1, 4).expect("expand");
+        assert_eq!(out.dims, &[2, 4, 3]);
+        assert_eq!(
+            out.elems,
+            vec![
+                0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0,
+                3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0,
+            ]
+        );
+
+        // 源维已等于目标大小：直通不复制。
+        let same = expand_axis(&out, 1, 4).expect("expand passthrough");
+        assert_eq!(same.dims, out.dims);
+        assert_eq!(same.elems, out.elems);
+
+        // 源维既非 1 也非目标大小：拒绝。
+        let mismatched = read_view::<f32>(&view_f32(&[2, 3, 3], &[0.0; 18])).expect("read");
+        assert!(expand_axis(&mismatched, 1, 4).is_err());
+    });
+
+    fn assert_close(got: &[f32], want: &[f32], eps: f32) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= eps, "got {g} want {w}");
+        }
+    }
+
+    crate::rstest!(reference_softplus_matches_log1p_exp, [] {
+        let x = view_f32(&[3], &[0.0, -1.0, 1.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSoftplus
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("softplus runs");
+        assert_close(
+            &read_f32(&out[0]),
+            &[std::f32::consts::LN_2, 0.3132617, 1.3132617],
+            1e-6,
+        );
+    });
+
+    crate::rstest!(reference_sigmoid_matches_logistic, [] {
+        let x = view_f32(&[3], &[0.0, 1.0, -1.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSigmoid
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("sigmoid runs");
+        assert_close(
+            &read_f32(&out[0]),
+            &[0.5, 0.7310586, 0.2689414],
+            1e-6,
+        );
+    });
+
+    crate::rstest!(reference_heavy_tail_piecewise, [] {
+        // x ≥ 0 → 1 + x；x < 0 → 1 / (1 − x)。
+        let x = view_f32(&[3], &[0.0, 1.0, -1.0]);
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefHeavyTail
+            .run_typed::<f32>(&[x], &ctx)
+            .expect("heavy tail runs");
+        assert_eq!(read_f32(&out[0]), &[1.0, 2.0, 0.5]);
+    });
+
+    crate::rstest!(reference_mimo_rank_proj_expand_then_compress, [] {
+        // L=1, H=2, R=2, P=2；权重全 1。展开外积乘复制秩维，压缩沿秩维求和。
+        let x = view_f32(&[1, 2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let w = view_f32(&[2, 2, 2], &[1.0; 8]);
+        let ctx = crate::test::fixture_cpu_ctx();
+
+        let expanded = RefMimoRankProj
+            .run_typed::<f32>(&[x.clone(), w.clone()], &ctx)
+            .expect("mimo expand runs");
+        assert_eq!(expanded[0].shape().dims(), &[1, 2, 2, 2]);
+        assert_eq!(
+            read_f32(&expanded[0]),
+            &[1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+        );
+
+        let compressed = RefMimoRankProj
+            .run_typed::<f32>(&[expanded[0].clone(), w], &ctx)
+            .expect("mimo compress runs");
+        assert_eq!(compressed[0].shape().dims(), &[1, 2, 2]);
+        assert_eq!(read_f32(&compressed[0]), &[2.0, 4.0, 6.0, 8.0]);
+    });
+
+    crate::rstest!(reference_mamba3_preprocess_chain_wires_segments, [] {
+        // Mamba-3 mixer 可算预处理链（scan 本体 / RoPE / 两端点混合属后续边界）：
+        // dt = softplus(dd_dt + dt_bias)；A = −heavy_tail(dd_A)；B = B_norm(B)；
+        // trap = sigmoid(dd_trap)；x 经 mimo_x 秩展开。逐段贯通、形状对账。
+        let ctx = crate::test::fixture_cpu_ctx();
+
+        // dt 段：加偏置后过 softplus。
+        let dd_dt = view_f32(&[2], &[0.0, 1.0]);
+        let dt_bias = view_f32(&[2], &[0.0, 0.0]);
+        let dt_sum = RefAdd
+            .run_typed::<f32>(&[dd_dt, dt_bias], &ctx)
+            .expect("dt add runs");
+        let dt = RefSoftplus
+            .run_typed::<f32>(&[dt_sum[0].clone()], &ctx)
+            .expect("dt softplus runs");
+        assert_close(&read_f32(&dt[0]), &[std::f32::consts::LN_2, 1.3132617], 1e-6);
+
+        // A 段：heavy-tail 后取负（clamp 到 −A_floor 留装载口径）。
+        let dd_a = view_f32(&[2], &[0.0, -1.0]);
+        let a_raw = RefHeavyTail
+            .run_typed::<f32>(&[dd_a], &ctx)
+            .expect("a heavy tail runs");
+        let a: Vec<f32> = read_f32(&a_raw[0]).iter().map(|v| -v).collect();
+        assert_eq!(a, &[-1.0, -0.5]);
+
+        // B 段：B_norm 归一化（权重全 1，仅验形状与贯通）。
+        let b = view_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let b_w = view_f32(&[4], &[1.0; 4]);
+        let b_normed = RefRmsNorm
+            .run_typed::<f32>(&[b, b_w], &ctx)
+            .expect("b norm runs");
+        assert_eq!(b_normed[0].shape().dims(), &[1, 4]);
+
+        // trap 段：sigmoid 端点门。
+        let dd_trap = view_f32(&[2], &[0.0, 1.0]);
+        let trap = RefSigmoid
+            .run_typed::<f32>(&[dd_trap], &ctx)
+            .expect("trap sigmoid runs");
+        assert_close(&read_f32(&trap[0]), &[0.5, 0.7310586], 1e-6);
+
+        // x 段：mimo_x 秩展开到 [L,R,H,P]。
+        let x = view_f32(&[1, 2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let mimo_x = view_f32(&[2, 2, 2], &[1.0; 8]);
+        let x_expanded = RefMimoRankProj
+            .run_typed::<f32>(&[x, mimo_x], &ctx)
+            .expect("x mimo expand runs");
+        assert_eq!(x_expanded[0].shape().dims(), &[1, 2, 2, 2]);
+    });
+
     crate::rstest!(reference_rejects_unsupported_dtype, [] {
         let x = view_f32(&[2], &[1.0, 2.0]);
-        // 伪装 F16 视图：存储宽度仍是 f32，但 dtype 标签进入不支持分支。
+        // I32 索引槽不进 HostScalar 计算轨：输入无浮点槽可单态化，回退首输入报不支持精度。
         let bytes = x
             .storage()
             .host_bytes()
             .expect("host bytes")
             .to_vec();
-        let storage = Storage::from_host(bytes, DType::F16, DeviceId::cpu());
-        let narrow = TensorView::contiguous(storage, Shape::new(&[2])).expect("view");
+        let storage = Storage::from_host(bytes, DType::I32, DeviceId::cpu());
+        let ids = TensorView::contiguous(storage, Shape::new(&[2])).expect("view");
         let ctx = crate::test::fixture_cpu_ctx();
         let kernel = HostKernel::new(RefAdd, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor);
-        let result = kernel.forward(&ctx, &[narrow.clone(), narrow]);
+        let result = kernel.forward(&ctx, &[ids.clone(), ids]);
         assert!(matches!(
             result,
-            Err(FrameError::UnsupportedDtype("f16"))
+            Err(FrameError::UnsupportedDtype("i32"))
         ));
     });
 

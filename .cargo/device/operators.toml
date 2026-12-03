@@ -233,14 +233,26 @@ bytes = 1314816
 [[operator]]
 name = "rope"
 kind = "rope"
-dtypes = ["f32", "f16"]
+dtypes = ["f32"]
 enabled = true
-strategy = ["reference", "vectorized"]
+layout = "row_major"
+strategy = ["reference", "vendor"]
 isa = "auto"
 
+# Mamba-3 Q/K 成对旋转 + 角度状态累积；输出 q_out/k_out [R,N,D] 与 angle_new [N,S]。
+# 槽序：q, k, angle_state, angle_proj, dt；pairwise/halved 配对由 registry 内核键区分。
+inputs = [
+    { dims = [1, 1, 4], layout = "row_major" },
+    { dims = [1, 1, 4], layout = "row_major" },
+    { dims = [1, 2], layout = "row_major" },
+    { dims = [1, 2], layout = "row_major" },
+    { dims = [1], layout = "row_major" },
+]
+
 [operator.attrs]
-head_dim = 128
-theta = 10000.0
+heads = 1
+headdim = 4
+rope_angles = 2
 
 [[operator]]
 name = "embedding"
@@ -355,3 +367,160 @@ isa = "auto"
 [operator.attrs]
 rank = 1
 state = 1
+
+[[operator]]
+name = "split"
+kind = "split"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# x 任意秩；bounds = [axis, lo, hi]（i32 规格输入，不进精度集合）。
+inputs = [
+    { dims = [2, 5], layout = "row_major" },
+    { dims = [3], layout = "row_major" },
+]
+
+[[operator]]
+name = "softplus"
+kind = "softplus"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# 逐元素；x 任意秩。
+inputs = [
+    { dims = [2, 4], layout = "row_major" },
+]
+
+[[operator]]
+name = "heavy_tail"
+kind = "heavy_tail"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# 逐元素；x 任意秩。
+inputs = [
+    { dims = [2, 4], layout = "row_major" },
+]
+
+[[operator]]
+name = "sigmoid"
+kind = "sigmoid"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# 逐元素；x 任意秩。
+inputs = [
+    { dims = [2, 4], layout = "row_major" },
+]
+
+[[operator]]
+name = "mimo_rank_proj"
+kind = "mimo_rank_proj"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# 秩展开口径：x [L,H,P]，weight [H,R,P] → [L,R,H,P]；压缩口径 x [L,R,H,P] → [L,H,P]。
+inputs = [
+    { dims = [2, 2, 3], layout = "row_major" },
+    { dims = [2, 4, 3], layout = "row_major" },
+]
+
+[[operator]]
+name = "clamp_max"
+kind = "clamp_max"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# 上限截断：x 任意秩，cap 标量或同形广播；out = min(x, cap)。
+inputs = [
+    { dims = [2, 4], layout = "row_major" },
+    { dims = [1], layout = "row_major" },
+]
+
+[[operator]]
+name = "trap_mix"
+kind = "trap_mix"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# 两端点混合：trap 门任意秩，cur/prev 同形或尾部广播；out = trap·cur + (1−trap)·prev。
+inputs = [
+    { dims = [2, 4], layout = "row_major" },
+    { dims = [2, 4], layout = "row_major" },
+    { dims = [2, 4], layout = "row_major" },
+]
+
+[[operator]]
+name = "mimo_scan"
+kind = "mimo_scan"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# Mamba-3 MIMO 梯形三项单 token 扫描；输出 new_state [N,H,S] 与未门控未压缩的 out_r [R,N,H]。
+# 槽序：state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d。
+inputs = [
+    { dims = [1, 2, 2], layout = "row_major" },
+    { dims = [1, 2], layout = "row_major" },
+    { dims = [1, 1, 2], layout = "row_major" },
+    { dims = [1, 1, 2], layout = "row_major" },
+    { dims = [1, 1, 2], layout = "row_major" },
+    { dims = [1, 2], layout = "row_major" },
+    { dims = [1, 1, 2], layout = "row_major" },
+    { dims = [1], layout = "row_major" },
+    { dims = [1], layout = "row_major" },
+    { dims = [1], layout = "row_major" },
+    { dims = [1], layout = "row_major" },
+]
+
+[operator.attrs]
+heads = 1
+headdim = 2
+state = 2
+rank = 1
+
+[[operator]]
+name = "mimo_gate"
+kind = "mimo_gate"
+dtypes = ["f32"]
+enabled = true
+layout = "row_major"
+strategy = ["reference", "vendor"]
+isa = "auto"
+
+# MIMO 门控压缩组合（单 token）：out_r [R,N,H] → z·zproj 秩展开 → SiLU 门控 → mimo_o 沿秩压缩回 [N,H]。
+# 槽序：out_r, z, zproj, oproj。
+inputs = [
+    { dims = [1, 1, 1], layout = "row_major" },
+    { dims = [1, 1], layout = "row_major" },
+    { dims = [1, 1, 1], layout = "row_major" },
+    { dims = [1, 1, 1], layout = "row_major" },
+]
+
+[operator.attrs]
+heads = 1
+headdim = 1
+rank = 1
