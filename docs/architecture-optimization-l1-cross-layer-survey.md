@@ -287,3 +287,24 @@ clippy 0 warning；fmt 净。
 | 6 指标漂移 | 沿用 r7 冻结口径；层表登记属采集器维护，不改 M1–M5 定义 |
 | 7 能力缩水 | `From` 派生及其档案测试留 device 段，能力条目与用例不减（C1） |
 
+## 11. 落地收尾（#122 实测，快照 r8）
+
+H-C 已落地（提交 `b2c80c4`）：`CapabilityFlag`/`Capability` 值类型块迁入 `src/capability.rs`，
+`From<&DeviceEntry>` 留 `device/framework.rs`；全仓画像路径改指 `crate::capability`，三处跨层混合 use 拆分，
+`device/mod.rs` 旧 re-export 去 `Capability`，层表登记 `capability`→0。
+
+实测（`docs/audit/2026-12-04-r8.json`）：L 35503/154，D 2064/44/0.0012，R 594/1060=0.5604，
+A cycles 0 / **cross 0** / pub 1060，Q 60/7/70/1；lib 1116/7/0，testkit 172/22/0，cli 81/0，agent 18/0，
+xtask 44/0，clippy 0 warning，fmt 净。`capability.rs` 唯一 crate 引用为 `crate::name_enum!`（std），
+无 `crate::device::` 反向依赖；画像派生与资格谓词既有测试全绿，用例不减。
+
+**L1 跨层反向边簇收敛**：A（#119）、A'（#120）、B（#118）、C（#122）四批落地，采集器口径内 cross 13→0，环 0。
+
+**残余负债（转 L2，不在本轮）**：
+- 采集器 `module_of`（audit.rs:65–79）对直挂 `src/` 的单文件未去 `.rs` 后缀，`layer_of` 失配判 `-1`；
+  `strategy/registry/profile/context` 四处对 `device` 的生产段 use 当前漏计 cross。cross=0 为现有口径结论，
+  修后缀后须复核真实依赖方向是否仍有残余反向边。
+- ΔL +6 为层级纠正必要接线（mod 声明、混合 use 拆分、七栈 cfg 内 L0/L2 分组），搬迁块 code 35=35 等量；
+  无冗余抽象，列代码量残余负债备查。
+
+
