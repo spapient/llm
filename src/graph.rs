@@ -1591,8 +1591,9 @@ mod tests {
         let tx = fixture_f32(&[2], &[1.0, 2.0]);
         let tw = fixture_f32(&[2], &[3.0, 4.0]);
         let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let inputs = [tx.clone()];
         let out = executor
-            .run(&exec, &[tx.clone()])
+            .run(&exec, &inputs)
             .expect("constant-backed graph runs");
 
         let reference = registry
