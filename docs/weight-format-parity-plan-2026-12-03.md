@@ -4047,3 +4047,32 @@ SNN 仅后置边缘后端算子槽。
 - 终版文档：`docs/architecture-mixer-iteration-round5-8-2026-12-04.md`（R5–R8 缺陷/动作/验证/
   评分轨迹、七栈映射表、配置 schema 表、§7 新增参考）。
 - 本轮未改源码；落地顺序仍 P0 注意力 → P1 MoE/编排/状态 → P2 delta/双路，SNN/EP/融合后置。
+
+## 19.58 六类序列架构第三轮四轮深挖 R9–R12（2026-12-04 round73）
+
+### 19.58.1 迭代轨迹
+
+承接 R1–R8（设计层满分），本轮推向落地契约：
+
+- **R9 接口几何契约**：六族输入/权重/状态槽/输出几何表、dtype 约束、装配期不变量；形状对账
+  复用 `check_param_shape` 与 `ParamSpec::validate`，不重写通用校验链。
+- **R10 训练图反传闭环**：回链既有 `Trace`/`GradGraph` tape（leaf/forward_op/set_root/
+  backward）；逐族梯度流对账（注意力 q/k/v/o + 逆旋转、SSM adjoint scan、delta 状态偏导、
+  双路门控、MoE 路由掩码）；标注中间量快照缺口——`GradNode.saved` 现仅输入视图，注意力权重/
+  状态轨迹/路由分数需随前向扩展，仍走同一 saved 槽，不另造磁带。
+- **R11 档案实例化**：`[model]` 栈超参扩展键（配比/位置/集成/注意力下标）；`[[layer]]`
+  attention/moe/dual TOML 样例，字段对齐 `LayerSpec::from_table`；未落地族 `enabled=false`，
+  无消费方键不进生产装配。
+- **R12 验证度量计划**：每族小几何对拍用例与对账项；benchmark 形状集（矩阵乘 16–4096、序列
+  64–16K）；回归基线 lib 1098 / bin 81 / testkit 164 / agent 18 / xtask 40，0 failed；
+  clippy 0 error、fmt clean；召回/吞吐/显存留待规模实验填数。
+
+### 19.58.2 边界
+
+本轮未改源码；注意力/MoE/线性/双路/SNN 仍未落地。前置：递归状态通道闭合（§28.6）、中间量
+快照扩展。落地顺序 P0 注意力 → P1 MoE/编排/状态 → P2 delta/双路，SNN/EP/融合后置。
+
+### 19.58.3 产物
+
+- `docs/architecture-mixer-iteration-round9-12-2026-12-04.md`（R9–R12 契约/梯度流/TOML 样例/
+  验证矩阵）。
