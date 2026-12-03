@@ -326,5 +326,41 @@ r8 cross=0 系旧口径漏判，r9 cross=5 为修正后真实值，非代码回�
 r9 五数：L 35504/154，D 2065/44/0.0012，R 594/1060=0.5604，A cycles 0 / cross 5 / pub 1060，Q 60/7/70/1；
 lib 1116/7/0，testkit 172/22/0，xtask 45，clippy 0，fmt 净。
 
+## 13. 残余 4 边定性测绘（#124，P0 只读）
+
+`reference → device`（reference.rs:4847 `mod bridge`）属隔离段，另案。其余 4 条定性：
+
+### 13.1 context → device：`FrameworkAdapter` 端口 trait 误置 L2
+
+- 持有点：`context.rs:17/30/58` `Option<Arc<dyn FrameworkAdapter>>`，:66 调 `adapter.capability(&device)`。
+- 定义点：`device/framework.rs:64–75`，方法集 `framework() -> &Framework`、`supports(&DeviceId)`、
+  `native_handle(&DeviceId) -> Result<NativeHandle>`、`capability(&DeviceId) -> Capability`。
+- 根因：适配契约是端口 trait（同 `KernelRunner/Operator` 族），却放 L2 装配层，被 L0 上下文反向持有。
+- 下沉阻塞项：`native_handle` 返回 `NativeHandle`（framework.rs:53–61，`{raw: usize}` + `NULL` 占位，
+  无装配耦合），可与 trait 同下沉 L0。
+- 候选 **H-ctx**：`FrameworkAdapter` + `NativeHandle` 下沉 L0 端口侧（`api/contract` 族）；
+  `Platform`/`Ports` 及 `DeviceProbe/NativeDriver/FirmwareReport` 三端口留 L2，`Platform` 改 L2 继承 L0 根 trait（合法）。
+- 证伪条件：下沉后 `Platform/Ports` 链出现循环依赖；或 `NativeHandle` 隐含装配耦合无法独立下沉。
+
+### 13.2 profile → device：装配产物与档案条目聚合混入画像层
+
+- `profile.rs:20` `FrameworkRegistry`：`ProfileConfig::registry()`（:1007–1008）构造装配注册表。
+- `profile.rs:21–24` 档案条目族：`ProfileConfig`（:791–805）字段持有 `DeviceConfig/DeviceArchive/
+  FrameworkArchive/DriverArchive/FirmwareArchive/KernelArchive/DriverBinding/LinkMode`。
+- 共性：`ProfileConfig` 单 struct 混三层概念——L0 中立画像（`precision/parallel/quant/engine/operators`）、
+  L2 档案聚合、L1 训练配置（:808 `TrainConfig` 族），属职责混杂（M4 单文件多变化原因），非纯值类型错位。
+- 候选 **H-prof**：拆分 profile（纯画像判定留 L0 / 档案装配聚合上调 L2），或将 Archive 条目类型下沉 L0
+  中立档案定义；落地前需核 Archive 类型自包含度与 `merge`（:813）三层合并对拍。
+- 证伪条件：拆分破坏 `ProfileConfig::merge` 三层合并语义；或 Archive 条目隐含装配耦合无法下沉。
+
+### 13.3 profile → train：训练配置跨层混入
+
+- `profile.rs:35/:808` `TrainConfig/LossConfig/LossSet/LrSchedulerConfig/OptimizerConfig`，
+  `ProfileConfig.train` 聚 L1 训练配置。归属同上 H-prof 拆分边界。
+
+> 本轮（#124）未改生产代码；H-ctx 面小、依赖清晰，可先行；H-prof 牵涉 profile 拆分与 Archive 自包含度复核，
+> 列后一批。`reference` 隔离段不触。
+
+
 
 
