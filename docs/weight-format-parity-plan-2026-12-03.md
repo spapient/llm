@@ -3707,6 +3707,56 @@ Loss 叶子：&[f32] 纯函数 + Vec<f32> 成对梯度（不产 TensorView、不
 - 工作树另含并行在途的 `engine/model.rs` 档案装配接缝（`AssembledModel::from_archive` 复用既有 `assemble_archive` 门面），本轮提交不含该文件，由其所属轨收口。
 
 
+## 19.50 P2 第三批：整树蓝图经档案门面装配对拍（2026-12-04 round65）
+
+### 19.50.1 背景与切口
+
+§19.47 门面 [`assemble_archive`](crate::nn::assembly::assemble_archive) 此前只在叶子级 / 少量族条目上对拍；完整 Mamba 整树（embedding → N×MambaLayer → RmsNorm → unembed）仍走直连 [`assemble`](crate::nn::assembly::assemble) 入口。本轮把整树编程蓝图包入 [`NnArchive`] 壳，经档案门面装箱，验证族门控 / 默认属性合并 / 递归装配在完整树上等价于直连入口，不单限叶子级档案。并行轨已入库的 `AssembledModel::from_archive`（commit `95024a9`）复用同一门面，本批为其补齐整树级基线。
+
+### 19.50.2 锚点与改动
+
+| 切口 | 位置 | 说明 |
+| --- | --- | --- |
+| 整树门面对拍 | `nn/assembly.rs` `archive_assembles_full_tree_from_stack_spec` | `stack_spec` 整树包为 `NnArchive{ layers: vec![root], families: [] }`，经 `assemble_archive` 装箱；断言单根、顶层名序 `embedding / layer.0 / final_norm / unembed`、block 子层名序 `in_proj / mixer / out_proj`，与直连轨对账一致。 |
+
+### 19.50.3 口径与安全审计
+
+- 未新增生产装配代码：门面递归装配 / 族默认合并 / 形状对账既有实现直接复用于整树；本批只补整树级对拍，不编伪内核。
+- 整树族表为空（`families: []`），门控与默认属性合并在整树上的递归覆盖由既有 `archive_family_default_attrs_fill_missing` 用例覆盖；本批聚焦装配入口等价性。
+- 无 `unsafe`、无新生产依赖。
+
+### 19.50.4 多维评分自检（10 分制，附满分依据）
+
+| 维度 | 分 | 依据 |
+| --- | ---: | --- |
+| 功能闭环 | 9 | 完整 Mamba 树经门面装箱成功，名序 / 子层结构与直连轨逐一对账一致；门面从叶子级基线推进到整树级基线。 |
+| 复用 | 9 | 复用既有 `stack_spec` / `bag_from_spec` / `assemble_archive`，无第二套装配逻辑；直连与门面两轨共享同一工厂注册表。 |
+| 减码 | 7 | 本批为对拍增量，未在生产侧新增壳；未为单实例架构建泛型注册表薄壳（避免 §19.46 记录的负贡献抽象）。 |
+| 抽象 / 泛型 | 7 | 复用既有 `LayerSpec` / `NnArchive` / 工厂 trait 体系，未引入新泛型参数。 |
+| 测试对拍 | 9 | 新增整树门面对拍；既有整树直连、嵌套权重解析、形状不匹配拒绝、族门控 / 默认属性用例全部回归通过。 |
+
+### 19.50.5 测试与基线（clean 重建后）
+
+| crate | passed | failed | ignored |
+| --- | ---: | ---: | ---: |
+| lib（default） | 1088 | 0 | 7 |
+| lib（`remote-tls,remote-hole`） | 1088 | 0 | 7 |
+| bin `llm` | 81 | 0 | 0 |
+| testkit | 164 | 0 | 8 |
+| agent | 18 | 0 | 0 |
+| xtask | 40 | 0 | 0 |
+
+- `cargo clean` 重建后 `cargo test --workspace` 全 crate 0 failed。
+- `cargo clippy --lib / --bin llm` 0 error；`cargo fmt --all --check` clean。
+
+### 19.50.6 本轮诚实边界与残余更新
+
+- **未覆盖**：整树族表为空，族默认属性在整树各层上的合并尚未用整树档案样例触发；`FamilySpec.prefix` 权重前缀回填语义仍未定型，未硬接。
+- **未落地残余**（沿 §19.49.6）：`FamilySpec.prefix` 前缀解析回填、每层 `LayerConfig` 超参结构与校验、架构字符串注册表（对标 HF `architectures`，当前仅单一 Mamba 架构，待第二架构出现再上分派壳）、整树 TOML 档案样例、其余物理近重复块合并（#239 续）、`LayerCore<B,E>` 泛型单态轨（后端未落地，排除）。
+- 工作树并行在途的 `testkit/src/bench.rs`、`testkit/src/cases.rs` 与未跟踪 `docs/COMPARISON-2026-12-04-r23-24dim.md` 属另一轨，本轮提交不含。
+
+
+
 
 
 

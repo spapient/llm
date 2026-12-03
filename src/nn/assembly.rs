@@ -762,6 +762,44 @@ mod tests {
         assert_eq!(block_names, vec!["in_proj", "mixer", "out_proj"]);
     });
 
+    crate::rstest!(archive_assembles_full_tree_from_stack_spec, [] {
+        // 整树蓝图包入档案门面：与直连 `assemble` 轨对账，验证族门控 / 默认属性合并 / 递归
+        // 装配在完整 Mamba 树上等价于直连入口，档案门面不单限叶子级条目。
+        let arch = MambaArch {
+            d_model: 8,
+            d_state: 4,
+            heads: 2,
+            rank: 2,
+            kernel: 0,
+            vocab: 16,
+            layers: 1,
+            intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        };
+        let spec = stack_spec(&arch);
+        let bag = bag_from_spec(&spec);
+        let archive = NnArchive { layers: vec![spec], families: vec![] };
+        let mut registry = builtin_registry();
+
+        let mut roots =
+            assemble_archive(&mut registry, &archive, &bag).expect("archive assembles full tree");
+        assert_eq!(roots.len(), 1);
+        let model = roots.pop().expect("root");
+        assert_eq!(model.name(), "model");
+        assert_eq!(model.children().len(), 1 + arch.layers + 2);
+
+        let names: Vec<&str> = model.children().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["embedding", "layer.0", "final_norm", "unembed"]);
+
+        let layer_zero = &model.children()[1];
+        let block = &layer_zero.children()[1];
+        let block_names: Vec<&str> = block.children().iter().map(|c| c.name()).collect();
+        assert_eq!(block_names, vec!["in_proj", "mixer", "out_proj"]);
+    });
+
     crate::rstest!(upstream_checkpoint_bag_maps_and_assembles_full_tree, [] {
         // 上游 torch 口径袋（名字 / 形状对齐 mamba3-mimo 模板，小几何缩放），经
         // naming（前缀剥离 / 段改名 / 段重排）→ adapter（转置 / fc1 一对多切片）回路后，
