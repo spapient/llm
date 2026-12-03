@@ -4220,3 +4220,43 @@ SNN 仅后置边缘后端算子槽。
   不回传初态梯度；rank 秩和梯度按各秩均分（与前向聚合对称）。
 - MimoScan 梯形三项十一槽双输出反向依赖本 scan 口径，排递归族末位；层间混合编排与统一状态
   回环避让 nn 在途改动后接入；SNN / EP / 融合内核后置。
+
+## 19.63 P2-B MimoScan 梯形三项十一槽双输出反向对拍（2026-12-04 round78）
+
+### 19.63.1 落地内容
+
+- **host `mimo_scan_grad`**：对齐前向 `mimo_scan` 单 token 步进几何。输入十一槽序
+  `[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d]`；双路上游 `g_state`（对
+  `new_state`）与 `g_out`（对 `out_r`），合并 `g = g_state + Σ_r g_out·c`。c 形状
+  `[R,N,S]` 不含 h，同一 c 被所有 h 共享，dc 沿 h 聚合。
+- **十一槽复合偏导**：`dstate=g·α`；`db=g·γ·xv`；`db_prev=g·β·xsv`；`dc` 沿 h 累加
+  `g_out·new_state`；`dd+=Σ g_out·xv`。跳连 + 状态通道分解
+  `dx_vals=g_out·d+Σ_s g·γ·b`、`dxs_vals=Σ_s g·β·b_prev`，外积分解
+  `dx+=dx_vals·xproj`、`dx_prev+=dxs_vals·xproj`、`dxproj+=dx_vals·x+dxs_vals·x_prev`。
+  系数链聚合 `dalpha_state=Σg·state`、`dbeta=Σg·xsv·b_prev`、`dgamma=Σg·xv·b`，
+  `dalpha_total=dalpha_state+dbeta·(1−trap)·dt`；`da=dalpha_total·dt`；
+  `ddt=dgamma·trap+dbeta·(1−trap)·α+dalpha_total·a`；`dtrap=dgamma·dt−dbeta·dt·α`。
+  十一元组返回收束为别名 `MimoGrads<E>`。
+- **参考内核 adjoint 接线**：`RefMimoScan` 挂 `MimoScanAdjoint`；saved 十一槽、梯度双槽
+  `[g_state, g_out]`，按 `g_state.dtype()` 下钻 F32/F64，其余 `UnsupportedDtype`；
+  `mimo_scan_grad_typed` 物化读取后回写十一槽，形状沿用各入边视图。
+- **对拍用例**：`mimo_scan_adjoint_backpropagates_three_terms_and_skip_slots`
+  （N=H=S=R=1，g_state=0、g_out=1；α=e^{−0.5}，逐槽对账 dstate/dx/dxproj/db/db_prev/
+  dx_prev/dc/da/ddt/dtrap/dd 解析分量，覆盖三项状态通道、跳连通道与 α/β/γ 系数链）。
+- **登记**：MimoScan 前向 oracle 早已在内核登记，本轮仅补 adjoint，不新增条目，
+  registry 计数维持 40 / 33 / 30 / 3。
+
+### 19.63.2 回归回执
+
+- `cargo clean` 后：lib default 1112 passed / 0 failed / 7 ignored；lib
+  `remote-tls,remote-hole` 1112 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；agent 18 / 0；
+  xtask 40 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error / 0 warning（十一元组别名 `MimoGrads<E>` 收束复杂类型）；
+  `cargo fmt --all --check` clean。
+
+### 19.63.3 边界与后置
+
+- 首版覆盖 f32/f64 host adjoint；fp8/量化窄化精度在边界显式拒绝。x_prev/b_prev 属上一
+  token 状态槽，跨 token 接续由上层状态回环处理；首版 adjoint 密度以 R=1 单例覆盖十一槽主通道。
+- 层间混合编排与统一状态回环避让 nn 在途改动后接入；SNN / EP / 融合内核后置。
+

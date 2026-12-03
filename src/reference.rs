@@ -2264,6 +2264,196 @@ pub(crate) mod host {
         Ok(((vec![n, h, s], new_state), (vec![r, n, h], out_r)))
     }
 
+    /// MimoScan 反向十一槽梯度：`[dstate, dx, dxproj, db, db_prev, dx_prev, dc, da, ddt,
+    /// dtrap, dd]`，与入边同序。
+    pub(crate) type MimoGrads<E> = (
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+        Vec<E>,
+    );
+
+    /// MimoScan 反向：梯形三项状态更新 + 未门控秩输出的复合偏导。
+    ///
+    /// 两路上游 `g_state [N,H,S]`（new_state）与 `g_out [R,N,H]`（out_r）合并到状态梯度
+    /// `g = g_state + Σ_r g_out·c`；`xv/xsv` 外积分解回 `x/x_prev/xproj`；`alpha/beta/gamma`
+    /// 标量系数链复合回 `a/dt/trap`。前向中间量（`x_vals/xs_vals/new_state`）本地重算，不落设备。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mimo_scan_grad<E: HostScalar>(
+        state: &Slice<E>,
+        x: &Slice<E>,
+        xproj: &Slice<E>,
+        b: &Slice<E>,
+        b_prev: &Slice<E>,
+        x_prev: &Slice<E>,
+        c: &Slice<E>,
+        a: &Slice<E>,
+        dt: &Slice<E>,
+        trap: &Slice<E>,
+        d: &Slice<E>,
+        g_state: &Slice<E>,
+        g_out: &Slice<E>,
+    ) -> Result<MimoGrads<E>> {
+        if state.dims.len() != 3 {
+            return Err(mismatch(&[3], &state.dims));
+        }
+        let (n, h, s) = (state.dims[0], state.dims[1], state.dims[2]);
+        if x.dims != vec![n, h] || x_prev.dims != vec![n, h] {
+            return Err(mismatch(&[n, h], &x.dims));
+        }
+        if xproj.dims.len() != 3 {
+            return Err(mismatch(&[3], &xproj.dims));
+        }
+        let r = xproj.dims[0];
+        if xproj.dims[1] != n || xproj.dims[2] != h {
+            return Err(mismatch(&[r, n, h], &xproj.dims));
+        }
+        for tens in [b, b_prev, c] {
+            if tens.dims != vec![r, n, s] {
+                return Err(mismatch(&[r, n, s], &tens.dims));
+            }
+        }
+        for tens in [a, dt, trap, d] {
+            if tens.dims != vec![n] {
+                return Err(mismatch(&[n], &tens.dims));
+            }
+        }
+        if g_state.dims != state.dims {
+            return Err(mismatch(&state.dims, &g_state.dims));
+        }
+        if g_out.dims != vec![r, n, h] {
+            return Err(mismatch(&[r, n, h], &g_out.dims));
+        }
+
+        let zero = E::zero();
+        let one = E::one();
+        let mut dstate = vec![zero; n * h * s];
+        let mut dx = vec![zero; n * h];
+        let mut dxproj = vec![zero; r * n * h];
+        let mut db = vec![zero; r * n * s];
+        let mut db_prev = vec![zero; r * n * s];
+        let mut dx_prev = vec![zero; n * h];
+        let mut dc = vec![zero; r * n * s];
+        let mut da = vec![zero; n];
+        let mut ddt = vec![zero; n];
+        let mut dtrap = vec![zero; n];
+        let mut dd = vec![zero; n];
+
+        let idx_state = |nn: usize, hh: usize, ss: usize| (nn * h + hh) * s + ss;
+        let idx_x = |nn: usize, hh: usize| nn * h + hh;
+        let idx_xproj = |rr: usize, nn: usize, hh: usize| (rr * n + nn) * h + hh;
+        let idx_b = |rr: usize, nn: usize, ss: usize| (rr * n + nn) * s + ss;
+
+        for nn in 0..n {
+            let alpha = (a.elems[nn] * dt.elems[nn]).exp();
+            let beta = (one - trap.elems[nn]) * dt.elems[nn] * alpha;
+            let gamma = trap.elems[nn] * dt.elems[nn];
+
+            let mut x_vals = vec![zero; r * h];
+            let mut xs_vals = vec![zero; r * h];
+            for rr in 0..r {
+                for hh in 0..h {
+                    x_vals[rr * h + hh] =
+                        x.elems[idx_x(nn, hh)] * xproj.elems[idx_xproj(rr, nn, hh)];
+                    xs_vals[rr * h + hh] =
+                        x_prev.elems[idx_x(nn, hh)] * xproj.elems[idx_xproj(rr, nn, hh)];
+                }
+            }
+
+            let mut new_state = vec![zero; h * s];
+            for hh in 0..h {
+                for ss in 0..s {
+                    let mut v = alpha * state.elems[idx_state(nn, hh, ss)];
+                    for rr in 0..r {
+                        v = v + gamma * x_vals[rr * h + hh] * b.elems[idx_b(rr, nn, ss)];
+                        v = v + beta * xs_vals[rr * h + hh] * b_prev.elems[idx_b(rr, nn, ss)];
+                    }
+                    new_state[hh * s + ss] = v;
+                }
+            }
+
+            // 合并两路上游到状态梯度 g[n,h,s]。
+            let mut g = vec![zero; h * s];
+            for hh in 0..h {
+                for ss in 0..s {
+                    let mut val = g_state.elems[idx_state(nn, hh, ss)];
+                    for rr in 0..r {
+                        val = val + g_out.elems[idx_xproj(rr, nn, hh)] * c.elems[idx_b(rr, nn, ss)];
+                    }
+                    g[hh * s + ss] = val;
+                }
+            }
+
+            let mut dalpha_state = zero;
+            let mut dbeta = zero;
+            let mut dgamma = zero;
+            for hh in 0..h {
+                for ss in 0..s {
+                    let gs = g[hh * s + ss];
+                    dstate[idx_state(nn, hh, ss)] = gs * alpha;
+                    dalpha_state = dalpha_state + gs * state.elems[idx_state(nn, hh, ss)];
+                    for rr in 0..r {
+                        let bi = idx_b(rr, nn, ss);
+                        db[bi] = db[bi] + gs * gamma * x_vals[rr * h + hh];
+                        db_prev[bi] = db_prev[bi] + gs * beta * xs_vals[rr * h + hh];
+                        dbeta = dbeta + gs * xs_vals[rr * h + hh] * b_prev.elems[bi];
+                        dgamma = dgamma + gs * x_vals[rr * h + hh] * b.elems[bi];
+                    }
+                }
+            }
+
+            let mut dx_vals = vec![zero; r * h];
+            let mut dxs_vals = vec![zero; r * h];
+            for rr in 0..r {
+                for hh in 0..h {
+                    let go = g_out.elems[idx_xproj(rr, nn, hh)];
+                    dd[nn] = dd[nn] + go * x_vals[rr * h + hh];
+                    dx_vals[rr * h + hh] = go * d.elems[nn];
+                    for ss in 0..s {
+                        let bi = idx_b(rr, nn, ss);
+                        dc[bi] = dc[bi] + go * new_state[hh * s + ss];
+                        dx_vals[rr * h + hh] =
+                            dx_vals[rr * h + hh] + g[hh * s + ss] * gamma * b.elems[bi];
+                        dxs_vals[rr * h + hh] =
+                            dxs_vals[rr * h + hh] + g[hh * s + ss] * beta * b_prev.elems[bi];
+                    }
+                }
+            }
+
+            for rr in 0..r {
+                for hh in 0..h {
+                    let xi = x.elems[idx_x(nn, hh)];
+                    let xpi = xproj.elems[idx_xproj(rr, nn, hh)];
+                    let xpi_prev = x_prev.elems[idx_x(nn, hh)];
+                    dx[idx_x(nn, hh)] = dx[idx_x(nn, hh)] + dx_vals[rr * h + hh] * xpi;
+                    dxproj[idx_xproj(rr, nn, hh)] = dxproj[idx_xproj(rr, nn, hh)]
+                        + dx_vals[rr * h + hh] * xi
+                        + dxs_vals[rr * h + hh] * xpi_prev;
+                    dx_prev[idx_x(nn, hh)] = dx_prev[idx_x(nn, hh)] + dxs_vals[rr * h + hh] * xpi;
+                }
+            }
+
+            let trap_v = trap.elems[nn];
+            let dt_v = dt.elems[nn];
+            let a_v = a.elems[nn];
+            let dalpha_total = dalpha_state + dbeta * (one - trap_v) * dt_v;
+            da[nn] = dalpha_total * dt_v;
+            ddt[nn] = dgamma * trap_v + dbeta * (one - trap_v) * alpha + dalpha_total * a_v;
+            dtrap[nn] = dgamma * dt_v - dbeta * dt_v * alpha;
+        }
+
+        Ok((
+            dstate, dx, dxproj, db, db_prev, dx_prev, dc, da, ddt, dtrap, dd,
+        ))
+    }
+
     /// RoPE 成对旋转 + 角度状态累积（Mamba-3 Q/K 旋转，主机 oracle，对齐台账 §28.11 ②）。
     ///
     /// 维度：`R`=mimo_rank，`N`=head，`D`=headdim，`S`=rope_angles（`rotary_dim/2`）。
@@ -2504,11 +2694,11 @@ mod kernels {
         arity, attention, attention_grad, binary, conv1d_causal, embedding, embedding_grad, gelu,
         gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail, heavy_tail_grad, layer_norm,
         layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b, mimo_gate, mimo_rank_proj,
-        mimo_rank_proj_grad, mimo_scan, read_ids, read_view, recip_grad, reduce_to, rms_norm,
-        rms_norm_grad, rope, rope_grad, route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu,
-        silu_grad, softmax, softmax_grad, softplus, softplus_grad, split_grad_put, split_slice,
-        sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix, unary, write_view, HostScalar, Slice,
-        DEFAULT_NORM_EPS,
+        mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, read_ids, read_view, recip_grad, reduce_to,
+        rms_norm, rms_norm_grad, rope, rope_grad, route_topk, route_topk_grad, sigmoid,
+        sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus, softplus_grad,
+        split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix, unary,
+        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -4074,6 +4264,87 @@ mod kernels {
             let out_view = write_view(&out_dims, &out, ctx.device())?;
             Ok(vec![st_view, out_view])
         }
+
+        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+            Some(Box::new(MimoScanAdjoint))
+        }
+    }
+
+    /// MimoScan 反向：saved 十一槽 `[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d]`；
+    /// 梯度双槽 `[g_state, g_out]`；返回同序十一槽梯度。
+    pub(crate) struct MimoScanAdjoint;
+
+    impl Adjoint for MimoScanAdjoint {
+        fn name(&self) -> &str {
+            "mimo_scan"
+        }
+
+        fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
+            let [g_state, g_out] = grad_out else {
+                return Err(arity("mimo_scan adjoint grad", 2, grad_out.len()));
+            };
+            let [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d] = saved else {
+                return Err(arity("mimo_scan adjoint saved", 11, saved.len()));
+            };
+            let grads = match g_state.dtype() {
+                DType::F32 => mimo_scan_grad_typed::<f32>(
+                    state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d, g_state, g_out,
+                )?,
+                DType::F64 => mimo_scan_grad_typed::<f64>(
+                    state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d, g_state, g_out,
+                )?,
+                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
+            };
+            Ok(grads)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mimo_scan_grad_typed<E: HostScalar>(
+        state: &TensorView,
+        x: &TensorView,
+        xproj: &TensorView,
+        b: &TensorView,
+        b_prev: &TensorView,
+        x_prev: &TensorView,
+        c: &TensorView,
+        a: &TensorView,
+        dt: &TensorView,
+        trap: &TensorView,
+        d: &TensorView,
+        g_state: &TensorView,
+        g_out: &TensorView,
+    ) -> Result<Vec<TensorView>> {
+        let st = read_view::<E>(state)?;
+        let xs = read_view::<E>(x)?;
+        let xps = read_view::<E>(xproj)?;
+        let bs = read_view::<E>(b)?;
+        let bps = read_view::<E>(b_prev)?;
+        let xps_prev = read_view::<E>(x_prev)?;
+        let cs = read_view::<E>(c)?;
+        let as_ = read_view::<E>(a)?;
+        let dts = read_view::<E>(dt)?;
+        let tr = read_view::<E>(trap)?;
+        let dv = read_view::<E>(d)?;
+        let gs = read_view::<E>(g_state)?;
+        let go = read_view::<E>(g_out)?;
+        let (dstate, dx, dxproj, db, db_prev, dx_prev, dc, da, ddt, dtrap, dd) = mimo_scan_grad(
+            &st, &xs, &xps, &bs, &bps, &xps_prev, &cs, &as_, &dts, &tr, &dv, &gs, &go,
+        )?;
+        let dstatev = write_view(&st.dims, &dstate, state.device())?;
+        let dxv = write_view(&xs.dims, &dx, x.device())?;
+        let dxpjv = write_view(&xps.dims, &dxproj, xproj.device())?;
+        let dbv = write_view(&bs.dims, &db, b.device())?;
+        let dbpv = write_view(&bps.dims, &db_prev, b_prev.device())?;
+        let dxprv = write_view(&xps_prev.dims, &dx_prev, x_prev.device())?;
+        let dcv = write_view(&cs.dims, &dc, c.device())?;
+        let dav = write_view(&as_.dims, &da, a.device())?;
+        let ddtv = write_view(&dts.dims, &ddt, dt.device())?;
+        let dtrv = write_view(&tr.dims, &dtrap, trap.device())?;
+        let ddv = write_view(&dv.dims, &dd, d.device())?;
+        Ok(vec![
+            dstatev, dxv, dxpjv, dbv, dbpv, dxprv, dcv, dav, ddtv, dtrv, ddv,
+        ])
     }
 
     /// RoPE 成对旋转参考内核（交错 pairwise，SISO 口径）：五槽
@@ -4846,13 +5117,14 @@ mod tests {
     use super::kernels::{
         AddAdjoint, AttentionAdjoint, ClampMaxAdjoint, EmbeddingAdjoint, GateAdjoint, GemvAdjoint,
         HeavyTailAdjoint, LayerNormAdjoint, MatmulAdjoint, MaximumAdjoint, MimoRankProjAdjoint,
-        MulAdjoint, RecipAdjoint, RefAdd, RefAttention, RefClampMax, RefConv1dCausal, RefEmbedding,
-        RefFp8Matmul, RefGate, RefGelu, RefGemv, RefHeavyTail, RefLayerNorm, RefMatmul, RefMaximum,
-        RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul, RefQuantMatmul, RefRecip, RefRmsNorm,
-        RefRopeHalved, RefRopePairwise, RefRouteTopK, RefScale, RefSigmoid, RefSilu, RefSoftmax,
-        RefSoftplus, RefSplit, RefSqrt, RefSsmScan, RefSub, RefTrapMix, RmsNormAdjoint,
-        RopeAdjoint, RouteTopKAdjoint, SigmoidAdjoint, SoftmaxAdjoint, SoftplusAdjoint,
-        SplitAdjoint, SqrtAdjoint, SsmScanAdjoint, SubAdjoint, TrapMixAdjoint,
+        MimoScanAdjoint, MulAdjoint, RecipAdjoint, RefAdd, RefAttention, RefClampMax,
+        RefConv1dCausal, RefEmbedding, RefFp8Matmul, RefGate, RefGelu, RefGemv, RefHeavyTail,
+        RefLayerNorm, RefMatmul, RefMaximum, RefMimoGate, RefMimoRankProj, RefMimoScan, RefMul,
+        RefQuantMatmul, RefRecip, RefRmsNorm, RefRopeHalved, RefRopePairwise, RefRouteTopK,
+        RefScale, RefSigmoid, RefSilu, RefSoftmax, RefSoftplus, RefSplit, RefSqrt, RefSsmScan,
+        RefSub, RefTrapMix, RmsNormAdjoint, RopeAdjoint, RouteTopKAdjoint, SigmoidAdjoint,
+        SoftmaxAdjoint, SoftplusAdjoint, SplitAdjoint, SqrtAdjoint, SsmScanAdjoint, SubAdjoint,
+        TrapMixAdjoint,
     };
     use crate::api::Operator;
     use crate::device::DeviceId;
@@ -5607,6 +5879,60 @@ mod tests {
         assert_eq!(out[1].shape().dims(), &[2, 1, 1]);
         assert!((new_state[0] - 5.0).abs() < 1e-6);
         assert_eq!(out_r, &[20.0, 25.0]);
+    });
+
+    crate::rstest!(mimo_scan_adjoint_backpropagates_three_terms_and_skip_slots, [] {
+        // N=H=S=R=1；g_state=0、g_out=1。α=e^{−0.5}，β=0.25α，γ=0.25；
+        // xv=2，xsv=5，new_state=5.5α+1.5。合并状态梯度 g=g_out·c=6，逐槽对账三项与跳连分量。
+        let state = view_f32(&[1, 1, 1], &[0.5]);
+        let x = view_f32(&[1, 1], &[2.0]);
+        let xproj = view_f32(&[1, 1, 1], &[1.0]);
+        let b = view_f32(&[1, 1, 1], &[3.0]);
+        let b_prev = view_f32(&[1, 1, 1], &[4.0]);
+        let x_prev = view_f32(&[1, 1], &[5.0]);
+        let c = view_f32(&[1, 1, 1], &[6.0]);
+        let a = view_f32(&[1], &[-1.0]);
+        let dt = view_f32(&[1], &[0.5]);
+        let trap = view_f32(&[1], &[0.5]);
+        let d = view_f32(&[1], &[0.25]);
+        let g_state = view_f32(&[1, 1, 1], &[0.0]);
+        let g_out = view_f32(&[1, 1, 1], &[1.0]);
+        let grads = MimoScanAdjoint
+            .apply(&[g_state, g_out], &[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d])
+            .expect("mimo_scan adjoint applies");
+        assert_eq!(grads.len(), 11);
+        let alpha = (-0.5_f32).exp();
+        let dstate = read_f32(&grads[0]);
+        let dx = read_f32(&grads[1]);
+        let dxproj = read_f32(&grads[2]);
+        let db = read_f32(&grads[3]);
+        let db_prev = read_f32(&grads[4]);
+        let dx_prev = read_f32(&grads[5]);
+        let dc = read_f32(&grads[6]);
+        let da = read_f32(&grads[7]);
+        let ddt = read_f32(&grads[8]);
+        let dtrap = read_f32(&grads[9]);
+        let dd = read_f32(&grads[10]);
+        let new_state = 5.5 * alpha + 1.5;
+        // 状态回传 α·g；当前端点 b 通道 db=g·γ·xv；跳连 dd=g_out·xv。
+        assert_close(&dstate, &[6.0 * alpha], 1e-3);
+        assert_close(&db, &[3.0], 1e-3);
+        assert_close(&dd, &[2.0], 1e-3);
+        // 外积分解：dx=dx_vals·xproj，dx_prev=dxs_vals·xproj。
+        assert_close(&dx, &[4.75], 1e-3);
+        assert_close(&dx_prev, &[6.0 * alpha], 1e-3);
+        // dc=g_out·new_state；da=dalpha_total·dt=33·0.5。
+        assert_close(&dc, &[new_state], 1e-3);
+        assert_close(&da, &[16.5], 1e-3);
+        // 系数链：ddt=γ项+β项+α项；dtrap=γ·dt−β·dt·α。
+        assert_close(&ddt, &[60.0 * alpha - 15.0], 1e-3);
+        assert_close(&dtrap, &[18.0 - 60.0 * alpha], 1e-3);
+        assert_close(&db_prev, &[7.5 * alpha], 1e-3);
+        assert_close(&dxproj, &[9.5 + 30.0 * alpha], 1e-3);
+        for slot in &grads {
+            let g = read_f32(slot);
+            assert!(g.iter().all(|v| v.is_finite()));
+        }
     });
 
     crate::rstest!(reference_mimo_gate_fuses_z_gate_and_rank_compress, [] {
