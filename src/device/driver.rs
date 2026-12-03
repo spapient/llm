@@ -3629,6 +3629,28 @@ mod sycl {
             }
         });
 
+        // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
+        crate::rstest!(sycl_buffer_roundtrip, [] {
+            let Some(ctx) = context() else { return };
+            let b = &ctx.bridge;
+            let alloc = b.alloc.expect("llm_alloc");
+            let free = b.free.expect("llm_free");
+            let upload = b.upload.expect("llm_upload");
+            let download = b.download.expect("llm_download");
+            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+            let bytes = src.len() * 4;
+            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
+            let idx = unsafe { alloc(bytes, 0) };
+            assert!(idx >= 0, "device alloc failed");
+            let mut back = vec![0f32; src.len()];
+            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
+            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
+            assert_eq!(rc1, 0);
+            assert_eq!(rc2, 0);
+            assert_eq!(back, src);
+            let _ = unsafe { free(idx) };
+        });
+
         // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
         crate::rstest!(sycl_production_assembly_wires_gpu_and_cpu, [] {
             if context().is_none() {
