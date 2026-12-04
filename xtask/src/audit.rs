@@ -178,9 +178,11 @@ fn analyze(path: &Path) -> Option<FileReport> {
             _ => code += 1,
         }
         if is_code {
-            prod_unwrap_expect += count_matches(line, "unwrap(") + count_matches(line, "expect(");
-            prod_panic += count_matches(line, "panic!");
-            prod_unsafe += keyword_count(line, "unsafe");
+            let code_line = strip_strings(line);
+            prod_unwrap_expect +=
+                count_matches(&code_line, "unwrap(") + count_matches(&code_line, "expect(");
+            prod_panic += count_matches(&code_line, "panic!");
+            prod_unsafe += keyword_count(&code_line, "unsafe");
         }
         pub_names(line, &mut pub_items);
         use_modules(line, &mut uses);
@@ -211,6 +213,38 @@ fn analyze(path: &Path) -> Option<FileReport> {
 
 fn count_matches(text: &str, needle: &str) -> usize {
     text.matches(needle).count()
+}
+
+/// 剔除字符串/字符字面量内容（替换为空格），避免引号内的红线探测词被计入生产红线。
+fn strip_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut escape = false;
+    for c in line.chars() {
+        if escape {
+            escape = false;
+            out.push(' ');
+            continue;
+        }
+        match c {
+            '\\' if in_str => {
+                escape = true;
+                out.push(' ');
+            }
+            '"' if !in_char => {
+                in_str = !in_str;
+                out.push(' ');
+            }
+            '\'' if !in_str => {
+                in_char = !in_char;
+                out.push(' ');
+            }
+            _ if in_str || in_char => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// 关键字词边界计数：前后字符均非字母数字/下划线，避免命中 `prod_unsafe` 等标识符子串。
@@ -551,5 +585,15 @@ mod tests {
         assert_eq!(keyword_count("unsafe fn alloc(&self) -> *mut u8", "unsafe"), 1);
         assert_eq!(keyword_count("prod_unsafe: usize,", "unsafe"), 0);
         assert_eq!(keyword_count("unsafe_extern_fn", "unsafe"), 0);
+    });
+
+    rstest!(strip_strings_removes_quoted_redline_tokens, [] {
+        let quoted = r#"let s = "unwrap( panic! unsafe expect(";"#;
+        let stripped = strip_strings(quoted);
+        assert_eq!(count_matches(&stripped, "unwrap("), 0);
+        assert_eq!(count_matches(&stripped, "panic!"), 0);
+        assert_eq!(keyword_count(&stripped, "unsafe"), 0);
+        let real = "let v = x.unwrap();";
+        assert_eq!(count_matches(&strip_strings(real), "unwrap("), 1);
     });
 }
