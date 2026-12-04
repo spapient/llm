@@ -155,6 +155,21 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - **B 档案装配期 expect（R48 逐行复核重分类）**：原列 12 锚点经取证，11 处为可证不变量，按 A 类处置（补不变量来源注释，expect 词保留 Q1 例外）：`registry.rs:1336/:1338/:1339`（随仓 registry.toml 构建期不变量，函数 doc 已论证）、`format.rs:203`（FormatKind 5 变体 ↔ SHIPPED 5 条一一对应）、`driver.rs:285`（supports 前置为真）、`driver.rs:818`（workspace_root 绝对路径 join，父分量非空）、`driver.rs:1352`（前置 presence 检查）、`protocol.rs:199`（rendezvous `arrived==world` 闸门后调闭包）、`protocol.rs:439/:445`（peer_stream None→Err，成功分支 Some）、`frame.rs:229`（with_planar 前置校验宽度 2/4）。**唯一真 B 类**：`format.rs:197`（overrides 外部档案解析可失败，但 OnceLock 闭包签名无法返回 Err，须改 `archive()` 装配接口为 Result，留装配轮同批单列）。
 - **优先级现状**：C 类锁映射已收敛（R37，storage.rs 七处）→ A 类不变量注释已补（R38 八处 + R48 复核补注 5 处）→ R48 复核：原 B 类 11 处归 A 类注释归档，余唯一真 B 类 `format.rs:197`（OnceLock 闭包受限）随装配轮档案回填同批单列 Result 化；testkit/xtask/agent 支撑段 expect 不进生产收敛。
 
+### 6.2 `format.rs:197` Result 化传染清单（R54 复核）
+
+**根因**：`assemble(overrides) -> Result<Archive>` 已 Result（`format.rs:158`）；`archive()` 为 `OnceLock<Archive>`，闭包内 `.expect`（:197）无法回传 Err。唯一真外部失败源是可选覆写档解析/校验非法；内置 SHIPPED 路径为构建期不变量。
+
+**载体改造**：`ARCHIVE: OnceLock<Result<Archive, FrameError>>`；`archive() -> Result<&'static Archive, &'static FrameError>`（Err 缓存于静态 OnceLock，引用 'static；`FrameError` 持中性值类型满足 'static）。
+
+**签名上推 Result 清单**（四文件）：
+
+- `format.rs`：`spec(kind) -> Result<&Spec, FrameError>`（:204 的 5↔5 不变量改 `ok_or_else(NotFound)`）；`limits() -> Result<&Limits, FrameError>`。
+- `stream.rs`：trait `layout(bag) -> Result<Layout, FrameError>`（:57 默认 `spec(Self::KIND).map(Spec::layout)`）；覆盖 :658 L2m、:730 Manifest 包 `Ok`；辅助 `names()`（:215）、Gguf `spec()`（:358）、L2m `spec()`（:584）、`checksum_algo()`（:589）、`Manifest::from_bag`（:600）、`Manifest::alignment`（:650）、`Manifest::layout`（:658）改 Result；主干 `write` :149 `?`；其余 `decode_index`/`encode_index` 内 spec/limits 取用 `?`。
+- `wire.rs`：`check_rank`（:302）/`bounded_count`（:311）内 `limits()?`。
+- `container.rs`：`storage_classes()`（:577）改 Result；调用 :992/:1077 `?`。
+
+**复核结论**：先前判"layout 非 Result trait 方法传染布局链、单轮超限"；本轮复核：`layout` 仅 3 实现 + 1 主干调用点，全在 Result 主干可上抛；`Manifest::from_bag` 是唯一非 Result 构造，经 `layout(bag)` 入口上推即可。全链一轮闭环估 120–160 行，diff ≤400 可行；动手前须补一条"覆写档非法 → 装配 Err 上抛"对拍（当前无该路径测试）。内置 SHIPPED 不变量失败仍归 A 类；:525 gguf 魔数 4 字节定长切片 expect 保留 Q1 例外。
+
 ## 7. 口径与反作弊声明
 
 - 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..17}.json` 与冻结基线 `2026-12-04.json`（词边界口径，R28 起）并列保留；旧子串口径归档 `2026-12-04-substring-baseline.json`，未覆盖（F11/F12）。
