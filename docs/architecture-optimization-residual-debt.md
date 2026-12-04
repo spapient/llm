@@ -101,14 +101,14 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 | 级 | 项 | 在位接缝 | 缺口 | 可否本轮回填 |
 | --- | --- | --- | --- | --- |
-| T1 | 词表段 | `TokenizerConfig::from_table`/`build`（`tokenizer.rs:35/52`，pieces 唯一/范围校验在位） | 档案无 `[tokenizer]` 段；装配链（profile/context）未读该段，tokenizer 仅测试内硬编码 pieces（`engine.rs:372`、`transport.rs:1013`） | 接缝在位：补档案段 + 装配读取点即可；词表须对齐 `nn.toml vocab=16`；不依赖外部权重 |
+| T1 | 词表段 | 仅**契约层**在位：`TokenizerConfig::from_table`/`build`（`tokenizer.rs:34/44`，pieces 唯一/范围校验在位，测试覆盖 :209–229）；模型几何侧 `arch.vocab` 驱动 embed/unembed dims（`assembly.rs:183/259/415`） | **装配读取接缝级联缺失**：`ProfileConfig` 无 tokenizer 字段（`profile.rs:788`），`PROFILE_ROOT_KEYS` 无 `tokenizer` 段（:656），`apply_profile_layer` 无 tokenizer 分支（:764）；`Engine::new`/`with_default_kv`（`engine.rs:36/61`）、`TokenizerConfig::build`、`LookupTokenizer` **生产消费点计数 0**，仅测试内硬编码 pieces（`engine.rs:372`、`transport.rs:1014`、`tokenizer.rs:153`）；`tokenizer.vocab_size` 与 `arch.vocab` 跨配置对账需同时持有两者的装配上下文，该上下文尚不存在 | **R39-P0 证伪"可先行"**：虽不依赖权重数值，但读取接缝挂在不存在的 Engine 装配上下文上；现写词表 TOML 属无消费者死配置（§4-C），预埋 ProfileConfig.tokenizer 段属 F8 零消费者抽象。级联阻塞于 M2 runner/ctx 注入与 M3 serve/装配入口；与 M1–M3 同档，契约层独立在位 |
 | T2 | KV 几何超参 | `Engine::with_default_kv(heads, dim, layers, dtype)`（`engine.rs:61`） | `EngineConfig` 无 `num_kv_heads/head_dim/num_layers`；`profile.toml [engine]` 仅 batch/seq/block/budget | **先判定栈型**：`nn.toml [model]` 为 Mamba-3 MIMO（mixer 状态几何 headdim/ngroups/d_state），PagedKv 为通用占位槽；判定该栈是否走 KV cache 前不回填 Transformer 式 heads/dim（F8） |
 | M1 | 权重二进制包 | `WeightBag::new(format)` 空袋（`weight/mod.rs:415`）；`weight.toml` 命名/适配规则表在位 | 无 checkpoint 文件 / 远程装载入口；条目装载链路未接；本机无模型权重文件 | 真实缺失，非档案段可补；待权重包与装载入口 |
 | M2 | runner/ctx 生产注入 | `Model::from_archive(archive, bag, runner, ctx)`（`model.rs:66`）可注入 | `from_shipped_archive`（:104）内部固定 `host_reference` CPU 桩 runner/ctx；生产未走注入接缝 | 依赖 M1 权重袋与 M3 serve 命令；装配接线单列轮 |
-| M3 | serve 命令族 | `TcpServer::bind/accept/handle_stream/handle_http`、`EngineService` 测试桩闭环 | CLI `cmd.rs` 仅只读列举命令族（version/devices/profile/operators/frameworks/drivers/firmwares/kernels/compress），无 serve/run/generate 分派 | 依赖 T1/M1/M2；档案回填前不预埋空壳命令（F8） |
+| M3 | serve 命令族 | `TcpServer::bind/accept/handle_stream/handle_http`、`EngineService` 测试桩闭环 | CLI `cmd.rs` 仅只读列举命令族（version/devices/profile/operators/frameworks/drivers/firmwares/kernels/compress），无 serve/run/generate 分派 | 装配入口是 T1/M2 的上游承载：Engine 生产装配函数 + 命令分派落地后，词表段与 runner/ctx 注入才有消费点；档案回填前不预埋空壳命令（F8） |
 | 附 | `engine.toml` | 0 字节空文件；engine 段实际走 `profile.toml [engine]` | 无独立 engine 覆写档 | 非阻塞；`llm.toml` 顶层覆写轨在位 |
 
-**结论**：唯一不依赖外部权重、接缝在位、可先行回填的档案族是 T1 词表段；T2 待栈型判定；M1–M3 阻塞于真实权重包、生产装配接线与 serve 命令，归档为后续装配轮，本轮不预埋骨架。
+**结论（R39-P0 修订）**：T1 词表段原判"唯一可先行回填族"被证伪——仅契约层（from_table/build + 校验）独立在位，装配读取接缝与 Engine 生产装配入口同属缺失件，现写档案段或预埋配置字段均违反 §4-C / F8。当前不依赖外部权重且可独立落地的档案族**为零**；T2 待栈型判定；M1 权重包、M2 runner/ctx 注入、M3 serve/装配入口、T1 词表读取点构成同一条级联阻塞链，归档后续装配轮，本轮不预埋骨架。协议无数据依赖项（R32 SSE 编解码、R33 HTTP 回路）已先行落地对拍。
 
 ## 6. Q 红线存量（后续质量轮）
 
