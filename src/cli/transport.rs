@@ -343,6 +343,50 @@ impl GenerateRequest {
         };
         Ok((Self { prompt, sampling }, cur.pos()))
     }
+
+    /// 从 HTTP 请求体 JSON 解码请求；`prompt` 必需，`sampling` 缺省回退 [`Default`]。
+    /// 数值 / 停止词类型不符或越界显式拒绝，不静默截断。
+    pub fn from_json(body: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(body)
+            .map_err(|_| FrameError::Format("http: request body not utf-8".into()))?;
+        let value = json::parse(text)?;
+        let prompt = value
+            .get("prompt")
+            .and_then(Json::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| FrameError::Format("http: prompt required".into()))?;
+        let mut sampling = SamplingConfig::default();
+        if let Some(inner) = value.get("sampling").and_then(Json::as_obj) {
+            if let Some(t) = inner.get("temperature").and_then(Json::as_f64) {
+                sampling.temperature = t as f32;
+            }
+            if let Some(k) = inner.get("top_k").and_then(Json::as_usize) {
+                sampling.top_k = k;
+            }
+            if let Some(p) = inner.get("top_p").and_then(Json::as_f64) {
+                sampling.top_p = p as f32;
+            }
+            if let Some(n) = inner.get("max_new_tokens").and_then(Json::as_usize) {
+                sampling.max_new_tokens = n;
+            }
+            if let Some(stop) = inner.get("stop").and_then(Json::as_arr) {
+                let mut tokens = Vec::with_capacity(stop.len());
+                for item in stop {
+                    let token = item
+                        .as_usize()
+                        .ok_or_else(|| FrameError::Format("http: stop token invalid".into()))?;
+                    if token > u32::MAX as usize {
+                        return Err(FrameError::Format(
+                            "http: stop token out of u32 range".into(),
+                        ));
+                    }
+                    tokens.push(token as u32);
+                }
+                sampling.stop = tokens;
+            }
+        }
+        Ok(Self { prompt, sampling })
+    }
 }
 
 impl GenerateResponse {
@@ -1061,6 +1105,34 @@ mod tests {
         let (decoded, consumed) = GenerateRequest::decode(&bytes).expect("decode");
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, req);
+    });
+
+    llm::rstest!(request_json_decodes_prompt_and_sampling, [] {
+        let body = r#"{"prompt":"the dog","sampling":{"temperature":0.7,"top_k":40,"top_p":0.95,"max_new_tokens":12,"stop":[1,2,3]}}"#;
+        let decoded = GenerateRequest::from_json(body.as_bytes()).expect("json request");
+        assert_eq!(decoded.prompt, "the dog");
+        assert_eq!(decoded.sampling.temperature, 0.7f32);
+        assert_eq!(decoded.sampling.top_k, 40);
+        assert_eq!(decoded.sampling.top_p, 0.95f32);
+        assert_eq!(decoded.sampling.max_new_tokens, 12);
+        assert_eq!(decoded.sampling.stop, vec![1, 2, 3]);
+    });
+
+    llm::rstest!(request_json_defaults_sampling_when_absent, [] {
+        let body = r#"{"prompt":"hi"}"#;
+        let decoded = GenerateRequest::from_json(body.as_bytes()).expect("json request");
+        assert_eq!(decoded.prompt, "hi");
+        assert_eq!(decoded.sampling, SamplingConfig::default());
+    });
+
+    llm::rstest!(request_json_rejects_missing_prompt, [] {
+        let body = r#"{"sampling":{"top_k":4}}"#;
+        assert!(GenerateRequest::from_json(body.as_bytes()).is_err());
+    });
+
+    llm::rstest!(request_json_rejects_stop_out_of_u32, [] {
+        let body = r#"{"prompt":"x","sampling":{"stop":[4294967296]}}"#;
+        assert!(GenerateRequest::from_json(body.as_bytes()).is_err());
     });
 
     llm::rstest!(response_roundtrip_preserves_tokens_and_text, [] {
