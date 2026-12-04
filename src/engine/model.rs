@@ -19,6 +19,7 @@ use crate::std::error::{FrameError, Result};
 use crate::storage::Storage;
 use crate::tensor::{first_view, TensorView};
 use crate::weight::WeightBag;
+use std::sync::Mutex;
 
 /// 前向端口：已编码 token 序列 → 词表长度的一维 logits 视图。
 pub trait Model: Send + Sync {
@@ -37,12 +38,18 @@ pub struct AssembledModel {
     root: Box<dyn Layer>,
     runner: Dispatcher,
     ctx: Context,
+    resident_bound: Mutex<bool>,
 }
 
 impl AssembledModel {
     /// 显式注入调度器与上下文（后端内核登记 / 设备档由上层画像装配）。
     pub fn new(root: Box<dyn Layer>, runner: Dispatcher, ctx: Context) -> Self {
-        Self { root, runner, ctx }
+        Self {
+            root,
+            runner,
+            ctx,
+            resident_bound: Mutex::new(false),
+        }
     }
 
     /// CPU native 参考轨：登记随仓参考内核到 CPU，上下文绑 native 设备。
@@ -56,7 +63,14 @@ impl AssembledModel {
     /// 主机 native 参考轨便利构造：登记随仓参考内核到 CPU，上下文为 native 设备。
     pub fn host_reference(root: Box<dyn Layer>) -> Self {
         let (runner, ctx) = Self::cpu_reference();
-        Self { root, runner, ctx }
+        Self::new(root, runner, ctx)
+    }
+
+    /// 装载方入口（W-3 消费点）：以首个批次视图为选核输入，把整树权重一次性绑定常驻
+    /// 显存；权重替换后由装载方再次调用本方法即 rebind（ADR-W-002，旧句柄随槽位替换
+    /// 释放）。选中内核不支持常驻的层自动无状态回退，本方法不因此报错。
+    pub fn bind_resident(&self, x: &TensorView) -> Result<()> {
+        self.root.bind_resident(&self.ctx, &self.runner, x)
     }
 
     /// 档案装配接缝：经内置注册表把蓝图档案 + 权重袋装配为单根层，包进给定调度器与上下文。
@@ -87,7 +101,12 @@ impl AssembledModel {
                 )))
             }
         };
-        Ok(Self { root, runner, ctx })
+        Ok(Self {
+            root,
+            runner,
+            ctx,
+            resident_bound: Mutex::new(false),
+        })
     }
 
     /// 参考轨便利装配：档案 + 权重袋 → 登记参考内核的 CPU native 上下文；供测试与本机参考对拍。
@@ -170,6 +189,21 @@ impl Model for AssembledModel {
             ));
         }
         let ids_view = Self::ids_view(ids, &self.ctx.device())?;
+        // 首前向装载期懒绑定：以首个批次视图选核、整树权重一次性驻卡（W-3 消费点）。
+        // 绑定错误直接上抛——与无状态轨同源同桥，失败即该前向本就会失败；
+        // 锁中毒按未绑定处理，回退无状态不阻塞解码；置位失败下轮重试绑定（幂等）。
+        let needs_bind = self
+            .resident_bound
+            .lock()
+            .map(|bound| !*bound)
+            .unwrap_or(false);
+        if needs_bind {
+            self.root
+                .bind_resident(&self.ctx, &self.runner, &ids_view)?;
+            if let Ok(mut bound) = self.resident_bound.lock() {
+                *bound = true;
+            }
+        }
         let outs = self.root.forward(&self.ctx, &self.runner, &[ids_view])?;
         Self::last_row_logits(outs, vocab_size)
     }
@@ -253,6 +287,79 @@ mod tests {
         };
         let bag = WeightBag::new(FormatKind::Torch);
         assert!(AssembledModel::host_reference_archive(&archive, &bag).is_err());
+    });
+
+    /// 计数 `bind_resident` 调用的探针层：包住真实子树，前向与属性委托，绑定计数上抛。
+    struct BindProbe {
+        inner: Box<dyn Layer>,
+        calls: std::sync::Arc<std::sync::Mutex<usize>>,
+    }
+
+    impl crate::prof::module::Module for BindProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+    }
+
+    impl crate::nn::layer::Layer for BindProbe {
+        fn kind(&self) -> LayerKind {
+            LayerKind::Sequential
+        }
+
+        fn forward_one(
+            &self,
+            ctx: &dyn crate::api::ExecutionContext,
+            registry: &dyn crate::api::KernelRunner,
+            x: &TensorView,
+        ) -> crate::std::error::Result<TensorView> {
+            self.inner.forward_one(ctx, registry, x)
+        }
+
+        fn bind_resident(
+            &self,
+            ctx: &dyn crate::api::ExecutionContext,
+            registry: &dyn crate::api::KernelRegistry,
+            x: &TensorView,
+        ) -> crate::std::error::Result<()> {
+            *self.calls.lock().expect("probe lock") += 1;
+            self.inner.bind_resident(ctx, registry, x)
+        }
+    }
+
+    crate::rstest!(first_forward_binds_resident_once_and_rebind_entry_works, [] {
+        // 首前向装载期懒绑定整树一次；重复前向不重绑；装载方显式 bind_resident 即 rebind。
+        const V: usize = 4;
+        const D: usize = 3;
+        let embed = Embedding::new(
+            "embed",
+            Parameter::frozen("emb_w", f32_view(&[V, D], &[1.0; V * D])),
+        )
+        .expect("embed constructs");
+        let unembed = Linear::new(
+            "unembed",
+            Parameter::frozen("lin_w", f32_view(&[D, V], &[0.0; D * V])),
+            None,
+        )
+        .expect("unembed constructs");
+        let mut root = Sequential::new("root");
+        root.push(Box::new(embed));
+        root.push(Box::new(unembed));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let probe = BindProbe {
+            inner: Box::new(root),
+            calls: calls.clone(),
+        };
+
+        let model = AssembledModel::host_reference(Box::new(probe));
+        model.forward(&[0, 2], V).expect("first forward");
+        assert_eq!(*calls.lock().expect("lock"), 1, "首前向懒绑定恰好一次");
+        model.forward(&[0], V).expect("second forward");
+        assert_eq!(*calls.lock().expect("lock"), 1, "重复前向不重绑");
+
+        // 权重替换后装载方再次调用即 rebind（此处无权重替换，直接验证入口可重入）。
+        let x = f32_view(&[D], &[1.0; D]);
+        model.bind_resident(&x).expect("explicit rebind");
+        assert_eq!(*calls.lock().expect("lock"), 2, "显式调用即 rebind");
     });
 
     crate::rstest!(shipped_archive_assembles_single_root, [] {

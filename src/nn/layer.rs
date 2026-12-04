@@ -46,6 +46,20 @@ pub trait Layer: Module + Send + Sync + 'static {
         Ok(vec![y])
     }
 
+    /// 装载期把层内权重一次性上传常驻显存（推理轨专用，W-3 消费点）。
+    ///
+    /// 默认无操作；含权层（如 [`crate::nn::Linear`]）与容器层覆写。选核只看设备 / 精度 /
+    /// 布局，`x` 为装载方提供的首个批次视图，不参与形状匹配。权重替换后须由装载方再次
+    /// 调用本方法（rebind，ADR-W-002）：旧句柄随槽位替换释放，不回退按权重身份缓存。
+    fn bind_resident(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRegistry,
+        _x: &TensorView,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// 单入单出前向；叶子层实现此方法即可。
     fn forward_one(
         &self,

@@ -215,13 +215,31 @@ impl Linear {
         self.weight_param().tensor().shape().dim(1)
     }
 
-    /// 装载期绑定常驻权重（推理轨专用）：以首个批次视图为选核输入，把权重一次性上传
-    /// 到执行设备。选中内核不支持常驻（参考内核 / 非 f32 / 量化）时保持无状态回退。
+    /// 常驻槽读取：句柄存在且绑定设备与执行设备一致时返回句柄克隆；未绑定 / 异卡 /
+    /// 锁中毒一律回退无状态。
+    fn resident_for(&self, device: &DeviceId) -> Option<Arc<dyn BoundOperator>> {
+        let slot = self.resident.lock().ok()?;
+        let slot = slot.as_ref()?;
+        (slot.device == *device).then(|| slot.bound.clone())
+    }
+}
+
+impl Layer for Linear {
+    fn kind(&self) -> LayerKind {
+        LayerKind::Linear
+    }
+
+    fn attrs(&self) -> Option<&AttrMap> {
+        Some(&self.attrs)
+    }
+
+    /// 装载期把权重一次性上传常驻显存（推理轨专用）：以首个批次视图为选核输入。
+    /// 选中内核不支持常驻（参考内核 / 非 f32 / 量化）时保持无状态回退。
     ///
     /// 约束：权重经 [`Parameter::set_tensor`](crate::prof::parameter::Parameter::set_tensor)
     /// 替换后须由装载方再次调用本方法（rebind）；换卡执行按设备不匹配自动回退无状态；
     /// 训练轨不使用常驻槽。
-    pub fn bind_resident(
+    fn bind_resident(
         &self,
         ctx: &dyn ExecutionContext,
         registry: &dyn KernelRegistry,
@@ -245,24 +263,6 @@ impl Linear {
             bound: b,
         });
         Ok(())
-    }
-
-    /// 常驻槽读取：句柄存在且绑定设备与执行设备一致时返回句柄克隆；未绑定 / 异卡 /
-    /// 锁中毒一律回退无状态。
-    fn resident_for(&self, device: &DeviceId) -> Option<Arc<dyn BoundOperator>> {
-        let slot = self.resident.lock().ok()?;
-        let slot = slot.as_ref()?;
-        (slot.device == *device).then(|| slot.bound.clone())
-    }
-}
-
-impl Layer for Linear {
-    fn kind(&self) -> LayerKind {
-        LayerKind::Linear
-    }
-
-    fn attrs(&self) -> Option<&AttrMap> {
-        Some(&self.attrs)
     }
 
     fn forward_one(
@@ -548,6 +548,20 @@ impl Sequential {
 impl Layer for Sequential {
     fn kind(&self) -> LayerKind {
         LayerKind::Sequential
+    }
+
+    /// 递归把每个子层权重绑定常驻显存。`x` 直通各子层：选核只看设备 / 精度 / 布局，
+    /// 形状不参与匹配；各层 `in_dim` 差异不影响绑核输入。
+    fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        for layer in &self.layers {
+            layer.bind_resident(ctx, registry, x)?;
+        }
+        Ok(())
     }
 
     fn forward(
