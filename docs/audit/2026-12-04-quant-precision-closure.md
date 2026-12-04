@@ -279,3 +279,19 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
 - 提交：`54fd327`（仅 `src/storage.rs`、`testkit/src/cross.rs`）与本次归档提交；并发方的在途文件不入提交。撤销：`git reset --soft 54fd327^`。
 
 回归（MBP，默认零后端，工作树含并发方在途改动）：lib 1147 / testkit 173，0 failed。
+
+### 12.7 补充：nmb2 双卡与 v100
+
+受测代码为 `6abec01`（与 12.3 相同，只多出归档文档）。
+
+| 机器 | 栈 | 设备 | lib | testkit | 厂商真机用例 | 量化行（matched / skipped / failed） |
+| --- | --- | --- | --- | --- | --- | --- |
+| nmb2 卡 0 | CUDA | RTX 3080 Ti 12GB（sm86），总线 `3F:00.0` | 1166 / 0 / 7 | 173 / 0 / 22 | 8 项全过 | 0 / 12 / 0 |
+| nmb2 卡 1 | CUDA | RTX 3080 Ti 12GB（sm86），总线 `40:00.0` | 1166 / 0 / 7 | 173 / 0 / 22 | 8 项全过 | 0 / 12 / 0 |
+| v100 | CUDA | Tesla V100-PCIE-32GB（sm70） | 1162 / 4 / 7 | 171 / 2 / 22 | 8 项中 4 项失败 | 0 / 12 / 0 |
+
+- **双卡验证方式**：驱动固定使用 0 号设备，因此用 `CUDA_VISIBLE_DEVICES=0` 与 `=1` 让两张物理卡各自成为进程内的 0 号设备，分两遍运行。每遍运行期间按 100 ms 间隔采样 `nvidia-smi` 的计算进程列表，测试进程分别只出现在 `3F:00.0` 与 `40:00.0`，证实两遍落在不同的物理卡上。nmb2 原无 Rust，经 rsproxy.cn 镜像安装 rustup 1.100.0 minimal，并在 `~/.cargo/config.toml` 写入镜像源替换。
+- **v100 的 4 项失败属环境不兼容**：失败的是 `cuda_sgemm_idx_matches_reference`、`cuda_hgemm_matches_reference`、`cuda_matmul_matches_reference`、`cuda_production_assembly_wires_gpu_and_cpu`，返回码均为 `-3008`。该码是桥的 `-(3000 + cublasCreate 状态)` 编码，状态 8 即 `CUBLAS_STATUS_NOT_SUPPORTED`。该机工具链为 CUDA 13.0（libcublas 13.1.1.3），而 CUDA 13.0 起已移除对 Volta 及更早架构的库支持，`nvcc --list-gpu-arch` 的可编译目标也从 `compute_75` 起。不依赖 cuBLAS 的 4 项（枚举、句柄、固件、缓冲回环）通过。testkit 的 2 项失败（`shipped_archive_assembly_loop`、`cross_backend_matrix_matches_oracle`）是同一原因在 f32 行上的表现：矩阵把厂商栈的真实失败记为 Failed，没有当成跳过。
+- **改进（`fe6d875`）**：新增 `VendorKernel::rc_note`，把 `-(3000 + s)` 区间解码为可读原因并接入两处报错，附自检用例。v100 复跑后失败信息为 `native sgemm_idx rc=-3008（cuBLAS 句柄创建 status 8：cuBLAS 不支持该设备架构）`；nmb2 与 bjb1 复跑 lib cuda 均为 1167 通过 / 0 失败（含新增用例）。
+- **量化缺口累计**：九个厂商栈实例（MUSA；CUDA × 5：bjb1、nmb2 卡 0、nmb2 卡 1、Win、v100；OpenCL、SYCL、Vulkan）上，量化行厂商侧匹配 0、跳过 108、失败 0。
+- **未做**：v100 上要跑通 cuBLAS 路径需改用 CUDA 12.x 工具链，本次未改动该机工具链。
