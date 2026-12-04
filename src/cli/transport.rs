@@ -146,6 +146,7 @@ fn parse_hello(payload: &[u8]) -> Result<(u32, u32)> {
     if payload.len() != 8 {
         return Err(FrameError::Format("hello payload must be 8 bytes".into()));
     }
+    // 不变量：上方已校验 `payload.len() == 8`，`..4` 与 `4..8` 各固定 4 字节，转 `[u8; 4]` 不会失败。
     let rank = u32::from_le_bytes(payload[..4].try_into().unwrap());
     let world = u32::from_le_bytes(payload[4..8].try_into().unwrap());
     Ok((rank, world))

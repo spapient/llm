@@ -57,6 +57,7 @@ pub enum CodecCategory {
 impl FormatKind {
     /// 闭集查表：每种格式在 [`REGISTRY`] 中有且仅有一行。
     fn descriptor(self) -> &'static FormatDescriptor {
+        // 不变量：`FormatKind` 为编译期闭集，`REGISTRY` 每种格式恰登记一行，find 必命中。
         REGISTRY
             .iter()
             .find(|d| d.kind == self)

@@ -765,6 +765,7 @@ impl Storage {
                     guard.bytes = Some(Arc::from(buf.into_boxed_slice()));
                     guard.error = None;
                 }
+                // 不变量：上方 `bytes.is_none()` 分支已写入 `Some`，已 `Some` 分支原样保留，两条路径均非空。
                 Ok(guard.bytes.as_ref().expect("lazy filled").clone())
             }
             _ => self

@@ -752,6 +752,7 @@ impl Pass for CommonSubexprElimination {
         for &id in &order {
             let node = node_at(graph, id)?;
             let duplicate = kept.iter().copied().find(|&c| {
+                // 不变量：`kept` 元素均由上方经 `node_at` 校验后 push，节点必在图内，二次查询必命中。
                 let canon = node_at(graph, c).expect("canonical node retained in kept list");
                 cse_equivalent(canon, node)
             });

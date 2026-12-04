@@ -14,6 +14,7 @@ fn argmax(row: &[f32]) -> usize {
             _ => Some((i, v)),
         })
         .map(|(i, _)| i)
+        // 不变量：上游 `check_layout` 已校验 `classes > 0`，每行切块长度非空，fold 必为 Some。
         .expect("row non-empty")
 }
 

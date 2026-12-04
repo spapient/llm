@@ -123,6 +123,7 @@ impl InspectedFile {
         }
         order
             .into_iter()
+            // 不变量：`order` 键均由上方 `agg.entry` 首次插入时登记，键集合 ⊆ `agg`，remove 必命中。
             .map(|k| agg.remove(&k).expect("group"))
             .collect()
     }

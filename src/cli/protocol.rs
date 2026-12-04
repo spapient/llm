@@ -183,6 +183,7 @@ fn read_f32(view: &TensorView) -> Result<Vec<f32>> {
     }
     let mut elems = Vec::with_capacity(numel);
     for i in 0..numel {
+        // 不变量：上方已校验 `bytes.len() == numel * 4`，区间固定 4 字节且在界内，转 `[u8; 4]` 不会失败。
         let word = bytes[i * 4..i * 4 + 4].try_into().unwrap();
         elems.push(f32::from_le_bytes(word));
     }

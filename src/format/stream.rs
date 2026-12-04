@@ -521,6 +521,7 @@ mod kv {
             let mut out = Vec::new();
             {
                 let mut w = Writer::new(&mut out);
+                // 不变量：gguf 规格契约魔数固定 4 字节（`GGUF`），规格表装配保证长度，转 `[u8; 4]` 不会失败。
                 w.u32(u32::from_le_bytes(
                     spec().magic[..4].try_into().expect("gguf 魔数 4 字节"),
                 ))
