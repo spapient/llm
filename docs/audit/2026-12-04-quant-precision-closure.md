@@ -465,3 +465,31 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
   - 解码形状（M 小、权重 64 MB）收益巨大：单卡 M=1 从 60.7 ms 降到 0.12 ms，远超设计验收「≤3 ms」。方阵（1024³）收益只有 1.5–1.7×，因为计算主导、权重上传占比低，符合预期。
   - sha1（MTT S4000）绝对延迟高于 nmb2（RTX 3080 Ti），但相对收益同样显著（73×）。
 - **落地剩余**：W-3 线性层消费点（`src/nn/basic.rs` 装载 bind + 替换 rebind）、W-4 `ShardedKernel::bind`（列并行常驻）、W-5 f16 `llm_hgemm_idx`（桥侧）。张量并行常驻（W-4）落地后才能复测双卡并行是否反超单卡。
+
+### 12.14 补充：常驻端口接入生产消费点（W-3/W-4）与张量并行深度分析
+
+提交 `baf7a81`（feat(nn/pipeline)）。深度报告 `docs/audit/2026-12-05-tensor-parallel-deep-dive.md`。
+
+- **W-3 线性层消费点**：`Linear` 增 `resident: Mutex<Option<ResidentMatmul>>` 槽与 `bind_resident(ctx, registry, x)`（装载期按首个批次视图选核、`Kernel::bind` 缓存句柄）；`forward_one` 命中同设备句柄走常驻前向，训练轨 `forward_one_tracked` 不碰常驻；权重替换显式 rebind（ADR-W-002）。
+- **W-4 列并行常驻**：`ShardedKernel::bind`（Column + f32）bind 时把各卡权重列段一次性驻卡，`BoundShardedKernel::forward` 每轮并发搬 A/C 主机拼接；行并行首版不常驻。
+- **绑卡修复**：`VendorKernel::bind` 上传前先 `bridge.bind` 本内核卡号（分片 1 权重不得落卡 0；单卡基准不暴露，被 `sharded_resident_parity` 拦下）。
+- **数值对拍**：`sharded_resident_parity`（3×5×7、1×4096×4096、16×4096×4096）与 `linear_resident_parity`（4×4096×4096+bias）两机各 8 轮逐元素一致。
+
+**真机测数（release，2026-12-05，单卡常驻 vs TP2 常驻，同进程对照）**：
+
+| 机器 | 形状 | 单卡常驻 | TP2 常驻 | 比值 |
+|---|---|---|---|---|
+| nmb2 | 1×4096×4096 | 0.12 ms | 0.29 ms | 2.4× 慢 |
+| nmb2 | 16×4096×4096 | 0.31 ms | 0.50 ms | 1.6× 慢 |
+| nmb2 | 64×4096×4096 | 1.09 ms | 1.18 ms | 1.08×（打平） |
+| nmb2 | 1024³ | 3.46 ms | 6.16 ms | 1.8× 慢 |
+| sha1 | 1×4096×4096 | 1.09 ms | 1.30 ms | 1.19× 慢 |
+| sha1 | 16×4096×4096 | 1.20 ms | 1.45 ms | 1.21× 慢 |
+| sha1 | 64×4096×4096 | 1.52 ms | 2.41 ms | 1.58× 慢 |
+| sha1 | 1024³ | 3.45 ms | 4.99 ms | 1.45× 慢 |
+
+线性层生产路径（W-3）：nmb2 M=1 63.3 ms → 0.13 ms（479×）、M=64 0.96 ms（57×）；sha1 M=1 92.6 ms → 1.09 ms（85×）。
+
+- **根因闭环**：权重搬运（每轮 192 MB 主机拷贝 + 64 MB PCIe 上行）已由 W-4 消灭；TP2 相对 TP2 无状态 M=1 560×、M=16 280×、1024³ 2.1×。
+- **第二层根因（残余差距定量）**：单卡常驻 1024³ 有效算力仅 0.66 TFLOPS（理论 34），单卡路径本身由逐调用固定开销（每卡每轮 DevBuf alloc/free + launch + 上下行）主导；TP2 每张卡再付一遍 + 线程/拼接，故多数形状仍不反超。胜负边界模型与 P1 路线（缓冲复用池 + 常驻线程 + 桥侧时间戳取证）见深度报告 §6b/§8。
+- **下一步**：P1-a 常驻线程池、P1-b DevBuf 复用池（TP2 反超的必要条件）；W-5 f16 常驻（桥补 `llm_hgemm_idx`）；PCIe-only 单 token 解码按 vLLM 指引优先流水并行装配。
