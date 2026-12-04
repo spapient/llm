@@ -212,6 +212,25 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 - `format::tests::read_shard_pack_merges_two_shards`（`src/format/mod.rs:1075`）：`storage: mmap only available on unix`——用例走 mmap 存储但缺 `#[cfg(unix)]` 守卫，Win 应平台跳过而非删断言。
 - `std::remote::tests::conn_tests::dial_rejects_https_without_tls_feature`：同 sha1，dial 先连 TCP 后判 TLS feature 的顺序缺陷，环境敏感。
 
+### 8.7 R69 当前仓复测（2026-12-04，副本同步至提交 `0be0e29`）
+
+> 口径：本机 macOS 无 SDK，结论以远端实测日志为准；副本经 rsync（sha1）/tar（win）同步当前工作树快照，排除 `target/`、`.git/` 与临时档。
+
+**连通性（SSH BatchMode 短超时实证）**：region41 `Connection refused`（未开机，复测挂起）；sha1 在线；win 通道可达（Win11 26300.9974）。
+
+| 栈 · 机 | 本轮实测 | 要点 / 残留 |
+| --- | --- | --- |
+| sha1 · musa（S4000） | driver **23 passed / 0 failed**；全 lib **1155 passed / 0 failed / 7 ignored** | 真机 probe / real_handle / firmware / assembly / buffer_roundtrip / sgemm_idx / matmul 在位；`dial_rejects_https_without_tls_feature` 前置门控转绿（R56 唯一失败消除）；mmap 用例 unix 正常跑 |
+| Win · default lib | **1128 passed / 0 failed / 7 ignored** | R56 两处失败消除：三条 mmap 分片用例 `#[cfg(unix)]` 平台跳过（非删断言）；TLS 拒绝用例前置返 InvalidState，不再先碰 443 |
+| Win · cuda（A3000 sm86） | driver **24 passed / 0 failed**（0.67s 真机耗时） | cuBLAS 真机对拍一致 |
+| Win · opencl（UHD750 NEO） | driver **25 passed / 0 failed**（0.38s） | 真机对拍一致 |
+| Win · vulkan（UHD750） | driver **22 passed / 0 failed**（0.32s） | 计算 shader 对拍一致 |
+| Win · sycl | 未重跑 | `mkl_sycl*.dll` 整组仍缺（`mkl/lib/intel64` 与 `mkl/bin/intel64` 均无）；编译链可达、缺运行库未接通口径不变，不记默认闭环 |
+| Win · testkit | **172 passed / 0 failed / 22 ignored** | 与本机持平；gpu e2e 真机命中留后端轮复核 |
+
+- 备份：sha1 `/root/llm-sync-backup-preR69.tar.gz`；win `C:\Users\fei\llm-sync-backup-preR69.tar.gz`。
+- 残留不变：Foreign `opaque:0` 未退出；MUSA hgemm 索引入参未接；softmax 全栈 reference 兜底；vulkan A3000 侧设备选用未核验；sycl 运行库待补；region41 待开机后补 CUDA 复测。
+
 ### 8.5 边界与红线
 
 - 本机无各栈 SDK，清单结论以远端实测日志为准；旧快照 L3/L4 通过仅证环境链路可行，当前仓 L5 接线状态须同步后复测。
