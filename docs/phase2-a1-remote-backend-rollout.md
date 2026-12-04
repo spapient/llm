@@ -225,11 +225,26 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 | Win · cuda（A3000 sm86） | driver **24 passed / 0 failed**（0.67s 真机耗时） | cuBLAS 真机对拍一致 |
 | Win · opencl（UHD750 NEO） | driver **25 passed / 0 failed**（0.38s） | 真机对拍一致 |
 | Win · vulkan（UHD750） | driver **22 passed / 0 failed**（0.32s） | 计算 shader 对拍一致 |
-| Win · sycl | 未重跑 | `mkl_sycl*.dll` 整组仍缺（`mkl/lib/intel64` 与 `mkl/bin/intel64` 均无）；编译链可达、缺运行库未接通口径不变，不记默认闭环 |
+| Win · sycl | 本轮未重跑（结论见 §8.8 更正：DLL 在位，根因是运行期搜索路径） | R56/R69 一度按「缺 mkl_sycl DLL」记，路径取证有误，§8.8 重测更正 |
 | Win · testkit | **172 passed / 0 failed / 22 ignored** | 与本机持平；gpu e2e 真机命中留后端轮复核 |
 
 - 备份：sha1 `/root/llm-sync-backup-preR69.tar.gz`；win `C:\Users\fei\llm-sync-backup-preR69.tar.gz`。
-- 残留不变：Foreign `opaque:0` 未退出；MUSA hgemm 索引入参未接；softmax 全栈 reference 兜底；vulkan A3000 侧设备选用未核验；sycl 运行库待补；region41 待开机后补 CUDA 复测。
+- 残留不变：Foreign `opaque:0` 未退出；MUSA hgemm 索引入参未接；softmax 全栈 reference 兜底；vulkan A3000 侧设备选用未核验；region41 待开机后补 CUDA 复测。
+
+### 8.8 R71 Win CUDA 复测 + SYCL 根因更正 + 后端轮 P0 测绘（2026-12-04）
+
+**Win CUDA（代 region41）**：A3000 sm86 driver **24 passed / 0 failed**（0.67s）；testkit e2e `shipped_archive_assembly_loop` **1 passed**（0.51s 真机耗时），装配回路 Context→Dispatcher→Kernel→TensorView 贯通。region41 仍 `Connection refused`，CUDA 复测由 win 承担。
+
+**SYCL 根因更正（推翻 R56「缺运行库」结论）**：
+- 路径取证：oneAPI 2026.0 Component Directory Layout，运行库在 `mkl\latest\bin`（`mkl_sycl_blas.6.dll` / `mkl_sycl.6.dll` / `mkl_core.3.dll` / `mkl_tbb_thread.3.dll` 全套在位）与 `compiler\latest\bin`（`sycl9.dll` / `sycl-jit.dll`）；R56 查 `mkl\lib\intel64`、`mkl\bin\intel64` 空目录，误判整组缺失。
+- 实测①（外部 `call setvars.bat` 注入环境）：driver **24 passed / 0 failed**（0.43s），probe / handle / firmware / matmul / hgemm / roundtrip / sgemm_idx / assembly 全真机对拍。
+- 实测②（不调 setvars，仅 `set PATH=<compiler\latest\bin>;<mkl\latest\bin>;%PATH%`）：driver **24 passed / 0 failed**（0.39s）。根因确认：桥 `sycl_bridge.dll` 间接依赖在默认进程 PATH 不可达 → `Library::new` 返 None → ctx 早退；非缺库。
+- 调研口径（Microsoft Learn DLL 搜索序）：标准序末位查进程 PATH 环境块；`SetDllDirectoryW` / `AddDllDirectory` 需 `LoadLibraryEx` 带 `LOAD_LIBRARY_SEARCH_USER_DIRS` flag 才生效，libloading `Library::new` 不暴露该 flag；仓内不引 WinAPI crate（不加依赖红线）。
+- 方案裁决（留 P1，本轮不改码）：U2 表驱动——sycl.toml `[driver.windows]` 声明可选 `runtime_dirs`（oneAPI compiler/mkl bin），`load()` 在 `Library::new` 前于 Windows 下把目录追加进进程 PATH（`std::env::set_var`）；字段缺失即跳过，其他栈无该字段不参与，不预埋通用基座（C4）。替代：部署约定外部 source setvars（现状条件接通）；桥同目录拷依赖 dll 复杂且拷二进制，不优先。
+
+**后端轮 P0 测绘（真实权重 / Range 入口，不改码）**：
+- 接线在位：`engine.rs load_bag` 档案驱动四源 `WeightSource::File/Shard/Remote/RemoteShards`（`weight/config.rs:120`）；远程链 `HttpRemote::open` → `CachedRemote` 缓存装饰 → `LazyRemote` 区间按需读 → `assemble_lazy` 解码；`read_lazy_remote_shards` 多分片 Range 切片拼接 + 区间对账；naming/adapter 映射规则族在位；四源与 loopback 对拍有测试覆盖。
+- 真实缺口：`.cargo/weight.toml [source]` 段注释缺省 `None` → 走 `reference_bag` 全 1.0 连通性占位；无真实 checkpoint 样本与数值 oracle 对拍；archive 手写 `[[layer]]` 轨 vocab 反解口径未定；e2e gpu 命中 reason（None=精确键）取证钩子待加固。
 
 ### 8.5 边界与红线
 
