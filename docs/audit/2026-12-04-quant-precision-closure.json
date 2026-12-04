@@ -1020,6 +1020,13 @@
       },
       "single_gain": "nmb2 1024^3 3.46->2.82 ms; sha1 3.45->1.873 ms",
       "next": "P2 桥侧异步流（sha1 同步地板 ~1ms）+ 设备侧归约/CUDA graph；传输量不对称（A 双份+C 分片+拼接）"
+    },
+    "w3_production_wiring": {
+      "commit": "c0b27a6",
+      "date": "2026-12-05",
+      "scope": "Layer::bind_resident 默认 no-op + Linear trait 覆写 + Sequential 递归 + AssembledModel 首前向懒绑定 + 装载方 rebind 入口（ADR-W-002）",
+      "tests": "BindProbe 计数（绑定一次/不重绑/rebind）；本机 engine 75 + nn 129 + api 7 全过；clippy 0",
+      "machines": "nmb2/sha1 resident 对拍三件套 6 项全过（trait 化零回归）；nmb2 linear_resident M=1 112.8us (527x) 无回退"
     }
   }
 }

@@ -1,6 +1,6 @@
 # 权重常驻显存 · 内核层绑定契约设计（Weight-Resident Kernel）
 
-状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；W-5（f16 常驻）与 P1（缓冲复用池/常驻线程）待做。
+状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5（f16 常驻）与 P2（桥侧异步流/设备侧归约）待做。
 
 范围：本文只补“内核如何复用一份已上传的权重缓冲”这一块。Storage 接缝、设备缓冲分配/拷贝/释放原语、内存池簿籍不在本文，见既有文档 `device-storage-resident-design.md`（ADR-S-001…S-006，P2-1…P2-4）与 `phase2-a1-s3a-device-buffer-plan.md`（定稿 A，`DevBuf` / `llm_sgemm_idx`）。
 
@@ -173,6 +173,18 @@ P1（A/C 缓冲复用池 + 常驻 worker 线程）落地后 TP2 常驻 vs 单卡
 池化后仍 1.05 ms，~1 ms 为逐调用同步等待）。P2 方向：桥侧异步流 + 设备侧归约/图捕获。
 对拍 `resident_matmul_parity` / `sharded_resident_parity` / `linear_resident_parity`
 两机各 3 形状 ×8 轮逐元素一致（P1 修复池槽精确匹配与 worker 退出序后复测）。
+
+### 6.4 生产链路接线（W-3，`c0b27a6`）
+
+- `Layer::bind_resident` 默认 no-op（镜像 `Kernel::bind` 范式）；`Linear` 移入 trait 覆写
+  （原固有方法经 `dyn Layer` 派发不可达）；`Sequential` 递归绑定，`x` 直通子层（选核只看
+  设备/精度/布局）。
+- `AssembledModel::forward` 首前向装载期懒绑定整树权重一次（`resident_bound` 一次性标记）；
+  `AssembledModel::bind_resident` 为装载方 rebind 入口（ADR-W-002：权重替换后再次调用即
+  rebind，旧句柄随槽位替换释放）。
+- 验证：`BindProbe` 计数测试（首前向绑定恰好一次、重复前向不重绑、显式调用即 rebind）；
+  两机 `resident` 对拍三件套 6 项全过（trait 化零回归），nmb2 线性层基准 M=1 112.8 µs
+  （527×）无回退。
 
 ## 7. 风险与缓解
 
