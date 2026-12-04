@@ -240,7 +240,7 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - **设备常驻缓冲 / Backend 对象（#176 / #177 / #178）**：装配入口闭环 **不等于** 引擎本体设备化——权重仍在主机 `WeightBag`，KV 为主机块表（`paged_kv.alloc`），算子走擦除 `dyn Kernel` 轨，无设备缓冲分配生产调用方。前置仍是「常驻权重 / 设备 KV 进装配」，非 serve 命令有无。
 - **#179 vulkan 独显优选**：单消费点，保留前置。
 
-**微欠账（不阻塞，列质量轮）**：`transport.rs:896–897` 单连接错误 `let _ = err;` 未记日志；连接级隔离为既定口径（doc:886），后续有日志出口时补记录，不静默吞缺陷。
+**微欠账（不阻塞，列质量轮）**：连接错误出口已闭环——`transport.rs:897` 生产段 `eprintln!("serve connection: {err}")` 记 stderr，全仓生产段无 `let _ = err` 式吞没；仓内无 tracing/log 框架，错误/CLI 输出统一走 eprintln stderr、正常输出走 println stdout。连接级隔离为既定口径（doc:886）。
 
 ## 10. R84 两条推进项复核与解除后落地蓝图（2026-12-04）
 
@@ -328,8 +328,8 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 **C. 微欠账（列质量轮，不阻塞）**
 
-9. `transport.rs:896–897` 连接错误 `let _ = err;` 待日志出口补记录；当前仓无 tracing/log 通道，不预埋日志抽象（消费点 1）。
-10. `storage.rs:629` 跨平台 cfg 下 `path` unused 既有告警；testkit 夹具 `mut server` 冗余（测试段）。
+9. ~~`transport.rs:896–897` 连接错误吞没~~ **已闭环**：`:897` 生产段 `eprintln` 记 stderr；仓内无 tracing/log，不预埋日志抽象（消费点 1）。
+10. `storage.rs:629` 跨平台 cfg 下 `path` unused 既有告警（`not(unix)` 分支不用参，Win 触发、unix 不触发，本机 build 无 warning）；前序所记「testkit 夹具 `mut server` 冗余」复核不成立——实测为 `loopback_pair()` 解构的 `mut server_stream`，均以 `&mut` 传入 `handle_stream`，mut 在用，非冗余。
 
 **停机结论**：本机可落地的生产减负已收敛；A 类待外部触发，B/C 类留结构轮与质量轮。R82–R85 连续四轮无有效假设被推翻，按 §7 反空转停止磨轮，后续轮次须以上述前置解除或结构轮排期为起点。
 
