@@ -667,7 +667,8 @@ impl ServeConfig {
     }
 }
 
-/// 鉴权闸门：静态配置令牌；未配置时放行全部连接。
+/// 鉴权闸门：静态配置令牌；未配置时放行全部连接。双通道同口径校验裸令牌，HTTP 头额外剥离
+/// `Bearer ` 前缀，前缀帧通道在握手期读令牌帧校验。
 struct AuthGate {
     required: Option<String>,
 }
@@ -679,23 +680,36 @@ impl AuthGate {
         }
     }
 
-    /// 校验 HTTP `Authorization` 头；接受 `Bearer <token>` 前缀，裸令牌直通比对。
-    fn check(&self, header: Option<&str>) -> Result<()> {
-        match (&self.required, header) {
-            (Some(required), Some(header)) => {
-                let provided = header.strip_prefix("Bearer ").unwrap_or(header);
-                if provided == required {
-                    Ok(())
-                } else {
-                    Err(FrameError::InvalidState(
-                        "unauthorized: token mismatch".into(),
-                    ))
-                }
-            }
+    /// 校验裸令牌；未配置时放行。
+    fn check_token(&self, provided: Option<&str>) -> Result<()> {
+        match (&self.required, provided) {
+            (Some(required), Some(provided)) if provided == required => Ok(()),
+            (Some(_), Some(_)) => Err(FrameError::InvalidState(
+                "unauthorized: token mismatch".into(),
+            )),
             (Some(_), None) => Err(FrameError::InvalidState(
                 "unauthorized: missing bearer token".into(),
             )),
             (None, _) => Ok(()),
+        }
+    }
+
+    /// 校验 HTTP `Authorization` 头：接受 `Bearer <token>` 前缀，裸令牌直通比对。
+    fn check(&self, header: Option<&str>) -> Result<()> {
+        let token = header.map(|value| value.strip_prefix("Bearer ").unwrap_or(value));
+        self.check_token(token)
+    }
+
+    /// 帧通道握手：配置了令牌时先读一条令牌前缀帧校验；未配置直通旧请求帧，行为不变。
+    fn check_stream(&self, stream: &mut std::net::TcpStream) -> Result<()> {
+        match &self.required {
+            None => Ok(()),
+            Some(_) => {
+                let raw = read_prefixed(stream)?;
+                let token = String::from_utf8(raw)
+                    .map_err(|_| FrameError::Format("serve: handshake token not utf-8".into()))?;
+                self.check_token(Some(token.trim()))
+            }
         }
     }
 }
@@ -825,6 +839,12 @@ impl InferenceService for EngineService {
 
 // ── 推理服务 TCP 端 ───────────────────────────────────────────────────────────
 
+/// 服务调用结果：流式片段聚合 或 同步整段响应；通道相关的写回编码留在各连接处理器。
+enum Outcome {
+    Stream(Vec<StreamChunk>),
+    Sync(GenerateResponse),
+}
+
 /// 推理服务 TCP 端：绑定监听地址，经互斥锁共享服务端口，按连接派发处理。
 pub struct TcpServer<S: InferenceService> {
     config: ServeConfig,
@@ -889,8 +909,27 @@ impl<S: InferenceService> TcpServer<S> {
         }
     }
 
-    /// 处理一条已建连流：读请求帧 → 服务端口 → 按配置下发同步响应帧或逐片段帧。
+    /// 单请求生成上限兜底：不超过部署档 max_tokens，避免失控回路。
+    fn clamp_tokens(&self, req: &mut GenerateRequest) {
+        req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
+    }
+
+    /// 取服务锁并按配置选择流式 / 同步通道聚合产出；锁释放后再由各通道编码写回。
+    fn invoke(&self, req: &GenerateRequest) -> Result<Outcome> {
+        let mut service = lock_mutex(self.service.lock())?;
+        if self.config.stream {
+            let mut chunks = Vec::new();
+            service.stream(req, &mut |chunk| chunks.push(chunk))?;
+            Ok(Outcome::Stream(chunks))
+        } else {
+            let resp = service.generate(req)?;
+            Ok(Outcome::Sync(resp))
+        }
+    }
+
+    /// 处理一条已建连流：握手鉴权 → 读请求帧 → 服务端口 → 按配置下发同步响应帧或逐片段帧。
     pub fn handle_stream(&self, stream: &mut TcpStream) -> Result<()> {
+        self.gate.check_stream(stream)?;
         let payload = read_prefixed(stream)?;
         let (mut req, consumed) = GenerateRequest::decode(&payload)?;
         if consumed != payload.len() {
@@ -898,19 +937,15 @@ impl<S: InferenceService> TcpServer<S> {
                 "serve request frame trailing bytes".into(),
             ));
         }
-        // 服务端上限兜底：单请求生成长度不超过部署档 max_tokens，避免失控回路。
-        req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
+        self.clamp_tokens(&mut req);
 
-        let mut service = lock_mutex(self.service.lock())?;
-        if self.config.stream {
-            let mut chunks: Vec<StreamChunk> = Vec::new();
-            service.stream(&req, &mut |chunk| chunks.push(chunk))?;
-            for chunk in &chunks {
-                write_prefixed(stream, &chunk.encode())?;
+        match self.invoke(&req)? {
+            Outcome::Stream(chunks) => {
+                for chunk in &chunks {
+                    write_prefixed(stream, &chunk.encode())?;
+                }
             }
-        } else {
-            let resp = service.generate(&req)?;
-            write_prefixed(stream, &resp.encode())?;
+            Outcome::Sync(resp) => write_prefixed(stream, &resp.encode())?,
         }
         Ok(())
     }
@@ -930,37 +965,35 @@ impl<S: InferenceService> TcpServer<S> {
         }
 
         let mut req = GenerateRequest::from_json(&request.body)?;
-        // 服务端上限兜底：单请求生成长度不超过部署档 max_tokens，避免失控回路。
-        req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
+        self.clamp_tokens(&mut req);
 
-        let mut service = lock_mutex(self.service.lock())?;
-        if self.config.stream {
-            let head = HttpResponse {
-                status: 200,
-                reason: "OK".into(),
-                headers: vec![
-                    ("content-type".into(), "text/event-stream".into()),
-                    ("transfer-encoding".into(), "chunked".into()),
-                ],
-                body: Vec::new(),
-            };
-            write_all(stream, &head.encode())?;
-            let mut chunks: Vec<StreamChunk> = Vec::new();
-            service.stream(&req, &mut |chunk| chunks.push(chunk))?;
-            for chunk in &chunks {
-                let frame = chunk.encode_sse();
-                write_all(stream, &encode_chunk(frame.as_bytes()))?;
+        match self.invoke(&req)? {
+            Outcome::Stream(chunks) => {
+                let head = HttpResponse {
+                    status: 200,
+                    reason: "OK".into(),
+                    headers: vec![
+                        ("content-type".into(), "text/event-stream".into()),
+                        ("transfer-encoding".into(), "chunked".into()),
+                    ],
+                    body: Vec::new(),
+                };
+                write_all(stream, &head.encode())?;
+                for chunk in &chunks {
+                    let frame = chunk.encode_sse();
+                    write_all(stream, &encode_chunk(frame.as_bytes()))?;
+                }
+                write_all(stream, chunked_terminator())?;
             }
-            write_all(stream, chunked_terminator())?;
-        } else {
-            let resp = service.generate(&req)?;
-            let head = HttpResponse {
-                status: 200,
-                reason: "OK".into(),
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: resp.encode_json().into_bytes(),
-            };
-            write_all(stream, &head.encode())?;
+            Outcome::Sync(resp) => {
+                let head = HttpResponse {
+                    status: 200,
+                    reason: "OK".into(),
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: resp.encode_json().into_bytes(),
+                };
+                write_all(stream, &head.encode())?;
+            }
         }
         Ok(())
     }
@@ -1310,6 +1343,100 @@ mod tests {
         let payload = req.encode();
 
         let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
+            write_prefixed(&mut client, &payload)?;
+            let resp_payload = read_prefixed(&mut client)?;
+            let (resp, consumed) = GenerateResponse::decode(&resp_payload)?;
+            assert_eq!(consumed, resp_payload.len());
+            Ok(resp)
+        });
+        server.handle_stream(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.tokens, vec![1, 1]);
+        assert!(resp.finished);
+    });
+
+    llm::rstest!(tcp_stream_rejects_missing_handshake_token, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+
+        let handle = std::thread::spawn(move || -> Result<()> {
+            write_prefixed(&mut client, &payload)?;
+            Ok(())
+        });
+        assert!(server.handle_stream(&mut server_stream).is_err());
+        let _ = handle.join();
+    });
+
+    llm::rstest!(tcp_stream_rejects_wrong_handshake_token, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+
+        let handle = std::thread::spawn(move || -> Result<()> {
+            write_prefixed(&mut client, b"wrong")?;
+            write_prefixed(&mut client, &payload)?;
+            Ok(())
+        });
+        assert!(server.handle_stream(&mut server_stream).is_err());
+        let _ = handle.join();
+    });
+
+    llm::rstest!(tcp_stream_accepts_valid_handshake_token, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+
+        let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
+            write_prefixed(&mut client, b"secret")?;
             write_prefixed(&mut client, &payload)?;
             let resp_payload = read_prefixed(&mut client)?;
             let (resp, consumed) = GenerateResponse::decode(&resp_payload)?;
