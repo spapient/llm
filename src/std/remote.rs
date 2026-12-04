@@ -534,15 +534,24 @@ pub(crate) fn dial(
     proxy: Option<&ProxyConfig>,
     timeout: Duration,
 ) -> Result<Box<dyn Conn>> {
+    // TLS feature 前置门控：未启用 `remote-tls` 时 https 直接拒绝，不发起 TCP/代理连接。
+    #[cfg(not(feature = "remote-tls"))]
+    if parts.is_https() {
+        return Err(FrameError::InvalidState(
+            "remote: https requires the `remote-tls` feature".into(),
+        ));
+    }
     let stream = match proxy {
         Some(proxy) if !proxy.is_empty() => connect_via_proxy(parts, proxy, timeout)?,
         _ => connect_tcp(&parts.host, parts.port, timeout)?,
     };
-    if parts.is_https() {
-        wrap_tls(stream, &parts.host)
-    } else {
-        Ok(Box::new(stream))
+    #[cfg(feature = "remote-tls")]
+    {
+        if parts.is_https() {
+            return wrap_tls(stream, &parts.host);
+        }
     }
+    Ok(Box::new(stream))
 }
 
 /// 直连目标 TCP 并设置读写超时。
@@ -667,13 +676,6 @@ fn wrap_tls(stream: TcpStream, host: &str) -> Result<Box<dyn Conn>> {
             .map_err(|err| FrameError::Format(format!("remote: tls handshake {err}")))?;
     }
     Ok(Box::new(tls))
-}
-
-#[cfg(not(feature = "remote-tls"))]
-fn wrap_tls(_stream: TcpStream, _host: &str) -> Result<Box<dyn Conn>> {
-    Err(FrameError::InvalidState(
-        "remote: https requires the `remote-tls` feature".into(),
-    ))
 }
 
 // ===== pool =====

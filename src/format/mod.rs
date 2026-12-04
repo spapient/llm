@@ -1060,6 +1060,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     crate::rstest!(read_shard_pack_merges_two_shards, [] {
         use crate::test::read_f32;
         let dir = shard_pack_dir("full");
@@ -1112,6 +1113,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     });
 
+    #[cfg(unix)]
     crate::rstest!(read_shard_pack_rejects_entry_unlisted_in_index, [] {
         let dir = shard_pack_dir("extra");
         write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
@@ -1131,6 +1133,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     });
 
+    #[cfg(unix)]
     crate::rstest!(read_shard_pack_rejects_missing_shard_file, [] {
         let dir = shard_pack_dir("missing");
         write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
