@@ -7,6 +7,7 @@ source = '''
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -25,25 +26,6 @@ static int dev_count() {
 }
 
 LLM_EXPORT int llm_dev_count() { return dev_count(); }
-
-// 进程内多卡：各线程经 llm_dev_select 绑定本次调用所在卡（默认 0 号），此后的句柄取用 /
-// 缓冲分配 / 拷贝均落在该卡。登记表缓冲归属其分配时所在卡，跨线程访问前由 OnDev 切卡并复位。
-#define LLM_MAX_DEV 16
-static thread_local int cur_dev = 0;
-
-LLM_EXPORT int llm_dev_select(int idx) {
-    if (idx < 0 || idx >= dev_count() || idx >= LLM_MAX_DEV) return -1;
-    if (idx == cur_dev) return 0;
-    if (cudaSetDevice(idx) != cudaSuccess) return -2;
-    cur_dev = idx;
-    return 0;
-}
-
-struct OnDev {
-    int prev;
-    explicit OnDev(int dev) { cudaGetDevice(&prev); cudaSetDevice(dev); }
-    ~OnDev() { cudaSetDevice(prev); }
-};
 
 // 进程内多卡：各线程经 llm_dev_select 绑定本次调用所在卡（默认 0 号），此后的句柄取用 /
 // 缓冲分配 / 拷贝均落在该卡。登记表缓冲归属其分配时所在卡，跨线程访问前由 OnDev 切卡并复位。
@@ -125,7 +107,6 @@ LLM_EXPORT int llm_upload(long long dst, const void* host, size_t bytes) {
     if ((size_t)dst >= buf_reg.size() || !buf_reg[(size_t)dst].ptr) return -1;
     if (buf_reg[(size_t)dst].len < bytes) return -1;
     OnDev on(buf_reg[(size_t)dst].dev);
-    OnDev on(buf_reg[(size_t)dst].dev);
     if (cudaMemcpy(buf_reg[(size_t)dst].ptr, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return -2;
     return 0;
 }
@@ -136,7 +117,6 @@ LLM_EXPORT int llm_download(long long src, void* host, size_t bytes) {
     std::lock_guard<std::mutex> lock(buf_mtx);
     if ((size_t)src >= buf_reg.size() || !buf_reg[(size_t)src].ptr) return -1;
     if (buf_reg[(size_t)src].len < bytes) return -1;
-    OnDev on(buf_reg[(size_t)src].dev);
     OnDev on(buf_reg[(size_t)src].dev);
     if (cudaMemcpy(host, buf_reg[(size_t)src].ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return 0;
@@ -158,30 +138,30 @@ LLM_EXPORT int llm_destroy() {
 // 句柄按卡只创建一次（绑定创建时的当前卡）；同卡多线程共用一把互斥串行化 BLAS 调用
 //（cuBLAS 句柄非线程安全），异卡调用互不阻塞。
 struct Blas { cublasHandle_t h = nullptr; cublasStatus_t create = CUBLAS_STATUS_SUCCESS;
-              bool init = false; std::mutex mtx; };
+              std::atomic<bool> init{false}; std::mutex mtx; };
 static Blas g_blas[LLM_MAX_DEV];
 
 static Blas& blas() {
-    Blas& b = g_blas[cur_dev];
-    if (!b.init) {
-        std::lock_guard<std::mutex> lock(b.mtx);
-        if (!b.init) {
+    Blas& slot = g_blas[cur_dev];
+    if (!slot.init.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(slot.mtx);
+        if (!slot.init.load(std::memory_order_relaxed)) {
             cudaSetDevice(cur_dev);
-            b.create = cublasCreate(&b.h);
-            b.init = true;
+            slot.create = cublasCreate(&slot.h);
+            slot.init.store(true, std::memory_order_release);
         }
     }
-    return b;
+    return slot;
 }
 
 // 行主序 C(m×n)=A(m×k)·B(k×n)。cuBLAS 列主序：C_col(n×m)=B_col(n×k)·A_col(k×m)，
 // 故对换 m/n、a/b，lda=n、ldb=k、ldc=n，alpha=1、beta=0，OP_N。
 LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, float* c) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
-    Blas& b = blas();
-    std::lock_guard<std::mutex> lock(b.mtx);
-    if (!b.h) return -(3000 + (int)b.create);
-    cublasHandle_t h = b.h;
+    Blas& slot = blas();
+    std::lock_guard<std::mutex> lock(slot.mtx);
+    if (!slot.h) return -(3000 + (int)slot.create);
+    cublasHandle_t h = slot.h;
     size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
     float *da = nullptr, *db = nullptr, *dc = nullptr;
     if (cudaMalloc(&da, na * 4) != cudaSuccess) return -2;
@@ -204,10 +184,10 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, fl
 LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
                              long long a_idx, long long b_idx, long long c_idx) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
-    Blas& b = blas();
-    std::lock_guard<std::mutex> lock(b.mtx);
-    if (!b.h) return -(3000 + (int)b.create);
-    cublasHandle_t h = b.h;
+    Blas& slot = blas();
+    std::lock_guard<std::mutex> lock(slot.mtx);
+    if (!slot.h) return -(3000 + (int)slot.create);
+    cublasHandle_t h = slot.h;
     const float* da = nullptr;
     const float* db = nullptr;
     float* dc = nullptr;
@@ -219,9 +199,6 @@ LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
         if (!buf_reg[ai].ptr || !buf_reg[bi].ptr || !buf_reg[ci].ptr) return -1;
         if (buf_reg[ai].len < (size_t)m * k * 4 || buf_reg[bi].len < (size_t)k * n * 4 ||
             buf_reg[ci].len < (size_t)m * n * 4) return -1;
-        // 三缓冲须同在本线程所绑的卡（句柄绑定该卡）。
-        if (buf_reg[ai].dev != cur_dev || buf_reg[bi].dev != cur_dev ||
-            buf_reg[ci].dev != cur_dev) return -1;
         // 三缓冲须同在本线程所绑的卡（句柄绑定该卡）。
         if (buf_reg[ai].dev != cur_dev || buf_reg[bi].dev != cur_dev ||
             buf_reg[ci].dev != cur_dev) return -1;
@@ -240,10 +217,10 @@ LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
 LLM_EXPORT int llm_hgemm(int m, int n, int k,
                          const uint16_t* a, const uint16_t* b, uint16_t* c) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
-    Blas& b = blas();
-    std::lock_guard<std::mutex> lock(b.mtx);
-    if (!b.h) return -(3000 + (int)b.create);
-    cublasHandle_t h = b.h;
+    Blas& slot = blas();
+    std::lock_guard<std::mutex> lock(slot.mtx);
+    if (!slot.h) return -(3000 + (int)slot.create);
+    cublasHandle_t h = slot.h;
     size_t na = (size_t)m * k, nb = (size_t)k * n, nc = (size_t)m * n;
     __half *da = nullptr, *db = nullptr, *dc = nullptr;
     if (cudaMalloc(reinterpret_cast<void**>(&da), na * 2) != cudaSuccess) return -2;

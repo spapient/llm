@@ -15,6 +15,7 @@ source = '''
 #include <musa_runtime.h>
 #include <musa_fp16.h>
 #include <mublas.h>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -33,25 +34,6 @@ static int dev_count() {
 }
 
 LLM_EXPORT int llm_dev_count() { return dev_count(); }
-
-// 进程内多卡：各线程经 llm_dev_select 绑定本次调用所在卡（默认 0 号），此后的句柄取用 /
-// 缓冲分配 / 拷贝均落在该卡。登记表缓冲归属其分配时所在卡，跨线程访问前由 OnDev 切卡并复位。
-#define LLM_MAX_DEV 16
-static thread_local int cur_dev = 0;
-
-LLM_EXPORT int llm_dev_select(int idx) {
-    if (idx < 0 || idx >= dev_count() || idx >= LLM_MAX_DEV) return -1;
-    if (idx == cur_dev) return 0;
-    if (musaSetDevice(idx) != musaSuccess) return -2;
-    cur_dev = idx;
-    return 0;
-}
-
-struct OnDev {
-    int prev;
-    explicit OnDev(int dev) { musaGetDevice(&prev); musaSetDevice(dev); }
-    ~OnDev() { musaSetDevice(prev); }
-};
 
 // 进程内多卡：各线程经 llm_dev_select 绑定本次调用所在卡（默认 0 号），此后的句柄取用 /
 // 缓冲分配 / 拷贝均落在该卡。登记表缓冲归属其分配时所在卡，跨线程访问前由 OnDev 切卡并复位。
@@ -121,7 +103,6 @@ LLM_EXPORT int llm_free(long long index) {
     LlmEntry& e = buf_reg[(size_t)index];
     if (!e.ptr) return -1;
     OnDev on(e.dev);
-    OnDev on(e.dev);
     musaFree(e.ptr);
     e.ptr = nullptr;
     e.len = 0;
@@ -135,7 +116,6 @@ LLM_EXPORT int llm_upload(long long dst, const void* host, size_t bytes) {
     if ((size_t)dst >= buf_reg.size() || !buf_reg[(size_t)dst].ptr) return -1;
     if (buf_reg[(size_t)dst].len < bytes) return -1;
     OnDev on(buf_reg[(size_t)dst].dev);
-    OnDev on(buf_reg[(size_t)dst].dev);
     if (musaMemcpy(buf_reg[(size_t)dst].ptr, host, bytes, musaMemcpyHostToDevice) != musaSuccess) return -2;
     return 0;
 }
@@ -146,7 +126,6 @@ LLM_EXPORT int llm_download(long long src, void* host, size_t bytes) {
     std::lock_guard<std::mutex> lock(buf_mtx);
     if ((size_t)src >= buf_reg.size() || !buf_reg[(size_t)src].ptr) return -1;
     if (buf_reg[(size_t)src].len < bytes) return -1;
-    OnDev on(buf_reg[(size_t)src].dev);
     OnDev on(buf_reg[(size_t)src].dev);
     if (musaMemcpy(host, buf_reg[(size_t)src].ptr, bytes, musaMemcpyDeviceToHost) != musaSuccess) return -2;
     return 0;
@@ -166,20 +145,20 @@ LLM_EXPORT int llm_destroy() {
 
 // 句柄按卡只创建一次（绑定创建时的当前卡）；同卡多线程共用一把互斥串行化 BLAS 调用
 //（muBLAS 句柄非线程安全），异卡调用互不阻塞。
-struct Blas { mublasHandle_t h = nullptr; bool init = false; std::mutex mtx; };
+struct Blas { mublasHandle_t h = nullptr; std::atomic<bool> init{false}; std::mutex mtx; };
 static Blas g_blas[LLM_MAX_DEV];
 
 static Blas& blas() {
-    Blas& b = g_blas[cur_dev];
-    if (!b.init) {
-        std::lock_guard<std::mutex> lock(b.mtx);
-        if (!b.init) {
+    Blas& slot = g_blas[cur_dev];
+    if (!slot.init.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(slot.mtx);
+        if (!slot.init.load(std::memory_order_relaxed)) {
             musaSetDevice(cur_dev);
-            mublasCreate(&b.h);
-            b.init = true;
+            mublasCreate(&slot.h);
+            slot.init.store(true, std::memory_order_release);
         }
     }
-    return b;
+    return slot;
 }
 
 // paged host 内存 H2D/D2H 实测 ~15/~18 GB/s，musaHostRegister 页锁定后 ~51–53 GB/s。
@@ -228,9 +207,9 @@ template <typename T, typename F>
 static int gemm_forward(int m, int n, int k, const T* a, const T* b, T* c, F&& run) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
     // 复用缓冲按卡隔离（归属其分配时所在卡），互斥取本卡句柄的锁。
-    Blas& b = blas();
-    std::lock_guard<std::mutex> lock(b.mtx);
-    mublasHandle_t h = b.h;
+    Blas& slot = blas();
+    std::lock_guard<std::mutex> lock(slot.mtx);
+    mublasHandle_t h = slot.h;
     if (!h) return -1;
     static T *da_all[LLM_MAX_DEV] = {}, *db_all[LLM_MAX_DEV] = {}, *dc_all[LLM_MAX_DEV] = {};
     static size_t da_n_all[LLM_MAX_DEV] = {}, db_n_all[LLM_MAX_DEV] = {}, dc_n_all[LLM_MAX_DEV] = {};
@@ -271,8 +250,8 @@ LLM_EXPORT int llm_sgemm(int m, int n, int k, const float* a, const float* b, fl
 LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
                              long long a_idx, long long b_idx, long long c_idx) {
     if (m <= 0 || n <= 0 || k <= 0) return 0;
-    Blas& b = blas();
-    mublasHandle_t h = b.h;
+    Blas& slot = blas();
+    mublasHandle_t h = slot.h;
     if (!h) return -1;
     const float* da = nullptr;
     const float* db = nullptr;
@@ -288,14 +267,11 @@ LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
         // 三缓冲须同在本线程所绑的卡（句柄绑定该卡）。
         if (buf_reg[ai].dev != cur_dev || buf_reg[bi].dev != cur_dev ||
             buf_reg[ci].dev != cur_dev) return -1;
-        // 三缓冲须同在本线程所绑的卡（句柄绑定该卡）。
-        if (buf_reg[ai].dev != cur_dev || buf_reg[bi].dev != cur_dev ||
-            buf_reg[ci].dev != cur_dev) return -1;
         da = reinterpret_cast<const float*>(buf_reg[ai].ptr);
         db = reinterpret_cast<const float*>(buf_reg[bi].ptr);
         dc = reinterpret_cast<float*>(buf_reg[ci].ptr);
     }
-    std::lock_guard<std::mutex> lock(b.mtx);
+    std::lock_guard<std::mutex> lock(slot.mtx);
     float alpha = 1.0f, beta = 0.0f;
     mublasStatus st = mublasSgemm(h, MUBLAS_OP_N, MUBLAS_OP_N,
                                    n, m, k, &alpha, db, n, da, k, &beta, dc, n);

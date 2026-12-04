@@ -3531,6 +3531,10 @@ mod vendor_test {
             tol,
             "single card 1",
         );
+        eprintln!(
+            "[parallel] vendor={vendor} tensor_world=2 rounds={} shape=257x513x1023",
+            rounds()
+        );
     }
 
     /// 进程内双卡流水：两段线性层分别绑卡 0 / 卡 1，微批沿阶段接力（相邻阶段换卡搬运
@@ -3595,6 +3599,10 @@ mod vendor_test {
                 assert_eq!(out[0].storage().device(), card1);
             }
         }
+        eprintln!(
+            "[parallel] vendor={vendor} pipeline_world=2 stages=2 microbatches=2 rounds={}",
+            rounds()
+        );
     }
 }
 
@@ -3645,6 +3653,31 @@ mod tests {
             for sym in BUFFER {
                 assert!(src.contains(sym), "{stack} 缺缓冲符号 {sym}");
             }
+            // 定义唯一性：桥源码只在该栈真机上由 nvcc / mcc 编译，重复定义本机无编译器可拦，
+            // 以文本守卫兜底（导出函数 / 结构体各只许定义一次；宏有平台条件分支的合法重复，不查）。
+            let mut defined = std::collections::BTreeSet::new();
+            for line in src.lines().map(str::trim) {
+                let name = if let Some(rest) = line.strip_prefix("LLM_EXPORT ") {
+                    rest.split('(')
+                        .next()
+                        .and_then(|head| head.split_whitespace().next_back())
+                } else {
+                    line.strip_prefix("struct ")
+                        .and_then(|rest| {
+                            rest.split(|c: char| c == '{' || c == ';' || c.is_whitespace())
+                                .find(|token| !token.is_empty())
+                        })
+                };
+                if let Some(name) = name {
+                    assert!(defined.insert(name), "{stack} 桥重复定义 {name}");
+                }
+            }
+            // 进程内多卡契约：cuda / musa 桥须导出线程绑卡符号，其余栈保持设备 0 语义。
+            assert_eq!(
+                src.contains("llm_dev_select"),
+                matches!(stack, "cuda" | "musa"),
+                "{stack} 选卡符号导出状态不符"
+            );
         }
     });
 
