@@ -46,6 +46,16 @@ pub trait Optimizer: Send + Sync {
     fn name(&self) -> &str;
 }
 
+/// 不变量断言：`ok` 为假即报 `{owner} {field} must be {rule}`；NaN 上的比较为假，一并拒绝。
+fn require(ok: bool, owner: &str, field: &str, rule: &str) -> Result<()> {
+    if !ok {
+        return Err(FrameError::InvalidState(format!(
+            "{owner} {field} must be {rule}"
+        )));
+    }
+    Ok(())
+}
+
 /// 构造标量（0 维）主机视图，作为逐元素内核的广播因子。
 fn scalar_view(value: f32, device: DeviceId) -> Result<TensorView> {
     let storage = Storage::from_host(value.to_le_bytes().to_vec(), DType::F32, device);
@@ -141,27 +151,14 @@ impl SgdConfig {
         })
     }
 
-    /// 不变量校验：学习率为正；动量 / 阻尼 ∈ [0,1]；权重衰减非负。
+    /// 不变量校验：学习率为正；动量 / 阻尼 ∈ \[0,1\]；权重衰减非负。
     pub fn validate(&self) -> Result<()> {
-        if self.lr <= 0.0 {
-            return Err(FrameError::InvalidState("sgd lr must be > 0".into()));
-        }
-        if !(0.0..=1.0).contains(&self.momentum) {
-            return Err(FrameError::InvalidState(
-                "sgd momentum must be in [0, 1]".into(),
-            ));
-        }
-        if !(0.0..=1.0).contains(&self.dampening) {
-            return Err(FrameError::InvalidState(
-                "sgd dampening must be in [0, 1]".into(),
-            ));
-        }
-        if self.weight_decay < 0.0 {
-            return Err(FrameError::InvalidState(
-                "sgd weight_decay must be >= 0".into(),
-            ));
-        }
-        Ok(())
+        let must = |ok, field: &str, rule: &str| require(ok, "sgd", field, rule);
+        let closed = 0.0..=1.0;
+        must(self.lr > 0.0, "lr", "> 0")?;
+        must(closed.contains(&self.momentum), "momentum", "in [0, 1]")?;
+        must(closed.contains(&self.dampening), "dampening", "in [0, 1]")?;
+        must(self.weight_decay >= 0.0, "weight_decay", ">= 0")
     }
 }
 
@@ -306,30 +303,14 @@ impl AdamWConfig {
         })
     }
 
-    /// 不变量校验：学习率 / ε 为正；β₁/β₂ ∈ [0,1)；权重衰减非负。
+    /// 不变量校验：学习率 / ε 为正；β₁/β₂ ∈ \[0,1)；权重衰减非负。
     pub fn validate(&self) -> Result<()> {
-        if self.lr <= 0.0 {
-            return Err(FrameError::InvalidState("adamw lr must be > 0".into()));
-        }
-        if !(0.0..1.0).contains(&self.beta1) {
-            return Err(FrameError::InvalidState(
-                "adamw beta1 must be in [0, 1)".into(),
-            ));
-        }
-        if !(0.0..1.0).contains(&self.beta2) {
-            return Err(FrameError::InvalidState(
-                "adamw beta2 must be in [0, 1)".into(),
-            ));
-        }
-        if self.eps <= 0.0 {
-            return Err(FrameError::InvalidState("adamw eps must be > 0".into()));
-        }
-        if self.weight_decay < 0.0 {
-            return Err(FrameError::InvalidState(
-                "adamw weight_decay must be >= 0".into(),
-            ));
-        }
-        Ok(())
+        let must = |ok, field: &str, rule: &str| require(ok, "adamw", field, rule);
+        must(self.lr > 0.0, "lr", "> 0")?;
+        must((0.0..1.0).contains(&self.beta1), "beta1", "in [0, 1)")?;
+        must((0.0..1.0).contains(&self.beta2), "beta2", "in [0, 1)")?;
+        must(self.eps > 0.0, "eps", "> 0")?;
+        must(self.weight_decay >= 0.0, "weight_decay", ">= 0")
     }
 }
 
@@ -536,20 +517,6 @@ impl Default for OptimizerConfig {
 }
 
 impl OptimizerConfig {
-    /// 档案段允许的键并集（族内精确白名单由 [`SgdConfig`] / [`AdamWConfig`] 各自拦截）。
-    const KEYS: &'static [&str] = &[
-        "kind",
-        "lr",
-        "momentum",
-        "dampening",
-        "weight_decay",
-        "nesterov",
-        "beta1",
-        "beta2",
-        "eps",
-        "amsgrad",
-    ];
-
     /// 所属优化器族。
     pub fn kind(&self) -> OptimizerKind {
         match self {
@@ -568,7 +535,8 @@ impl OptimizerConfig {
 
     /// 从档案表装配：先解析 `kind`，再分派到对应族配置；未知族 / 键报 [`FrameError::Format`]。
     pub fn from_table(table: &Table, owner: &str) -> Result<Self> {
-        toml::reject_unknown(table, Self::KEYS, owner)?;
+        // 外层先按两族白名单的并集拦未知键，再分派族内精确白名单（由 SgdConfig / AdamWConfig 各自拦截）。
+        toml::reject_unknown(table, &[SGD_KEYS, ADAMW_KEYS].concat(), owner)?;
         let kind =
             toml::enum_opt(table, "kind", owner, OptimizerKind::from_name)?.unwrap_or_default();
         Ok(match kind {
@@ -604,36 +572,29 @@ pub struct OptimizerSnapshot {
 impl OptimizerSnapshot {
     /// 捕获 AdamW 全量矩状态。
     pub fn capture_adamw(opt: &AdamW) -> Self {
-        Self {
-            kind: "AdamW".into(),
-            params: opt
-                .state
-                .iter()
-                .map(|(name, state)| {
-                    (
-                        name.clone(),
-                        OptimizerParamState::AdamW(Box::new(state.clone())),
-                    )
-                })
-                .collect(),
-        }
+        Self::capture(opt.name(), &opt.state, |state| {
+            OptimizerParamState::AdamW(Box::new(state.clone()))
+        })
     }
 
     /// 捕获 SGD 动量速度项。
     pub fn capture_sgd(opt: &Sgd) -> Self {
+        Self::capture(opt.name(), &opt.state, |state| OptimizerParamState::Sgd {
+            velocity: state.velocity.clone(),
+        })
+    }
+
+    /// 按 kind 归拢每参数状态；kind 标签即优化器的 [`name`](Optimizer::name)。
+    fn capture<S>(
+        kind: &str,
+        state: &HashMap<String, S>,
+        into: impl Fn(&S) -> OptimizerParamState,
+    ) -> Self {
         Self {
-            kind: "SGD".into(),
-            params: opt
-                .state
+            kind: kind.into(),
+            params: state
                 .iter()
-                .map(|(name, state)| {
-                    (
-                        name.clone(),
-                        OptimizerParamState::Sgd {
-                            velocity: state.velocity.clone(),
-                        },
-                    )
-                })
+                .map(|(name, state)| (name.clone(), into(state)))
                 .collect(),
         }
     }
@@ -921,5 +882,51 @@ mod tests {
         };
         let adjoint = kernel.adjoint().expect("adjoint attached");
         assert_eq!(adjoint.name(), "dummy");
+    });
+
+    crate::rstest!(optimizer_validate_rejects_nan_hyperparams, [] {
+        // NaN 上的“正 / 非负”比较为假：学习率、ε、权重衰减为 NaN 时不得静默通过校验。
+        assert!(
+            SgdConfig {
+                lr: f32::NAN,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SgdConfig {
+                weight_decay: f32::NAN,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdamWConfig {
+                lr: f32::NAN,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdamWConfig {
+                eps: f32::NAN,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdamWConfig {
+                weight_decay: f32::NAN,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(SgdConfig::default().validate().is_ok());
+        assert!(AdamWConfig::default().validate().is_ok());
     });
 }
