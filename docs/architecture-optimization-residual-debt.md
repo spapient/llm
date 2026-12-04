@@ -126,9 +126,9 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - 内存/FFI 边界保留候选：`storage.rs` 7（mmap 裸指针切片 + `Send/Sync` 标记 + fadvise FFI）、`alloc/measure.rs` 4（`GlobalAlloc` trait 必带 unsafe 方法）、`reference.rs` 2（隔离段）、`std/cache.rs` 1（libc fallocate）；内存合法性逐条核属内存安全专项，不列本轮减法。
 
 **unwrap+expect 57 的 src 生产段 28 处置分类**（其余 29 在 testkit/xtask/agent 支撑段）：
-- **C 锁 PoisonError 同构候选（S2，storage.rs 7）**：`:677/:722/:725/:733/:742/:748/:787` `cached.read()/write().unwrap()`；可 `map_err` 转 `FrameError::Internal`。`resident_len` 为 `Option` 出口，收敛需先评估签名；`materialized` 已在 `Result` 出口内，映射直接。
+- **C 锁 PoisonError 同构（S2，storage.rs 7，R37 已收敛）**：原 `cached.read()/write().unwrap()` 七处。Result 出口五处（`materialized`）经模块级 `read_guard`/`write_guard` 辅助映射 `InvalidState("mutex poisoned")`（沿用 `graph.rs:520/1307` 既有口径，非 `Internal`）；`Option`/`bool` 出口两处（`resident_len`/`evict`）无错误通道，按 `cache.rs:727` 先例 `unwrap_or_else(|e| e.into_inner())` 取被污染守卫，不改签名。生产 `unwrap+expect` 57→50。辅助为模块私有泛型（`T` 单一参数），read 2 消费点 / write 3 消费点。
 - **A 可证不变量保留（Q1 许可，补注释理由）**：定长切片 `try_into().unwrap()` 4 处（`cli/protocol.rs:186`、`cli/transport.rs:149/:150`、`format/stream.rs:525`，长度固定 4）；闭集/同表遍历 expect：`weight/mod.rs:63`（FormatKind 编译期闭集）、`train/metric.rs:17`（batch 非空）、`format/mod.rs:126`（键来自同表遍历）、`graph.rs:755`（kept 同轮表内）。
-- **B 档案装配期 expect（改签名属跨层接口变更，单独轮）**：`device/registry.rs:1336/:1338/:1339`（随仓 registry.toml）、`format/format.rs:197/:203`（OnceLock 内置档案 + 闭集）、`driver.rs:285/:818/:1352`、`cli/protocol.rs:198/:438/:444`、`compress/frame.rs:229`、`storage.rs:753`（write 守卫内刚写入 Some，不变量成立）。
+- **B 档案装配期 expect（改签名属跨层接口变更，单独轮）**：`device/registry.rs:1336/:1338/:1339`（随仓 registry.toml）、`format/format.rs:197/:203`（OnceLock 内置档案 + 闭集）、`driver.rs:285/:818/:1352`、`cli/protocol.rs:198/:438/:444`、`compress/frame.rs:229`、`storage.rs:768`（write 守卫内刚写入 Some，不变量成立）。
 - **优先级**：先 C（锁映射，同构可批量）→ A 补不变量注释 → B 档案装配 Result 化单列轮；testkit/xtask/agent 支撑段 expect 不进生产收敛。
 
 ## 7. 口径与反作弊声明

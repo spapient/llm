@@ -7,7 +7,7 @@ use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::std::remote::{check_range, RemoteTransport};
 use crate::std::wire::RangeSource;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(unix)]
 mod mmap_ffi {
@@ -369,6 +369,18 @@ pub struct LazyCache {
     error: Option<String>,
 }
 
+/// 取共享读守卫；锁被污染时映射为不变量错误（Result 出口统一口径）。
+fn read_guard<T>(lock: &RwLock<T>) -> Result<RwLockReadGuard<'_, T>> {
+    lock.read()
+        .map_err(|_| FrameError::InvalidState("mutex poisoned".into()))
+}
+
+/// 取独占写守卫；锁被污染时映射为不变量错误（Result 出口统一口径）。
+fn write_guard<T>(lock: &RwLock<T>) -> Result<RwLockWriteGuard<'_, T>> {
+    lock.write()
+        .map_err(|_| FrameError::InvalidState("mutex poisoned".into()))
+}
+
 /// 存储归属。
 pub enum StorageKind {
     /// 本进程持有并拥有的类型化缓冲。
@@ -673,9 +685,12 @@ impl Storage {
     /// 设备侧 / 未物化 Lazy 返回 `None`。
     pub fn resident_len(&self) -> Option<usize> {
         match &self.kind {
-            StorageKind::Lazy { cached, .. } => {
-                cached.read().unwrap().bytes.as_ref().map(|b| b.len())
-            }
+            StorageKind::Lazy { cached, .. } => cached
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .bytes
+                .as_ref()
+                .map(|b| b.len()),
             _ => self.host_bytes().map(<[u8]>::len),
         }
     }
@@ -719,10 +734,10 @@ impl Storage {
                 checksum,
                 cached,
             } => {
-                if let Some(bytes) = cached.read().unwrap().bytes.clone() {
+                if let Some(bytes) = read_guard(cached)?.bytes.clone() {
                     return Ok(bytes);
                 }
-                if let Some(err) = cached.read().unwrap().error.clone() {
+                if let Some(err) = read_guard(cached)?.error.clone() {
                     return Err(FrameError::Format(format!(
                         "storage lazy materialize: {err}"
                     )));
@@ -730,7 +745,7 @@ impl Storage {
                 let mut buf = vec![0u8; *len];
                 if let Err(err) = source.read_into(*offset, *len, &mut buf) {
                     let msg = err.to_string();
-                    cached.write().unwrap().error = Some(msg.clone());
+                    write_guard(cached)?.error = Some(msg.clone());
                     return Err(FrameError::Format(format!(
                         "storage lazy materialize: {msg}"
                     )));
@@ -739,13 +754,13 @@ impl Storage {
                 if let Some(expected) = checksum {
                     if crate::std::wire::fnv1a32(&buf) != *expected {
                         let msg = "lazy checksum mismatch".to_string();
-                        cached.write().unwrap().error = Some(msg.clone());
+                        write_guard(cached)?.error = Some(msg.clone());
                         return Err(FrameError::Format(format!(
                             "storage lazy materialize: {msg}"
                         )));
                     }
                 }
-                let mut guard = cached.write().unwrap();
+                let mut guard = write_guard(cached)?;
                 if guard.bytes.is_none() {
                     guard.bytes = Some(Arc::from(buf.into_boxed_slice()));
                     guard.error = None;
@@ -784,7 +799,7 @@ impl Storage {
     pub fn evict(&self) -> bool {
         match &self.kind {
             StorageKind::Lazy { cached, .. } => {
-                let mut guard = cached.write().unwrap();
+                let mut guard = cached.write().unwrap_or_else(|e| e.into_inner());
                 let had = guard.bytes.is_some() || guard.error.is_some();
                 guard.bytes = None;
                 guard.error = None;
