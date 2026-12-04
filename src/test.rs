@@ -79,7 +79,7 @@ use crate::tensor::TensorView;
 #[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 随仓设备 / 栈 / 驱动 / 固件档案夹具：测试与装配入口共享同一路径事实源，断言回查条目
 /// 自身字段，不在测试里内联第二份设备画像。
@@ -262,36 +262,87 @@ fn bench_matmul(vendor: &str, dtype: DType, m: usize, k: usize, n: usize, iters:
         return;
     }
     let ctx = GpuCtx(gpu);
-    for _ in 0..5 {
-        let _ = kernel
-            .forward(&ctx, &[a.clone(), b.clone()])
-            .expect("warmup forward");
-    }
-    let mut best = std::time::Duration::MAX;
-    let start = Instant::now();
-    for _ in 0..iters {
-        // 逐次计时：均值反映稳定吞吐，最小值剔除 iGPU 显示合成 / 调度抖动（min-of-N）。
-        let t0 = Instant::now();
-        let _ = kernel
-            .forward(&ctx, &[a.clone(), b.clone()])
-            .expect("forward");
-        best = best.min(t0.elapsed());
-    }
-    let el = start.elapsed();
-    let per = el / iters as u32;
-    let gflops = 2.0 * (m * k * n) as f64 / per.as_secs_f64() / 1e9;
-    let peak = 2.0 * (m * k * n) as f64 / best.as_secs_f64() / 1e9;
+    let mut forward = || kernel.forward(&ctx, &[a.clone(), b.clone()]).map(|_| ());
+    warmup(5, &mut forward);
+    let (per, best) = per_iter(iters, &mut forward);
     let id = format!(
         "gpu_{}_matmul_{}_{}",
         Vendor::new(vendor).as_str(),
         m,
         dtype.as_str()
     );
-    // 基线可解析行：延迟主指标取均值（手动真机路径无分位采样，p999 同档回填）；
-    // 吞吐行单独打印在非解析后缀，`GFLOPS` 不含 `ops/s`，不会被误归为吞吐档。
+    report(&id, iters, 2 * m * k * n, per, best);
+}
+
+/// 张量并行对照：`tensor_world = 2` 装配后对同一 `m×k×n` 计时，报告行 `id` 带 `tp2`，
+/// 与单卡行并列归档；本栈不足两张卡时如实跳过（此时选到的仍是单卡内核）。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn bench_tensor_parallel(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
+    let two_cards = crate::pipeline::backend_stacks()
+        .iter()
+        .any(|(devices, _)| devices.len() >= 2 && devices[0].vendor.as_str() == vendor);
+    if !two_cards {
+        eprintln!("[bench] {vendor} tp2: 本栈不足两张卡，跳过");
+        return;
+    }
+    let mut profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+    profile.parallel.tensor_world = 2;
+    let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+    let gpu = DeviceId::gpu(Vendor::new(vendor), 0);
+    let a = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("a view");
+    let b = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("b view");
+    let Ok(kernel) = dispatcher.select(
+        OpKind::Matmul,
+        gpu.clone(),
+        DType::F32,
+        MemoryLayout::RowMajor,
+        &[a.clone(), b.clone()],
+    ) else {
+        eprintln!("[bench] {vendor} tp2: 无可用内核，跳过");
+        return;
+    };
+    let ctx = GpuCtx(gpu);
+    let mut forward = || kernel.forward(&ctx, &[a.clone(), b.clone()]).map(|_| ());
+    warmup(3, &mut forward);
+    let (per, best) = per_iter(iters, &mut forward);
+    let id = format!("gpu_{}_tp2_matmul_{m}_f32", Vendor::new(vendor).as_str());
+    report(&id, iters, 2 * m * k * n, per, best);
+}
+
+/// 预热 `n` 次；任一次前向失败即 panic（后续计时不可信）。
+#[cfg(test)]
+fn warmup(n: usize, forward: &mut impl FnMut() -> Result<()>) {
+    for _ in 0..n {
+        forward().expect("warmup forward");
+    }
+}
+
+/// 逐次计时：均值反映稳定吞吐，最小值剔除 iGPU 显示合成 / 调度抖动（min-of-N）。
+#[cfg(test)]
+fn per_iter(iters: usize, forward: &mut impl FnMut() -> Result<()>) -> (Duration, Duration) {
+    let mut best = Duration::MAX;
+    let start = Instant::now();
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        forward().expect("forward");
+        best = best.min(t0.elapsed());
+    }
+    (start.elapsed() / iters as u32, best)
+}
+
+/// 基准报告行：延迟主指标取均值（手动真机路径无分位采样，p999 同档回填）；吞吐行单独打印在
+/// 非解析后缀，`GFLOPS` 不含 `ops/s`，不会被误归为吞吐档。`flops` 为单次前向的浮点运算数。
+#[cfg(test)]
+fn report(id: &str, iters: usize, flops: usize, per: Duration, best: Duration) {
+    let gflops = |elapsed: Duration| flops as f64 / elapsed.as_secs_f64() / 1e9;
     let per_ns = per.as_nanos() as f64;
     eprintln!("[{id}] n={iters} mean={per_ns:.0}ns p999={per_ns:.0}ns");
-    eprintln!("[{id}] avg {gflops:.1} GFLOPS peak {peak:.1} GFLOPS min {best:?}");
+    eprintln!(
+        "[{id}] avg {:.1} GFLOPS peak {:.1} GFLOPS min {best:?}",
+        gflops(per),
+        gflops(best)
+    );
 }
 
 /// 一档形状序列：小矩阵暴露固定开销，大矩阵暴露有效算力；附 fp16 厂商内核档。
@@ -361,6 +412,30 @@ bench_case!(gpu_cuda, {
 bench_case!(gpu_musa, {
     #[cfg(feature = "musa")]
     run("mthreads");
+});
+
+/// 张量并行档：同一形状下单卡内核与 `tensor_world = 2` 分片内核对照。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn run_tensor_parallel(vendor: &str) {
+    for (m, k, n, iters) in [
+        (1024, 1024, 1024, 20),
+        (2048, 2048, 2048, 10),
+        (4096, 4096, 4096, 5),
+    ] {
+        bench_matmul(vendor, DType::F32, m, k, n, iters);
+        bench_tensor_parallel(vendor, m, k, n, iters);
+    }
+}
+
+bench_case!(gpu_tp_cuda, {
+    #[cfg(feature = "cuda")]
+    run_tensor_parallel("nvidia");
+});
+
+bench_case!(gpu_tp_musa, {
+    #[cfg(feature = "musa")]
+    run_tensor_parallel("mthreads");
 });
 
 bench_case!(bench_cpu, {

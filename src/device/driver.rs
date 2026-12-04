@@ -2450,6 +2450,10 @@ mod cuda {
         crate::rstest!(cuda_pipeline_two_cards, [] {
             vt::pipeline_two_cards("nvidia", cuda_archive(), 1e-3);
         });
+
+        crate::rstest!(cuda_parallel_stress_two_cards, [] {
+            vt::parallel_stress_two_cards("nvidia", cuda_archive(), 1e-3);
+        });
     }
 }
 
@@ -2523,6 +2527,10 @@ mod musa {
 
         crate::rstest!(musa_pipeline_two_cards, [] {
             vt::pipeline_two_cards("mthreads", musa_archive(), 1e-3);
+        });
+
+        crate::rstest!(musa_parallel_stress_two_cards, [] {
+            vt::parallel_stress_two_cards("mthreads", musa_archive(), 1e-3);
         });
     }
 }
@@ -3486,6 +3494,19 @@ mod vendor_test {
         )
     }
 
+    /// 双卡测试画像：单卡内核登记同口径的 fixture 框架档案 + 指定并行度 + 指定内核档案。
+    fn two_card_profile(
+        archive: KernelArchive,
+        parallel: crate::profile::ParallelConfig,
+    ) -> crate::profile::ProfileConfig {
+        crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            kernels: archive,
+            parallel,
+            ..Default::default()
+        }
+    }
+
     /// 进程内双卡张量并行：画像 `tensor_world = 2` 装配后，卡 0 上下文的矩阵乘选到跨卡
     /// 分片内核，两卡并发计算；结果对拍参考实现，并以卡 1 单卡内核复核绑卡对非 0 号卡生效。
     pub(crate) fn tensor_parallel_two_cards(vendor: &str, archive: KernelArchive, tol: f32) {
@@ -3493,10 +3514,13 @@ mod vendor_test {
             return;
         };
         let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
-        let mut profile = crate::profile::ProfileConfig::default();
-        profile.frameworks = crate::test::fixture_frameworks();
-        profile.parallel.tensor_world = 2;
-        profile.kernels = archive;
+        let profile = two_card_profile(
+            archive,
+            crate::profile::ParallelConfig {
+                tensor_world: 2,
+                ..Default::default()
+            },
+        );
         let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
         let (m, k, n) = (257, 513, 1023);
         let inputs = [
@@ -3545,13 +3569,11 @@ mod vendor_test {
             return;
         };
         let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
-        let mut profile = crate::profile::ProfileConfig::default();
-        profile.frameworks = crate::test::fixture_frameworks();
-        profile.kernels = archive;
         let parallel = crate::profile::ParallelConfig {
             pipeline_world: 2,
             ..Default::default()
         };
+        let profile = two_card_profile(archive, parallel);
         let mut pipe = crate::pipeline::DevicePipeline::new(
             crate::pipeline::assemble_dispatcher(&profile),
             parallel,
@@ -3605,6 +3627,120 @@ mod vendor_test {
             "[parallel] vendor={vendor} pipeline_world=2 stages=2 microbatches=2 rounds={}",
             rounds()
         );
+    }
+
+    /// 并发压测：多条线程同时在同一对卡上各建一条张量并行分派与一条双卡流水，形状各异、
+    /// 逐轮对拍参考实现——复核线程绑卡、按卡隔离的句柄与复用缓冲在并发下互不串扰。单卡机跳过。
+    pub(crate) fn parallel_stress_two_cards(vendor: &str, archive: KernelArchive, tol: f32) {
+        let Some(card1) = second_card(vendor) else {
+            return;
+        };
+        const WORKERS: usize = 6;
+        const ROUNDS: usize = 4;
+        let shapes = [(97, 129, 65), (64, 193, 80), (33, 65, 257)];
+        let workers: Vec<std::thread::JoinHandle<()>> = (0..WORKERS)
+            .map(|worker| {
+                let (archive, card0, card1) = (
+                    archive.clone(),
+                    DeviceId::gpu(Vendor::new(vendor), 0),
+                    card1.clone(),
+                );
+                std::thread::spawn(move || {
+                    stress_worker(
+                        &card0,
+                        &card1,
+                        archive,
+                        tol,
+                        shapes[worker % shapes.len()],
+                        ROUNDS,
+                    )
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .for_each(|worker| worker.join().expect("stress worker"));
+        eprintln!("[parallel] vendor={vendor} stress workers={WORKERS} rounds={ROUNDS} tp+pp");
+    }
+
+    /// 单个压测线程：`m×k×n` 张量并行与 `k→n→33` 双卡流水各跑 `rounds` 轮，全部对拍参考实现。
+    fn stress_worker(
+        card0: &DeviceId,
+        card1: &DeviceId,
+        archive: KernelArchive,
+        tol: f32,
+        (m, k, n): (usize, usize, usize),
+        rounds: usize,
+    ) {
+        let (tensor, pipeline) = (
+            crate::profile::ParallelConfig {
+                tensor_world: 2,
+                ..Default::default()
+            },
+            crate::profile::ParallelConfig {
+                pipeline_world: 2,
+                ..Default::default()
+            },
+        );
+        let dispatcher =
+            crate::pipeline::assemble_dispatcher(&two_card_profile(archive.clone(), tensor));
+        let inputs = [
+            view(card0.clone(), &[m, k], &signal(m * k, 0)),
+            view(card0.clone(), &[k, n], &signal(k * n, 3)),
+        ];
+        let expected =
+            read_view::<f32>(&reference_matmul(&inputs, &[m, n])).expect("read expected");
+        let ctx = crate::test::GpuCtx(card0.clone());
+        for _ in 0..rounds {
+            let outs = dispatcher
+                .run(OpKind::Matmul, &ctx, &inputs, MemoryLayout::RowMajor)
+                .expect("stress tensor parallel");
+            close(
+                &read_view::<f32>(&outs[0]).expect("read").elems,
+                &expected.elems,
+                tol,
+                "stress tensor parallel",
+            );
+        }
+
+        let mut pipe = crate::pipeline::DevicePipeline::new(
+            crate::pipeline::assemble_dispatcher(&two_card_profile(archive, pipeline)),
+            pipeline,
+        );
+        let (o, native) = (33, crate::identity::Framework::native());
+        let (w0, w1) = (
+            view(card0.clone(), &[k, n], &signal(k * n, 1)),
+            view(card1.clone(), &[n, o], &signal(n * o, 5)),
+        );
+        pipe.bind_on(
+            crate::pipeline::linear_stage(&inputs[0], &w0, "stage0"),
+            crate::context::Context::new(card0.clone(), native.clone()),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        )
+        .expect("bind stage 0");
+        pipe.bind_on(
+            crate::pipeline::linear_stage(&inputs[0], &w1, "stage1"),
+            crate::context::Context::new(card1.clone(), native),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        )
+        .expect("bind stage 1");
+        let stage0 = reference_matmul(&[inputs[0].clone(), w0], &[m, n]);
+        let expected = read_view::<f32>(&reference_matmul(&[stage0, w1], &[m, o]))
+            .expect("read expected")
+            .elems;
+        for _ in 0..rounds {
+            let outs = pipe
+                .forward_batch(vec![vec![inputs[0].clone()]], None)
+                .expect("stress pipeline");
+            close(
+                &read_view::<f32>(&outs[0][0]).expect("read").elems,
+                &expected,
+                tol,
+                "stress pipeline",
+            );
+        }
     }
 }
 
