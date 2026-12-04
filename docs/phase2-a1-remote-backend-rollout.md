@@ -263,6 +263,22 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 
 **前置排序**：P1a 取一份真实 checkpoint 落仓外样本目录并接 `[source]`，先跑装载 + 元数据 / 几何对账；P1b 补装载无损逐元素零容差对账；P1c 参考实现导出 oracle 档，接端到端前向容差对账；vocab 反解随档案包一并定。
 
+### 8.10 R79 win 代 region41 全栈复测 + R77 方案 B 真机验证（2026-12-04）
+
+副本同步至提交 `69f17e6`（git archive HEAD）；Win11 26300.9974，cargo `+1.100.0`（不显式指定会落 nightly 触发 GAT E0220）。
+
+| 栈 · 机 | 实测 | 要点 |
+| --- | --- | --- |
+| default lib | **1139 passed / 0 failed / 7 ignored** | 与本机 1148 差 9 为 unix-only mmap 等平台守卫口径，非回归 |
+| cuda（A3000 sm86，代 region41） | driver **31 passed / 0 failed**（0.66s） | real_handle / firmware / probe / matmul / hgemm / sgemm_idx 真机对拍一致；region41 仍 `Connection refused`，CUDA 由 win 承担 |
+| sycl（方案 B 验证） | driver **31 passed / 0 failed**（0.44s） | **未外部 `call setvars.bat`**，仅仓内 `runtime_dirs` 前置进进程 PATH；probe / handle / firmware / roundtrip / assembly / matmul / hgemm 真机全过，R77 假设真机成立 |
+| opencl（UHD750 NEO） | driver **32 passed / 0 failed**（0.39s） | 真机对拍一致 |
+| vulkan（UHD750） | driver **29 passed / 0 failed**（0.28s） | 计算 shader 对拍一致 |
+| testkit | **172 passed / 0 failed / 22 ignored** | `shipped_archive_assembly_loop` 1 passed；`passed()` 要求全 stage ok，非早退；④b gpu matmul 无厂商精确键记 skip（reason=None），真机命中取证钩子仍待加固 |
+
+- 已知非回归告警：`storage.rs:629` `path` unused（`not(unix)` 跨平台 cfg 既有项）。
+- 残留不变：region41 待开机补原生 CUDA 复测；vulkan A3000 侧设备选用未专项核验；MUSA hgemm 索引入参未接；softmax 全栈 reference 兜底；e2e gpu 真机命中 reason 取证钩子待加固。
+
 ### 8.5 边界与红线
 
 - 本机无各栈 SDK，清单结论以远端实测日志为准；旧快照 L3/L4 通过仅证环境链路可行，当前仓 L5 接线状态须同步后复测。
