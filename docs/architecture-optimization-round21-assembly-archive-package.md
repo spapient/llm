@@ -148,6 +148,17 @@ profile (画像) ────┘                                                
 
 在位桩：`TcpServer::bind/accept/handle_stream/handle_http`、`EngineService::new(engine)` 适配层（`cli/transport.rs:756-761`）；R32/R33/R51/R52 协议回路已闭环；R53 accept 并发派发方案在档（thread-per-connection + `Arc<Mutex<dyn InferenceService>>` 串行化，不引 tokio / 不自研池）。`serve` 命令位 `app.rs:211` 在位但直返 `NotImplemented` `:223`，未构造 Engine/Service。R67 接线边界：`cmd.rs:105` `needs_profile: true` → L3 `serve` 调 L2 `assemble_engine(profile)` 拿 `Engine` → `EngineService::new` → `TcpServer::bind(serve_config, service)` → `serve()`；Engine 装配不进 L3。
 
+### 2.6 R68 装配闭环落地状态（2026-12-04，提交 f2e9676 / 82c8562）
+
+- **L2 门面**：`Engine::assemble_engine(profile: &ProfileConfig)`（`engine.rs:98`）。画像 → `assemble_dispatcher(profile)` 调度器 + `Context::from_profile(profile)` 上下文；arch 超参 `load_shipped_model_arch` → `stack_spec` → `reference_bag` → `assemble` 装箱；`AssembledModel::new(root, runner, ctx)` 注入；`TokenizerConfig::load_shipped` → `reconcile_vocab(arch.vocab)` → `build`；KV 头数 / 头维占位 1、层数取 `arch.layers`、dtype F32（T2 占位口径，本 MIMO 栈不持 Transformer 式 KV 张量缓存）。
+- **L3 接线**：`cmd.rs` serve `needs_profile: true`；`app::serve` 取 `ctx.profile()` → 门面装配 → `EngineService::new` → `TcpServer::bind` → `serve()`。分层不变：Engine 装配不进 L3，ServeConfig 装载 / 绑定留 L3。
+- **对拍**：lib `engine_assemble_engine_wires_reference_stack`（submit → step 单步回路）；bin `serve_shipped_engine_responds_over_frame`（前缀帧 loopback 往返，token 数 ≤ max_new_tokens 且均落词表内）。门禁 lib 1137 / bin 105 / testkit 172 全绿，clippy lib/bin 0，fmt 净；audit p2-18 A 环 0、跨层 2（既有 profile→device/train）。
+- **遗留（后端轮 / P2）**：
+  1. archive 手写 `[[layer]]` 轨无独立 vocab 字段（vocab 嵌 embedding spec）；该轨词表反解对账口径待启用后补，门面当前覆盖档案生成轨，`[model]` 段缺失分支明确报 `InvalidState`，不静默跳过对账。
+  2. 门面 arch 轨与 `from_shipped_archive` arch 轨 S2 同构（runner/ctx 来源不同：profile 注入 vs CPU 参考桩）；共享件待第二消费点稳定后按 C4 评估，本轮不抽。
+  3. 参考袋全 1.0 仅连通性对拍；真实 checkpoint 文件 / Range 远程装载、后端内核真机发射归后端轮。
+  4. transport 测试夹具 8 处既有冗余 `mut server`（调用均 `&self`），存量夹具债，非本轮生产段。
+
 ## 3. P0 五件套
 
 ### 3.1 重复清单（S1–S4 分类，带锚点）
