@@ -164,6 +164,9 @@ pub struct ParallelConfig {
     pub data_rank: u32,
     pub data_world: u32,
     pub tensor_rank: u32,
+    /// 张量并行规模（>= 2 且显卡足够时，矩阵乘选用多卡分片内核）。当前内核每次调用都在
+    /// 主机侧切分并重新上传权重：真机实测方阵与解码形状均慢于单卡，只用于把单次调用的
+    /// 权重传输与显存占用分摊到多张卡；要获得加速，需先支持权重常驻显存。
     pub tensor_world: u32,
     pub pipeline_stage: u32,
     pub pipeline_world: u32,

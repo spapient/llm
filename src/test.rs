@@ -422,6 +422,9 @@ fn run_tensor_parallel(vendor: &str) {
         (1024, 1024, 1024, 20),
         (2048, 2048, 2048, 10),
         (4096, 4096, 4096, 5),
+        // 解码形状：M 很小、权重很大，耗时由权重上传主导，是并行最可能见效的场景。
+        (1, 4096, 4096, 20),
+        (16, 4096, 4096, 20),
     ] {
         bench_matmul(vendor, DType::F32, m, k, n, iters);
         bench_tensor_parallel(vendor, m, k, n, iters);
