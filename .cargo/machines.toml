@@ -10,6 +10,9 @@
 prefix = "llm"
 # 执行顺序即报告顺序。
 machines = ["mbp", "nmb2", "sha1", "v100", "bjb1", "win"]
+# 远端脚本自身所需的基础工具路径：非交互 ssh 的 PATH 往往不含 /usr/bin（实测 grep / tail / mkdir
+# 均报 command not found），脚本先置此路径，再叠加 ~/.cargo/env 与各机 env。
+path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # 本机（默认特性）：矩阵的自检锚点，保证远端口径与本机可比。
 [machine.mbp]

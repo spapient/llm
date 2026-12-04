@@ -24,6 +24,8 @@ const SECTION_COMMANDS: [(&str, &str); 3] = [
 ];
 /// bash 端只回传裁决所需的行，压低传输量；cmd 无等价工具，原样回传。
 const FILTER: &str = r"^test result|^test .*FAILED|panicked|^error|error:|\[parallel\]|Finished";
+/// 远端脚本自身所需工具的缺省路径；清单 `[matrix] path` 可覆盖。
+const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// ssh 保活：握手限时 20 秒，链路失联约 1 分钟即判失败，不空等整机时限。
 const SSH_OPTIONS: [&str; 6] = [
     "-o",
@@ -108,13 +110,14 @@ impl Machine {
     }
 
     /// bash 脚本：进入快照目录、装载工具链环境，逐段「打标记 → 执行 → 回传退出码」。
-    fn sh_script(&self, prefix: &str, hash: &str) -> String {
+    fn sh_script(&self, path: &str, prefix: &str, hash: &str) -> String {
         let mut lines: Vec<String> = vec!["set -u".to_owned()];
         if !self.local {
             lines.push(format!(
                 "cd {} || {{ echo \"{MARK}rc=97\"; exit 97; }}",
                 self.dir(prefix, hash)
             ));
+            lines.push(format!("export PATH=\"{path}:$PATH\""));
             lines.push("source ~/.cargo/env 2>/dev/null || true".to_owned());
         }
         lines.extend(self.env.iter().map(|kv| format!("export '{kv}'")));
@@ -146,17 +149,18 @@ impl Machine {
         lines.join("\r\n")
     }
 
-    fn script(&self, prefix: &str, hash: &str) -> String {
+    fn script(&self, path: &str, prefix: &str, hash: &str) -> String {
         match self.windows {
             true => self.cmd_script(prefix, hash),
-            false => self.sh_script(prefix, hash),
+            false => self.sh_script(path, prefix, hash),
         }
     }
 }
 
-/// 一次矩阵执行的全部输入：快照身份、报告目录与机器清单。
+/// 一次矩阵执行的全部输入：快照身份、远端基础工具路径、报告目录与机器清单。
 struct Plan {
     prefix: String,
+    path: String,
     hash: String,
     tarball: PathBuf,
     out: PathBuf,
@@ -200,6 +204,21 @@ struct Report {
 impl Report {
     fn section(&self, id: &str) -> &Section {
         self.sections.get(id).unwrap_or(&EMPTY)
+    }
+
+    /// 未通过的分段及其退出码（裁决通过时为空），供表格行直接显示。
+    fn failed_sections(&self) -> Vec<String> {
+        SECTION_COMMANDS
+            .iter()
+            .filter(|(id, _)| !self.section(id).ok())
+            .map(|(id, _)| {
+                let section = self.section(id);
+                format!(
+                    "{id}: rc={:?} failed={} error_lines={}",
+                    section.rc, section.failed, section.errors
+                )
+            })
+            .collect()
     }
 
     fn error_lines(&self) -> u32 {
@@ -269,11 +288,12 @@ impl Run {
 
 /// 矩阵入口：装载清单 → 快照 → 逐机分发执行 → 解析裁决 → 报告。返回是否全部通过。
 pub fn run() -> bool {
-    let plan = load().and_then(|(prefix, machines)| {
+    let plan = load().and_then(|(prefix, path, machines)| {
         let out = report_dir();
         std::fs::create_dir_all(&out).map_err(|cause| format!("{}: {cause}", out.display()))?;
         snapshot(&prefix, &out).map(|(hash, tarball)| Plan {
             prefix,
+            path,
             hash,
             tarball,
             out,
@@ -299,7 +319,7 @@ pub fn run() -> bool {
 /// dry-run 预览：列出将要执行的机器；清单不可解析时如实报错。
 pub fn planned() -> Result<Vec<String>, String> {
     Ok(load()?
-        .1
+        .2
         .iter()
         .map(|machine| {
             format!(
@@ -313,9 +333,9 @@ pub fn planned() -> Result<Vec<String>, String> {
 }
 
 /// 装载清单并按 `LLM_MACHINES` 取子集（缺省全量）。
-fn load() -> Result<(String, Vec<Machine>), String> {
+fn load() -> Result<(String, String, Vec<Machine>), String> {
     let text = std::fs::read_to_string(MANIFEST).map_err(|cause| format!("{MANIFEST}: {cause}"))?;
-    let (prefix, machines) = parse_manifest(&text)?;
+    let (prefix, path, machines) = parse_manifest(&text)?;
     let picked: Vec<String> = std::env::var("LLM_MACHINES")
         .unwrap_or_default()
         .split(',')
@@ -323,11 +343,11 @@ fn load() -> Result<(String, Vec<Machine>), String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect();
-    select(prefix, machines, &picked)
+    select(prefix, machines, &picked).map(|(prefix, machines)| (prefix, path, machines))
 }
 
 /// 清单 → 机器清单：`machines` 决定执行顺序；环境与就绪命令以单引号包裹下发，值内不得再含单引号。
-fn parse_manifest(text: &str) -> Result<(String, Vec<Machine>), String> {
+fn parse_manifest(text: &str) -> Result<(String, String, Vec<Machine>), String> {
     let table = toml::parse(text).map_err(|cause| format!("{MANIFEST}: {cause}"))?;
     let matrix = table
         .get("matrix")
@@ -337,11 +357,10 @@ fn parse_manifest(text: &str) -> Result<(String, Vec<Machine>), String> {
         .get("machine")
         .and_then(Value::as_table)
         .ok_or_else(|| format!("{MANIFEST}: 缺少 [machine.<id>] 表"))?;
-    let prefix = matrix
-        .get("prefix")
-        .and_then(Value::as_str)
-        .unwrap_or("llm")
-        .to_owned();
+    let (prefix, path) = (
+        field(matrix, "prefix", "llm"),
+        field(matrix, "path", BASE_PATH),
+    );
     let machines: Vec<Machine> = strings(matrix.get("machines"))?
         .iter()
         .map(|id| {
@@ -380,7 +399,7 @@ fn parse_manifest(text: &str) -> Result<(String, Vec<Machine>), String> {
             }
         })
         .collect::<Result<_, String>>()?;
-    Ok((prefix, machines))
+    Ok((prefix, path, machines))
 }
 
 /// 按点选清单过滤；点选了未定义的机器即报错，空点选取全量。
@@ -402,6 +421,15 @@ fn select(
                 .collect(),
         )),
     }
+}
+
+/// 取字符串字段；缺省回退 `fallback`。
+fn field(table: &toml::Table, key: &str, fallback: &str) -> String {
+    table
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 /// 取字符串数组；缺省为空，类型不符报错。
@@ -446,7 +474,7 @@ fn snapshot(prefix: &str, out: &Path) -> Result<(String, PathBuf), String> {
 /// 单机执行：分发 → 回传 → 解析；原文与分发失败原因一并留档到 `<机器>.log`。
 fn execute(plan: &Plan, machine: &Machine) -> Run {
     let started = Instant::now();
-    let script = machine.script(&plan.prefix, &plan.hash);
+    let script = machine.script(&plan.path, &plan.prefix, &plan.hash);
     let outcome = match (machine.local, machine.windows) {
         (true, _) => invoke(&["bash", "-s"], Some(&script)),
         (false, false) => deploy_sh(plan, machine)
@@ -718,6 +746,10 @@ fn report(plan: &Plan, runs: &[Run]) -> bool {
             run.report.error_lines(),
             verdict(run.passed())
         );
+        run.report
+            .failed_sections()
+            .iter()
+            .for_each(|line| println!("        {line}"));
         run.note
             .iter()
             .chain(&run.report.parallel)
@@ -806,13 +838,15 @@ root = "C:\\Users\\fei"
 features = ["cuda"]
 "#;
 
-    fn manifest() -> (String, Vec<Machine>) {
+    fn manifest() -> (String, String, Vec<Machine>) {
         parse_manifest(MANIFEST_TEXT).expect("清单可解析")
     }
 
     rstest!(manifest_keeps_declared_order_and_platform_flags, [] {
-        let (prefix, machines) = manifest();
+        let (prefix, _, machines) = manifest();
         assert_eq!(prefix, "llm");
+        let (_, path, _) = parse_manifest(MANIFEST_TEXT).expect("清单可解析");
+        assert_eq!(path, BASE_PATH);
         let ids: Vec<&str> = machines.iter().map(|machine| machine.id.as_str()).collect();
         assert_eq!(ids, ["mbp", "nmb2", "win"]);
         assert!(machines[0].local && !machines[1].local && !machines[1].windows);
@@ -823,13 +857,13 @@ features = ["cuda"]
     });
 
     rstest!(select_filters_by_pick_and_rejects_unknown, [] {
-        let (prefix, machines) = manifest();
+        let (prefix, _, machines) = manifest();
         let picked = select(prefix.clone(), machines.clone(), &["win".to_owned()]).expect("已知机器");
         assert_eq!(picked.1.len(), 1);
         assert_eq!(picked.1[0].id, "win");
         let all = select(prefix, machines, &[]).expect("空点选取全量");
         assert_eq!(all.1.len(), 3);
-        let unknown = parse_manifest(MANIFEST_TEXT).and_then(|(prefix, machines)| {
+        let unknown = parse_manifest(MANIFEST_TEXT).and_then(|(prefix, _, machines)| {
             select(prefix, machines, &["no-such-host".to_owned()])
         });
         assert!(unknown.is_err());
@@ -843,8 +877,9 @@ features = ["cuda"]
     });
 
     rstest!(bash_script_marks_sections_and_preserves_remote_expansion, [] {
-        let (_, machines) = manifest();
-        let script = machines[1].sh_script("llm", "abc1234");
+        let (_, _, machines) = manifest();
+        let script = machines[1].sh_script(BASE_PATH, "llm", "abc1234");
+        assert!(script.contains("export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH\""));
         assert!(script.contains("cd /root/llm-abc1234 ||"));
         assert!(script.contains("export 'PATH=/usr/local/cuda/bin:$PATH'"));
         assert!(script.contains("rm -rf /tmp/llm-native"));
@@ -856,7 +891,7 @@ features = ["cuda"]
     });
 
     rstest!(cmd_script_uses_crlf_and_errorlevel, [] {
-        let (_, machines) = manifest();
+        let (_, _, machines) = manifest();
         let script = machines[2].cmd_script("llm", "abc1234");
         assert!(script.starts_with("@echo off\r\ncd /d C:\\Users\\fei\\llm-abc1234 ||"));
         assert!(script.contains("echo LLM_MATRIX rc=%ERRORLEVEL%"));
@@ -910,7 +945,7 @@ features = ["cuda"]
     });
 
     rstest!(machine_command_and_home_follow_platform, [] {
-        let (_, machines) = manifest();
+        let (_, _, machines) = manifest();
         assert_eq!(machines[0].command("lib"), "cargo test --lib");
         assert_eq!(machines[0].command("build"), "cargo test --lib --no-run");
         assert_eq!(machines[0].dir("llm", "abc1234"), ".");
