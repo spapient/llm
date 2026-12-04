@@ -150,3 +150,47 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 - 留续不变：各栈 L5 缓冲族 `alloc/free/upload/download` 与 `sgemm_idx` 未回填；Foreign `opaque:0` 未退出；MUSA hgemm 索引入参未接；均锁 D1 常驻复用批。
 
 **#84 零漂移复核（2026-12-02）**：`#83` 之后 `src/` 零提交（`1c515f1` 仅 baseline 文档）。三机副本与本机逐字节对齐：`driver.rs` MD5 `d59fed51…d8dd`、`test.rs` MD5 `cdd578cd…832c`，region41 / sha1 / Win 三机一致；行数 `driver` 3438 / `test` 375 / `Cargo.lock` 495 / `Cargo.toml` 94 不变，无依赖漂移，无需再同步。
+
+## 8. 远端真机对拍交接清单（#141，当前仓 r22，2026-12-04）
+
+> 口径：本节「仓内源码在位」为当前仓可核事实（桥档案 `.cargo/device/*.toml` 导出函数 + `src/device/driver.rs` 对拍用例，行号锚点）；「远端副本」为 2026-12-02 preference 实测状态，旧快照通过不代表当前仓——须同步当前仓后以目标机实测日志为准。本机 macOS aarch64 无 CUDA/ROCm/Vulkan/OpenCL SDK，**不执行真机发射**，本节仅交接清单与复测命令。
+
+### 8.1 仓内源码 / 对拍用例在位表（r22 可核）
+
+| 栈（feature） | 桥档案导出符号（`.cargo/device/<stack>.toml`） | Rust 对拍用例（`driver.rs` 行号） | 仓内缺口 |
+| --- | --- | --- | --- |
+| cuda（`cuda`，`:2137`） | dev_count/name/handle/cap_flags + alloc/free/upload/download/destroy + sgemm + sgemm_idx（:152）+ hgemm（:180） | probe :2195 / handle :2205 / firmware :2224 / matmul :2243 / hgemm :2258 / roundtrip :2318 / sgemm_idx :2340 | 仓内源码齐备；待 region41/Win 同步当前仓后真机复测 |
+| musa（`musa`，`:2402`） | dev 族 + alloc/free/upload/download/destroy + host_unregister + sgemm + sgemm_idx（:215）+ hgemm（:244） | map :2459 / probe :2474 / handle :2484 / firmware :2498 / matmul :2514 / roundtrip :2531 / sgemm_idx :2553 / production :2588 | **无 hgemm 对拍用例**：桥 `llm_hgemm` 符号在位，Rust 索引入参未接；无 `Backend::Tensor` 对象槽 |
+| opencl（`opencl`，`:2620`） | dev 族 + 缓冲族 5 + sgemm/hgemm/sgemm_idx | probe :2832 / handle :2844 / firmware :2856 / matmul :2942 / hgemm :2963 / roundtrip :3025 / sgemm_idx :3047 | 仓内齐备；仅 UHD750 NEO GPU + CPU×2，无 NVIDIA OpenCL |
+| vulkan（`vulkan`，`:3209`） | dev 族 + 缓冲族 5 + sgemm/hgemm/sgemm_idx（计算 shader，无厂商 BLAS） | probe :3421 / matmul :3473 / hgemm :3486 / roundtrip :3544 / sgemm_idx :3566 | 无单列 handle/firmware 用例；A3000 侧设备选用未专项核验；e2e 与 opencl 同 vendor intel 撞首栈 |
+| sycl（`sycl`，`:3643`） | dev 族 + 缓冲族 5 + sgemm/hgemm/sgemm_idx；编译 env 链 `vcvars64 + setvars.bat`（:285） | probe :3746 / handle :3756 / firmware :3770 / matmul :3793 / hgemm :3810 / roundtrip :3870 / sgemm_idx :3892 | **运行期库路径未接**：`sycl9.dll`（compiler/bin）+ `mkl_sycl_blas.6.dll`（mkl/bin）不在默认 PATH，默认进程 ctx None 早退假通过；需外部注入 setvars 后才 Some |
+
+### 8.2 远端副本实测状态（2026-12-02，待当前仓复测）
+
+| 机 / 栈 | 副本与环境 | 已闭环实测 | 待复测 / 受限 |
+| --- | --- | --- | --- |
+| region41 · cuda（V100-SXM2-32GB sm70，32GB，驱动 580.105.08） | 副本 `/root/llm-sync-20261202`；旧 `/root/llm` 已备份 `/root/llm-backup-20261202-054710.tar.gz`；Rust 1.100.0 `~/.cargo/bin` | 旧快照 driver 7 passed：probe/handle/firmware/production assembly/cuda_matmul 对拍 | **仓同步、offline 编译回归、缓冲族回环 + sgemm_idx 真机对拍未做**；sm70 运行库硬约束 CUDA 12.6（cudart 12.6.77/cublas 12.6.4.1/nvcc 12.6.85），13.0 cublas 13.1.1.3 `cublasCreate` status=8 NOT_SUPPORTED；仓源码/SSH 密钥仅在 MBP，vm 无副本 |
+| sha1 · musa（MTT S4000 48GB，驱动 5.2.0-server，gmi 2.4.2） | 副本 `/root/llm-sync-20261202`；MUSA toolkit 5.2.0/mcc 5.2.0（`/usr/local/musa/bin`）；libmublas 1.13.0+mublasLt、libmudnn 3.4、libmccl 2.11.4（库目录 `lib` 非 `lib64`）；Rust 1.100.0 `~/.cargo/bin` | `cargo test --features musa --lib` 488 passed / 6 ignored / 0 failed；driver 11 passed（musa 5 真机：probe/handle/firmware/matmul muBLAS 对拍/assembly）；桥 `libmusa_bridge.so` 缓存 `$TMPDIR/llm-native/musa/`；hgemm 符号在位 | 仅 f32 matmul（+hgemm 符号）；桥 alloc/free/upload/download 槽 None；无 `Backend::Tensor` 对象；hgemm Rust 索引入参未接 |
+| Win · cuda/opencl/sycl/vulkan（RTX A3000 sm86 12GB + UHD750，i7-11700，Win11 26300.9974，驱动 621.14） | 副本 `C:\Users\fei\llm-sync-20261202`；rustc 1.100.0-nightly；CUDA 13.3 nvcc；OpenCL NEO UHD750+CPU×2；SYCL oneAPI 2026.0（icx-cl，mkl_sycl_blas 在位，sycl-ls 仅 OpenCL 后端 2 枚 UHD750，无 level-zero）；Vulkan SDK 1.4.363.1（vulkaninfo 双设备，桥选 UHD750） | 三栈真机闭环：sycl 3 例（oneMKL gemm 对拍）、vulkan 3 例（compute shader 4 组形状对拍）；合并 cuda/opencl/sycl/vulkan 25 passed / 0 failed | sycl 默认环境运行期库路径缺口（条件接通口径不变）；vulkan A3000 设备选用未核验；storage `path` unused 跨平台 cfg 告警与 nightly `lints.cargo` manifest 键留 lint 批次 |
+
+### 8.3 复测命令（远端执行，本机不跑）
+
+- **同步**（远端无 `.git`，覆盖前旧目录打包保留，仅新增同步副本）：`src/`、`.cargo/device/`、`Cargo.toml`、`Cargo.lock`、`xtask/`、`testkit/`、`agent/`、`docs/`；`target/` 构建缓存可保留加速。
+- **region41**：`export PATH=/usr/local/cuda/bin:$PATH`（软链→cuda-12.6，勿指向 13.0）；`cargo test --features cuda --lib device::driver`；`testkit` e2e `--features llm/cuda`。
+- **sha1**：`export PATH=/usr/local/musa/bin:$PATH`；`cargo test --features musa --lib device::driver`；全量 lib 回归。
+- **Win**：副本目录下按栈 `cargo test --features <cuda|opencl|sycl|vulkan> --lib device::driver`；sycl 进程外先 `call setvars.bat` 注入 oneAPI compiler/mkl bin 再跑，否则 ctx None。
+- 每栈按 §7 五条验收勾选：备份+同步+解析 0 error → L3 枚举+L4 matmul 无回归 → 缓冲族导出在位+回环逐元素一致+越界返错误码 → e2e Context→Dispatcher→Kernel→TensorView oracle all_matched → 占位/NULL/ Foreign `opaque:0` 退出生产路径。
+
+### 8.4 待回填 / 待接线缺口（按栈）
+
+- **region41 cuda**：仓内缓冲族 + sgemm_idx 源码已在位（8.1），旧副本未编出；同步当前仓后复测真机回环与索引 GEMM。sm70 运行库 12.6 硬约束不变。
+- **sha1 musa**：接 hgemm Rust 索引入参并补 `musa_hgemm_matches_reference` 对拍用例；缓冲族真机回环复测（仓内桥源码已在）；`Backend::Tensor` 对象槽列为后续装配轮。
+- **Win sycl**：裁决运行期库路径接入方式——仓内装载逻辑补 oneAPI compiler/mkl bin DLL 搜索目录，或部署约定外部 source setvars；裁决前 sycl 标「编译链可达、注入后接通」，不记默认已接通（旧仓回退别栈仍挂 Sycl 标签教训为红线）。
+- **Win vulkan**：核验 A3000 侧 Vulkan 设备选用；e2e 与 opencl 同 vendor intel 撞首栈，单独取 gpu 命中。
+- **全局**：Foreign `opaque:0` 退出各栈生产路径；softmax 全栈 reference 兜底（无厂商 DNN C ABI，红线不手写 kernel）；缺 cudnn/nccl/oneDNN 栈本批不启用对应子能力。
+
+### 8.5 边界与红线
+
+- 本机无各栈 SDK，清单结论以远端实测日志为准；旧快照 L3/L4 通过仅证环境链路可行，当前仓 L5 接线状态须同步后复测。
+- 缺库 / 缺符号 / 回退别栈实现时，栈标签与接通状态据实标注，`None` 降级；不改 `reference.rs` 数值语义与既有断言；不加第三方依赖；不写休眠设施、不以 `#[allow(dead_code)]` 压告警。
+- ROCm 无 Linux/AMD 真机与 rocBLAS，桥接口契约预留于 `rocm.toml`，前置条件满足前不回填算子符号、不预埋未验证 kernel。
