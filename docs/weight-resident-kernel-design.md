@@ -1,6 +1,6 @@
 # 权重常驻显存 · 内核层绑定契约设计（Weight-Resident Kernel）
 
-状态：接口设计定稿，**未动代码**。
+状态：W-1/W-2 已落地并真机测数（`942f7a9` + `73ab561`，见 §6 实测）；W-3/W-4/W-5 待做。
 
 范围：本文只补“内核如何复用一份已上传的权重缓冲”这一块。Storage 接缝、设备缓冲分配/拷贝/释放原语、内存池簿籍不在本文，见既有文档 `device-storage-resident-design.md`（ADR-S-001…S-006，P2-1…P2-4）与 `phase2-a1-s3a-device-buffer-plan.md`（定稿 A，`DevBuf` / `llm_sgemm_idx`）。
 
@@ -111,6 +111,21 @@ fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
 - 双卡常驻张量并行（同形状）：预期相对无状态并行 160 ms 降到个位数毫秒，且与单卡常驻同精度（对拍容差沿用 `parallel_stress_two_cards`）。
 - 数值一致性：常驻路径与无状态路径同输入输出逐元素一致（对拍参考实现），量化行断言不因常驻而变。
 - 质量门禁：`cargo test -p llm --lib`、`-p testkit`、`clippy --workspace --all-features --all-targets` 0 告警；矩阵 `cargo xtask machines` 各机 PASS 且桥产物证据非 0。
+
+### 6.1 实测（W-2，`73ab561`，release）
+
+| 机器 | 形状 | 无状态 | 常驻 | 加速比 |
+| --- | --- | --- | --- | --- |
+| nmb2 | 1×4096×4096 | 60.7 ms | 0.12 ms | 503× |
+| nmb2 | 16×4096×4096 | 61.6 ms | 0.28 ms | 221× |
+| nmb2 | 64×4096×4096 | 62.0 ms | 1.05 ms | 59× |
+| nmb2 | 1024³ | 5.35 ms | 3.19 ms | 1.7× |
+| sha1 | 1×4096×4096 | 78.8 ms | 1.09 ms | 73× |
+| sha1 | 16×4096×4096 | 77.7 ms | 1.20 ms | 65× |
+| sha1 | 64×4096×4096 | 80.4 ms | 1.51 ms | 53× |
+| sha1 | 1024³ | 3.34 ms | 2.21 ms | 1.5× |
+
+单卡解码 M=1 目标「≤3 ms」实测 **0.12 ms**（nmb2），达标且远超预期；数值对拍 `resident_matmul_parity` 两机各 8 轮一致。
 
 ## 7. 风险与缓解
 

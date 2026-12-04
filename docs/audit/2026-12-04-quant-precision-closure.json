@@ -851,6 +851,69 @@
       "bench_commit": "dbd63c7",
       "next_step": "权重常驻显存：内核接口增加显式权重绑定，加载器装载时为各层权重绑定显存缓冲；桥已具备设备缓冲与按缓冲编号的矩阵乘",
       "implemented": false
+    },
+    "weight_resident_kernel": {
+      "design_commit": "fce4df7",
+      "impl_commits": [
+        "942f7a9",
+        "73ab561"
+      ],
+      "interface": "Kernel::bind 默认 Ok(None) + BoundOperator::forward(ctx, x)；不改 Dispatcher::select / Operator::forward",
+      "note": "否决独立 ResidentKernel trait：Arc<dyn Kernel> 下转需 Any 对象边界，与仓库 ssm.rs 约束相悖",
+      "vendor_impl": "VendorKernel::bind f32 MatMul：DevBuf::alloc+upload(b) 一次，BoundVendorKernel Drop 幂等 release；forward 每轮只 upload A / download C",
+      "numerical_parity": "nmb2/sha1 各跑 resident_matmul_parity（3x5x7 与 1x4096x4096，8 轮）逐元素一致",
+      "benchmark": {
+        "nmb2": {
+          "1x4096x4096": {
+            "stateless_ms": 60.7,
+            "resident_ms": 0.12,
+            "speedup_x": 503
+          },
+          "16x4096x4096": {
+            "stateless_ms": 61.6,
+            "resident_ms": 0.28,
+            "speedup_x": 221
+          },
+          "64x4096x4096": {
+            "stateless_ms": 62.0,
+            "resident_ms": 1.05,
+            "speedup_x": 59
+          },
+          "1024x1024x1024": {
+            "stateless_ms": 5.35,
+            "resident_ms": 3.19,
+            "speedup_x": 1.7
+          }
+        },
+        "sha1": {
+          "1x4096x4096": {
+            "stateless_ms": 78.8,
+            "resident_ms": 1.09,
+            "speedup_x": 73
+          },
+          "16x4096x4096": {
+            "stateless_ms": 77.7,
+            "resident_ms": 1.2,
+            "speedup_x": 65
+          },
+          "64x4096x4096": {
+            "stateless_ms": 80.4,
+            "resident_ms": 1.51,
+            "speedup_x": 53
+          },
+          "1024x1024x1024": {
+            "stateless_ms": 3.34,
+            "resident_ms": 2.21,
+            "speedup_x": 1.5
+          }
+        }
+      },
+      "acceptance": "设计验收 单卡解码 M=1 53ms-><=3ms；实测 60.7ms->0.12ms（503x），达标",
+      "remaining": [
+        "W-3 线性层消费点 bind/rebind",
+        "W-4 ShardedKernel::bind 列并行常驻",
+        "W-5 f16 llm_hgemm_idx"
+      ]
     }
   }
 }

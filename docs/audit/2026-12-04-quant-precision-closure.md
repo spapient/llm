@@ -439,3 +439,29 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
   - 行并行在真机上没有验证，流水线的自动切分与设备间通信也没有做（与 12.11 相同）。
   - 真机压测用例没有逐轮计时，只确认了它执行并通过。
 - **现场文件**：矩阵报告在 `target/machines/1796405738`（`cc55f8b`，四台 Linux 机）、`target/machines/1796406144`（本机与 Win）、`target/machines/1796406826`（`dbd63c7`，nmb2、sha1、Win）。基准日志在 nmb2 的 `/root/tp-cc55f8b-nmb2.log` 与 sha1 的 `/root/tp-cc55f8b-sha1.log`。Miri 日志在 `/tmp/miri-lib.log`、`/tmp/miri-float.log`、`/tmp/miri-dtype.log`。
+
+### 12.13 补充：权重常驻显存（内核层绑定契约）落地与真机测数
+
+12.12 的「下一步方向」落地。设计 `docs/weight-resident-kernel-design.md`（`fce4df7`），代码分两步：`942f7a9`（W-1 端口 + VendorKernel f32 实现 + 基准/对拍）+ `73ab561`（修正 `write_view` 字节缓冲物化）。
+
+- **接口**：`Kernel` 增默认 `Ok(None)` 的 `bind(&TensorView) -> Result<Option<Arc<dyn BoundOperator>>>`，`BoundOperator: Port` 只暴露 `forward(ctx, x)`；`Dispatcher::select` / `Operator::forward` 契约零改动。
+  - 否决独立 `ResidentKernel` trait：从 `Arc<dyn Kernel>` 下转需引入 `Any` 对象边界，与仓库回避 `Any` 下转（`src/nn/ssm.rs`）相悖。
+- **实现**：`VendorKernel::bind`（f32 MatMul）`DevBuf::alloc` + `upload(b)` 一次，把 B 的登记表索引收进 `BoundVendorKernel`，`Drop` 幂等 `release`；其 `forward` 每轮只 upload A / download C，B 常驻不动。
+- **数值一致性**：nmb2 / sha1 各跑 `resident_matmul_parity`（`3×5×7` 与 `1×4096×4096`，8 轮），与主机参考矩阵乘逐元素一致。
+
+**真机测数（release，无状态 vs 常驻，同机同形状）**：
+
+| 机器 | 形状（M × K × N） | 无状态 | 常驻 | 加速比 |
+|---|---|---|---|---|
+| nmb2 | 1 × 4096 × 4096 | 60.7 ms | 0.12 ms | **503×** |
+| nmb2 | 16 × 4096 × 4096 | 61.6 ms | 0.28 ms | **221×** |
+| nmb2 | 64 × 4096 × 4096 | 62.0 ms | 1.05 ms | 59× |
+| nmb2 | 1024 × 1024 × 1024 | 5.35 ms | 3.19 ms | 1.7× |
+| sha1 | 1 × 4096 × 4096 | 78.8 ms | 1.09 ms | **73×** |
+| sha1 | 16 × 4096 × 4096 | 77.7 ms | 1.20 ms | 65× |
+| sha1 | 64 × 4096 × 4096 | 80.4 ms | 1.51 ms | 53× |
+| sha1 | 1024 × 1024 × 1024 | 3.34 ms | 2.21 ms | 1.5× |
+
+  - 解码形状（M 小、权重 64 MB）收益巨大：单卡 M=1 从 60.7 ms 降到 0.12 ms，远超设计验收「≤3 ms」。方阵（1024³）收益只有 1.5–1.7×，因为计算主导、权重上传占比低，符合预期。
+  - sha1（MTT S4000）绝对延迟高于 nmb2（RTX 3080 Ti），但相对收益同样显著（73×）。
+- **落地剩余**：W-3 线性层消费点（`src/nn/basic.rs` 装载 bind + 替换 rebind）、W-4 `ShardedKernel::bind`（列并行常驻）、W-5 f16 `llm_hgemm_idx`（桥侧）。张量并行常驻（W-4）落地后才能复测双卡并行是否反超单卡。
