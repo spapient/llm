@@ -1,0 +1,32 @@
+{
+  "kind": "p0-baseline-freeze",
+  "date": "2026-12-04",
+  "commit": "931d278",
+  "worktree": "dirty (M .cargo/agent/ledger.tsv, docs/*; D src/nn/nn-design.md)",
+  "source": "cargo run -q -p xtask -- audit --json + docs/audit/p0/scan_structural.py + scan_contract.py",
+  "M1_L": { "files": 154, "code": 35795, "blanks": 4090, "comments": 5514 },
+  "M2_D": { "min_lines": 8, "clusters": 2081, "duplicated_lines": 44, "duplication_pct": 0.0012,
+            "structural_clusters": 71, "structural_eliminable_lines": 435,
+            "structural_threshold": "normalized 5-gram Jaccard>=0.80, body>=10 lines" },
+  "M3_R": { "shared_pub_lines": 553, "total_impl_lines": 1067, "ratio": 0.5183 },
+  "M4_A": { "cycles": 0, "cross_layer_refs": 3,
+            "cross_layer_edges": [{"from": "profile", "to": "device"}, {"from": "profile", "to": "train"}, {"from": "reference", "to": "device"}],
+            "pub_items": 1067,
+            "traits_total": 59, "traits_zero_impl": 5, "traits_single_impl": 28,
+            "functions_total": 2957, "functions_over_120_lines": 8, "long_fn_lines": 3106 },
+  "M5_Q": { "clippy_warnings": null, "coverage_pct": null, "prod_unwrap_expect": 57, "prod_panic": 6, "prod_unsafe": 60, "error_enum_count": 1,
+            "unwrap_anchors": 10, "expect_anchors": 18, "panic_anchors": 0,
+            "unwrap_cluster": "src/storage.rs:677,722,725,733,742 (RwLock 5 处)" },
+  "distribution": {
+    "total_rust_code": 61982, "total_rust_raw": 69829,
+    "prod_code": 35795, "test_code_est": 23294, "tooling_code": 2893,
+    "test_share": 0.376,
+    "top_modules_prod": {"reference": 4770, "device": 4090, "std": 3290, "nn": 2882, "format": 2831, "train": 2509, "weight": 2496, "cli": 2291}
+  },
+  "S1_dispatch_lines": { "total": 1254, "share_of_prod": 0.028,
+    "FrameError": 462, "Slot": 86, "DType": 70, "VMInstruction": 66, "LrScheduleKind": 43, "RemapRule": 37 },
+  "S3_dual_facts": { "code_literals": 886, "also_in_toml": 480, "in_toml_and_repeated_in_code": 334,
+    "top": "opencl(67), vulkan(63), metal(50), weight(46), nvidia(34), mixer(27), matmul(24)" },
+  "cfg_matrix": { "cuda": 6, "musa": 6, "opencl": 6, "vulkan": 6, "sycl": 6, "rocm": 4, "metal-mps": 2 },
+  "typed_shims": { "count": 50, "lines": 774, "file": "src/reference.rs" }
+}

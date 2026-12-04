@@ -1,0 +1,148 @@
+# 模块模式蓝图：重构前的边界判定与模式分配
+
+- 日期：2026-12-04
+- 依据：`docs/audit/2026-12-04-p0-survey.md` + 本轮档案/装载链取证
+- 原则：**先判定“是不是问题”，再选模式**。被保护的结构不许为了降 LOC 而改动；只有证据成立的结构负债才进批次。
+
+---
+
+## §1 非问题保护清单（重构中不得当作负债删除）
+
+| # | 项 | 证据 | 为什么不是问题 |
+|---|---|---|---|
+| N1 | `reference.rs` 4,770 行生产代码 | 逐算子 fwd/grad 实现 | 数值 oracle，是全仓对拍的金标准；公式本体不能合并成“一个通用函数” |
+| N2 | 测试占比 37.6%（23.3k code） | src 内测试 + testkit | 安全证据网；只允许收敛表内重复用例，不许压测试数量与覆盖 |
+| N3 | marker 族 trait：`Zero/One/Numeric/Arithmetic/Comparable/Float` | `src/std/scalar.rs` | 类型类契约，单实现是设计形态，不是薄壳 |
+| N4 | 生产段 60 处 `unsafe` | 全在 device 桥 FFI 边界 | 跨语言边界的必要封装；收敛方向是减边界宽度，不是消 unsafe |
+| N5 | 每栈 6 处 `cfg(feature)` | cuda/musa/opencl/vulkan/sycl | 已由档案驱动，不是 match 笛卡尔积 |
+| N6 | `FrameError` 单一出口 | `src/std/error.rs` | Q2 要求；负债在 462 行映射分派，不在枚举本身 |
+| N7 | 预留契约：`KernelOp`、`LayerCore`、`BackendTensorLike`、`TilePrimitiveKernel` | 仅文档/关联类型引用 | 规划轨的前向契约，无消费者是阶段性事实，按路线图落地后再评估 |
+| N8 | 4 个设计性空档案 | §2 | 装载链未接线，空是当前设计状态，不是“漏填” |
+| N9 | `Forward` 的 stub 实现 | `src/tensor/tensor.rs:196` | 测试桩，保留；审计曾因口径缺陷误判为零实现（§3） |
+
+---
+
+## §2 档案接线状态（12 已接线 / 4 孤儿）
+
+装载事实源：`src/meta.rs` `ArchivePaths`。
+
+### 已接线（缺字段才会制造代码分支，可回填）
+
+| 档案 | 段 | 状态 | 备注 |
+|---|---|---|---|
+| `device/{device,framework,operators,registry,driver,firmware}.toml` | 七栈能力/内核/驱动/固件 | 已填 | 后续回填走档案，不回代码写 match |
+| `format.toml` | 魔数/版本/对齐/命名 | 已填 | 三格式差异继续进档案 |
+| `weight.toml` | 分片/适配/账本 | 已填 | 适配规则未全量接仓内档案，列 P2 |
+| `profile.toml` | `[precision]/[parallel]/[quant]/[engine]` | 已填 | **引擎预算在此**，`EngineConfig` 由该段装配 |
+| `llm.toml` | 顶层覆写段 | 仅注释，无业务段 | 有意留空：缺段即保留基线，不是漏填 |
+| `nn/nn.toml` | `[model]` + 1 条 `[[layer]]` | 稀疏 | 层蓝图待回填；回填前装配链不能读 |
+| `nn/module.toml` | 族登记 | 已填 | — |
+| `testkit/*` | 门禁/夹具/快照 | 已填 | 测试基座配置化完成 |
+
+### 孤儿档案（不接 loader，填了也是死文件）
+
+| 文件 | 判定 | 处置 |
+|---|---|---|
+| `.cargo/engine.toml` | `ArchivePaths` 未声明；引擎预算已在 `profile.toml [engine]` 段 | **不要新建**；否则与 profile 段双份事实（S3）。引擎配置随 profile 段走 |
+| `.cargo/tensor.toml` | 无 `TensorConfig` 结构、无装载引用 | 留空；需要张量布局/精度默认值时先定结构再接 loader |
+| `.cargo/tile/tile.toml` | `src/tile/config.rs` 注释明示“三层合并与 lowering 回退属 P2，本层不接文件装载” | 留空，按路线图接 |
+| `.cargo/tile/dsl.toml` | 同上；IR 绑定名/形参/语句留 IR 内 | 留空，按路线图接 |
+
+**结论：当前没有“填了空档案就能减代码”的可执行项。** 代码减量来自 §4 的结构收敛；档案回填是能力装配轮的事，顺序不能反。
+
+---
+
+## §3 审计口径修正（P0 清单的两处误报）
+
+1. **trait 实现数口径**：采集器用 `impl <泛型> Trait for` 形态计数，漏掉 `impl Trait<Args> for X`（泛型参数挂在 trait 名后）。`Forward` 实际有 `StubModule` 实现；N9 已列入保护。P1 修采集器正则，重跑 R 值与单实现清单，再决定哪些 trait 可内联。
+2. **职责混杂 78 文件**：启发式几乎命中所有文件，不可作负债依据；P1 改为“按变化原因打标签”的手工口径。
+
+---
+
+## §4 模块模式蓝图
+
+模式只在“证据成立”时引入；每个模块先列**保留项**，再列目标模式与动作。
+
+| 模块 | 现状（行/文件） | 目标模式 | 落地动作 | 预期减量 | 风险 | 保留项 |
+|---|---|---|---|---:|---|---|
+| `device/` | 7,429 / 6，`driver.rs` 3,586 | **Strategy + Adapter + Registry 表** | 七槽（probe/handle/firmware/alloc/upload/download/gemm）抽象为一张 ABI 表；每栈只填符号名与错误码映射；trait 留一处 | −1,790（乙档） | 高：七栈真机对拍全绿才可合并 | FFI 边界 unsafe 不拆；栈特有特性不进通用 trait |
+| `nn/` | 6,188 / 10 | **Composite + Builder + Visitor** | 层树走 Composite；spec→assembly 走 Builder；参数/梯度遍历走 Visitor；不新增平行层抽象 | −480 | 中 | `Layer` 擦除契约；Mamba 状态递归 |
+| `reference.rs` | 6,190 单文件 | **元算子模板（Template Method）+ 算子表** | 四类元算子（一元/二元/归约/矩阵）公式模板；每算子只填参数；50 个 `_typed` 壳宏化 | −2,170 含 typed −520 | **高**：数值 oracle，逐算子对拍容差内才可并 | 数学公式本体（N1）；反传公式不通用化 |
+| `format/` | 4,858 / 5 | **Repository + Strategy(codec) + 共享布局** | 三格式共享 header 解析/tensor-table/dtype-map；格式差异进 Strategy 档案 | −930 | 中 | 自有 L2MF 格式的安全/自描述语义 |
+| `train/` | 4,647 / 9 | **Strategy（优化器/损失/调度）+ Observer（GradNode）** | 优化器/损失/调度策略表；GradNode 反传保持 Observer 不换递归 | −560 | 中 | autodiff 图根与保存输入视图现状 |
+| `weight/` | 4,374 / 9 | **Builder 链（CoR）+ Repository** | lazy→remote→adapter→naming 四段链式；命名规则进档案 | 并入档案回填 | 中 | 分片/账本/ Merkle 完整性 |
+| `cli/` | 3,887 / 8 | **Command + Dispatcher 表** | 9 命令登记为表项（名/参数/处理器/档案）；输出与错误统一 | −790 | 低 | transport 回路的双格式入口 |
+| `dtype/` | 2,396 / 4 | **Value Object + Strategy(codec) + 声明宏** | 变体声明宏化；编解码策略表；算法本体保留 | 并入 dtype 宏化 | 低 | 量化编解码精度语义 |
+| `engine/` | 2,324 / 8 | **Facade + Pipeline Stage + State 机** | engine 门面编排各 Stage；请求生命周期 State；采样/调度 Strategy | 随装配轮 | 中 | SSM 状态通道与 KV 几何未判定前不预埋 Transformer 概念 |
+| `compress/` | 1,670 / 6 | **Strategy + Chain** | 编解码策略表；并行参数档案化 | 并入档案 | 低 | 块量化分组不变量 |
+| `tile/` | 1,157 / 5 | **Builder + Interpreter** | IR 语句 Builder；lowering/档案属 P2 | P2 | 低 | 档案不先填（N8） |
+| `prof/` | 1,042 / 5 | **Registry + Port** | 能力表；契约 Port；不新增平行抽象 | 0 | 低 | 预留契约（N7） |
+| `tensor/shape/storage` | 801 / 622 / 959 | **Value Object + View** | 只收敛同构视图构造 | 小 | 低 | 视图共享内存语义 |
+| `api/` | 499 / 6 | **Port/Contract**（已在用） | 维持依赖倒置，不反向接线 | 0 | — | 契约边界不动 |
+| `data/` | 477 / 4 | **Iterator + Repository** | 批次迭代器；数据集仓储 | 小 | 低 | 稀疏/远程读取口径 |
+| `alloc/` | 332 / 3 | **Allocator Strategy** | 池策略表；不混业务 | 小 | 低 | 池回收语义 |
+| `std/` | 5,088 / 16 | **Leaf Utility（不硬套模式）** | 按叶子工具拆分；json/sha2/zip/crc 是否换 crate 单独立政策决策 | −1,990（仅破例档） | 中：零依赖政策 | 不允许为套模式在叶子层加 trait |
+| `profile.rs` | 1,103 | **拆三族：Portrait / Archive / Train** | 中立画像 / 档案聚合 / 训练配置分 struct；合并/resolve 链随装配轮改造 | 结构负债 | 中高 | 传参链波及面已评估（D126） |
+
+### 明确不引入的模式
+
+- 不在 std 叶子层加 Strategy/Visitor（没有第二实现，引入即负债）。
+- 不为 nn 建“抽象层之上的抽象层”：Composite 只做树组织，不做二次调度。
+- 不用宏折叠掩盖重复（F10 假复用）；宏只用于声明与壳展开，不藏算法分支。
+
+---
+
+## §5 批次顺序（每轮 diff ≤400 行，对拍全绿才保留）
+
+| 批次 | 内容 | 预期 ΔL | 前置条件 |
+|---|---|---:|---|
+| P1-0 | 修采集器：impl 泛型形态计数、职责混杂口径 | 0 | 本轮即可 |
+| P1-1 | `_typed` 50 个 → 单宏展开 + 逐算子对拍 | −520 | 无 |
+| P1-2 | `storage.rs` RwLock 5 处 → PoisonError map_err | −20 | 无 |
+| P1-3 | `header` 973 行 / `magic_matches` 840 行表驱动 | −800 | 三格式样本 0 差异 |
+| P1-4 | 双份事实：后端名/精度名两族 schema 生成 | −700 | 生成物幂等 |
+| P1-5 | 单实现 trait 复核后内联 14（marker 族保留） | −700 | P1-0 口径修正完成 |
+| P2-6 | cli 命令表化 | −790 | 无 |
+| P2-7 | device 七栈 ABI 表合一 | −1,790 | 七栈真机窗口 |
+| P3-8 | reference 元算子模板 | −2,170 | P1-1 完成、对拍基线固化 |
+
+预算对齐 P0：甲档 −3.3k（P1-1～P1-5）；乙档 −10.0k（含 P2-6/7、P3-8）；丙档另计依赖政策与测试表驱动。
+
+---
+
+## §6 证伪条件（任一触发即回滚该轮）
+
+- 任一算子对拍超容差；七栈少任一栈真机绿。
+- 用例数 / 覆盖率下降；clippy 出新增 warning。
+- 抽象引入后实现数或消费点 <2（C4 准入失败）。
+- 生成物不可复现、档案 diff 非空。
+- 触及 §1 保护清单中的项。
+
+---
+
+## §7 批次回填与后蓝图轮次（实测，2026-12-04）
+
+§5 批次的逐项结论以 `docs/refactor-log.tsv` 为准（P1-0～P3-8 全部闭环）。reference 模块在 P3-8 之后的四轮收口：
+
+| 轮次 | 内容 | reference.rs 行数 | 提交 |
+|---|---|---|---|
+| P3-8 前 | 手写实现基线 | 7,162 | — |
+| R91 P3-8a | 反传元模板 `ref_grad!`：27 个 adjoint → 配置行 | 6,572 | `f4982bf` |
+| R93 P3-9 | 前向元模板 `ref_kernel!`：31 个前向内核 → 配置行，删除 `ref_binary!` / `ref_unary!` / `unary_activation!` 三族 | 6,025 | `a1ac0cc` `2cceb40` |
+| R94 P3-9b | 算子成对编排（纯移动）：71 条目 → 32 个算子组 | 6,007 | `803e8f2` |
+| R95 P3-9c | `HostScalar` 契约上提（默认方法）+ `top_k` / `split_bounds` 助手 | 5,946 | `9cdf42b` |
+
+合计 −1,216 行（−17.0%）；手写 `impl ReferenceKernel` 25→3、`fn run_typed<E` 26→4。P3-8 预算 −2,170，实测为其 56%：预算按“全部同形外壳”估算，差额是复核后保留的手写项——量化 / FP8 矩阵乘（dtype 特化、覆写 `name()`）、Embedding / RoPE 反传（公式本体不通用化，§1 N1），不计为负债。
+
+### 下一批候选（蓝图后取证：近重复扫描 + 按模块生产码）
+
+| 候选 | 近重复分 | 形态 | 状态 |
+|---|---:|---|---|
+| `train/loss.rs` | 252 | fwd / grad 成对同形 18 组（cross_entropy_weighted~grad 0.88 等） | **下一批** |
+| `prof/module.rs` | 122 | `import_grads` ~ `import_tensors` ~ `load` | 排队 |
+| `train/optimizer.rs` | 100 | 2×validate、2×from_table、capture_adamw~sgd | 排队 |
+| `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54 | 跨文件 `load_shipped`（0.94） | 排队 |
+| `device/registry.rs` / `device/driver.rs` / `profile.rs` | 198 / 70 / — | 同构度高 | 并发会话活跃区，暂避 |
+| `format/container.rs` / `storage.rs` | 105 / 67 | — | 并发会话活跃区，暂避 |
+
+候选排序只反映“同形证据强度”；落每批前须先按 §1 判定是不是问题（公式本体、测试桩、marker trait、FFI 不动）。
