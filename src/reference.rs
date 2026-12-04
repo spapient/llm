@@ -31,54 +31,75 @@ pub(crate) mod host {
 
     /// 主机可逐元素持有的标量能力：在 [`Float`] 数值边界上叠加小端编解码。
     ///
-    /// 参考内核按精度在此 trait 上单态化；新增原生精度只需补一行编解码实现，数学 helper
-    /// 与内核接线不重复写第二份。
-    pub(crate) trait HostScalar: Float {
+    /// 类型只声明运行时精度（大端主机另声明逐元素小端读写）；字宽、越界报错与批量快路径
+    /// （小端主机整块拷贝、大端主机逐元素回退）由本契约的默认方法统一承担。
+    ///
+    /// 参考内核按精度在此契约上单态化；数学 helper 与内核接线不随精度重复。
+    /// 新增原生精度：声明 `HOST_DTYPE` 即接入（大端主机另补逐元素读写）。
+    pub(crate) trait HostScalar: Float + Copy {
         /// 对应运行时精度（与 `Scalar::DTYPE` 对齐）。
         const HOST_DTYPE: DType;
 
-        /// 单元素字节数。
-        fn scalar_bytes() -> usize;
-
-        /// 从小端字节块按元素偏移解码；越界 / 宽度不符返回格式错误。
+        /// 从小端字节块按元素偏移解码；越界 / 宽度不符返回格式错误（大端主机的逐元素回退用）。
+        #[cfg(not(target_endian = "little"))]
         fn decode(bytes: &[u8], elem_at: usize) -> Result<Self>;
 
-        /// 以小端序追加到输出字节块。
+        /// 以小端序追加到输出字节块（大端主机的逐元素回退用）。
+        #[cfg(not(target_endian = "little"))]
         fn encode(self, out: &mut Vec<u8>);
 
-        /// 连续批量解码（连续视图快速路径）：默认逐元素 `decode`，具体类型可覆盖为块拷贝，
-        /// 跳过逐元素坐标展开 / 步长换算 / 单元素边界检查。
-        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>>
-        where
-            Self: Sized,
-        {
-            let mut v = Vec::with_capacity(numel);
-            for i in 0..numel {
-                v.push(Self::decode(bytes, offset + i)?);
+        /// 连续批量解码（连续视图快速路径）：校验字节窗口后小端主机整块拷贝，
+        /// 跳过逐元素坐标展开 / 步长换算 / 单元素边界检查；大端主机逐元素回退。
+        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>> {
+            let block = le_window(bytes, offset, numel, std::mem::size_of::<Self>())?;
+            #[cfg(target_endian = "little")]
+            {
+                Ok(le_fast::decode_block(block, numel))
             }
-            Ok(v)
+            #[cfg(not(target_endian = "little"))]
+            {
+                block
+                    .chunks_exact(std::mem::size_of::<Self>())
+                    .map(|c| Self::decode(c, 0))
+                    .collect()
+            }
         }
 
-        /// 连续批量编码：默认逐元素 `encode`。
-        fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
-            out.reserve(elems.len() * Self::scalar_bytes());
-            for e in elems {
-                e.encode(out);
+        /// 连续批量编码为小端字节块：小端主机整块拷贝；大端主机逐元素 `encode`。
+        fn encode_run(elems: &[Self]) -> Vec<u8> {
+            #[cfg(target_endian = "little")]
+            {
+                le_fast::as_bytes(elems).to_vec()
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut out = Vec::with_capacity(std::mem::size_of_val(elems));
+                for e in elems {
+                    e.encode(&mut out);
+                }
+                out
             }
         }
     }
 
-    /// 取元素 `elem_at` 对应的 `N` 字节小端块；越界返回格式错误，不在切片上 `unwrap`。
-    fn le_bytes<const N: usize>(bytes: &[u8], elem_at: usize) -> Result<[u8; N]> {
-        let start = elem_at
-            .checked_mul(N)
+    /// 连续解码的字节窗口 `[offset·width, (offset + numel)·width)`：下标溢出报状态错误，
+    /// 越界报格式错误；不在切片上 `unwrap`。
+    fn le_window(bytes: &[u8], offset: usize, numel: usize, width: usize) -> Result<&[u8]> {
+        let start = offset
+            .checked_mul(width)
             .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-        let end = start
-            .checked_add(N)
+        let end = numel
+            .checked_mul(width)
+            .and_then(|n| start.checked_add(n))
             .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
         bytes
             .get(start..end)
-            .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?
+            .ok_or_else(|| FrameError::Format("host bytes truncated".into()))
+    }
+
+    /// 取元素 `elem_at` 对应的 `N` 字节小端块；窗口校验复用 [`le_window`]。
+    fn le_bytes<const N: usize>(bytes: &[u8], elem_at: usize) -> Result<[u8; N]> {
+        le_window(bytes, elem_at, 1, N)?
             .try_into()
             .map_err(|_| FrameError::Format("host bytes width mismatch".into()))
     }
@@ -120,108 +141,28 @@ pub(crate) mod host {
     impl HostScalar for f32 {
         const HOST_DTYPE: DType = DType::F32;
 
-        fn scalar_bytes() -> usize {
-            4
-        }
-
+        #[cfg(not(target_endian = "little"))]
         fn decode(bytes: &[u8], elem_at: usize) -> Result<Self> {
             Ok(f32::from_le_bytes(le_bytes::<4>(bytes, elem_at)?))
         }
 
+        #[cfg(not(target_endian = "little"))]
         fn encode(self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.to_le_bytes());
-        }
-
-        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>> {
-            let start = offset
-                .checked_mul(4)
-                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-            let end = numel
-                .checked_mul(4)
-                .and_then(|n| start.checked_add(n))
-                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-            let block = bytes
-                .get(start..end)
-                .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?;
-            #[cfg(target_endian = "little")]
-            {
-                Ok(le_fast::decode_block(block, numel))
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                Ok(block
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect())
-            }
-        }
-
-        fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
-            #[cfg(target_endian = "little")]
-            {
-                out.extend_from_slice(le_fast::as_bytes(elems));
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                out.reserve(elems.len() * 4);
-                for e in elems {
-                    out.extend_from_slice(&e.to_le_bytes());
-                }
-            }
         }
     }
 
     impl HostScalar for f64 {
         const HOST_DTYPE: DType = DType::F64;
 
-        fn scalar_bytes() -> usize {
-            8
-        }
-
+        #[cfg(not(target_endian = "little"))]
         fn decode(bytes: &[u8], elem_at: usize) -> Result<Self> {
             Ok(f64::from_le_bytes(le_bytes::<8>(bytes, elem_at)?))
         }
 
+        #[cfg(not(target_endian = "little"))]
         fn encode(self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.to_le_bytes());
-        }
-
-        fn decode_run(bytes: &[u8], offset: usize, numel: usize) -> Result<Vec<Self>> {
-            let start = offset
-                .checked_mul(8)
-                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-            let end = numel
-                .checked_mul(8)
-                .and_then(|n| start.checked_add(n))
-                .ok_or_else(|| FrameError::InvalidState("element offset overflow".into()))?;
-            let block = bytes
-                .get(start..end)
-                .ok_or_else(|| FrameError::Format("host bytes truncated".into()))?;
-            #[cfg(target_endian = "little")]
-            {
-                Ok(le_fast::decode_block(block, numel))
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                Ok(block
-                    .chunks_exact(8)
-                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                    .collect())
-            }
-        }
-
-        fn encode_run(elems: &[Self], out: &mut Vec<u8>) {
-            #[cfg(target_endian = "little")]
-            {
-                out.extend_from_slice(le_fast::as_bytes(elems));
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                out.reserve(elems.len() * 8);
-                for e in elems {
-                    out.extend_from_slice(&e.to_le_bytes());
-                }
-            }
         }
     }
 
@@ -987,8 +928,7 @@ pub(crate) mod host {
         elems: &[E],
         device: DeviceId,
     ) -> Result<TensorView> {
-        let mut bytes = Vec::with_capacity(elems.len() * E::scalar_bytes());
-        E::encode_run(elems, &mut bytes);
+        let bytes = E::encode_run(elems);
         let storage = Storage::from_host(bytes, E::HOST_DTYPE, device);
         TensorView::contiguous(storage, Shape::new(dims))
     }
@@ -2852,6 +2792,21 @@ mod kernels {
         Ok((a, b))
     }
 
+    /// 路由 top-k 标量：取 `k` 槽首元素；空槽按算子名报 arity。
+    fn top_k(view: &TensorView) -> Result<usize> {
+        read_ids(view)?
+            .first()
+            .copied()
+            .ok_or_else(|| arity("route_topk k", 1, 0))
+    }
+
+    /// 段切分配置边 `[axis, lo, hi]`；形状不符报状态错误。
+    fn split_bounds(view: &TensorView) -> Result<[usize; 3]> {
+        read_ids(view)?[..]
+            .try_into()
+            .map_err(|_| FrameError::InvalidState("split bounds must be [axis, lo, hi]".into()))
+    }
+
     /// 精度分派壳：按上游视图 dtype 下钻到 f32/f64 单态；其余精度报 UnsupportedDtype。
     /// 只做类型解包，不触碰内核公式；替代逐处重复的 F32/F64 match 臂。`$f` 取自由函数名
     /// 或 `类型::关联函数` 两段路径。
@@ -3336,21 +3291,13 @@ mod kernels {
         "`grad_trap = (cur−prev)·gout`；广播维归约到各输入形状。");
 
     ref_kernel!(RefSplit, OpKind::Split, "split", [x, bounds: raw]; {
-        let [axis, lo, hi] = read_ids(bounds)?[..] else {
-            return Err(FrameError::InvalidState(
-                "split bounds must be [axis, lo, hi]".into(),
-            ));
-        };
+        let [axis, lo, hi] = split_bounds(bounds)?;
         Ok(vec![into_output(split_slice(&x, axis, lo, hi)?)])
     }, adjoint = SplitAdjoint,
     doc = "段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 "
         "`[lo, hi)` 连续副本。");
     ref_grad!(SplitAdjoint, "split", [g]; [x, bounds: raw], {
-        let [axis, lo, hi] = read_ids(bounds)?[..] else {
-            return Err(FrameError::InvalidState(
-                "split bounds must be [axis, lo, hi]".into(),
-            ));
-        };
+        let [axis, lo, hi] = split_bounds(bounds)?;
         Ok(vec![split_grad_put(&g, &x.dims, axis, lo, hi)?])
     },
     doc = "Split 反向：段梯度回填到原张量 `[lo, hi)` 区间，轴外其余位置填零；"
@@ -3436,18 +3383,10 @@ mod kernels {
     }, doc = "注意力反向：saved 为前向 `[q, k, v]`；返回同序 `[dq, dk, dv]`。");
 
     ref_kernel!(RefRouteTopK, OpKind::RouteTopK, "route_topk", [logits, k: raw]; {
-        let k = read_ids(k)?
-            .first()
-            .copied()
-            .ok_or_else(|| arity("route_topk k", 1, 0))?;
-        Ok(vec![route_topk(&logits, k)?])
+        Ok(vec![route_topk(&logits, top_k(k)?)?])
     }, adjoint = RouteTopKAdjoint);
     ref_grad!(RouteTopKAdjoint, "route_topk", [g]; [logits, k: raw], {
-        let k = read_ids(k)?
-            .first()
-            .copied()
-            .ok_or_else(|| arity("route_topk k", 1, 0))?;
-        Ok(vec![(logits.dims.clone(), route_topk_grad(&logits, k, &g)?)])
+        Ok(vec![(logits.dims.clone(), route_topk_grad(&logits, top_k(k)?, &g)?)])
     }, doc = "路由反向：saved `[logits, k]`；`k` 不可微，仅回 `dlogits` 一槽。");
 
     ref_kernel!(RefGelu, OpKind::Gelu, "gelu", [x]; {
