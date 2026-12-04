@@ -179,34 +179,10 @@ impl Model for AssembledModel {
 mod tests {
     use super::*;
     use crate::dtype::DType;
-    use crate::nn::{Embedding, LayerKind, LayerSpec, Linear, Sequential};
+    use crate::nn::{reference_bag, Embedding, LayerKind, LayerSpec, Linear, Sequential};
     use crate::prof::operator::AttrMap;
     use crate::prof::parameter::Parameter;
-    use crate::test::fixture_f32;
-    use crate::weight::{FormatKind, WeightEntry};
-
-    /// 按蓝图参数规格递归生成全 1 参考权重袋：条目键为点分路径，维度取规格 dims（任意轴置 1）。
-    fn fill_spec_bag(bag: &mut WeightBag, spec: &LayerSpec, parent: &str) {
-        let path = if parent.is_empty() {
-            spec.name.clone()
-        } else {
-            format!("{parent}.{}", spec.name)
-        };
-        for ps in &spec.params {
-            let dims: Vec<usize> = ps.dims.iter().map(|&d| d.max(1)).collect();
-            let numel = dims.iter().product::<usize>().max(1);
-            let key = if path.is_empty() {
-                ps.name.clone()
-            } else {
-                format!("{path}.{}", ps.name)
-            };
-            let view = fixture_f32(&dims, &vec![1.0; numel]);
-            bag.insert(key, WeightEntry::new(view)).expect("bag insert");
-        }
-        for child in &spec.children {
-            fill_spec_bag(bag, child, &path);
-        }
-    }
+    use crate::weight::FormatKind;
 
     fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
         let storage = Storage::from_host_f32(elems.to_vec(), DeviceId::cpu());
@@ -304,8 +280,11 @@ mod tests {
         let norm_family = archive.family(&LayerKind::RmsNorm).expect("rms_norm family");
         assert_eq!(norm_family.attrs.f32("eps"), Some(1e-5));
 
-        let mut bag = WeightBag::new(FormatKind::Torch);
-        fill_spec_bag(&mut bag, &spec, "");
+        let bag_archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let bag = reference_bag(&bag_archive).expect("reference bag");
         AssembledModel::from_shipped_archive(&bag).expect("shipped archive assembles");
     });
 }
