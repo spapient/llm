@@ -1631,6 +1631,15 @@ mod native {
                 Self::host_slice(view, DType::F16)
             }
 
+            /// 桥返回码释义：`-(3000 + s)` 是 cuBLAS 句柄创建失败的原始 status，
+            /// 其中 8 表示 cuBLAS 不支持该设备架构（CUDA 13 起的 cuBLAS 不再支持 Volta 及更早架构）。
+            fn rc_note(rc: i32) -> String {
+                match -(rc + 3000) {
+                    8 => format!("rc={rc}（cuBLAS 句柄创建 status 8：cuBLAS 不支持该设备架构）"),
+                    _ => format!("rc={rc}"),
+                }
+            }
+
             /// 通用 GEMM 桥调用：行主序 C=A·B，零初始化输出并校验返回码；f32/f16 单态化共用一份。
             ///
             /// # Safety
@@ -1657,7 +1666,10 @@ mod native {
                     out.as_mut_ptr(),
                 );
                 if rc != 0 {
-                    return Err(FrameError::InvalidState(format!("native {what} rc={rc}")));
+                    return Err(FrameError::InvalidState(format!(
+                        "native {what} {}",
+                        Self::rc_note(rc)
+                    )));
                 }
                 Ok(out)
             }
@@ -1735,7 +1747,8 @@ mod native {
                 if rc != 0 {
                     DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
                     return Err(FrameError::InvalidState(format!(
-                        "native sgemm_idx rc={rc}"
+                        "native sgemm_idx {}",
+                        Self::rc_note(rc)
                     )));
                 }
                 let mut out = vec![0f32; m * n];
@@ -1982,6 +1995,19 @@ mod native {
                 op,
                 strategy: *strategy,
             }))
+        }
+
+        /// 桥返回码释义自检：cuBLAS 句柄创建失败区间解码出原因，其余返回码原样回显。
+        #[cfg(test)]
+        mod rc_note {
+            use super::VendorKernel;
+
+            crate::rstest!(rc_note_decodes_cublas_handle_status, [] {
+                let note = VendorKernel::rc_note(-3008);
+                assert!(note.contains("status 8"), "{note}");
+                assert_eq!(VendorKernel::rc_note(-2), "rc=-2");
+                assert_eq!(VendorKernel::rc_note(8), "rc=8");
+            });
         }
 
         /// host_slice 边界守卫负向矩阵：dtype / 布局 / 连续性 / 字节范围不符即回 `None`，
