@@ -1186,7 +1186,7 @@ fn qu_q5_k(values: &[f32], out: &mut [u8]) -> Result<()> {
         for chunk in (0..256).step_by(64) {
             for slot in 0..32 {
                 let (l1, l2) = (l[chunk + slot], l[chunk + slot + 32]);
-                out[16 + slot] |= u1 * (l1 >> 4) | u2 * (l2 >> 4);
+                out[16 + slot] |= (u1 * (l1 >> 4)) | (u2 * (l2 >> 4));
                 out[48 + chunk / 2 + slot] = (l1 & 0xF) | ((l2 & 0xF) << 4);
             }
             u1 <<= 2;
