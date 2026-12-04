@@ -1199,7 +1199,7 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::IsaPreference;
+    use crate::identity::{DeviceKind, IsaPreference};
     use crate::shape::MemoryLayout;
     use crate::std::toml::parse;
     use crate::train::CombineOp;
@@ -1345,22 +1345,80 @@ mod tests {
         assert!(models.contains(&"Arm Cortex / Neoverse"));
         assert!(models.contains(&"Apple M5 Pro CPU"));
         assert!(models.contains(&"Apple Neural Engine"));
-        assert!(models.contains(&"RTX A3000M"));
+        assert!(models.contains(&"NVIDIA RTX A3000 12GB Laptop GPU"));
         assert!(models.contains(&"Tesla V100-SXM2-32GB"));
+        assert!(models.contains(&"Tesla V100-PCIE-32GB"));
+        assert!(models.contains(&"NVIDIA A800-SXM4-80GB"));
+        assert!(models.contains(&"NVIDIA GeForce RTX 3080 Ti"));
+        assert!(models.contains(&"Intel(R) UHD Graphics 750"));
         assert!(models.contains(&"Ascend 910B"));
         assert!(models.contains(&"Dimensity 9300 APU"));
         assert!(models.contains(&"Hygon DCU3"));
-        assert_eq!(profile.archive.devices.len(), 24);
+        assert_eq!(profile.archive.devices.len(), 27);
         let t600 = profile.archive.devices.iter().find(|d| d.model == "T600").unwrap();
         assert_eq!(t600.optimal_framework, Some("cuda".to_string()));
         assert_eq!(t600.optimal_isa, Some(IsaPreference::Vendor));
-        let a3000m = profile
-            .archive
-            .devices
-            .iter()
-            .find(|d| d.model == "RTX A3000M")
-            .unwrap();
-        assert_eq!(a3000m.accelerator, Some("tensor_core".to_string()));
+        // 五机实卡画像逐条对账：型号取各机 cudaGetDeviceProperties.name / vulkaninfo deviceName
+        // 逐字实测（2026-12-04，win / bjb1 / nmb2 / v100），须与运行时探测输出一致才能精匹配。
+        // (厂商, 型号, 架构, 显存 MiB, SM/EU 数, 含 BF16, 支持栈, 最优栈)
+        type Card<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<u64>,
+            u32,
+            bool,
+            &'a [&'a str],
+            &'a str,
+        );
+        let real_cards: [Card<'_>; 5] = [
+            (
+                "nvidia",
+                "NVIDIA RTX A3000 12GB Laptop GPU",
+                "sm86",
+                Some(12288),
+                32,
+                true,
+                &["cuda"],
+                "cuda",
+            ),
+            (
+                "intel",
+                "Intel(R) UHD Graphics 750",
+                "gen12",
+                None,
+                32,
+                false,
+                &["sycl", "opencl", "vulkan"],
+                "sycl",
+            ),
+            ("nvidia", "Tesla V100-PCIE-32GB", "sm70", Some(32768), 80, false, &["cuda"], "cuda"),
+            ("nvidia", "NVIDIA A800-SXM4-80GB", "sm80", Some(81920), 108, true, &["cuda"], "cuda"),
+            (
+                "nvidia",
+                "NVIDIA GeForce RTX 3080 Ti",
+                "sm86",
+                Some(12288),
+                80,
+                true,
+                &["cuda"],
+                "cuda",
+            ),
+        ];
+        for (vendor, model, arch, memory_mb, units, bf16, frameworks, optimal) in real_cards {
+            let entry = profile
+                .archive
+                .device(DeviceKind::Gpu, vendor, model)
+                .unwrap_or_else(|| panic!("shipped device.toml lacks {model}"));
+            assert_eq!(entry.arch.as_deref(), Some(arch), "{model} arch");
+            assert_eq!(entry.memory_mb, memory_mb, "{model} memory_mb");
+            assert_eq!(entry.compute_units, Some(units), "{model} compute_units");
+            assert_eq!(entry.dtypes.contains(&DType::BF16), bf16, "{model} bf16");
+            assert_eq!(entry.accelerator.is_some(), vendor == "nvidia", "{model} accelerator");
+            let listed: Vec<&str> = entry.frameworks.iter().map(String::as_str).collect();
+            assert_eq!(listed, frameworks, "{model} frameworks");
+            assert_eq!(entry.optimal_framework.as_deref(), Some(optimal), "{model} optimal");
+        }
         let v100 = profile
             .archive
             .devices

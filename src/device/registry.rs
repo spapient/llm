@@ -1492,14 +1492,14 @@ mod tests {
         let profile_second = archive.find(&second).expect("instance 1 matches profile");
         assert_eq!(profile_first.key(), profile_second.key());
         let by_model = archive
-            .device(DeviceKind::Gpu, "nvidia", "RTX A3000M")
+            .device(DeviceKind::Gpu, "nvidia", "NVIDIA RTX A3000 12GB Laptop GPU")
             .expect("profile resolves by model");
-        assert_eq!(by_model.model, "RTX A3000M");
+        assert_eq!(by_model.model, "NVIDIA RTX A3000 12GB Laptop GPU");
     });
 
     crate::rstest!(archive_accelerator_name, [] {
         let archive = shipped_archive();
-        let entry = entry(&archive, "nvidia", "RTX A3000M");
+        let entry = entry(&archive, "nvidia", "NVIDIA RTX A3000 12GB Laptop GPU");
         assert_eq!(entry.accelerator, Some("tensor_core".to_string()));
     });
 

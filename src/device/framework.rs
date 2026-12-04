@@ -718,7 +718,9 @@ mod tests {
                 .copied()
                 .fold(Capability::default(), Capability::with)
         };
-        let a3000 = archive.device(DeviceKind::Gpu, "nvidia", "RTX A3000M").expect("entry");
+        let a3000 = archive
+            .device(DeviceKind::Gpu, "nvidia", "NVIDIA RTX A3000 12GB Laptop GPU")
+            .expect("entry");
         let t600 = archive.device(DeviceKind::Gpu, "nvidia", "T600").expect("entry");
         assert_eq!(Capability::from(a3000), cap(&[Fp16, Bf16, Int8, TensorCore]));
         assert_eq!(Capability::from(t600), cap(&[Fp16, Int8, TensorCore]));

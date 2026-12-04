@@ -97,14 +97,18 @@ dtypes = ["f32", "f16", "i8"]
 isas = ["vendor"]
 optimal_dtype = "f16"
 
+# 型号串须与运行时探测输出逐字一致（CUDA 为 cudaDeviceProp.name），`device()` 按它精匹配；
+# 同型号多卡共享一条画像。下列 NVIDIA 条目的型号 / SM 数 / 显存取自各机 cudaGetDeviceProperties 实测；
+# 型号串须与探测输出逐字一致（CUDA 为 cudaDeviceProp.name，enumerate 直接取桥 llm_dev_name）。
+# A3000 虽被 vulkaninfo 枚举，但本仓 vulkan 桥从未选用它（设备表只取 UHD750），无测试作证，故不列 vulkan。
 [[devices]]
 kind = "gpu"
 vendor = "nvidia"
-model = "RTX A3000M"
+model = "NVIDIA RTX A3000 12GB Laptop GPU"
 frameworks = ["cuda"]
 arch = "sm86"
 memory_mb = 12288
-compute_units = 40
+compute_units = 32
 accelerator = "tensor_core"
 dtypes = ["f32", "f16", "bf16", "i8"]
 isas = ["vendor"]
@@ -120,6 +124,45 @@ memory_mb = 32768
 compute_units = 80
 accelerator = "tensor_core"
 dtypes = ["f32", "f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "Tesla V100-PCIE-32GB"
+frameworks = ["cuda"]
+arch = "sm70"
+memory_mb = 32768
+compute_units = 80
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "NVIDIA A800-SXM4-80GB"
+frameworks = ["cuda"]
+arch = "sm80"
+memory_mb = 81920
+compute_units = 108
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "bf16", "i8"]
+isas = ["vendor"]
+optimal_dtype = "f16"
+
+[[devices]]
+kind = "gpu"
+vendor = "nvidia"
+model = "NVIDIA GeForce RTX 3080 Ti"
+frameworks = ["cuda"]
+arch = "sm86"
+memory_mb = 12288
+compute_units = 80
+accelerator = "tensor_core"
+dtypes = ["f32", "f16", "bf16", "i8"]
 isas = ["vendor"]
 optimal_dtype = "f16"
 
@@ -170,10 +213,11 @@ optimal_dtype = "f16"
 [[devices]]
 kind = "gpu"
 vendor = "intel"
-model = "UHD Graphics 750"
-frameworks = ["sycl", "opencl"]
+model = "Intel(R) UHD Graphics 750"
+frameworks = ["sycl", "opencl", "vulkan"]
 optimal_framework = "sycl"
 arch = "gen12"
+compute_units = 32
 dtypes = ["f32", "f16"]
 isas = ["vendor"]
 optimal_dtype = "f32"
