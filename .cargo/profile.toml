@@ -1,10 +1,10 @@
-# 运行画像基线（随仓只读默认档）：精度 / 并行 / 量化 / 引擎预算。
+# 运行画像基线（随仓只读默认档）：精度 / 并行 / 量化 / 训练。
 #
 # 装载顺序（逐层叠加，段存在才覆盖）：
 #   1. 代码内置 `Default` 兜底；
-#   2. 本档案基线（precision / parallel / quant / engine / train 段）；
+#   2. `engine.toml` 引擎预算基线 + 本档案基线（precision / parallel / quant / train 段）；
 #   3. `llm.toml` 顶层用户覆写。
-# 段缺失保留上一层值；键名拼写漂移在解析期由白名单拒绝。
+# 段缺失保留上一层值；键名拼写漂移在解析期由白名单拒绝。引擎预算归独立 `engine.toml`。
 
 [precision]
 # 计算精度（浮点域）/ 权重存储精度 / KV 缓存精度。
@@ -26,15 +26,6 @@ pipeline_world = 0
 # fp8_e4m3 / fp8_e5m2；groupwise 方案才需要 group_size。
 scheme = "none"
 group_size = 0
-
-[engine]
-# 引擎运行预算：批大小、序列长度、KV 块大小、显存利用率 (0,1]、单步 token 预算。
-max_batch_size = 32
-max_seq_len = 4096
-block_size = 16
-gpu_memory_utilization = 0.9
-token_budget = 8192
-# memory_bytes = 0  # 探测到的设备总显存（字节）；留空用主机占位下限，实测回填留 P2。
 
 [train.loss]
 # 损失族：回归 mse / mae / lp / huber；分类 cross_entropy；序列 sequence_ce；蒸馏 kl_div / js_div。

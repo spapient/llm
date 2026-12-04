@@ -4370,4 +4370,37 @@ SNN 仅后置边缘后端算子槽。
 - 图优化预留轨：算子融合、内存规划后置；形状推导覆盖度与控制流特化折叠随 nn 在途推进。
 
 
+## 19.67 引擎预算档案独立到 engine.toml（2026-12-04 round82）
+
+### 19.67.1 落地内容
+
+- **消除双份事实**：引擎预算基线原写在 `profile.toml` 的 `[engine]` 段，与已预留的空
+  `.cargo/engine.toml` 构成两份入口。本轮把 `[engine]` 段迁出：`engine.toml` 成为引擎预算
+  唯一基线事实源，顶层键直写（专属档案不包段）；`profile.toml` 只保留
+  precision / parallel / quant / train。
+- **档案路径接线**：`ArchivePaths` 新增 `engine` 锚点，默认 `.cargo/engine.toml`，
+  可经 `[package.metadata.paths]` 的 `engine_archive` 覆写；`Cargo.toml` 登记该锚点。
+- **装载链路**：`load_device_file` 先读独立 `engine.toml` 表经 `parse_engine`（复用既有
+  ENGINE_KEYS 白名单与校验）写入基线，再叠加 `profile.toml` 基线与 `llm.toml` 顶层覆写；
+  `llm.toml` 仍允许 `[engine]` 段做最高优先级覆写（覆写层语义，非双份基线）。
+- **对拍用例**：`engine_archive_parses_top_level_fields`（顶层直写五键解析 +
+  memory_bytes 缺省 None）；`shipped_engine_archive_loads_baseline`（随仓档案装载后
+  32 / 4096 / 16 / 0.9 / 8192）；meta 路径断言补 engine 默认与 metadata 定制两条口径。
+
+### 19.67.2 回归回执
+
+- lib default 1121 passed / 0 failed / 7 ignored（含本轮 2 例）；lib
+  `remote-tls,remote-hole` 1121 / 0 / 7；bin `llm` 0 failed（用例数受在途未提交件影响）；
+  testkit 172 / 0 / 22；agent 18 / 0；xtask 0 failed；`cargo test --workspace` 0 failed。
+- clippy 0 error（既有 `storage.rs` 一条 unused doc comment 与 `i18n.rs` 一条
+  explicit_auto_deref 警告非本轮引入，未动）；`cargo fmt --all --check` clean。
+
+### 19.67.3 边界与后置
+
+- `memory_bytes` 实测探测回填仍留 P2；引擎预算跨配置一致性（batch ↔ 显存 ↔ 块大小）
+  随运行期探测接入后补跨段校验。
+- profile.toml 剥离 engine 段后，旧外部覆写若仍往 profile 段写 engine 键会被白名单拒绝；
+  引擎覆写统一走 `llm.toml` `[engine]` 段。
+
+
 

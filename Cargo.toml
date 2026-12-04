@@ -93,6 +93,8 @@ registry_archive = ".cargo/device/registry.toml"
 driver_archive = ".cargo/device/driver.toml"
 firmware_archive = ".cargo/device/firmware.toml"
 format_archive = ".cargo/format.toml"
+# 引擎运行预算基线：批大小 / 序列长度 / KV 块 / 显存利用率 / token 预算。
+engine_archive = ".cargo/engine.toml"
 profile_archive = ".cargo/profile.toml"
 llm_archive = ".cargo/llm.toml"
 # 层蓝图档案：[[layer]] 条目声明族 / 名 / IO 弧 / attrs / params / children / op_chain。

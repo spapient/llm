@@ -12,8 +12,9 @@
 //!   画像与不依赖运行时视图的纯判定，视图 ↔ 签名的对账编排归内核装配 / 选核边界。
 //!
 //! 编解码：档案走标准 TOML（公共装载原语见 [`crate::std::toml`]），装配层只写
-//! “表 → typed 结构”。装载三层：内置 `Default` → `profile.toml` 画像基线 → `llm.toml`
-//! 顶层覆写；设备表 / 算子清单档案同链路叠加，最后统一 [`ProfileConfig::resolve`] 校验。
+//! “表 → typed 结构”。装载三层：内置 `Default` → `engine.toml` 引擎预算基线与
+//! `profile.toml` 画像基线 → `llm.toml` 顶层覆写；设备表 / 算子清单档案同链路叠加，
+//! 最后统一 [`ProfileConfig::resolve`] 校验。
 //! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
 
 use crate::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
@@ -963,6 +964,12 @@ impl ProfileConfig {
             .ok_or_else(|| FrameError::Format("registry archive path is not utf-8".into()))?;
         let kernels = KernelArchive::from_table(&crate::std::toml::load_table(registry_path)?)?;
 
+        let engine_path = paths
+            .engine
+            .to_str()
+            .ok_or_else(|| FrameError::Format("engine archive path is not utf-8".into()))?;
+        let engine_table = crate::std::toml::load_table(engine_path)?;
+
         let profile_path = paths
             .profile
             .to_str()
@@ -990,6 +997,8 @@ impl ProfileConfig {
             compress: parse_compress(&device_table)?,
             train: TrainConfig::default(),
         };
+        // 引擎预算基线归独立 `engine.toml`（顶层直写，不包段）；画像基线与顶层覆写再叠加。
+        profile.engine = parse_engine(&engine_table)?;
         apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
         apply_profile_layer(&mut profile, &llm_table, "llm archive")?;
         profile.resolve()
@@ -1472,6 +1481,31 @@ mod tests {
 
     crate::rstest!(engine_default_valid, [] {
         EngineConfig::default().validate().expect("default engine valid");
+    });
+
+    crate::rstest!(engine_archive_parses_top_level_fields, [] {
+        // 独立 `engine.toml` 顶层直写，不包 `[engine]` 段。
+        let table: Table = parse(
+            "max_batch_size = 16\nmax_seq_len = 2048\nblock_size = 32\ngpu_memory_utilization = 0.75\ntoken_budget = 4096\n",
+        )
+        .expect("toml valid");
+        let cfg = parse_engine(&table).expect("top-level engine parses");
+        assert_eq!(cfg.max_batch_size, 16);
+        assert_eq!(cfg.max_seq_len, 2048);
+        assert_eq!(cfg.block_size, 32);
+        assert_eq!(cfg.gpu_memory_utilization, 0.75);
+        assert_eq!(cfg.token_budget, 4096);
+        assert!(cfg.memory_bytes.is_none());
+    });
+
+    crate::rstest!(shipped_engine_archive_loads_baseline, [] {
+        let profile = ProfileConfig::load_shipped().expect("shipped profile loads");
+        let engine = &profile.engine;
+        assert_eq!(engine.max_batch_size, 32);
+        assert_eq!(engine.max_seq_len, 4096);
+        assert_eq!(engine.block_size, 16);
+        assert_eq!(engine.gpu_memory_utilization, 0.9);
+        assert_eq!(engine.token_budget, 8192);
     });
 
     crate::rstest!(engine_rejects_zero_utilization, [] {
