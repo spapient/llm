@@ -242,4 +242,48 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 **微欠账（不阻塞，列质量轮）**：`transport.rs:896–897` 单连接错误 `let _ = err;` 未记日志；连接级隔离为既定口径（doc:886），后续有日志出口时补记录，不静默吞缺陷。
 
+## 10. R84 两条推进项复核与解除后落地蓝图（2026-12-04）
+
+> 复核结论：① oracle、③ 设备化在当前仓均无生产消费点可接（C4/F8），本轮不写生产代码；下列为前置解除后的可实施蓝图，锚点取当前代码实测。五数沿用 p2-22。
+
+### 10.1 ① oracle 对账（#175）
+
+**已在位（复核纠正旧定性）**：
+
+- 格式往返逐元素无损对账：`format/mod.rs:587 write→read_as→read_f32` 精确相等（L2m `:598`、SafeTensors `:606`），既有夹具覆盖，非缺口。
+- 单算子双跑 oracle：`verify.rs:45 dual_run`、`:59 compare_outputs`、`:79 all_matched`；gradcheck / tiny net 参考栈消费（`:467` / `:504`）。
+- 元素读取：`weight/source.rs:111 load_f32` / `:117 read_f32`；元数据对账 `weight/ledger.rs:91 verify` / `:122 verify_tensor`。
+
+**仍挂样本的缺口**：
+
+1. 外部真实 checkpoint → 装载袋逐元素零容差对账（仓内仅合成 fixture，无真实文件/URL，`weight.toml [source]` 注释占位）。
+2. 真实模型端到端前向 oracle：参考实现导出 hidden/logits 档 vs Rust 前向，首版终层 logits 采样。
+
+**解除后落地步骤（样本到位触发）**：
+
+- P1b：装载袋按条目 `read_f32`/`read_u16` 解码，与原文件张量逐元素比对；零容差档 `atol=0, rtol=0`（f32 精确相等；量化布局先解码到同精度再比）。复用 `compare_outputs` 逐张量骨架，不新写对账引擎。
+- P1c：参考实现落 oracle 档（仓外目录，不入库）；Rust 前向终层 logits 对账，容差按 dtype epsilon 分档（f32 近精确，f16/bf16 放宽）；采样点首版仅终层，逐层 hidden 留后续。
+- 对拍：样本元数据先过 `ledger::verify` 几何/精度对账，再过数值逐元素档。
+
+### 10.2 ③ 设备化装配（#176 / #177 / #178）
+
+**现状锚点（实测）**：
+
+- trait 桩：`driver.rs:158 alloc_buffer` / `:163 free_buffer` 默认回 `UnsupportedDevice` / 幂等空；`VendorDriver<C>:276` 未覆写，仅持 `ctx: Arc<C>` + handle/destroy 指针，**不持 `Bridge`**。
+- 桥与 DevBuf：`Bridge` 缓冲槽 `:757–763`、符号解析 `:960–963`；`native::DevBuf:1143` 经桥 alloc，仅 `sgemm_idx` 内联（`:1361–1403`）与测试直取。
+- 装配层：`AssembledModel{root, runner: Dispatcher, ctx: Context}`（`model.rs:36`）；`Context{device, framework, adapter}`（`context.rs:14`）；`FrameworkAdapter` 端口仅 framework/supports/native_handle/capability（`framework.rs:64–75`），**无缓冲分配口**。
+- KV：`PagedKvManager.table: Vec<usize>` 主机块索引表（`paged_kv.rs:41/59`），无设备 `BufferId`。
+- 泛型轨：`LayerCore<B: Backend, E>`（`nn/layer.rs:108`）注释明确 **P2 预留、无内置实现、无生产调用方，v1 生产代码不得引用**；`Backend` 唯一实现 `CpuBackend` 在 `#[cfg(test)]` 桩内（`tensor.rs:151`）。
+
+**解除后落地步骤（设备常驻权重 / 设备 KV 需求出现触发，环序小步）**：
+
+1. VendorDriver 增持桥句柄（装配端口注入 `Option<Arc<Bridge>>`），覆写 `alloc_buffer`→桥 `llm_alloc` 回 `BufferId`、`free_buffer`→桥 `llm_free`；沿用既有 `DevBuf` 上下行，不新写缓冲管理。
+2. 装配层缓冲表：Context/Model 注册/回收 `BufferId`，权重常驻时 upload 到设备缓冲；KV 块表挂设备缓冲而非主机索引。
+3. 单态轨落地后，`Backend::Tensor<E>` 持设备 `BufferId` + 擦除 `TensorView` 出口；`LayerCore` 装配桥把 `B::Tensor<E>` 转 `TensorView` 进擦除注册表。
+4. 同步退出归属内 `NULL` 占位（`framework.rs:428`）：各栈 driver 端口 Some、ctx 真实注入后移除；CPU NULL 保留。
+5. 对拍：设备缓冲 roundtrip（沿用 cuda/opencl/vulkan/sycl/musa 既有 `buffer_roundtrip` 模板）；常驻权重 upload/download 逐元素一致。
+
+**边界**：步骤 1–2 先于 3；无设备常驻需求前不增持桥句柄、不补 GPU Backend 实现（F8）。
+
+
 
