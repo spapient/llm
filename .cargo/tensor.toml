@@ -1,0 +1,15 @@
+# 张量全局默认策略档案（预留占位；前置未到齐，本轮不接 loader，不填基线键值）。
+#
+# 用途：跨实例共享的张量默认值（默认内存布局、精度族等）。请求级参数——采样
+# temperature / top_k / top_p 随生成请求帧传入，不进本档。
+#
+# 现状：src/tensor/ 当前为运行时类型（TensorView / Backend / TypedTensor / factory），
+# 参考轨固定 F32 属实例口径；尚无 TensorConfig 结构与档案 loader，ArchivePaths 未登记
+# tensor_archive 路径槽，配置生产消费点为 0。
+#
+# 到齐后接线顺序（先结构与消费链，再建档，避免悬空死配置）：
+#   1) src/tensor 建 typed 配置结构 + 不变量校验（checked / validate）；
+#   2) 装配链接入读取该配置的生产消费点；
+#   3) meta.rs ArchivePaths 登记 tensor_archive 槽与 DEFAULT_TENSOR 约定路径；
+#   4) 接 Default → 本档基线 → llm.toml 覆写三层合并；
+#   5) 最后在本档填基线键值。

@@ -1,0 +1,11 @@
+# tile 基线配置档案（预留占位；P2，本轮不接 loader，不填基线键值）。
+#
+# 用途：算子族 / 设备族 tile 默认——块与网格维度（M/N/K）、调度注解默认、可选 MoE
+# 路由参数与分组量化默认块。对应结构见 src/tile/config.rs::TileConfig。
+#
+# 现状：TileConfig 结构 + checked / validate 校验已在位，但 lowering / kernel 装配链尚未
+# 消费（TileDim / ScheduleAnnot / RouterConfig / QuantBlock / TileConfig 在 tile 模块外
+# 零引用）；无档案 loader，ArchivePaths 未登记路径槽。
+#
+# 到齐条件：tile lowering 装配链读取 TileConfig 基线后，再接档案三层合并与装配回退
+# 默认值；此前本档保持空白。冻结边界见 src/tile/README.md「冻结边界」段。

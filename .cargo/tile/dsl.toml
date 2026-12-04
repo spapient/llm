@@ -1,0 +1,10 @@
+# DSL IR 绑定 / 形参外置配置档案（预留占位；P2，本轮不接 loader，不填基线键值）。
+#
+# 用途：单 kernel 的绑定名、形参形状与数据流语句可复用模板的外置预留。
+#
+# 现状：绑定名、形参形状与语句仍留在 IR 内（src/tile/dsl.rs TileStmt / TileKernel、
+# desc.rs TileBinding），不进全局配置；尚无对应配置结构与装配消费链，ArchivePaths 未
+# 登记路径槽。
+#
+# 到齐条件：IR lowering 需要外置可复用绑定 / 形参模板时，先定配置结构与生产消费点，
+# 再接本档；当前保持空白。
