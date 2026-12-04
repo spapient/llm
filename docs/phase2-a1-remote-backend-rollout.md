@@ -314,3 +314,48 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 - 本机无各栈 SDK，清单结论以远端实测日志为准；旧快照 L3/L4 通过仅证环境链路可行，当前仓 L5 接线状态须同步后复测。
 - 缺库 / 缺符号 / 回退别栈实现时，栈标签与接通状态据实标注，`None` 降级；不改 `reference.rs` 数值语义与既有断言；不加第三方依赖；不写休眠设施、不以 `#[allow(dead_code)]` 压告警。
 - ROCm 无 Linux/AMD 真机与 rocBLAS，桥接口契约预留于 `rocm.toml`，前置条件满足前不回填算子符号、不预埋未验证 kernel。
+
+### 8.14 R91 五机真机栈复测（HEAD 6abec01，2026-12-04）
+
+快照：本机 `git archive HEAD`（`6abec01`）2.1MB 包，md5 `f11eec03…`，五机解包后 `src/lib.rs` md5 一致（`7ec0c9ca…`）。仓内并发会话未提交改动（`src/reference.rs`）**未**纳入本次快照。
+
+| 机 | 设备 | 栈 | lib `--lib` | driver 段 | testkit |
+|---|---|---|---|---|---|
+| sha1 | 2× MTT S4000 48GB | `--features musa` | **1166 passed / 0 failed / 7 ignored** | 25 项（musa 真机 9，见下） | — |
+| win | RTX A3000 12GB + UHD750 | `--features cuda` | **1157 / 0 / 7ig** | 9 | **173 / 0 / 22ig** |
+| win | 同上 | `--features opencl` | **1158 / 0 / 7ig** | — | — |
+| win | 同上 | `--features sycl` | **1157 / 0 / 7ig** | — | — |
+| win | 同上 | `--features vulkan` | **1155 / 0 / 7ig** | — | — |
+| bjb1 | A800-SXM4-80GB sm80 | `--features cuda` | **1166 / 0 / 7ig** | 9 | — |
+| nmb2 | 2× RTX 3080 Ti 12GB | `--features cuda` | **1166 / 0 / 7ig** | 9 | — |
+| v100 | Tesla V100-PCIE-32GB **sm70** | `--features cuda`（12.6 库） | **1166 / 0 / 7ig** | 9 | — |
+| v100 | 同上 | `--features cuda`（13.0 库，对照） | **1162 passed / 4 failed** | 4 fail | — |
+
+**v100 sm70 × CUDA 13 反例取证（关键）**：仅链接 `cuda-13.0` 的 cuBLAS 时，4 例矩阵乘全失败，`rc=-3008`（桥约定 `-(3000+cuBLAS status)`，即 `CUBLAS_STATUS_NOT_SUPPORTED`）：
+
+- `cuda_matmul_matches_reference`：`native sgemm_idx rc=-3008`
+- `cuda_hgemm_matches_reference`：`native hgemm rc=-3008`
+- `cuda_sgemm_idx_matches_reference`：`indexed GEMM failed left:-3008 right:0`
+- `cuda_production_assembly_wires_gpu_and_cpu`：同上
+
+probe / real_handle / firmware / buffer_roundtrip 均通过，说明 cudart 链路正常，**仅 cuBLAS 13 弃用 Volta（sm70）**。
+
+**修复路径（已在 v100 验证，零代码改动）**：装 12.6 运行库并让桥链到它，不改 `cuda.toml`：
+
+1. `pip install --target /opt/cu126 nvidia-cublas-cu12==12.6.4.1 nvidia-cuda-runtime-cu12==12.6.77`（Tuna 源可达；官方 pypi 在本机不可达）
+2. `/opt/cu126/lib` 下建 `libcublas.so→.so.12`、`libcublasLt.so→.so.12`、`libcudart.so→.so.12`
+3. 构建期 `LIBRARY_PATH=/opt/cu126/lib:/usr/local/cuda-13.0/lib64`；运行期 `LD_LIBRARY_PATH=/opt/cu126/nvidia/{cublas,cuda_runtime}/lib:/usr/local/cuda-13.0/lib64`
+4. 清桥缓存 `${TMPDIR}/llm-native/cuda` 后重跑 → 9/9 通过
+
+nvcc 13 编译桥不受影响（桥无设备侧 kernel，纯 host 调 cuBLAS），故**无需装 12.6 工具链**，只需 12.6 运行库。
+
+**双卡枚举实据（ctypes 直调桥 `llm_dev_count/llm_dev_name`）**：
+
+- nmb2：`dev_count 2` → `0/1 NVIDIA GeForce RTX 3080 Ti`
+- sha1：`dev_count 2` → `0/1 MTT S4000`
+- v100：`nvidia-smi` 单卡（`dev_count` 受 13.0 缓存缺 `.so` 影响未直测，测试链路同源）
+- 结论：桥枚举层双卡在位；`vendor_test::gpu()` 与 `bridge_gpu().first()` 仍取卡 0，**多卡分片/择优无消费点**，不预埋。
+
+**新机接入事实**：v100 无 Rust、无 python3，工具链用 `rsproxy.cn` 装 rustup 1.100.0 minimal（`~/.cargo/config.toml` 指 sparse 源），pip 用 `/root/miniconda3/bin/pip` + Tuna 源。
+
+**仍未覆盖**：`--features remote-tls`（需各机额外 TLS 依赖）未在本批跑；ROCm 无真机。
