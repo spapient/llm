@@ -631,7 +631,7 @@ fn take_free(free: &mut Vec<usize>) -> Option<usize> {
 /// 单输出族回 `vec![shape]`；多输出族按 host 槽序逐槽给出：[`OpKind::RoPE`]
 /// `[q, k, angle_state] → [q形, k形, angle_state形]`；[`OpKind::MimoScan`]
 /// `[state, …, xproj] → [state形, [R,N,H]]`。规则与参考档前向形状约定对齐：
-/// 一元逐元素 / 归一化 / 激活 / 量化 / 归约同形；二元逐元素尾部广播（含门控 Gate）；
+/// 一元逐元素 / 归一化 / 激活 / 量化 / 归约 / 广播同形；二元逐元素尾部广播（含门控 Gate）；
 /// [`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；[`OpKind::Gemv`] `[M,K]×[K]→[M]`；
 /// [`OpKind::Conv1dCausal`] `[seq,cin]×[cout,cin,k]→[seq,cout]`；
 /// [`OpKind::Embedding`] `[I]×[V,D]→[I,D]`；[`OpKind::RouteTopK`] 同形 `[N,E]`；
@@ -652,7 +652,8 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Vec<Sha
         | OpKind::LayerNorm
         | OpKind::Quantize
         | OpKind::Dequantize
-        | OpKind::AllReduce => {
+        | OpKind::AllReduce
+        | OpKind::Broadcast => {
             let [s] = inputs else {
                 return Err(arity_shape(kind, 1, inputs.len()));
             };

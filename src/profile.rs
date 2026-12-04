@@ -43,7 +43,7 @@ pub trait Config: Sized {
 // ── 引擎 / 精度 / 并行 / 量化子配置 ────────────────────────────────────────
 
 /// 引擎运行预算：批大小、序列长度、KV 块大小、显存利用率、每步 token 预算。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineConfig {
     pub max_batch_size: usize,
     pub max_seq_len: usize,
@@ -156,7 +156,7 @@ pub enum ParallelDim {
 }
 
 /// 三维并行配置：数据 / 张量 / 流水。rank/world 为各维度内坐标与规模。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ParallelConfig {
     pub data_rank: u32,
     pub data_world: u32,
@@ -2082,6 +2082,17 @@ kind = "constant"
         assert_eq!(profile.precision.storage, DType::F32);
         assert_eq!(profile.quant.scheme, QuantScheme::None);
         profile.resolve().expect("baseline profile validates");
+    });
+
+    // 基线档案与代码 `Default` 兜底层必须一致：任一侧改值不同步即在此失败，
+    // 防止三层装载（Default → 基线 → 覆写）出现静默漂移。
+    crate::rstest!(shipped_baseline_matches_code_default, [] {
+        let profile = ProfileConfig::load_shipped().expect("profile archives load");
+        let default = ProfileConfig::default();
+        assert_eq!(profile.engine, default.engine);
+        assert_eq!(profile.precision, default.precision);
+        assert_eq!(profile.parallel, default.parallel);
+        assert_eq!(profile.quant, default.quant);
     });
 
     crate::rstest!(tolerance_baseline_graded_by_quant_and_fp8, [] {

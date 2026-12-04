@@ -40,6 +40,8 @@ struct FileReport {
     error_enums: usize,
     trait_defs: Vec<String>,
     trait_impls: Vec<String>,
+    /// 目标为泛型占位（`for T` / `for Vec<T>` 等 blanket 适配）的 trait 名。
+    blanket_impls: Vec<String>,
     concern_mask: u8,
 }
 
@@ -172,31 +174,46 @@ fn trait_def(line: &str, out: &mut Vec<String>) {
     }
 }
 
-/// 提取 impl 所实现的 trait 名。两种形态都认：
+/// 解析 impl 头：返回 (trait 名, 是否 blanket 适配到泛型占位)。两种形态都认：
 /// `impl Trait<Args> for X`（泛型参数挂 trait 名后）与 `impl<G> Trait for X`（泛型段在 impl 后）；
 /// 固有实现 `impl Foo {` 没有 `for` 关键字，排除。
-fn impl_trait(line: &str, out: &mut Vec<String>) {
-    let t = line.trim_start();
-    let Some(rest) = t.strip_prefix("impl") else {
-        return;
-    };
+fn impl_trait(line: &str) -> Option<(String, bool)> {
+    let rest = line.trim_start().strip_prefix("impl")?;
     let mut rest = rest.trim_start();
     if rest.starts_with('<') {
-        let Some(close) = rest.find('>') else {
-            return;
-        };
+        let close = rest.find('>')?;
         rest = rest[close + 1..].trim_start();
     }
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if !tokens.contains(&"for") {
-        return;
+    let for_pos = tokens.iter().position(|&w| w == "for")?;
+    let trait_side = tokens[..for_pos].join(" ");
+    let name = trait_side.split('<').next().unwrap_or(&trait_side);
+    let name = name.rsplit("::").next().unwrap_or(name);
+    if name.is_empty() {
+        return None;
     }
-    let head = tokens.first().copied().unwrap_or_default();
-    let name = head.split('<').next().unwrap_or_default();
-    let name = name.rsplit("::").next().unwrap_or_default();
-    if !name.is_empty() {
-        out.push(name.to_owned());
-    }
+    let target: String = tokens[for_pos + 1..]
+        .iter()
+        .copied()
+        .take_while(|w| !w.contains('{') && *w != "where")
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((name.to_owned(), is_blanket_target(&target)))
+}
+
+/// 目标是否为泛型占位：裸单字母参数、引用/切片包裹的参数。具体类型（`f32`、
+/// `CpuBackend`、`&'a str`、`Foo<G>` 容器族）不算 blanket。
+fn is_blanket_target(target: &str) -> bool {
+    let t = target.trim();
+    let t = t.strip_prefix("&mut ").unwrap_or(t);
+    let t = t.strip_prefix('&').unwrap_or(t).trim_start();
+    let t = t.split_whitespace().last().unwrap_or(t);
+    let t = t.split('{').next().unwrap_or(t).trim();
+    let t = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(t);
+    t.len() == 1 && t.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
 /// 职责分类位掩码：1=数据结构(struct/enum)，2=契约(trait)，4=FFI(unsafe/extern)。
@@ -235,6 +252,7 @@ fn analyze(path: &Path) -> Option<FileReport> {
     let mut error_enums = 0;
     let mut trait_defs = Vec::new();
     let mut trait_impls = Vec::new();
+    let mut blanket_impls = Vec::new();
     let mut mask = 0u8;
     let mut prod_unwrap_expect = 0;
     let mut prod_panic = 0;
@@ -256,7 +274,12 @@ fn analyze(path: &Path) -> Option<FileReport> {
         pub_names(line, &mut pub_items);
         use_modules(line, &mut uses);
         trait_def(line, &mut trait_defs);
-        impl_trait(line, &mut trait_impls);
+        if let Some((name, blanket)) = impl_trait(line) {
+            trait_impls.push(name.clone());
+            if blanket {
+                blanket_impls.push(name);
+            }
+        }
         mask |= concern_mask(line);
         if is_error_enum(line) {
             error_enums += 1;
@@ -277,6 +300,7 @@ fn analyze(path: &Path) -> Option<FileReport> {
         error_enums,
         trait_defs,
         trait_impls,
+        blanket_impls,
         concern_mask: mask,
         module,
     })
@@ -551,6 +575,13 @@ pub fn run(write: bool) -> i32 {
 
     let zero_names: Vec<String> = zero_impl.iter().map(|s| s.to_string()).collect();
     let single_names: Vec<String> = single_impl.iter().map(|s| s.to_string()).collect();
+    let blanket_names: Vec<String> = reports
+        .iter()
+        .flat_map(|r| r.blanket_impls.iter())
+        .cloned()
+        .collect::<HashSet<String>>()
+        .into_iter()
+        .collect();
     let json = serde_json(
         &reports.len(),
         code,
@@ -570,6 +601,7 @@ pub fn run(write: bool) -> i32 {
         traits_total,
         zero_names,
         single_names,
+        blanket_names,
         prod_unwrap_expect,
         prod_panic,
         prod_unsafe,
@@ -637,6 +669,7 @@ fn serde_json(
     traits_total: usize,
     zero_names: Vec<String>,
     single_names: Vec<String>,
+    blanket_names: Vec<String>,
     prod_unwrap_expect: usize,
     prod_panic: usize,
     prod_unsafe: usize,
@@ -649,6 +682,7 @@ fn serde_json(
         .join(", ");
     let zero_n = zero_names.len();
     let single_n = single_names.len();
+    let blanket_n = blanket_names.len();
     let zero_list = zero_names
         .iter()
         .map(|p| format!("\"{p}\""))
@@ -659,13 +693,18 @@ fn serde_json(
         .map(|p| format!("\"{p}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let blanket_list = blanket_names
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let edges = cross_edges
         .iter()
         .map(|(from, to)| format!("{{\"from\": \"{from}\", \"to\": \"{to}\"}}"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count} }}\n}}",
+        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count} }}\n}}",
         day = chrono_day(),
     )
 }
@@ -748,12 +787,42 @@ mod tests {
     });
 
     rstest!(impl_trait_recognizes_both_generic_forms, [] {
-        let mut out = Vec::new();
-        impl_trait("impl Forward<CpuBackend, f32> for StubModule {", &mut out);
-        impl_trait("impl<G: Scalar> Numeric for Foo<G> {", &mut out);
-        impl_trait("impl crate::prof::Module for Bar {", &mut out);
-        impl_trait("impl Foo {", &mut out);
-        assert_eq!(out, vec!["Forward", "Numeric", "Module"]);
+        assert_eq!(
+            impl_trait("impl Forward<CpuBackend, f32> for StubModule {"),
+            Some(("Forward".into(), false))
+        );
+        assert_eq!(
+            impl_trait("impl<G: Scalar> Numeric for Foo<G> {"),
+            Some(("Numeric".into(), false))
+        );
+        assert_eq!(
+            impl_trait("impl crate::prof::Module for Bar {"),
+            Some(("Module".into(), false))
+        );
+        assert_eq!(impl_trait("impl Foo {"), None);
+    });
+
+    rstest!(impl_trait_flags_blanket_generic_target, [] {
+        assert_eq!(
+            impl_trait("impl<T: Boundary> BoundaryOp for T {"),
+            Some(("BoundaryOp".into(), true))
+        );
+        assert_eq!(
+            impl_trait("impl<T> Conn for T where T: Read + Write + Send + 'static {}"),
+            Some(("Conn".into(), true))
+        );
+        assert_eq!(
+            impl_trait("impl<T: Clone> OverlayMerge for Vec<T> {"),
+            Some(("OverlayMerge".into(), false))
+        );
+        assert_eq!(
+            impl_trait("impl<'a> FromSource<'a, Value> for &'a str {"),
+            Some(("FromSource".into(), false))
+        );
+        assert_eq!(
+            impl_trait("impl Numeric for f32 {"),
+            Some(("Numeric".into(), false))
+        );
     });
 
     rstest!(concern_mask_separates_data_contract_ffi, [] {
