@@ -320,7 +320,11 @@ fn append_headers(out: &mut String, headers: &[(String, String)], body_len: usiz
     let has_cl = headers
         .iter()
         .any(|(key, _)| key.eq_ignore_ascii_case("content-length"));
-    if !has_cl {
+    let chunked = headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding"));
+    // chunked 流无定长体：不补 Content-Length，长度由分块帧自描述。
+    if !has_cl && !chunked {
         out.push_str(&format!("Content-Length: {body_len}\r\n"));
     }
     for (key, value) in headers {
@@ -378,6 +382,101 @@ fn body_for(headers: &[(String, String)], raw_body: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// chunked 响应判定：`Transfer-Encoding: chunked`（大小写不敏感）。
+fn is_chunked(headers: &[(String, String)]) -> bool {
+    header_value(headers, "Transfer-Encoding")
+        .map(|v| v.trim().eq_ignore_ascii_case("chunked"))
+        .unwrap_or(false)
+}
+
+/// 解析 chunk 长度行（十六进制；`;ext` 扩展项忽略）。
+fn parse_chunk_size(line: &[u8]) -> Result<usize> {
+    let head = line.split(|b| *b == b';').next().unwrap_or(&[]);
+    let text = String::from_utf8_lossy(head).trim().to_string();
+    usize::from_str_radix(&text, 16).map_err(|_| FrameError::Format("http: bad chunk size".into()))
+}
+
+/// 单块分块封装：十六进制长度行 + CRLF + 块 + CRLF（HTTP/1.1 chunked）。
+pub fn encode_chunk(body: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", body.len()).into_bytes();
+    out.extend_from_slice(body);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// chunked 终止块：零长度块 + 空尾行。
+pub fn chunked_terminator() -> &'static [u8] {
+    b"0\r\n\r\n"
+}
+
+/// 内存游标解析 chunked 体：还原拼接体与消费字节数。
+fn decode_chunked(body: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = body[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| FrameError::Format("http: chunked missing size line".into()))?;
+        let size = parse_chunk_size(&body[pos..pos + line_end])?;
+        pos += line_end + 2;
+        if size == 0 {
+            // 终止块：零长度行后的空行（trailers 忽略）。
+            if pos + 2 <= body.len() && body[pos..pos + 2].eq(b"\r\n") {
+                pos += 2;
+            }
+            return Ok((out, pos));
+        }
+        if pos + size > body.len() {
+            return Err(FrameError::Format("http: chunk body truncated".into()));
+        }
+        out.extend_from_slice(&body[pos..pos + size]);
+        pos += size + 2;
+        if pos > body.len() {
+            return Err(FrameError::Format(
+                "http: chunk trailing crlf missing".into(),
+            ));
+        }
+    }
+}
+
+/// 读一行（`\r\n` 结束），剥离末尾 `\r`。
+fn read_chunk_line(read: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        Read::read_exact(read, &mut byte)
+            .map_err(|e| FrameError::Format(format!("http: read chunk line {e}")))?;
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            break;
+        }
+        line.push(byte[0]);
+    }
+    Ok(line)
+}
+
+/// 从阻塞流读取 chunked 体：逐块读长度行 + 块体，零长度块结束。
+pub fn read_chunked_body(read: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line = read_chunk_line(read)?;
+        let size = parse_chunk_size(&line)?;
+        if size == 0 {
+            return Ok(out);
+        }
+        let mut block = vec![0u8; size];
+        Read::read_exact(read, &mut block)
+            .map_err(|e| FrameError::Format(format!("http: read chunk {e}")))?;
+        out.extend_from_slice(&block);
+        let mut crlf = [0u8; 2];
+        Read::read_exact(read, &mut crlf)
+            .map_err(|e| FrameError::Format(format!("http: chunk crlf {e}")))?;
+    }
+}
+
 /// 剥离传输派生的 `Content-Length` 头；业务头回显不含重建出的长度。
 fn strip_content_length(headers: Vec<(String, String)>) -> Vec<(String, String)> {
     headers
@@ -425,9 +524,15 @@ type HeadBody = (Vec<(String, String)>, Vec<u8>, usize);
 /// 请求 / 响应共用的头行 + 消息体解码；返回剥离长度头后的头表、消息体与消费字节数。
 fn decode_payload(rest: &[u8], body: &[u8]) -> Result<HeadBody> {
     let headers = parse_header_lines(rest)?;
-    let body = body_for(&headers, body)?;
-    let body_len = body.len();
-    Ok((strip_content_length(headers), body, body_len))
+    let (body, consumed) = if is_chunked(&headers) {
+        let (decoded, consumed) = decode_chunked(body)?;
+        (decoded, consumed)
+    } else {
+        let decoded = body_for(&headers, body)?;
+        let consumed = decoded.len();
+        (decoded, consumed)
+    };
+    Ok((strip_content_length(headers), body, consumed))
 }
 
 /// 拼装头块与消息体：首行由调用方给定，头行 / 空行 / 体拼接逻辑请求 / 响应共用。
@@ -800,5 +905,41 @@ mod tests {
         let n = client.read(&mut buf).expect("read");
         let (reply, _) = HttpResponse::decode(&buf[..n]).expect("decode");
         assert_eq!(reply.body, b"pong");
+    });
+
+    llm::rstest!(chunked_encode_decode_roundtrips_concatenated_blocks, [] {
+        let block_a = b"hello";
+        let block_b = b"world-chunked";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&encode_chunk(block_a));
+        wire.extend_from_slice(&encode_chunk(block_b));
+        wire.extend_from_slice(chunked_terminator());
+        let (body, consumed) = decode_chunked(&wire).expect("decode chunked");
+        assert_eq!(body, [block_a.as_slice(), block_b.as_slice()].concat());
+        assert_eq!(consumed, wire.len());
+    });
+
+    llm::rstest!(http_response_decode_chunked_body_via_transfer_encoding, [] {
+        let frame = b"event: chunk\r\nid: 1\r\ndata: {\"token\":1}\r\n\r\n";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&encode_chunk(frame));
+        wire.extend_from_slice(chunked_terminator());
+        let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.extend_from_slice(&wire);
+        let (resp, consumed) = HttpResponse::decode(&bytes).expect("decode");
+        assert_eq!(consumed, bytes.len());
+        assert!(resp.header("transfer-encoding").is_some());
+        assert!(resp.body.starts_with(b"event: chunk"));
+    });
+
+    llm::rstest!(read_chunked_body_decodes_from_cursor, [] {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&encode_chunk(b"alpha"));
+        wire.extend_from_slice(&encode_chunk(b"beta"));
+        wire.extend_from_slice(chunked_terminator());
+        let mut cursor = std::io::Cursor::new(&wire);
+        let body = read_chunked_body(&mut cursor).expect("read chunked");
+        assert_eq!(body, b"alphabeta");
     });
 }

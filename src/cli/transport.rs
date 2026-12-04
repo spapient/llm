@@ -8,7 +8,9 @@
 // 连接矩阵与服务端传输件先行对拍覆盖；CLI 生产入口装配接线后移除本豁免。
 #![allow(dead_code)]
 
-use super::wire::{read_http_request, Envelope, HttpResponse, MessageKind};
+use super::wire::{
+    chunked_terminator, encode_chunk, read_http_request, Envelope, HttpResponse, MessageKind,
+};
 use llm::api::contract::Result;
 use llm::engine::sampler::SamplingConfig;
 use llm::engine::Engine;
@@ -755,15 +757,20 @@ impl<S: InferenceService> TcpServer<S> {
             let head = HttpResponse {
                 status: 200,
                 reason: "OK".into(),
-                headers: vec![("content-type".into(), "text/event-stream".into())],
+                headers: vec![
+                    ("content-type".into(), "text/event-stream".into()),
+                    ("transfer-encoding".into(), "chunked".into()),
+                ],
                 body: Vec::new(),
             };
             write_all(stream, &head.encode())?;
             let mut chunks: Vec<StreamChunk> = Vec::new();
             self.service.stream(&req, &mut |chunk| chunks.push(chunk))?;
             for chunk in &chunks {
-                write_all(stream, chunk.encode_sse().as_bytes())?;
+                let frame = chunk.encode_sse();
+                write_all(stream, &encode_chunk(frame.as_bytes()))?;
             }
+            write_all(stream, chunked_terminator())?;
         } else {
             let resp = self.service.generate(&req)?;
             let head = HttpResponse {
@@ -789,6 +796,7 @@ impl<S: InferenceService> TcpServer<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::wire::read_chunked_body;
     use llm::dtype::DType;
     use llm::engine::model::Model;
     use llm::engine::paged_kv::{PagedKvConfig, PagedKvManager};
@@ -812,31 +820,64 @@ mod tests {
         (client, server)
     }
 
-    /// 测试侧读一条 HTTP 响应：收头块 → 按 `Content-Length` 读满体 → 交 [`HttpResponse::decode`]。
+    /// 测试侧读一条 HTTP 响应：收头块 → `Content-Length` 定长体或 `chunked` 分块流 → 构造响应。
     fn read_http_response(read: &mut TcpStream) -> Result<HttpResponse> {
         let head = read_head(read, 16 * 1024, "resp")?;
-        let mut body_len = 0usize;
-        for line in head.split(|b| *b == b'\n') {
+        let first_line_end = head
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| FrameError::Format("resp: missing status line".into()))?;
+        let status_line = head[..first_line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&head[..first_line_end]);
+        let mut parts = status_line.split(|b| *b == b' ').filter(|p| !p.is_empty());
+        let _version = parts.next();
+        let status: u16 = String::from_utf8_lossy(parts.next().unwrap_or(&[]))
+            .trim()
+            .parse()
+            .map_err(|_| FrameError::Format("resp: bad status code".into()))?;
+        let reason = parts
+            .map(|p| String::from_utf8_lossy(p).trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut headers: Vec<(String, String)> = Vec::new();
+        for line in head[first_line_end + 1..].split(|b| *b == b'\n') {
             let Some(colon) = line.iter().position(|&b| b == b':') else {
                 continue;
             };
             let (k, v) = line.split_at(colon);
-            let value = String::from_utf8_lossy(v[1..].trim_ascii())
-                .trim()
-                .to_string();
-            if k.eq_ignore_ascii_case(b"content-length") {
-                body_len = value.parse().unwrap_or(0);
+            headers.push((
+                String::from_utf8_lossy(k).trim().to_string(),
+                String::from_utf8_lossy(v[1..].trim_ascii())
+                    .trim()
+                    .to_string(),
+            ));
+        }
+        let chunked = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")
+        });
+        let body = if chunked {
+            read_chunked_body(read)?
+        } else {
+            let body_len = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .map(|(_, v)| v.parse().unwrap_or(0))
+                .unwrap_or(0);
+            let mut body = vec![0u8; body_len];
+            if body_len > 0 {
+                Read::read_exact(read, &mut body)
+                    .map_err(|e| FrameError::Internal(format!("resp read body {e}")))?;
             }
-        }
-        let mut body = vec![0u8; body_len];
-        if body_len > 0 {
-            Read::read_exact(read, &mut body)
-                .map_err(|e| FrameError::Internal(format!("resp read body {e}")))?;
-        }
-        let mut bytes = head;
-        bytes.extend_from_slice(&body);
-        let (resp, _) = HttpResponse::decode(&bytes)?;
-        Ok(resp)
+            body
+        };
+        Ok(HttpResponse {
+            status,
+            reason,
+            headers,
+            body,
+        })
     }
 
     fn sample_chunk(request_id: u64, token: u32, text: &str, finished: bool) -> StreamChunk {
@@ -1103,6 +1144,40 @@ mod tests {
             .map(|t| t.as_usize().expect("token") as u32)
             .collect();
         assert_eq!(tokens, vec![1, 1]);
+    });
+
+    llm::rstest!(tcp_http_stream_emits_chunked_sse_frames, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: true,
+            port: 0,
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let body = r#"{"prompt":"the","sampling":{"max_new_tokens":2}}"#;
+        let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body.as_bytes());
+
+        let handle = std::thread::spawn(move || -> Result<HttpResponse> {
+            write_all(&mut client, &request)?;
+            read_http_response(&mut client)
+        });
+        server.handle_http(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("transfer-encoding"), Some("chunked"));
+        // chunked 还原体为两帧 SSE 拼接，按空行拆帧逐帧回解。
+        let text = std::str::from_utf8(&resp.body).expect("utf8");
+        let frames: Vec<&str> = text.split("\r\n\r\n").filter(|f| !f.is_empty()).collect();
+        assert_eq!(frames.len(), 2);
+        let first = StreamChunk::decode_sse(frames[0]).expect("first sse");
+        let last = StreamChunk::decode_sse(frames[1]).expect("last sse");
+        assert!(!first.finished);
+        assert!(last.finished);
     });
 
     llm::rstest!(tcp_stream_emits_one_frame_per_stream_chunk, [] {
