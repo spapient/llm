@@ -613,17 +613,20 @@ fn arity_shape(kind: &OpKind, expected: usize, actual: usize) -> FrameError {
     ))
 }
 
-/// 按算子族从输入形状推导单输出形状；不支持静态推导的族返回 `Ok(None)`，不臆造形状。
+/// 按算子族从输入形状推导各输出槽形状；不支持静态推导的族返回 `Ok(None)`，不臆造形状。
 ///
-/// 规则与参考档前向形状约定对齐：一元逐元素 / 归一化 / 激活 / 量化 / 归约同形；
-/// 二元逐元素尾部广播（含门控 Gate）；[`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；
-/// [`OpKind::Gemv`] `[M,K]×[K]→[M]`；[`OpKind::Conv1dCausal`]
-/// `[seq,cin]×[cout,cin,k]→[seq,cout]`；[`OpKind::Embedding`] `[I]×[V,D]→[I,D]`；
-/// [`OpKind::RouteTopK`] 同形 `[N,E]`；[`OpKind::Attention`] q/k/v 同形出 q 形；
-/// [`OpKind::MimoGate`] `[R,N,H]·[N,H]→[N,H]`；[`OpKind::MimoRankProj`]
-/// `[L,H,P]×[H,R,P]→[L,R,H,P]` / `[L,R,H,P]×[H,R,P]→[L,H,P]`；[`OpKind::SsmScan`] 同形。
-fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>> {
-    let shape = match kind {
+/// 单输出族回 `vec![shape]`；多输出族按 host 槽序逐槽给出：[`OpKind::RoPE`]
+/// `[q, k, angle_state] → [q形, k形, angle_state形]`；[`OpKind::MimoScan`]
+/// `[state, …, xproj] → [state形, [R,N,H]]`。规则与参考档前向形状约定对齐：
+/// 一元逐元素 / 归一化 / 激活 / 量化 / 归约同形；二元逐元素尾部广播（含门控 Gate）；
+/// [`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；[`OpKind::Gemv`] `[M,K]×[K]→[M]`；
+/// [`OpKind::Conv1dCausal`] `[seq,cin]×[cout,cin,k]→[seq,cout]`；
+/// [`OpKind::Embedding`] `[I]×[V,D]→[I,D]`；[`OpKind::RouteTopK`] 同形 `[N,E]`；
+/// [`OpKind::Attention`] q/k/v 同形出 q 形；[`OpKind::MimoGate`] `[R,N,H]·[N,H]→[N,H]`；
+/// [`OpKind::MimoRankProj`] `[L,H,P]×[H,R,P]→[L,R,H,P]` / `[L,R,H,P]×[H,R,P]→[L,H,P]`；
+/// [`OpKind::SsmScan`] 同形。
+fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Vec<Shape>>> {
+    let shapes = match kind {
         OpKind::Sqrt
         | OpKind::Recip
         | OpKind::Silu
@@ -640,7 +643,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             let [s] = inputs else {
                 return Err(arity_shape(kind, 1, inputs.len()));
             };
-            (*s).clone()
+            vec![(*s).clone()]
         }
         OpKind::Add
         | OpKind::Sub
@@ -653,7 +656,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             let [a, b] = inputs else {
                 return Err(arity_shape(kind, 2, inputs.len()));
             };
-            a.broadcast(b)?
+            vec![a.broadcast(b)?]
         }
         OpKind::Matmul => {
             let [a, b] = inputs else {
@@ -666,7 +669,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if k != k2 {
                 return Err(FrameError::shape_mismatch(&[k], &[k2]));
             }
-            Shape::new(&[m, n])
+            vec![Shape::new(&[m, n])]
         }
         OpKind::Gemv => {
             let [a, x] = inputs else {
@@ -678,7 +681,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if k != k2 {
                 return Err(FrameError::shape_mismatch(&[k], &[k2]));
             }
-            Shape::new(&[m])
+            vec![Shape::new(&[m])]
         }
         OpKind::Conv1dCausal => {
             let [x, w, ..] = inputs else {
@@ -697,7 +700,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if cin != cin_w {
                 return Err(FrameError::shape_mismatch(&[cin], &[cin_w]));
             }
-            Shape::new(&[seq, cout])
+            vec![Shape::new(&[seq, cout])]
         }
         OpKind::Embedding => {
             let [ids, weight] = inputs else {
@@ -711,7 +714,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             }
             let count = ids.dim_checked(0)?;
             let dim = weight.dim_checked(1)?;
-            Shape::new(&[count, dim])
+            vec![Shape::new(&[count, dim])]
         }
         OpKind::RouteTopK => {
             let [logits, ..] = inputs else {
@@ -720,7 +723,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if logits.dims().len() != 2 {
                 return Err(FrameError::shape_mismatch(&[2], &[logits.dims().len()]));
             }
-            (*logits).clone()
+            vec![(*logits).clone()]
         }
         OpKind::Attention => {
             let [q, k, v] = inputs else {
@@ -732,7 +735,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if q.dims().len() != 2 && q.dims().len() != 3 {
                 return Err(FrameError::shape_mismatch(&[2, 3], &[q.dims().len()]));
             }
-            (*q).clone()
+            vec![(*q).clone()]
         }
         OpKind::MimoGate => {
             let [out_r, z, ..] = inputs else {
@@ -746,7 +749,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if z.dims().len() != 2 || z.dim_checked(0)? != n || z.dim_checked(1)? != h {
                 return Err(FrameError::shape_mismatch(&[n, h], z.dims()));
             }
-            Shape::new(&[n, h])
+            vec![Shape::new(&[n, h])]
         }
         OpKind::MimoRankProj => {
             let [x, w] = inputs else {
@@ -766,7 +769,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
                     if (xh, xp) != (h, p) {
                         return Err(FrameError::shape_mismatch(&[xh, xp], &[h, p]));
                     }
-                    Shape::new(&[l, r, h, p])
+                    vec![Shape::new(&[l, r, h, p])]
                 }
                 4 => {
                     let l = x.dim_checked(0)?;
@@ -776,7 +779,7 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
                     if (xr, xh, xp) != (r, h, p) {
                         return Err(FrameError::shape_mismatch(&[xr, xh, xp], &[r, h, p]));
                     }
-                    Shape::new(&[l, h, p])
+                    vec![Shape::new(&[l, h, p])]
                 }
                 rank => return Err(FrameError::shape_mismatch(&[3, 4], &[rank])),
             }
@@ -788,11 +791,47 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             if x.dims().len() != 2 && x.dims().len() != 3 {
                 return Err(FrameError::shape_mismatch(&[2, 3], &[x.dims().len()]));
             }
-            (*x).clone()
+            vec![(*x).clone()]
+        }
+        OpKind::RoPE => {
+            let [q, k, angle_state, ..] = inputs else {
+                return Err(arity_shape(kind, 3, inputs.len()));
+            };
+            if q.dims().len() != 3 || q.dims() != k.dims() {
+                return Err(FrameError::shape_mismatch(&[3], &[q.dims().len()]));
+            }
+            if angle_state.dims().len() != 2 {
+                return Err(FrameError::shape_mismatch(
+                    &[2],
+                    &[angle_state.dims().len()],
+                ));
+            }
+            // 槽序对齐 host：q_out 取 q 形，k_out 取 k 形，angle_new 取 angle_state 形。
+            vec![(*q).clone(), (*k).clone(), (*angle_state).clone()]
+        }
+        OpKind::MimoScan => {
+            let [state, _, xproj, ..] = inputs else {
+                return Err(arity_shape(kind, 3, inputs.len()));
+            };
+            if state.dims().len() != 3 || xproj.dims().len() != 3 {
+                return Err(FrameError::shape_mismatch(
+                    &[3, 3],
+                    &[state.dims().len(), xproj.dims().len()],
+                ));
+            }
+            let n = state.dim_checked(0)?;
+            let h = state.dim_checked(1)?;
+            let s = state.dim_checked(2)?;
+            let r = xproj.dim_checked(0)?;
+            if xproj.dim_checked(1)? != n || xproj.dim_checked(2)? != h {
+                return Err(FrameError::shape_mismatch(&[r, n, h], xproj.dims()));
+            }
+            // 槽序对齐 host：new_state 取 state 形，out_r 取 [R,N,H]。
+            vec![Shape::new(&[n, h, s]), Shape::new(&[r, n, h])]
         }
         _ => return Ok(None),
     };
-    Ok(Some(shape))
+    Ok(Some(shapes))
 }
 
 /// 拓扑序形状推导：入边形状取自上游输出或图输入形状表；推导结果与算子静态输出形状对账。
@@ -833,13 +872,15 @@ pub fn infer_shapes(graph: &Graph) -> Result<ShapeTable> {
         }
         let inferred = infer_output_shape(&node.def.kind, &incoming)?;
         let outputs = match inferred {
-            Some(shape) => {
-                if let Some(declared) = node.def.outputs.first() {
-                    if declared != &shape {
-                        return Err(FrameError::shape_mismatch(declared.dims(), shape.dims()));
+            Some(shapes) => {
+                for (slot, shape) in shapes.iter().enumerate() {
+                    if let Some(declared) = node.def.outputs.get(slot) {
+                        if declared != shape {
+                            return Err(FrameError::shape_mismatch(declared.dims(), shape.dims()));
+                        }
                     }
                 }
-                vec![shape]
+                shapes
             }
             None => node.def.outputs.clone(),
         };
@@ -1768,6 +1809,93 @@ mod tests {
         );
         graph.set_outputs(vec![Edge { node: gate, slot: 0 }]);
         assert!(infer_shapes(&graph).is_err());
+    });
+
+    crate::rstest!(shape_inference_multi_slot_rope_and_mimoscan, [] {
+        let mut graph = Graph::default();
+        // RoPE：q/k 3D 同形、angle_state 2D；输出三槽 [q形, k形, angle_state形]。
+        let q = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3, 8]), Vec::new(), "q");
+        let k = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3, 8]), Vec::new(), "k");
+        let ang = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "ang");
+        let ang_proj = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "ang_proj");
+        let dt = graph.add_node(def_shape(OpKind::Sqrt, &[3]), Vec::new(), "dt");
+        let mut rope_def = OpDef::new(OpKind::RoPE, "rope");
+        rope_def.outputs = vec![
+            Shape::new(&[2, 3, 8]),
+            Shape::new(&[2, 3, 8]),
+            Shape::new(&[3, 4]),
+        ];
+        let rope = graph.add_node(
+            rope_def,
+            vec![
+                Edge { node: q, slot: 0 },
+                Edge { node: k, slot: 0 },
+                Edge { node: ang, slot: 0 },
+                Edge { node: ang_proj, slot: 0 },
+                Edge { node: dt, slot: 0 },
+            ],
+            "rope",
+        );
+        // MimoScan：state [N,H,S]、xproj [R,N,H]；输出 [state形, [R,N,H]]。
+        let state = graph.add_node(def_shape(OpKind::Sqrt, &[4, 5, 6]), Vec::new(), "state");
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[4, 5]), Vec::new(), "x");
+        let xproj = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 5]), Vec::new(), "xproj");
+        let b = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "b");
+        let b_prev = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "b_prev");
+        let x_prev = graph.add_node(def_shape(OpKind::Sqrt, &[4, 5]), Vec::new(), "x_prev");
+        let c = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "c");
+        let a = graph.add_node(def_shape(OpKind::Sqrt, &[4]), Vec::new(), "a");
+        let dt2 = graph.add_node(def_shape(OpKind::Sqrt, &[4]), Vec::new(), "dt2");
+        let trap = graph.add_node(def_shape(OpKind::Sqrt, &[4]), Vec::new(), "trap");
+        let d = graph.add_node(def_shape(OpKind::Sqrt, &[4]), Vec::new(), "d");
+        let mut scan_def = OpDef::new(OpKind::MimoScan, "scan");
+        scan_def.outputs = vec![Shape::new(&[4, 5, 6]), Shape::new(&[2, 4, 5])];
+        let scan = graph.add_node(
+            scan_def,
+            vec![
+                Edge { node: state, slot: 0 },
+                Edge { node: x, slot: 0 },
+                Edge { node: xproj, slot: 0 },
+                Edge { node: b, slot: 0 },
+                Edge { node: b_prev, slot: 0 },
+                Edge { node: x_prev, slot: 0 },
+                Edge { node: c, slot: 0 },
+                Edge { node: a, slot: 0 },
+                Edge { node: dt2, slot: 0 },
+                Edge { node: trap, slot: 0 },
+                Edge { node: d, slot: 0 },
+            ],
+            "scan",
+        );
+        graph.set_outputs(vec![
+            Edge { node: rope, slot: 0 },
+            Edge { node: rope, slot: 1 },
+            Edge { node: rope, slot: 2 },
+            Edge { node: scan, slot: 0 },
+            Edge { node: scan, slot: 1 },
+        ]);
+
+        let table = infer_shapes(&graph).expect("multi-slot shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: rope, slot: 0 }).unwrap().dims(),
+            &[2, 3, 8]
+        );
+        assert_eq!(
+            table.output(&Edge { node: rope, slot: 1 }).unwrap().dims(),
+            &[2, 3, 8]
+        );
+        assert_eq!(
+            table.output(&Edge { node: rope, slot: 2 }).unwrap().dims(),
+            &[3, 4]
+        );
+        assert_eq!(
+            table.output(&Edge { node: scan, slot: 0 }).unwrap().dims(),
+            &[4, 5, 6]
+        );
+        assert_eq!(
+            table.output(&Edge { node: scan, slot: 1 }).unwrap().dims(),
+            &[2, 4, 5]
+        );
     });
 
     crate::rstest!(shape_inference_quantize_keeps_input_shape, [] {

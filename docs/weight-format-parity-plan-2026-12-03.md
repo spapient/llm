@@ -4523,4 +4523,33 @@ SNN 仅后置边缘后端算子槽。
   MimoGate 的 zproj/oproj 三槽对齐）；深层入边几何校验随 Pass 级形状核对补全。
 
 
+## 19.72 形状推导多输出槽位登记（2026-12-04 round87）
+
+### 19.72.1 落地内容
+
+- 把推导接口从单槽 `Option<Shape>` 升级为多槽 `Option<Vec<Shape>>`：`ShapeTable` 本就按
+  `HashMap<NodeId, Vec<Shape>>` 槽位登记，缺口只在推导返回与对账单槽。`infer_shapes` 对账改为
+  逐槽比对静态声明 `def.outputs` 与推导形状，槽数/形状不符即中断。
+- 解开上一轮预留的两个多输出族（槽序对齐 host）：
+  - [`OpKind::RoPE`] 输入 `[q, k, angle_state, …]`，输出三槽 `[q形, k形, angle_state形]`；
+    校验 q/k 3D 同形、angle_state 2D。
+  - [`OpKind::MimoScan`] 输入 `[state, …, xproj, …]`，输出双槽 `[state形[N,H,S], [R,N,H]]`；
+    校验 state/xproj 3D 且 xproj 的 N/H 对齐 state。
+- 对拍 `shape_inference_multi_slot_rope_and_mimoscan`：RoPE 三槽与 MimoScan 双槽逐槽断言形状；
+  既有单输出族 12 例形状测试不回归。
+
+### 19.72.2 回归回执
+
+- lib default 1132 passed / 0 failed / 7 ignored；lib `remote-tls,remote-hole` 1132 / 0 / 7；
+  bin `llm` 90 / 0；testkit 172 / 0 / 22；agent 18 / 0；xtask 53 / 0；`cargo test --workspace` 0 failed。
+- clippy 本轮 `graph.rs` 0 error / 0 warning（既有非本轮警告未动）；`cargo fmt --all --check` clean。
+
+### 19.72.3 边界与后置
+
+- 仍回退 `Ok(None)`：Split 段边界运行期取值；AllGather/ReduceScatter/Broadcast 依赖通信组
+  world_size；`Custom` 无静态几何。
+- 多输出族仅校验关键秩与 N/H/R/S 对齐，未照搬 host 全部入边状态维校验；通信组上下文接入后
+  再补集合通信族。
+
+
 
