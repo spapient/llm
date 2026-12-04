@@ -943,14 +943,13 @@ pub(crate) mod host {
         FrameError::InvalidState(format!("{op}: expected {expected} inputs, got {actual}"))
     }
 
-    /// 行并行的最小工作量（`m·k·n`）：低于此值线程启动开销超过收益，就地单线程执行。
-    const PARALLEL_MATMUL_WORK: usize = 1 << 20;
+    /// 行并行的最小工作量（元素访问量级）：低于此值线程启动开销超过收益，就地单线程执行。
+    const PARALLEL_ROWS_WORK: usize = 1 << 20;
 
     /// 二维矩阵乘 `[M, K] × [K, N] → [M, N]`（行主序）。
     ///
     /// 循环序 `i-p-j`：内沿 `j` 连续访问 B 行与输出行，避免 B 列跨步 gather 与下标重算。
-    /// 各输出行相互独立、逐元素求和序固定，工作量达 [`PARALLEL_MATMUL_WORK`] 时按行分片
-    /// 多线程执行，结果与单线程逐位一致（oracle 口径不变）。
+    /// 各输出行相互独立、逐元素求和序固定，经 [`parallel_rows`] 按行分片，结果逐位不变。
     pub(crate) fn matmul<E: HostScalar>(a: &Slice<E>, b: &Slice<E>) -> Result<Vec<E>> {
         if a.dims.len() != 2 || b.dims.len() != 2 {
             return Err(mismatch(&[2, 2], &[a.dims.len(), b.dims.len()]));
@@ -961,26 +960,9 @@ pub(crate) mod host {
             return Err(mismatch(&[k, n], &[k2, n]));
         }
         let mut out = vec![E::zero(); m * n];
-        let workers = if m * k * n < PARALLEL_MATMUL_WORK {
-            1
-        } else {
-            thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-                .min(m)
-        };
-        // 行区间与输出分片一一对应；每片各跑一组连续行，线程只借不拥有。
-        if workers > 1 {
-            let per_rows = m.div_ceil(workers);
-            thread::scope(|scope| {
-                for (start, out) in (0..m).step_by(per_rows).zip(out.chunks_mut(per_rows * n)) {
-                    let rows = start..(start + per_rows).min(m);
-                    scope.spawn(move || matmul_rows(a, b, rows, out));
-                }
-            });
-        } else {
-            matmul_rows(a, b, 0..m, &mut out);
-        }
+        parallel_rows(m, n, m * k * n, &mut out, |rows, out| {
+            matmul_rows(a, b, rows, out)
+        });
         Ok(out)
     }
 
@@ -998,6 +980,35 @@ pub(crate) mod host {
         }
     }
 
+    /// 行并行调度：`out` 为 `rows` 行 × `row_len` 元素（行主序），按连续行区间分片，逐片把
+    /// 行区间与对应输出分片交给 `run`。各行互不依赖、行内顺序固定，分片不改变数值（oracle
+    /// 口径）；工作量 `work` 低于 [`PARALLEL_ROWS_WORK`] 或仅单核时就地执行，不起线程。
+    fn parallel_rows<E: Send, F>(rows: usize, row_len: usize, work: usize, out: &mut [E], run: F)
+    where
+        F: Fn(Range<usize>, &mut [E]) + Sync,
+    {
+        let workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(rows);
+        if work < PARALLEL_ROWS_WORK || workers <= 1 {
+            run(0..rows, out);
+            return;
+        }
+        let per_rows = rows.div_ceil(workers);
+        thread::scope(|scope| {
+            for (start, chunk) in (0..rows)
+                .step_by(per_rows)
+                .zip(out.chunks_mut(per_rows * row_len))
+            {
+                // 行区间按值带入，`run` 与输出分片只借不拥有。
+                let range = start..(start + per_rows).min(rows);
+                let run = &run;
+                scope.spawn(move || run(range, chunk));
+            }
+        });
+    }
+
     /// 矩阵向量乘 `[M, K] × [K] → [M]`（行主序）；向量按一维读取，不做二维 N=1 展开。
     pub(crate) fn gemv<E: HostScalar>(a: &Slice<E>, x: &Slice<E>) -> Result<(Vec<usize>, Vec<E>)> {
         if a.dims.len() != 2 || x.dims.len() != 1 {
@@ -1007,16 +1018,17 @@ pub(crate) mod host {
         if x.dims[0] != k {
             return Err(mismatch(&[k], &[x.dims[0]]));
         }
-        let zero = E::zero();
-        let mut out = vec![zero; m];
-        for i in 0..m {
-            let row = &a.elems[i * k..(i + 1) * k];
-            let mut sum = zero;
-            for p in 0..k {
-                sum = sum + row[p] * x.elems[p];
+        let mut out = vec![E::zero(); m];
+        parallel_rows(m, 1, m * k, &mut out, |rows, out| {
+            for (i, slot) in rows.zip(out) {
+                let row = &a.elems[i * k..(i + 1) * k];
+                let mut sum = E::zero();
+                for p in 0..k {
+                    sum = sum + row[p] * x.elems[p];
+                }
+                *slot = sum;
             }
-            out[i] = sum;
-        }
+        });
         Ok((vec![m], out))
     }
 
@@ -1345,7 +1357,8 @@ pub(crate) mod host {
         Ok(out)
     }
 
-    /// Softmax：沿最后一维数值稳定归约（减行内最大值后 `exp / Σexp`）。
+    /// Softmax：沿最后一维数值稳定归约（减行内最大值后 `exp / Σexp`）；各行互不依赖，
+    /// 经 [`parallel_rows`] 按行分片，行内运算顺序不变。
     pub(crate) fn softmax<E: HostScalar>(x: &Slice<E>) -> Result<Vec<E>> {
         if x.dims.is_empty() {
             return Err(mismatch(&[1], &[]));
@@ -1353,28 +1366,31 @@ pub(crate) mod host {
         let last = x.dims.len() - 1;
         let d = x.dims[last];
         let rows = x.numel() / d;
-        let mut out = Vec::with_capacity(x.numel());
-        let zero = E::zero();
-        for row in 0..rows {
-            let chunk = &x.elems[row * d..(row + 1) * d];
-            let mut max = chunk[0];
-            for &v in chunk {
-                if v > max {
-                    max = v;
-                }
+        let mut out = vec![E::zero(); x.numel()];
+        parallel_rows(rows, d, x.numel(), &mut out, |range, out| {
+            for (row, slot) in range.zip(out.chunks_mut(d)) {
+                softmax_row(&x.elems[row * d..(row + 1) * d], slot);
             }
-            let base = out.len();
-            let mut sum = zero;
-            for &v in chunk {
-                let e = (v - max).exp();
-                out.push(e);
-                sum = sum + e;
-            }
-            for e in &mut out[base..] {
-                *e = *e / sum;
+        });
+        Ok(out)
+    }
+
+    /// 单行 softmax 写入等长 `slot`：减行内最大值后 `exp / Σexp`。
+    fn softmax_row<E: HostScalar>(chunk: &[E], slot: &mut [E]) {
+        let mut max = chunk[0];
+        for &v in chunk {
+            if v > max {
+                max = v;
             }
         }
-        Ok(out)
+        let mut sum = E::zero();
+        for (slot, &v) in slot.iter_mut().zip(chunk) {
+            *slot = (v - max).exp();
+            sum = sum + *slot;
+        }
+        for slot in slot.iter_mut() {
+            *slot = *slot / sum;
+        }
     }
 
     /// 注意力三输入几何对账：`q/k/v` 同形 `[L,H,Dh]`，2 维退化为单头 `[L,Dh]`。
@@ -4246,6 +4262,41 @@ mod tests {
                     expected[i * n + j] += a[i * k + p] * b[p * n + j];
                 }
             }
+        }
+        assert_eq!(read_f32(&out[0]), expected);
+    });
+
+    crate::rstest!(reference_gemv_parallel_rows_match_dot_product, [] {
+        // 2048×1024 达到行并行阈值：各行点积须与测试内同序串行公式逐位一致。
+        let (m, k) = (2048usize, 1024);
+        assert!(m * k >= 1 << 20, "case reaches the parallel threshold");
+        let a = (0..m * k).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect::<Vec<_>>();
+        let x = (0..k).map(|i| (i % 5) as f32 * 0.5 - 1.0).collect::<Vec<_>>();
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefGemv
+            .run_typed::<f32>(&[view_f32(&[m, k], &a), view_f32(&[k], &x)], &ctx)
+            .expect("gemv runs");
+        let expected: Vec<f32> = (0..m)
+            .map(|i| (0..k).fold(0f32, |sum, p| sum + a[i * k + p] * x[p]))
+            .collect();
+        assert_eq!(read_f32(&out[0]), expected);
+    });
+
+    crate::rstest!(reference_softmax_parallel_rows_match_serial, [] {
+        // 512×4096 达到行并行阈值：各行须与测试内同序串行稳定 softmax 逐位一致。
+        let (rows, d) = (512usize, 4096);
+        assert!(rows * d >= 1 << 20, "case reaches the parallel threshold");
+        let x = (0..rows * d).map(|i| (i % 11) as f32 * 0.75 - 3.0).collect::<Vec<_>>();
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefSoftmax
+            .run_typed::<f32>(&[view_f32(&[rows, d], &x)], &ctx)
+            .expect("softmax runs");
+        let mut expected = Vec::with_capacity(rows * d);
+        for chunk in x.chunks(d) {
+            let max = chunk.iter().copied().fold(chunk[0], f32::max);
+            let exps: Vec<f32> = chunk.iter().map(|v| (v - max).exp()).collect();
+            let sum = exps.iter().fold(0f32, |sum, e| sum + e);
+            expected.extend(exps.iter().map(|e| e / sum));
         }
         assert_eq!(read_f32(&out[0]), expected);
     });

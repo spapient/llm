@@ -499,35 +499,64 @@ fn cpu_baseline() {
     let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
     let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
     let cpu = DeviceId::cpu();
-    for (m, k, n, iters) in [(256usize, 256usize, 256usize, 3), (1024, 1024, 1024, 2)] {
+    // 选中 CPU 参考内核，预热后计时 `iters` 轮；`unit` 为每轮工作量（FLOP 或元素数），按 1e9 折算报告。
+    let bench =
+        |kind: OpKind, name: &str, inputs: &[TensorView], iters: u32, unit: f64, label: &str| {
+            let kernel = dispatcher
+                .select(
+                    kind,
+                    cpu.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    inputs,
+                )
+                .expect("cpu select");
+            let ctx = GpuCtx(cpu.clone());
+            let _ = kernel.forward(&ctx, inputs).expect("warmup");
+            let start = Instant::now();
+            for _ in 0..iters {
+                let _ = kernel.forward(&ctx, inputs).expect("forward");
+            }
+            let per = start.elapsed() / iters;
+            eprintln!(
+                "[bench] cpu reference F32 {name}: {per:>10.1?}/iter (~{:.2} {label})",
+                unit / per.as_secs_f64() / 1e9
+            );
+        };
+    for (m, k, n, iters) in [(256usize, 256, 256, 3), (1024, 1024, 1024, 2)] {
         let a = write_view(&[m, k], &vec![0.5f32; m * k], cpu.clone()).expect("a view");
         let b = write_view(&[k, n], &vec![0.25f32; k * n], cpu.clone()).expect("b view");
-        let kernel = dispatcher
-            .select(
-                OpKind::Matmul,
-                cpu.clone(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-                &[a.clone(), b.clone()],
-            )
-            .expect("cpu select");
-        let ctx = GpuCtx(cpu.clone());
-        let _ = kernel
-            .forward(&ctx, &[a.clone(), b.clone()])
-            .expect("warmup");
-        let start = Instant::now();
-        for _ in 0..iters {
-            let _ = kernel
-                .forward(&ctx, &[a.clone(), b.clone()])
-                .expect("forward");
-        }
-        let per = start.elapsed() / iters;
-        let gflops = 2.0 * (m * k * n) as f64 / per.as_secs_f64() / 1e9;
-        eprintln!(
-            "[bench] cpu reference F32 matmul {m}×{k}×{n}: {:>10.1?}/iter (~{gflops:.2} GFLOP/s)",
-            per
+        bench(
+            OpKind::Matmul,
+            &format!("matmul {m}×{k}×{n}"),
+            &[a, b],
+            iters,
+            2.0 * (m * k * n) as f64,
+            "GFLOP/s",
         );
     }
+    // gemv 与 softmax（词表规模 256×32000）同为行独立内核，与矩阵乘共用行并行调度。
+    let (m, k) = (4096usize, 4096);
+    let a = write_view(&[m, k], &vec![0.5f32; m * k], cpu.clone()).expect("a view");
+    let x = write_view(&[k], &vec![0.25f32; k], cpu.clone()).expect("x view");
+    bench(
+        OpKind::Gemv,
+        "gemv 4096×4096",
+        &[a, x],
+        3,
+        2.0 * (m * k) as f64,
+        "GFLOP/s",
+    );
+    let (rows, d) = (256usize, 32000);
+    let x = write_view(&[rows, d], &vec![0.5f32; rows * d], cpu.clone()).expect("x view");
+    bench(
+        OpKind::Softmax,
+        "softmax 256×32000",
+        &[x],
+        3,
+        (rows * d) as f64,
+        "Gelem/s",
+    );
 }
 
 bench_case!(gpu_metal, {
