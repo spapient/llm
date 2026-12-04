@@ -167,8 +167,9 @@ reference 之后按候选表逐模块推进（模式见 §4）：
 | `nn/assembly.rs` | 24 | `rmsnorm_spec ~ embedding_spec`（0.88） | 已闭环 R101（8 份 `LayerSpec` 字面量 → `layer_spec` 构造函数，生产代码行 Δ−44） |
 | `nn/basic.rs` / `train/autodiff.rs` | 20 / 20 | `forward_one_tracked` ×2（0.92）、`record ~ record_leaf`（0.76） | 否决（R101 取证）：前者一半是 trait 方法签名，普通助手净 +4、方法片段宏撞 F10；后者 push 助手净 −1（F8） |
 | 主机 f32 归约族：`train/metric.rs` ↔ `engine/sampler.rs` 的 `argmax`；`train/loss.rs` ↔ `engine/sampler.rs` 的 `softmax` | 11（`softmax` 两份因变量名不同未被扫描器报出） | `argmax` 函数体逐字相同（0.81）；`softmax` 操作序列一致 | 已闭环 R102（四份定义 → `std::reduce` 单一事实源，定义点 4→2，生产代码行 Δ−12；`reference.rs` 泛型版、后端内核（N1）、测试 oracle（N2）未并入） |
-| `device/registry.rs` / `device/driver.rs` / `profile.rs` / `dtype/codec.rs` | 198 / 70 / — / 78 | 同构度高 | 并发会话活跃区，暂避。其中 `device/registry.rs` 的 `from_table` ×4（近重复质量 198）是全仓最大的真信号——**下一批**（待该文件让出后接手；接手前以 `git status` / `git log` 确认无在途改动） |
-| `format/container.rs` / `storage.rs` | 105 / 67 | — | 并发会话活跃区，暂避。`storage.rs` 的 `from_host_f32 ~ from_host_u16`（0.95）纸面净≈0（初判 F8，未逐对取证）：缓冲变体 / dtype / 对齐三处常量须全靠参数传入 |
+| `device/registry.rs` | 198 | `from_table` ×4（0.89–0.92，各 11 行） | 否决（R103 取证，F8）：骨架已由 `reject_unknown` / `validate_meta` / `table_array` / `parse_X` 收敛，剩余 6 行是每类型最小胶水；trait 化 ≈ +1、闭包自由函数 ≈ +7、宏撞 F10 |
+| `device/driver.rs` / `profile.rs` / `dtype/codec.rs` | 70 / — / 78 | 同构度高 | 并发会话活跃区，暂避（`device/driver.rs` 现被 resident-kernel 线在途修改） |
+| `format/container.rs` / `storage.rs` | 105 / 67 | — | **下一批**（复测边界：两者近期无提交、无在途改动；接手前再以 `git status` / `git log` 确认）。`storage.rs` 的 `from_host_f32 ~ from_host_u16`（0.95）纸面净≈0，需另找 `format/container.rs` 的具体对 |
 | `testkit/gate.rs` | 26 | `load` ×2（0.97，各 12 行） | 纸面净≈0（初判 F8，未逐对取证）：`load` 可做成 trait 默认方法，但 `resolved()` 的 `OnceLock` 缓存放不进泛型默认方法 |
 | `train/optimizer.rs` | 23 | `from_table` ×2（0.82，各 11–12 行） | 纸面净≈0（初判 F8）：与 R96 / R98 已否决的规则表解析帧同类 |
 | 同名定义点普查（`read_f32` ×5 等） | — | 三种语义（张量视图 / 字节块 / 权重条目）+ 一处与 `test.rs` 夹具逐字相同的测试副本 | 非同族，不动（N2）；`xtask/audit.rs` 报出的 0.99 是扫描器函数跨度重叠的伪影 |
