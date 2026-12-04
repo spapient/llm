@@ -11,6 +11,8 @@ use crate::identity::DeviceId;
 use crate::prof::operator::{Adjoint, OpDef, OpKind};
 use crate::shape::MemoryLayout;
 use crate::strategy::KernelStrategy;
+use crate::tensor::TensorView;
+use std::sync::Arc;
 
 /// 执行上下文端口：内核与执行器经此读取调度所需最小环境信息。
 pub trait ExecutionContext: Port {
@@ -70,6 +72,15 @@ pub trait Kernel: Operator {
     fn autotune_cost(&self, _inputs: Inputs) -> f64 {
         0.0
     }
+
+    /// 把权重 `b` 上传到内核所在设备并返回可复用的前向句柄；不支持常驻（缺桥符号 /
+    /// 精度不覆盖）时默认 `Ok(None)`，调用方保留无状态 [`Operator::forward`] 路径。
+    ///
+    /// 不改变前向契约：`forward([x, w])` 语义不变，本方法只提供「权重一次上传、跨调用
+    /// 复用」的选做能力。句柄 `Drop` 幂等释放常驻缓冲，权重改写/替换由调用方显式 rebind。
+    fn bind(&self, _b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
+        Ok(None)
+    }
 }
 
 /// 图编译产物持有的前向句柄端口（只暴露 forward，不暴露算子元数据）。
@@ -83,6 +94,13 @@ impl<K: Operator + ?Sized> ExecutableKernel for K {
     fn forward(&self, ctx: &dyn ExecutionContext, inputs: Inputs) -> Result<Outputs> {
         Operator::forward(self, ctx, inputs)
     }
+}
+
+/// 权重常驻前向句柄端口：权重在 [`Kernel::bind`] 时上传一次并随句柄存活，
+/// 之后每次只搬激活；句柄不再被引用时幂等释放常驻缓冲。
+pub trait BoundOperator: Port {
+    /// 以常驻权重计算单入单出；`x` 为行主序主机连续激活视图。
+    fn forward(&self, ctx: &dyn ExecutionContext, x: &TensorView) -> Result<Outputs>;
 }
 
 #[cfg(test)]

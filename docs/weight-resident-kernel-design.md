@@ -27,7 +27,7 @@
 
 ## 3. 接口提案
 
-在 `src/api/operator.rs` 增两个擦除端口（与 `Operator`/`Kernel` 同层，缺省不实现即不支持）：
+在 `src/api/operator.rs` 增一个前向句柄端口，并在 `Kernel` 上增一个**默认返回 `Ok(None)` 的选做方法**：
 
 ```rust
 /// 一次前向、只传激活；权重在 bind 时已上传到设备并随句柄存活。
@@ -35,28 +35,32 @@ pub trait BoundOperator: Port {
     fn forward(&self, ctx: &dyn ExecutionContext, x: &TensorView) -> Result<Outputs>;
 }
 
-/// 可把权重绑定为设备常驻缓冲的内核（f32 矩阵乘）；选做能力，不并进 `Kernel`。
-pub trait ResidentKernel: Kernel {
-    /// 把权重 `b` 上传到内核所在设备并返回可复用的前向句柄。
-    /// 桥缺 alloc/upload/sgemm_idx 任一符号时返回 `Ok(None)`，调用方保留无状态路径。
-    fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>>;
+// Kernel 上新增（不改 forward([x, w]) 契约）：
+fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
+    Ok(None) // 不支持常驻的内核继承默认回退
 }
 ```
 
+不新增独立 `ResidentKernel` trait：从 `Dispatcher::select` 拿到的 `Arc<dyn Kernel>` 无法在不引入
+`Any` 对象边界的条件下下转到 `Arc<dyn ResidentKernel>`（仓库在 `src/nn/ssm.rs` 明确回避 `Any`
+下转）。把 `bind` 做成 `Kernel` 上的默认 `Ok(None)` 方法，层/加载器直接 `kernel.bind(b)` 即可，
+未实现方零改动、零 `Any`。`ResidentKernel` 的能力边界由「是否覆盖 `bind`」表达，不再需要独立 trait。
+
 实现方：
 
-- `VendorKernel`（f32 MatMul）：`bind` 校验 `b` 为行主序连续 f32 二维视图，`DevBuf::alloc(k*n*4)` + `upload(b)`，把 B 的 `index` 收进 `BoundVendorKernel`；其 `forward` 每轮只 `DevBuf::alloc` A/C、`upload` A、`llm_sgemm_idx(…, b_idx, c_idx)`、`download` C、释放 A/C，**不动 B**。
-- `ShardedKernel`：`bind` 逐片对 B 的列段 bind（列并行）；`BoundShardedKernel::forward` 只把 A 逐片上传，复用各片常驻 B，输出按既有 `concat_columns`/`sum_parts` 拼回。
-- 其余内核不实现 `ResidentKernel`，`bind` 不存在 → 调用方走原 `forward([x, w])` 路径，行为不变。
+- `VendorKernel`（f32 MatMul）：覆盖 `bind`，校验 `b` 为行主序连续 f32 二维视图，`DevBuf::alloc(k*n*4)` + `upload(b)`，把 B 的 `index` 收进 `BoundVendorKernel`；其 `forward` 每轮只 `DevBuf::alloc` A/C、`upload` A、`llm_sgemm_idx(…, b_idx, c_idx)`、`download` C、释放 A/C，**不动 B**。
+- `ShardedKernel`：覆盖 `bind`，逐片对 B 的列段 bind（列并行）；`BoundShardedKernel::forward` 只把 A 逐片上传，复用各片常驻 B，输出按既有 `concat_columns`/`sum_parts` 拼回。
+- 其余内核不覆盖 `bind`，走默认 `Ok(None)` → 调用方走原 `forward([x, w])` 路径，行为不变。
 
 ## 4. 决策（ADR）
 
-### ADR-W-001 常驻是独立可选端口，不进 `Kernel`/`Dispatcher::select`
+### ADR-W-001 常驻是 `Kernel` 上的默认 `Ok(None)` 选做方法，不进 `Dispatcher::select`
 
 - `Dispatcher::select` 以 `(kind, device, dtype, layout)` 为键，不携带权重身份；常驻是“某一层自己的权重”的生命周期，归属层/加载器，不属于内核派发表。
-- 决策：新增 `ResidentKernel`（可选 trait）+ `BoundOperator`；`Dispatcher`、`Operator::forward` 签名一律不改。
-- 后果：启用常驻的调用点显式判断 `ResidentKernel`，无命中回退无状态；派发路径零改动、零回归面。
-- 备选：*给 `Kernel` 加 `forward_bound` 方法* —— 否决。会把权重生命周期语义塞进所有内核，绝大多数内核无此能力，且 `Kernel` 是派发键的载体，混入权重态破坏键的纯度。
+- 决策：`Kernel` 增 `fn bind(&self, b) -> Result<Option<Arc<dyn BoundOperator>>>`，默认 `Ok(None)`；`Dispatcher`、`Operator::forward` 签名一律不改。
+- 否决独立 `ResidentKernel` trait：从 `Arc<dyn Kernel>` 下转需引入 `Any` 对象边界，与仓库回避 `Any` 下转的既有约束（`src/nn/ssm.rs`）相悖；默认方法让层/加载器直接 `kernel.bind(b)`，零下转、零新 trait、未实现方零改动。
+- 后果：启用常驻的调用点直接调 `kernel.bind(b)`，`None` 回退无状态；派发路径零改动、零回归面。
+- 备选：*独立 `ResidentKernel: Kernel` trait + 下转* —— 否决（见上，需 `Any`）。
 
 ### ADR-W-002 绑定显式、按句柄生命周期回收，绝不按权重身份缓存
 
@@ -75,27 +79,27 @@ pub trait ResidentKernel: Kernel {
 ### ADR-W-004 首版 f32-only，f16 待桥补 `llm_hgemm_idx`
 
 - 现状：`llm_sgemm_idx` 已接通；`llm_hgemm_idx` 不存在，f16 只有主机指针 `hgemm`。
-- 决策：`ResidentKernel::bind` 首版只接受 f32 连续二维；f16 权重请求直接 `Ok(None)` 回退无状态。
+- 决策：`Kernel::bind` 首版只接受 f32 连续二维；f16 权重请求直接 `Ok(None)` 回退无状态。
 - 后果：fp8/量化权重（经参考量化内核，非厂商 f32 GEMM）天然不命中常驻，走既有路径；不伪接通。
 - 备选：*首版在 Rust 侧把 f16 塞进 f32 缓冲* —— 否决。破坏 dtype 契约、引入隐式转换与精度风险。
 
 ### ADR-W-005 调用点归属层/加载器，不在派发层
 
-- 决策：线性层（`src/nn/basic.rs`）在权重装载或首次前向时，若选中的内核实现 `ResidentKernel`，则 `bind` 并缓存 `Option<Arc<dyn BoundOperator>>`；前向优先 `bound.forward(ctx, x)`，`None` 回退 `run_one([x, w])`。权重替换时 rebind。
+- 决策：线性层（`src/nn/basic.rs`）在权重装载或首次前向时，对选中的内核直接 `kernel.bind(weight)` 并缓存 `Option<Arc<dyn BoundOperator>>`；前向优先 `bound.forward(ctx, x)`，`None` 回退 `run_one([x, w])`。权重替换时 rebind。
 - 后果：改动收敛在层装配与 `VendorKernel`/`ShardedKernel` 实现，`Dispatcher`/`run_one`/`reference.rs` 零改动。
 - 备选：*在 `Dispatcher::run` 内做常驻* —— 否决。派发层不持有层权重，无法跨调用记住句柄。
 
 ### ADR-W-006 消费方与基准同批落地，不预埋无消费槽
 
 - 现状红线（s3a 第 5 节）：新增端口/槽无生产消费方即 clippy dead_code，禁 `#[allow]`。
-- 决策：`ResidentKernel`/`BoundOperator` 与（a）`VendorKernel` f32 实现、（b）线性层消费点、（c）常驻基准 `bench_resident`（对照 12.12 的 M=1/16 数据）同一批落地，避免只出 trait 骨架。
+- 决策：`Kernel::bind` 默认方法与 `BoundOperator` 与（a）`VendorKernel` f32 覆盖实现、（b）线性层消费点、（c）常驻基准 `bench_resident`（对照 12.12 的 M=1/16 数据）同一批落地，避免只出空回退骨架。
 - 后果：每处新端口都有真实调用链，可用真机数值验收（见 §6）。
 
 ## 5. 落地顺序
 
 | 步 | 内容 | 验收 |
 | --- | --- | --- |
-| W-1 | `ResidentKernel` + `BoundOperator` 端口；`VendorKernel` f32 `bind`/`BoundVendorKernel` | 本机 `--no-run` + clippy 0 告警；桥符号缺失时 `Ok(None)` |
+| W-1 | `Kernel::bind` 默认方法 + `BoundOperator` 端口；`VendorKernel` f32 `bind`/`BoundVendorKernel` | 本机 `--no-run` + clippy 0 告警；桥符号缺失时 `Ok(None)` |
 | W-2 | 常驻基准 `bench_resident`：M=1/16、K=N=4096，无状态 vs 常驻，同机同形状 | nmb2/sha1 真机数值，见 §6 |
 | W-3 | 线性层消费点：权重装载 bind，前向优先常驻，替换 rebind | lib/testkit 回归不变，量化对拍不变 |
 | W-4 | `ShardedKernel::bind`（列并行，f32） | 双卡机 `tensor_parallel_two_cards` 数值一致 + 常驻对拍 |
@@ -112,7 +116,7 @@ pub trait ResidentKernel: Kernel {
 
 - **陈旧权重**：无隐式缓存、句柄显式、权重替换 rebind（ADR-W-002）；层/加载器是唯一改写权重的所有者，职责单点。
 - **缓冲泄漏/悬挂**：常驻句柄独占索引、Drop 幂等释放（ADR-W-003）；逐调用 A/C 沿用显式 `release_all`。
-- **跨卡误绑**：`bind` 记录绑定时的 `DeviceId`，`forward` 断言 `ctx.device() == bound_device`，不一致返回 `UnsupportedDevice`（不隐式拷贝）。
+- **跨卡误绑**：`bind` 记录绑定时的 `DeviceId`，`forward` 断言 `ctx.device() == bound_device`，不一致返回 `InvalidState`（不隐式拷贝）。
 - **内存占用**：常驻 B 长期占用显存；与激活临时缓冲分簿籍（既有 ADR-S-002），常驻按模型权重大小显式记账，不在激活空闲链回收。
 - **f16/量化不命中**：显式 `Ok(None)` 回退，不伪接通（ADR-W-004）。
 

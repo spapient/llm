@@ -310,6 +310,54 @@ fn bench_tensor_parallel(vendor: &str, m: usize, k: usize, n: usize, iters: usiz
     report(&id, iters, 2 * m * k * n, per, best);
 }
 
+/// 权重常驻对照：无状态 `forward([a, b])` 每轮重新上传 B，常驻 `bind(b)` 一次后每轮只搬 A/C。
+/// 解码形状（M 小、权重 64 MB）下无状态耗时由权重上传主导，是常驻收益的直接判据。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn bench_resident(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
+    let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+    let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+    let gpu = DeviceId::gpu(Vendor::new(vendor), 0);
+    let a = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("a view");
+    let b = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("b view");
+    let Ok(kernel) = dispatcher.select(
+        OpKind::Matmul,
+        gpu.clone(),
+        DType::F32,
+        MemoryLayout::RowMajor,
+        &[a.clone(), b.clone()],
+    ) else {
+        eprintln!("[bench] {vendor} resident: 无可用内核，跳过");
+        return;
+    };
+    if kernel.strategy() != KernelStrategy::Vendor {
+        eprintln!("[bench] {vendor} resident: 未命中厂商 GPU 内核，跳过");
+        return;
+    }
+    let ctx = GpuCtx(gpu);
+    let mut stateless = || kernel.forward(&ctx, &[a.clone(), b.clone()]).map(|_| ());
+    warmup(3, &mut stateless);
+    let (stateless_per, _) = per_iter(iters, &mut stateless);
+    let Some(bound) = kernel.bind(&b).expect("bind") else {
+        eprintln!("[bench] {vendor} resident: 桥缺常驻符号，跳过");
+        return;
+    };
+    let mut resident = || bound.forward(&ctx, &a).map(|_| ());
+    warmup(3, &mut resident);
+    let (resident_per, resident_best) = per_iter(iters, &mut resident);
+    let id = format!(
+        "gpu_{}_resident_matmul_{m}_f32",
+        Vendor::new(vendor).as_str()
+    );
+    let speedup = stateless_per.as_secs_f64() / resident_per.as_secs_f64();
+    report(&id, iters, 2 * m * k * n, resident_per, resident_best);
+    eprintln!(
+        "[{id}] stateless={:.0}ns resident={:.0}ns speedup={speedup:.2}x",
+        stateless_per.as_nanos(),
+        resident_per.as_nanos()
+    );
+}
+
 /// 预热 `n` 次；任一次前向失败即 panic（后续计时不可信）。
 #[cfg(test)]
 fn warmup(n: usize, forward: &mut impl FnMut() -> Result<()>) {
@@ -439,6 +487,30 @@ bench_case!(gpu_tp_cuda, {
 bench_case!(gpu_tp_musa, {
     #[cfg(feature = "musa")]
     run_tensor_parallel("mthreads");
+});
+
+/// 权重常驻档：解码与小批量形状无状态 vs 常驻对照（判据见 [`bench_resident`]）。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn run_resident(vendor: &str) {
+    for (m, k, n, iters) in [
+        (1, 4096, 4096, 20),
+        (16, 4096, 4096, 20),
+        (64, 4096, 4096, 10),
+        (1024, 1024, 1024, 10),
+    ] {
+        bench_resident(vendor, m, k, n, iters);
+    }
+}
+
+bench_case!(gpu_resident_cuda, {
+    #[cfg(feature = "cuda")]
+    run_resident("nvidia");
+});
+
+bench_case!(gpu_resident_musa, {
+    #[cfg(feature = "musa")]
+    run_resident("mthreads");
 });
 
 bench_case!(bench_cpu, {

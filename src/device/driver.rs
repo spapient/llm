@@ -1446,7 +1446,7 @@ mod native {
     pub(crate) mod vendor {
         use super::native::{Bridge, FnDownload, FnFree, FnUpload};
         use super::{ctx, Ctx};
-        use crate::api::{ExecutionContext, Kernel, OpKey, Operator};
+        use crate::api::{BoundOperator, ExecutionContext, Kernel, OpKey, Operator};
         use crate::device::registry::KernelEntry;
         use crate::dtype::DType;
         use crate::identity::DeviceId;
@@ -1989,6 +1989,138 @@ mod native {
             fn strategy(&self) -> KernelStrategy {
                 self.strategy
             }
+
+            fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
+                // 首版 f32-only：f16 无 llm_hgemm_idx、量化/其余 dtype 走参考内核，均回退无状态。
+                if !matches!(self.op, Op::MatMul) || b.dtype() != DType::F32 {
+                    return Ok(None);
+                }
+                // 非连续/非主机视图不常驻（无状态 read_view 仍可用），回退而非报错。
+                let Some((sb, db)) = VendorKernel::f32_slice(b) else {
+                    return Ok(None);
+                };
+                if db.len() != 2 {
+                    return Ok(None);
+                }
+                let (k, n) = (db[0], db[1]);
+                let bytes = k * n * 4;
+                let Some(mut b_buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
+                    return Ok(None); // 缺缓冲/上下行符号：回退无状态
+                };
+                // SAFETY: sb 指向 host f32 切片，长度 k·n；索引经桥登记表校验。
+                if let Err(e) = unsafe { b_buf.upload(sb.as_ptr() as *const u8, bytes) } {
+                    b_buf.release();
+                    return Err(e);
+                }
+                Ok(Some(Arc::new(BoundVendorKernel {
+                    ctx: self.ctx.clone(),
+                    b: b_buf,
+                    k,
+                    n,
+                    device: self.key.device.clone(),
+                })))
+            }
+        }
+
+        /// 权重常驻前向句柄：B 在 `bind` 时上传一次，之后每轮只搬 A/C；
+        /// 索引不外泄，`Drop` 幂等释放常驻缓冲（区别于逐调用 `DevBuf` 显式 release）。
+        pub(crate) struct BoundVendorKernel {
+            ctx: Arc<Ctx>,
+            b: DevBuf,
+            k: usize,
+            n: usize,
+            device: DeviceId,
+        }
+
+        impl BoundOperator for BoundVendorKernel {
+            fn forward(
+                &self,
+                ctx: &dyn ExecutionContext,
+                x: &TensorView,
+            ) -> Result<Vec<TensorView>> {
+                if ctx.device() != self.device {
+                    return Err(FrameError::InvalidState(format!(
+                        "native resident matmul: 权重绑定于 {:?}，本次执行于 {:?}",
+                        self.device,
+                        ctx.device()
+                    )));
+                }
+                // 进程内多卡：本轮绑定执行上下文所在显卡，与无状态路径同口径。
+                self.ctx.bridge.bind(ctx.device().index);
+                let (sa, da) = VendorKernel::f32_slice(x).ok_or_else(|| {
+                    FrameError::InvalidState(
+                        "native resident matmul: 输入须为行主序连续主机视图".into(),
+                    )
+                })?;
+                if da.len() != 2 || da[1] != self.k {
+                    return Err(FrameError::shape_mismatch(
+                        &[self.k, self.n],
+                        &[da[0], da[1]],
+                    ));
+                }
+                let (m, n) = (da[0], self.n);
+                if m * n == 0 {
+                    return Ok(Vec::new());
+                }
+                let f = self.ctx.bridge.sgemm_idx.ok_or_else(|| {
+                    FrameError::InvalidState("native: llm_sgemm_idx absent".into())
+                })?;
+                let (ab, cb) = (m * self.k * 4, m * n * 4);
+                let mut slots = [
+                    DevBuf::alloc(&self.ctx.bridge, ab)?,
+                    DevBuf::alloc(&self.ctx.bridge, cb)?,
+                ];
+                if slots.iter().any(Option::is_none) {
+                    for slot in slots.iter_mut().flatten() {
+                        slot.release();
+                    }
+                    return Err(FrameError::InvalidState(
+                        "native: llm_alloc absent for resident matmul".into(),
+                    ));
+                }
+                let [mut a_buf, mut c_buf] = slots.map(|slot| slot.expect("presence checked"));
+                // SAFETY: a 指向 host f32 切片，长度 m·k；索引经桥登记表校验。
+                if let Err(e) = unsafe { a_buf.upload(sa.as_ptr() as *const u8, ab) } {
+                    DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
+                    return Err(e);
+                }
+                // SAFETY: 三缓冲长度匹配 m·k / k·n / m·n；B 为 bind 时上传的常驻缓冲。
+                let rc = unsafe {
+                    f(
+                        m as i32,
+                        n as i32,
+                        self.k as i32,
+                        a_buf.index(),
+                        self.b.index(),
+                        c_buf.index(),
+                    )
+                };
+                if rc != 0 {
+                    DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
+                    return Err(FrameError::InvalidState(format!(
+                        "native sgemm_idx {}",
+                        VendorKernel::rc_note(rc)
+                    )));
+                }
+                let mut out = vec![0f32; m * n];
+                // SAFETY: out 长度 m·n，字节区间 cb 有效可写。
+                if let Err(e) = unsafe { c_buf.download(out.as_mut_ptr() as *mut u8, cb) } {
+                    DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
+                    return Err(e);
+                }
+                DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
+                Ok(vec![crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_f32(out, ctx.device()),
+                    crate::shape::Shape::new(&[m, n]),
+                )?])
+            }
+        }
+
+        impl Drop for BoundVendorKernel {
+            fn drop(&mut self) {
+                // 常驻 B 由句柄独占、索引不外泄；最后一次 Arc drop 幂等释放（置 -1）。
+                self.b.release();
+            }
         }
 
         /// 通用厂商内核工厂：`prefix` 剥算子名，`map` 查标签，`backend` 取上下文。
@@ -2454,6 +2586,10 @@ mod cuda {
         crate::rstest!(cuda_parallel_stress_two_cards, [] {
             vt::parallel_stress_two_cards("nvidia", cuda_archive(), 1e-3);
         });
+
+        crate::rstest!(cuda_resident_matmul_parity, [] {
+            vt::resident_matmul_parity("nvidia", cuda_archive(), 1e-3);
+        });
     }
 }
 
@@ -2531,6 +2667,10 @@ mod musa {
 
         crate::rstest!(musa_parallel_stress_two_cards, [] {
             vt::parallel_stress_two_cards("mthreads", musa_archive(), 1e-3);
+        });
+
+        crate::rstest!(musa_resident_matmul_parity, [] {
+            vt::resident_matmul_parity("mthreads", musa_archive(), 1e-3);
         });
     }
 }
@@ -3739,6 +3879,55 @@ mod vendor_test {
                 &expected,
                 tol,
                 "stress pipeline",
+            );
+        }
+    }
+
+    /// 权重常驻数值对拍：`bind(b)` 一次后多轮 `forward(x)` 与主机参考矩阵乘逐元素一致，
+    /// 覆盖 M=1 解码形状（权重上传主导、常驻收益最大的场景）；桥缺常驻符号时 `Ok(None)` 跳过。
+    pub(crate) fn resident_matmul_parity(vendor: &str, archive: KernelArchive, tol: f32) {
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let dispatcher =
+            crate::pipeline::assemble_dispatcher(&two_card_profile(archive, Default::default()));
+        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096)] {
+            let inputs = [
+                view(card0.clone(), &[m, k], &signal(m * k, 0)),
+                view(card0.clone(), &[k, n], &signal(k * n, 3)),
+            ];
+            let expected =
+                read_view::<f32>(&reference_matmul(&inputs, &[m, n])).expect("read expected");
+            let kernel = match dispatcher.select(
+                OpKind::Matmul,
+                card0.clone(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &inputs,
+            ) {
+                Ok(kernel) => kernel,
+                Err(_) => {
+                    eprintln!("[resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
+                    continue;
+                }
+            };
+            let Some(bound) = kernel.bind(&inputs[1]).expect("bind") else {
+                eprintln!("[resident] {vendor}: 桥缺常驻符号，跳过 shape={m}x{k}x{n}");
+                continue;
+            };
+            let ctx = crate::test::GpuCtx(card0.clone());
+            for round in 0..rounds() {
+                let out = bound
+                    .forward(&ctx, &inputs[0])
+                    .unwrap_or_else(|err| panic!("resident matmul round {round}: {err}"));
+                close(
+                    &read_view::<f32>(&out[0]).expect("read resident").elems,
+                    &expected.elems,
+                    tol,
+                    "resident matmul",
+                );
+            }
+            eprintln!(
+                "[resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
+                rounds()
             );
         }
     }
