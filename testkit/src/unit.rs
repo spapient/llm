@@ -49,6 +49,16 @@ pub fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
     f32_view_on(DeviceId::cpu(), dims, elems).expect("f32 contiguous view")
 }
 
+/// f32 权重经 codec 打包为量化权重主机视图：元素数须为块长整数倍，字节按块布局落盘。
+pub fn quant_weight_on(dtype: DType, elems: &[f32], dims: &[usize]) -> Result<TensorView> {
+    let storage = Storage::from_host(
+        llm::dtype::codec::quantize(dtype, elems)?,
+        dtype,
+        DeviceId::cpu(),
+    );
+    TensorView::contiguous(storage, Shape::new(dims))
+}
+
 /// 读回主机连续视图的元素（行主序），按视图 dtype 经公开解码入口转 f32；
 /// 非主机 / 不支持的打包精度 / 越界返回 [`FrameError`]。本侧不假设具体字节序与位宽。
 pub fn read_f32(view: &TensorView) -> Result<Vec<f32>> {

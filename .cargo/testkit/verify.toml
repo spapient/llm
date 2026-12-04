@@ -27,9 +27,12 @@ break_w_edge = true
 expect_mismatch = true
 
 # ── 跨后端数值一致性矩阵（cross.rs） ──
-# 同一批 f32 matmul 形状在各已编译后端栈上双跑：厂商内核 vs 主机参考档 oracle，
-# 逐元素走 `reference::compare` 容差裁决。桥缺失 / 未编译 → 选核回退参考档，记 skip 不计失配；
-# 容差由比对器按 dtype 分级默认取档（本档不另设 atol/rtol）。f16 hgemm 对拍仍由各栈驱动单测覆盖。
+# 同一批矩阵行在各已编译后端栈上双跑：厂商内核 vs 主机参考档 oracle，逐元素走
+# `reference::compare` 容差裁决。桥缺失 / 未编译 → 选核回退参考档，记 skip 不计失配。
+# - `[[cross.shapes]]`：f32 matmul 形状，容差由比对器按 dtype 默认取档。
+# - `[[cross.quant]]`：量化权重行，激活 f32 `[M,K]` × 权重按 `dtypes` 逐族 codec 打包 `[K,N]`；
+#   选核键取权重槽精度，容差按族分档；K 须为块长整数倍（legacy 族 32 / K 族 256）。
+# f16 hgemm 对拍仍由各栈驱动单测覆盖。
 [[cross.shapes]]
 m = 2
 k = 3
@@ -44,6 +47,18 @@ n = 16
 m = 64
 k = 64
 n = 64
+
+[[cross.quant]]
+dtypes = ["q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_1"]
+m = 1
+k = 32
+n = 32
+
+[[cross.quant]]
+dtypes = ["q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_k"]
+m = 1
+k = 256
+n = 16
 
 [tiny_net.shape]
 vocab = 3

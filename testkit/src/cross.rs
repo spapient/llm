@@ -6,21 +6,23 @@
 //!   聚合裁决」装配，不另写 oracle 或比对器。
 //! - 选核键设备为 cpu（厂商桥缺失 / 未编译，回退参考档）记 `Skipped`，不计失配；命中厂商精确键
 //!   才进入双跑对账。在位栈任一形状失配 → 整份报告 `Failed`。
-//! - 形状清单来自 `verify.toml [cross.shapes]`；容差由比对器按 dtype 分级默认取档。f16 hgemm
-//!   对拍仍由各栈驱动单测按精度容差覆盖，本矩阵 v1 只跑 f32 matmul。
+//! - 行清单来自 `verify.toml [cross.shapes]`（f32 权重）与 `[cross.quant]`（量化权重行：激活 f32 ×
+//!   按族 codec 打包权重，选核键取权重槽精度，容差按族分档）。f16 hgemm 对拍仍由各栈驱动单测覆盖。
 
 use llm::context::Context;
-use llm::dtype::DType;
+use llm::dtype::{codec, DType};
 use llm::identity::{DeviceId, Vendor};
 use llm::pipeline::{assemble_dispatcher, backend_factories};
 use llm::prof::operator::OpKind;
+use llm::profile::ToleranceSpec;
 use llm::reference::CompareReport;
 use llm::registry::Dispatcher;
 use llm::shape::MemoryLayout;
 use llm::std::error::{FrameError, Result};
 use llm::tensor::TensorView;
+use toml::Table;
 
-use crate::unit::f32_view_on;
+use crate::unit::{f32_view_on, quant_weight_on};
 use crate::verify;
 
 /// 单栈单形状对拍行状态。
@@ -38,11 +40,12 @@ pub(crate) enum RowStatus {
     },
 }
 
-/// 单栈单形状对拍行。
+/// 单栈单行对拍记录：`weight` 为 `None` 记 f32 权重行，否则为量化权重块族。
 #[derive(Clone, Debug)]
 pub(crate) struct CrossRow {
     pub backend: String,
     pub shape: [usize; 3],
+    pub weight: Option<DType>,
     pub status: RowStatus,
 }
 
@@ -88,6 +91,7 @@ impl CrossReport {
             .iter()
             .map(|row| {
                 let shape = format!("{}x{}x{}", row.shape[0], row.shape[1], row.shape[2]);
+                let weight = row.weight.map(|d| format!(" {d}")).unwrap_or_default();
                 let status = match &row.status {
                     RowStatus::Matched { max_abs, max_rel } => {
                         format!("matched abs={max_abs:.3e} rel={max_rel:.3e}")
@@ -99,7 +103,7 @@ impl CrossReport {
                         max_rel,
                     } => format!("failed abs={max_abs:.3e} rel={max_rel:.3e}: {reason}"),
                 };
-                format!("{} [{shape}] {status}", row.backend)
+                format!("{} [{shape}{weight}] {status}", row.backend)
             })
             .collect::<Vec<_>>()
             .join("; ");
@@ -107,51 +111,88 @@ impl CrossReport {
     }
 }
 
-/// 共享矩阵形状（M×K×N）。
+/// 矩阵行（M×K×N）：`weight` 为 `None` 记 f32 权重，否则为量化权重块族。
 #[derive(Clone, Copy, Debug)]
 struct ShapeCase {
     m: usize,
     k: usize,
     n: usize,
+    weight: Option<DType>,
 }
 
-/// 从 `verify.toml [cross.shapes]` 装载矩阵形状清单。
-fn load_shapes() -> std::result::Result<Vec<ShapeCase>, String> {
+/// 从 `verify.toml [cross.shapes]`（f32）与 `[cross.quant]`（`dtypes` 列表按族展开）装载矩阵行；
+/// 量化行 K 须为块长整数倍，否则显式报错而非静默截断。
+fn load_cases() -> std::result::Result<Vec<ShapeCase>, String> {
     let root = crate::gate::harness_table("verify")?;
-    let table = crate::gate::table_at(&root, "cross").ok_or("verify: missing [cross]")?;
-    let arr = table
-        .get("shapes")
-        .and_then(|v| v.as_array())
-        .ok_or("cross: missing [[shapes]]")?;
-    arr.iter()
-        .map(|item| {
-            let c = item.as_table().ok_or("cross shape must be a table")?;
-            let dim = |key: &str| {
-                c.get(key)
-                    .and_then(|v| v.as_integer())
-                    .map(|n| n as usize)
-                    .ok_or_else(|| format!("cross shape.{key}"))
-            };
-            Ok(ShapeCase {
-                m: dim("m")?,
-                k: dim("k")?,
-                n: dim("n")?,
-            })
-        })
-        .collect()
+    let cross = crate::gate::table_at(&root, "cross").ok_or("verify: missing [cross]")?;
+    let rows = |key: &str| {
+        cross
+            .get(key)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let dim = |row: &Table, key: &str| {
+        row.get(key)
+            .and_then(|v| v.as_integer())
+            .map(|n| n as usize)
+            .ok_or_else(|| format!("cross row.{key}"))
+    };
+    let mut cases = Vec::new();
+    for value in rows("shapes") {
+        let row = value.as_table().ok_or("cross shape must be a table")?;
+        cases.push(ShapeCase {
+            m: dim(row, "m")?,
+            k: dim(row, "k")?,
+            n: dim(row, "n")?,
+            weight: None,
+        });
+    }
+    for value in rows("quant") {
+        let row = value.as_table().ok_or("cross quant must be a table")?;
+        let (m, k, n) = (dim(row, "m")?, dim(row, "k")?, dim(row, "n")?);
+        let dtypes = row
+            .get("dtypes")
+            .and_then(|v| v.as_array())
+            .ok_or("cross quant.dtypes")?;
+        for dtype in dtypes {
+            let dtype = dtype
+                .as_str()
+                .and_then(DType::from_name)
+                .ok_or("cross quant.dtypes: unknown dtype")?;
+            let block = codec::codec(dtype)
+                .ok_or("cross quant: dtype has no codec")?
+                .block_len();
+            if k % block != 0 {
+                return Err(format!(
+                    "cross quant {dtype}: k={k} not a multiple of block {block}"
+                ));
+            }
+            cases.push(ShapeCase {
+                m,
+                k,
+                n,
+                weight: Some(dtype),
+            });
+        }
+    }
+    Ok(cases)
 }
 
-/// 确定性 f32 输入：sin/cos 序列，避免零值掩盖相对偏差。
-fn matmul_inputs(shape: ShapeCase) -> Result<(TensorView, TensorView)> {
-    let a: Vec<f32> = (0..shape.m * shape.k)
+/// 确定性输入：sin 激活 `[M,K]` + cos 权重 `[K,N]`（f32 或按族 codec 打包），避免零值掩盖相对偏差。
+fn row_inputs(case: ShapeCase) -> Result<(TensorView, TensorView)> {
+    let a: Vec<f32> = (0..case.m * case.k)
         .map(|i| (i as f32 * 0.3).sin() * 0.8)
         .collect();
-    let b: Vec<f32> = (0..shape.k * shape.n)
+    let b: Vec<f32> = (0..case.k * case.n)
         .map(|i| (i as f32 * 0.5).cos() * 0.7)
         .collect();
-    let av = f32_view_on(DeviceId::cpu(), &[shape.m, shape.k], &a)?;
-    let bv = f32_view_on(DeviceId::cpu(), &[shape.k, shape.n], &b)?;
-    Ok((av, bv))
+    let a = f32_view_on(DeviceId::cpu(), &[case.m, case.k], &a)?;
+    let b = match case.weight {
+        None => f32_view_on(DeviceId::cpu(), &[case.k, case.n], &b)?,
+        Some(dtype) => quant_weight_on(dtype, &b, &[case.k, case.n])?,
+    };
+    Ok((a, b))
 }
 
 /// 汇总一组张量报告的全局最大绝对 / 相对偏差。
@@ -161,15 +202,17 @@ fn aggregate(reports: &[CompareReport]) -> (f64, f64) {
     })
 }
 
-/// 跑单栈单形状：选核命中厂商精确键才双跑对账，否则记跳过；cpu 基线直接双跑自洽。
+/// 跑单栈单行：选核键取权重槽精度，命中厂商精确键才双跑对账，否则记跳过；cpu 基线直接双跑自洽。
+/// 量化行容差按族分档注入比对器，f32 行沿用比对器默认档。
 fn check_stack(
     ctx: &Context,
     dispatcher: &Dispatcher,
     oracle: &Dispatcher,
     device: &DeviceId,
-    shape: ShapeCase,
+    case: ShapeCase,
 ) -> RowStatus {
-    let (a, b) = match matmul_inputs(shape) {
+    let key = case.weight.unwrap_or(DType::F32);
+    let (a, b) = match row_inputs(case) {
         Ok(v) => v,
         Err(e) => {
             return RowStatus::Failed {
@@ -184,7 +227,7 @@ fn check_stack(
     let candidate = match dispatcher.select(
         OpKind::Matmul,
         device.clone(),
-        DType::F32,
+        key,
         MemoryLayout::RowMajor,
         &inputs,
     ) {
@@ -205,7 +248,7 @@ fn check_stack(
     let oracle_kernel = match oracle.select(
         OpKind::Matmul,
         DeviceId::cpu(),
-        DType::F32,
+        key,
         MemoryLayout::RowMajor,
         &inputs,
     ) {
@@ -224,7 +267,7 @@ fn check_stack(
         oracle_kernel.as_ref(),
         candidate.as_ref(),
         &inputs,
-        None,
+        case.weight.map(ToleranceSpec::for_dtype),
     ) {
         Ok(reports) => {
             let (max_abs, max_rel) = aggregate(&reports);
@@ -256,29 +299,31 @@ fn check_stack(
     }
 }
 
-/// 跑完整跨后端矩阵：主机参考档自洽基线 + 各已编译后端栈逐形状对账。
+/// 跑完整跨后端矩阵：主机参考档自洽基线 + 各已编译后端栈逐行对账。
 pub(crate) fn run_matrix(ctx: &Context, dispatcher: &Dispatcher) -> Result<CrossReport> {
-    let shapes = load_shapes().map_err(FrameError::InvalidState)?;
+    let cases = load_cases().map_err(FrameError::InvalidState)?;
     let oracle = verify::reference_dispatcher();
     let mut report = CrossReport::default();
 
     // 主机参考档自洽基线：同一 oracle 双跑，锁定矩阵比对通路在无 GPU 时成立。
-    for &shape in shapes.iter() {
-        let status = check_stack(ctx, &oracle, &oracle, &DeviceId::cpu(), shape);
+    for &case in cases.iter() {
+        let status = check_stack(ctx, &oracle, &oracle, &DeviceId::cpu(), case);
         report.rows.push(CrossRow {
             backend: "cpu-reference".into(),
-            shape: [shape.m, shape.k, shape.n],
+            shape: [case.m, case.k, case.n],
+            weight: case.weight,
             status,
         });
     }
 
     for (device, _factory) in backend_factories() {
         let backend = device.to_string();
-        for &shape in shapes.iter() {
-            let status = check_stack(ctx, dispatcher, &oracle, &device, shape);
+        for &case in cases.iter() {
+            let status = check_stack(ctx, dispatcher, &oracle, &device, case);
             report.rows.push(CrossRow {
                 backend: backend.clone(),
-                shape: [shape.m, shape.k, shape.n],
+                shape: [case.m, case.k, case.n],
+                weight: case.weight,
                 status,
             });
         }
@@ -305,6 +350,7 @@ mod tests {
         report.rows.push(CrossRow {
             backend: "gpu:nvidia:0".into(),
             shape: [2, 3, 2],
+            weight: None,
             status: RowStatus::Skipped {
                 reason: "bridge absent".into(),
             },
@@ -317,6 +363,7 @@ mod tests {
         report.rows.push(CrossRow {
             backend: "gpu:nvidia:0".into(),
             shape: [16, 16, 16],
+            weight: None,
             status: RowStatus::Failed {
                 reason: "diverges from oracle".into(),
                 max_abs: 0.5,
@@ -331,8 +378,54 @@ mod tests {
         let ctx = Context::from_profile(&profile);
         let dispatcher = verify::reference_dispatcher();
         let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
-        let shape = ShapeCase { m: 2, k: 3, n: 2 };
-        let status = check_stack(&ctx, &dispatcher, &dispatcher, &gpu, shape);
+        let case = ShapeCase {
+            m: 2,
+            k: 3,
+            n: 2,
+            weight: None,
+        };
+        let status = check_stack(&ctx, &dispatcher, &dispatcher, &gpu, case);
         assert!(matches!(status, RowStatus::Skipped { .. }));
+    });
+
+    rstest!(cross_quant_rows_cover_families_on_reference, [] {
+        // 12 个可打包族逐族进入矩阵，参考档基线全部 Matched；族容差经 dual_run 注入生效。
+        let profile = crate::unit::fixture_profile();
+        let ctx = Context::from_profile(&profile);
+        let dispatcher = assemble_dispatcher(&profile);
+        let report = run_matrix(&ctx, &dispatcher).expect("cross matrix runs");
+        let quant: Vec<_> = report.rows.iter().filter(|row| row.weight.is_some()).collect();
+        assert_eq!(quant.len(), 12, "12 packable families enter the matrix");
+        assert!(
+            quant
+                .iter()
+                .all(|row| matches!(row.status, RowStatus::Matched { .. })),
+            "{}",
+            report.summary()
+        );
+        for dtype in [DType::Q8_0, DType::Q5_1, DType::Q4_K, DType::Q6_K] {
+            assert!(quant.iter().any(|row| row.weight == Some(dtype)), "{dtype} row missing");
+        }
+
+        // 选核硬断言：量化键必须命中参考量化内核而非 f32 兜底——同核双跑天然 Matched，不能自证路由。
+        let oracle = verify::reference_dispatcher();
+        let (a, b) = row_inputs(ShapeCase {
+            m: 1,
+            k: 256,
+            n: 16,
+            weight: Some(DType::Q6_K),
+        })
+        .expect("quant inputs");
+        let inputs = [a, b];
+        let kernel = oracle
+            .select(
+                OpKind::Matmul,
+                DeviceId::cpu(),
+                DType::Q6_K,
+                MemoryLayout::RowMajor,
+                &inputs,
+            )
+            .expect("quant kernel selected");
+        assert_eq!(kernel.def().name, "reference_quant_matmul");
     });
 }

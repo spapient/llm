@@ -5479,7 +5479,7 @@ mod tests {
     });
 
     crate::rstest!(reference_quant_matmul_packable_families_roundtrip, [] {
-        // 10 个可打包族逐档走参考档解码融合乘加：权重解码回环值与 f32 参考 matmul 容差内。
+        // 12 个可打包族逐档走参考档解码融合乘加：权重解码回环值与 f32 参考 matmul 容差内。
         let packable = [
             DType::Q8_0,
             DType::Q4_0,
@@ -5489,7 +5489,9 @@ mod tests {
             DType::Q8_1,
             DType::Q2_K,
             DType::Q3_K,
+            DType::Q4_K,
             DType::Q5_K,
+            DType::Q6_K,
             DType::Q8_K,
         ];
         let ctx = crate::test::fixture_cpu_ctx();

@@ -1,0 +1,239 @@
+# 量化精度深度闭环审计（2026-12-04）
+
+- 仓根：`/Users/fei/Documents/llm`（MBP，default 零后端）
+- 归档起点：`e7f1d73`；巡检时 HEAD `12c3ec6`（期间 30 个并发提交，未删除任何测试名 / 公开项 / 函数名，见第 11 节）。量化闭环文件已限定路径提交；`driver.rs` 的并发在途重构未入提交。锚点以磁盘为准，`python3 docs/audit/quant/drift_scan.py` 可复核。
+- 目标：codec 编解码回环与参考档量化乘加对拍 oracle 逐级闭合；本轮补齐仅剩 decode-only 的 Q4_K / Q6_K 块内打包编码，使 12 个 codec 族全部具备打包回环并纳入参考档 GEMM 对拍矩阵。
+
+## 1. 回归基线
+
+| 套件 | 结果 | 备注 |
+| --- | --- | --- |
+| `cargo test --lib` | 1147 passed / 0 failed / 7 ignored | codec 回环 +4 纳入两族；精度底线 +1 |
+| `cargo test -p testkit` | 173 passed / 0 failed / 22 ignored | 跨后端矩阵量化行复原 +1，全绿 |
+| 编译警告 | lib / testkit 均 0 warning | 未引入 `unsafe` |
+
+## 2. 已闭合项（逐文件锚点，行号以磁盘为准）
+
+### 2.1 codec 注册表 — `src/dtype/codec.rs`
+
+12 个量化族全部注册 `quantize_block` 槽位（无 decode-only 族）：
+
+`Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K`。
+
+注册表 `CODECS` 见 1230–1264；块元数据测试 `codec_block_metadata_registered` @1288。
+
+### 2.2 本轮 Q4_K / Q6_K 打包闭环
+
+| 符号 | 行号 | 职责 |
+| --- | --- | --- |
+| `qu_q4_k` | 1075 | Q4_K 打包：8 组×32 联合尺度/零点搜索，12B 6-bit 尺度零点 + 128B nibble 写回；复用 `make_qkx2_quants` @564（nmax=15, rmin=-0.5, rdelta=0.1, nstep=15, use_mad=false） |
+| `make_q6_quants` | 1107 | Q6_K 对称 6-bit 码域 [-32,31]；ggml `make_qx_quants` 同构加权 LS 尺度搜索（见第 8 节） |
+| `qu_q6_k` | 1130 | Q6_K 打包：16 组×16 量化 → 超块尺度 d（f16[208]）+ 16 i8 组尺度（[192,208)）→ 码位偏移 +32 → ql/qh 位平面写回 |
+| 注册槽位 | 1240 / 1241 | `de_q4_k`+`Some(qu_q4_k)`；`de_q6_k`+`Some(qu_q6_k)` |
+
+块布局：
+
+- Q4_K：144B/256；`d`/`dmin` f16 [0,4)；12B 6-bit 尺度零点 [4,16)；128B nibble [16,144)。
+- Q6_K：210B/256；`ql` [0,128) 低 4 位；`qh` [128,192) 高 2 位；`scales` [192,208) 16 i8；`d` f16 [208,210)。
+
+**既有解码缺陷修复（非打包引入）**：`de_q6_k` @763 中 q1/q2 低位原直接取整字节、漏 `& 0xF` 屏蔽，高 nibble 串入码域；既有全零块手填夹具未暴露。补两处掩码 @776–778 后前四元素精确还原，codec 27 用例全绿。
+
+回环测试清单（三处方族数组均已纳入两族）：
+
+- `kquant_roundtrip_zero_block` @1518（全零块回零 <1e-6）
+- `kquant_roundtrip_reconstructs_pattern` @1529（`((i%17)-8)*0.25` 模式重建）
+- `quantize_dequant_batch_roundtrip_packable_families` @1616（两块 512 值批量打包→解码闭环）
+
+### 2.3 参考档量化对拍 — `src/reference.rs`
+
+当前工作树参考档量化内核**仅 `RefQuantMatmul`**；`RefQuantGemv` / `ref-qgemv` 已不在工作树（gemv 侧仅 f32 `ref-gemv` 兜底）。
+
+| 符号 | 行号 | 职责 |
+| --- | --- | --- |
+| `RefQuantMatmul` | 3005 | 槽序 `[activation f32 M×K, weight quant K×N]`；激活非 f32 / 权重无 codec 注册显式拒绝 |
+| 权重解包 | 3036 | `codec::dequant` 整块物化解包为 f32，再走主机 `matmul` |
+| `read_view` | 943 | 行主序连续快速路径 + 通用坐标路径；按存储 dtype 解码窄化 |
+| 工厂登记 | 4888 | `("ref-qmatmul", RefQuantMatmul)` |
+
+对拍用例：
+
+- `reference_quant_matmul_numeric` @5459：逐元素绝对误差 <0.25 @5477。
+- `reference_quant_matmul_packable_families_roundtrip` @5481：12 族打包权重解码回环值与 f32 参考 matmul 逐元素差 <1.0 @5515。
+- `reference_quant_matmul_rejects_non_quant_weight` @5520。
+
+### 2.4 容差口径 — `src/profile.rs`
+
+| 符号 | 行号 | 职责 |
+| --- | --- | --- |
+| `ToleranceSpec` | 315 | `atol` / `rtol`；`resolve` 档案显式条目优先，未声明回退 `for_dtype` |
+| `for_dtype` | 334 | codec 注册族统一回退档 `atol=1e-2, rtol=1e-3`（356–359）；整数/布尔逐位精确 |
+
+> 早期紧(0.25)/中(0.5)/松(1.0)三档分档在当前磁盘已被并发回流统一为 codec 基线档；测试侧仍按用例局部收紧（numeric 0.25、packable 1.0）。
+
+### 2.5 档案登记
+
+- `.cargo/device/registry.toml:36`：`ref-qmatmul` dtypes 12 族（含 `q4_k`, `q6_k`）。
+- `.cargo/device/operators.toml:47`：`matmul` 精度集合 12 族。
+- `src/device/registry.rs`：`ref-qmatmul` dtypes 断言 vec @1840–1852；档案计数断言 @1825–1835：**kernels 40 / native 33 / native fallback 30 / native exact 3**。
+
+### 2.6 跨后端矩阵量化权重行 — `testkit/src/cross.rs`
+
+并发重构一度移除量化行（矩阵退化为 f32-only）；第 10 节按现行 `verify::dual_run` 结构复原。
+
+| 符号 | 行号 | 职责 |
+| --- | --- | --- |
+| `ShapeCase` | 116 | 矩阵行 M×K×N + `weight: Option<DType>`（`None` f32 / `Some(族)` 量化） |
+| `load_cases` | 125 | 装载 `[cross.shapes]` 与 `[cross.quant]`（`dtypes` 列表按族展开）；K 非块长整数倍显式报错 |
+| `row_inputs` | 183 | sin 激活 `[M,K]` + cos 权重 `[K,N]`（f32 或 codec 打包） |
+| `check_stack` | 207 | 选核键取权重槽精度；容差 `ToleranceSpec::for_dtype(族)` 注入 `dual_run`；厂商桥缺失记 `Skipped` |
+| `CrossRow` | 45 | 行记录附 `weight` 族标签，`summary` 输出 `[shape 族]` |
+| `quant_weight_on` | `unit.rs:53` | f32 权重经 `codec::quantize` 打包 → `Storage::from_host` 量化视图 |
+| `cross_quant_rows_cover_families_on_reference` | 391 | 12 族逐族进矩阵且基线 Matched；硬断言量化键命中 `reference_quant_matmul` |
+
+`verify.toml [[cross.quant]]` @51：legacy 六族（k=32）+ K 六族（k=256）两条 `dtypes` 列表，覆盖全部 12 个可打包族。
+
+## 3. 逐族对拍覆盖
+
+12 个可打包族均经参考档解码融合乘加对拍 oracle：
+
+`Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K`。
+
+codec 打包→解码回环 + 参考档 GEMM 权重解码对拍两条链路均闭合；无残留 decode-only 族。
+
+## 4. 残余风险与 P2 清单
+
+| 优先级 | 项 | 现状 | 前置依赖 |
+| --- | --- | --- | --- |
+| P2 | 真机 mmq/mmvq 融合内核 | 工作树 `driver.rs` 当前无 mmq/mmvq 槽位契约段；`reference.rs:3004` 注释保留“后端 mmq/mmvq 留 P2” | 远端桥源码回填 `llm_mmq` / `llm_mmvq`，再补槽位契约与真机双跑对账 |
+| P2 | cross 矩阵真机对账 | 12 族量化行已进矩阵（第 10 节）；零后端下仅参考档自洽 + 缺桥 `Skipped` | 真机栈在位后厂商 mmq 自动进入双跑，无需改矩阵代码 |
+| P2 | Q4_K/Q6_K 进一步精度 | Q6_K 组尺度已升级加权 LS 搜索（+1.80 dB）；Q4_K 已走 `make_qkx2_quants` nstep 搜索 | 真机精度复测后视误差分布再定 |
+| P1-后续 | 厂商工厂量化档分支 | 厂商 matmul 工厂仅接 f32/f16，量化精确键不命中自然回落 | mmq 内核在位后补厂商量化键登记与能力画像 |
+| P2 | gemv 量化 mmvq 档案 | 参考档 gemv 量化内核已不在工作树 | mmvq 内核回填后重建 gemv 量化 dtype 登记 |
+
+## 5. 复现命令
+
+```bash
+cargo test --lib
+cargo test -p testkit
+cargo build --lib && cargo build -p testkit   # 0 warning
+```
+
+## 6. 打包精度与实现说明
+
+- Q4_K 与仓内 `qu_q5_k` 同构（d/dmin f16 + 12B 6-bit 尺度零点 + nibble 权重），复用 `make_qkx2_quants` / `clamp_code` / `scale_min_k4` / `write_f16`，未新增重复尺度搜索主体。
+- Q6_K 为独立有符 6-bit 双平面交织，位映射与 `de_q6_k` 严格对称；参考实现对照 llama.cpp `ggml-quants.c::quantize_row_q6_K_impl` 与 `block_q6_K` 结构。
+- 本轮改动为 codec 打包函数、注册表槽位、档案清单与注释，非后端热路径内核；本机零后端无法闭环真机性能。
+- 未引入 `unsafe`，错误语义沿框架 `Result` 别名。
+
+## 7. 工作树漂移说明
+
+早期归档记录的下列内容在当前磁盘已不成立，本审计以 2026-12-04 磁盘现状为准：`RefQuantGemv` / `ref-qgemv`；`driver.rs` mmq/mmvq 槽位契约段；`reference.rs` `dequant_view` / `f32_activation` / `dequant_weight` 抽象（已内联）；profile 紧/中/松三档容差；41/34/30/4 旧计数；`cross.rs` 量化行（已于第 10 节复原）。差异来自并发回流重构，后续如提交需以本文件锚点重新核对。第 11 节清单对比确认：归档起点之后的并发提交未再删除任何测试名、公开项或函数名。
+
+## 8. 四轮：Q6_K 组尺度加权 LS 搜索 + 12 族精度底线
+
+### 8.1 改动
+
+| 符号 | 行号 | 职责 |
+| --- | --- | --- |
+| `q6_ls_fit` | 1089 | 单次加权 LS 拟合：按 `iscale` 取整夹到 `[-32,31]`，权重 `x²`；返回能量 `(Σw·x·l)²/Σw·l²` 与 LS 尺度 |
+| `make_q6_quants` | 1107 | 以 `-32/max` 为基准，`±0.9` 步内（步长 0.1）搜索能量最优组尺度，对齐 ggml `make_qx_quants`（rmse_type=1）；基准取绝对值最大有符元素，全负组不被整体置零 |
+| `kquant_precision_floor_per_family` | 1674 | 12 族逐族 SQNR 底线（实测 −1 dB 余量），信号 `precision_signal` @1652：伪高弦混合 × 慢变包络，压测超块/组尺度量化 |
+
+### 8.2 实测（同一确定性信号，8 超块）
+
+| 族 | Q8_0 | Q8_1 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q2_K | Q3_K | Q4_K | Q5_K | **Q6_K** | Q8_K |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| SQNR dB | 48.56 | 48.56 | 23.45 | 24.28 | 29.30 | 30.57 | 12.50 | 18.06 | 25.10 | 31.17 | **35.79 → 37.59** | 44.59 |
+| 底线 dB | 47.5 | 47.5 | 22.5 | 23.5 | 28.5 | 29.5 | 11.5 | 17.0 | 24.0 | 30.0 | **36.5** | 43.5 |
+
+Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB 高于改动前 35.79 dB，可拦截尺度搜索退化。
+
+### 8.3 回归
+
+`cargo test --lib` 1147 passed / 0 failed / 7 ignored；`cargo test -p testkit` 172 passed / 0 failed / 22 ignored；lib / testkit 0 warning；未引入 `unsafe`。
+
+## 9. 五轮：K-quant 打包器骨架抽取（减码 / 架构）
+
+### 9.1 抽象边界
+
+测绘 6 个 K-quant 打包器：Q4_K / Q5_K 共享同一"K4 仿射超块"流水线（8 组×32 联合尺度/零点搜索 → 12B 6-bit 尺度/零点 → f16 `d`/`dmin` → 反量化重算码位），仅 `nmax`（15/31）与末段落盘不同；Q2_K / Q3_K / Q6_K / Q8_K 布局各异（nibble 尺度 / hmask / 双平面 / i8），不合并。
+
+| 符号 | 行号 | 职责 |
+| --- | --- | --- |
+| `pack_k4_affine<NMAX>` | 1010 | K4 仿射超块骨架：const 泛型码域上界 + `FnOnce` 落盘闭包注入唯一变化点 |
+| `qu_q4_k` | 1075 | 薄封装：`<15>` + 单 nibble 落盘 `[16,144)` |
+| `qu_q5_k` | 1182 | 薄封装：`<31>` + 第 5 位平面（无分支位运算）+ nibble 落盘 `[48,176)` |
+| `make_q3_quants` | 641 | 删除 `do_rmse=false` 死分支（唯一调用点恒传 `true`），签名去掉布尔参数 |
+
+### 9.2 零漂移验证
+
+重构前后对同一确定性信号（8 超块）打包 Q3_K / Q4_K / Q5_K，落盘字节 `cmp` **逐字节一致**（880 / 1152 / 1408 B）；SQNR 底线、回环三测试、参考档 matmul 对拍全部不变。
+
+### 9.3 减码对账
+
+| 文件 | 重构前 | 重构后 | 差值 |
+| --- | --- | --- | --- |
+| `src/dtype/codec.rs` | 1765 | 1695 | **−70** |
+
+来源：Q4_K 66 行 + Q5_K 81 行 → 骨架 60 行 + 封装 13 + 20 行（−54）；`make_q3_quants` 死分支 −9；注释/空行 −7。回归：lib 1147 / testkit 172，0 failed，0 warning，未引入 `unsafe`。巡检时磁盘 1706 行（较本节记录 +11；12 族 SQNR 复测与 8.2 节逐值一致，见第 11 节）。
+
+## 10. 六轮：跨后端矩阵量化权重行复原（P0 回归修复）
+
+### 10.1 问题
+
+第 7 节记录的并发回流把 `cross.rs` 的量化行一并移除（对 quant 零引用、`unit.rs` 无打包夹具、`verify.toml` 仅 3 条 f32 形状）：矩阵退化为 f32-only，真机 mmq 落地时没有量化对拍入口——这正是"低比特 GEMM / 后端内核生产路径对拍"的基础设施，定级 P0。
+
+### 10.2 复原（贴合现行 `verify::dual_run` 结构）
+
+- 行模型：`ShapeCase.weight: Option<DType>`，同一 `check_stack` 跑 f32 与量化行，不复制对账链路。
+- 配置：`verify.toml [[cross.quant]]` 以 `dtypes` 列表登记，两条覆盖 12 族（legacy k=32 / K k=256）；加载时校验块长整数倍。
+- 路由：选核键取权重槽精度；容差按族 `ToleranceSpec::for_dtype` 注入；`summary` 行附族标签。
+- 夹具：`unit::quant_weight_on` 复原（codec 打包 → `Storage::from_host`）。
+
+### 10.3 验证
+
+- `cross_quant_rows_cover_families_on_reference`：12 族逐族进矩阵、基线全 Matched。
+- **路由硬断言**：基线为 oracle 对 oracle 双跑，同核天然 Matched 不能自证路由；测试另以 Q6_K 键选核，断言命中内核名 `reference_quant_matmul`，排除 f32 兜底假阳性。
+- 回归：lib 1147 / testkit 173，0 failed，0 warning。
+
+### 10.4 增量
+
+`cross.rs` 338 → 430（+92，含测试 +40），`unit.rs` +8，`verify.toml` +14。增量换回真机对拍入口，属必要基础设施，不计入减码目标。
+
+## 11. 七轮：全仓漂移巡检与量化成果固化
+
+### 11.1 动机
+
+前两轮各撞上一次量化工作被并发改写覆盖（参考档量化 gemv 内核与 mmq/mmvq 槽位契约；cross 量化权重行）。本轮不再逐个撞，改为一次性回答"还有哪些能力被静默移除"。
+
+### 11.2 方法
+
+`python3 docs/audit/quant/drift_scan.py`（只读）：校验本归档全部锚点；并把测试名 / 公开项 / 函数名三张清单在「归档起点 `e7f1d73` → HEAD `12c3ec6`（30 个并发提交）→ 工作树」三点间对比。`driver.rs` 电池宏生成的测试名按 `names = (...)` 传入名计入。
+
+### 11.3 结果
+
+| 清单 | 起点 / HEAD / 工作树 | 被删 | 归因 |
+| --- | --- | --- | --- |
+| 测试名 | 1551/1568/1568 | 2 | codec.rs 两项 decode-only 断言，被"12 族全部可打包"取代 |
+| 公开项 | 1877/1880/1881 | 0 | — |
+| 函数名 | 2447/2457/2460 | 7 | 5 个 `run_*` 测试辅助被电池宏吸收；`load_shapes` / `matmul_inputs` 被 `load_cases` / `row_inputs` 取代 |
+
+**并发提交删除数为 0**。唯一的大块变动是 `driver.rs` 的在途宏化重构，逐项复核如下。
+
+### 11.4 `driver.rs` 宏化重构复核（并发在途，未提交）
+
+- 形态：`native_l3!` / `native_l4!` / `dl_ctx!` / `native_battery!`，六栈真机电池收成一份；4396 → 3622 行。
+- 测试名：36 个（六栈 × 配置事实源 / 缓冲回环 / 索引 GEMM / f32 矩阵乘 / fp16 矩阵乘 / 生产装配）逐栈同名保留。
+- 参数：容差（metal 1e-4，其余 1e-3）、形状档、输入生成器、hgemm 形状、符号映射、opencl 装配门控，与原测试体逐项一致。
+- 编译闭合：`cargo check --lib --tests` 在 cuda / musa / opencl / vulkan / sycl / metal / rocm / backends-all 八种配置下全部通过，0 warning。
+- 唯一语义差：MUSA hgemm 输入信号系数由 0.3 / 0.5 统一为 0.371 / 0.523（形状 3×4×2 与容差不变），真机通过与否待 sha1 复测。
+
+### 11.5 codec 数值复核
+
+归档记录 `codec.rs` 1695 行，磁盘 1706 行，锚点整体后移 +3 / +7 / +13。临时探针复测 12 族 SQNR：48.56 / 48.56 / 23.45 / 24.28 / 29.30 / 30.57 / 12.50 / 18.06 / 25.10 / 31.17 / 37.59 / 44.59 dB，与 8.2 节逐值一致，数值路径未变（探针已删除）。全文锚点已按磁盘重排。
+
+### 11.6 固化
+
+`RefQuantGemv`、`llm_mmq`、`ref-qgemv` 在 git 历史中从未出现——此前两次丢失的都是未提交工作被覆盖。本轮将量化闭环文件与本归档限定路径提交（`quant:` 前缀），`driver.rs` 的并发在途重构不入本次提交。
+
+回归：lib 1147 / testkit 173，0 failed，0 warning。

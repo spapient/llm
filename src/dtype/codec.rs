@@ -638,22 +638,14 @@ fn make_qkx2_quants(
 }
 
 /// 对称 3-bit 分组尺度搜索（对齐 ggml `make_q3_quants`，RMSE 迭代择优）。
-fn make_q3_quants(x: &[f32], l: &mut [i8], do_rmse: bool) -> f32 {
+fn make_q3_quants(x: &[f32], l: &mut [i8]) -> f32 {
     let nmax = 4;
     let max = max_abs_signed(x);
-    let max_abs = max.abs();
-    if max_abs < 1e-15 {
+    if max.abs() < 1e-15 {
         l.fill(0);
         return 0.0;
     }
     let iscale = -nmax as f32 / max;
-    if !do_rmse {
-        for (i, &v) in x.iter().enumerate() {
-            let q = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
-            l[i] = (q + nmax) as i8;
-        }
-        return 1.0 / iscale;
-    }
     let mut w2 = [0.0f32; 16];
     for (i, &v) in x.iter().enumerate() {
         w2[i] = v * v;
@@ -747,7 +739,6 @@ fn pair_scale(d: f32, dmin: f32, scales: &[u8], is: usize) -> ((f32, f32), (f32,
 }
 
 /// `Q4_K`：`d`/`dmin`(各 f16) + 12B 6-bit 尺度/零点 + 128B 4-bit 权重；144B/块。
-/// 迭代最优量化打包留 P2。
 fn de_q4_k(block: &[u8], out: &mut [f32]) -> Result<()> {
     let d = read_f16(block, 0)?;
     let dmin = read_f16(block, 2)?;
@@ -782,8 +773,11 @@ fn de_q6_k(block: &[u8], out: &mut [f32]) -> Result<()> {
         let out_base = half * 128;
         for l in 0..32 {
             let is = l / 16;
-            let q1 = code(ql[ql_base + l], (qh[qh_base + l] & 3) << 4);
-            let q2 = code(ql[ql_base + l + 32], ((qh[qh_base + l] >> 2) & 3) << 4);
+            let q1 = code(ql[ql_base + l] & 0xF, (qh[qh_base + l] & 3) << 4);
+            let q2 = code(
+                ql[ql_base + l + 32] & 0xF,
+                ((qh[qh_base + l] >> 2) & 3) << 4,
+            );
             let q3 = code(ql[ql_base + l] >> 4, ((qh[qh_base + l] >> 4) & 3) << 4);
             let q4 = code(ql[ql_base + l + 32] >> 4, ((qh[qh_base + l] >> 6) & 3) << 4);
             out[out_base + l] = d * scales[sc_base + is] as i8 as f32 * q1 as f32;
@@ -928,11 +922,7 @@ fn qu_q3_k(values: &[f32], out: &mut [u8]) -> Result<()> {
     let mut l = [0i8; 256];
     let mut scales = [0.0f32; 16];
     for j in 0..16 {
-        scales[j] = make_q3_quants(
-            &values[16 * j..16 * j + 16],
-            &mut l[16 * j..16 * j + 16],
-            true,
-        );
+        scales[j] = make_q3_quants(&values[16 * j..16 * j + 16], &mut l[16 * j..16 * j + 16]);
     }
     let max_scale = max_abs_signed(&scales);
     out[96..108].fill(0);
@@ -1015,31 +1005,33 @@ fn de_q5_k(block: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-fn qu_q5_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+/// K4 仿射超块骨架（Q4_K / Q5_K 共用）：8 组×32 联合尺度/零点搜索 → 12B 6-bit 尺度/零点 →
+/// f16 `d`/`dmin` → 以反量化步长重算码位；末段码位落盘由 `pack` 决定，`NMAX` 为组内码域上界。
+fn pack_k4_affine<const NMAX: u8>(
+    values: &[f32],
+    out: &mut [u8],
+    pack: impl FnOnce(&mut [u8], &[u8; 256]),
+) -> Result<()> {
     let mut l = [0u8; 256];
     let mut laux = [0u8; 32];
-    let mut mins = [0.0f32; 8];
-    let mut scales = [0.0f32; 8];
-    let mut weights = [0.0f32; 32];
+    let (mut scales, mut mins, mut weights) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 32]);
     for j in 0..8 {
         let x = &values[32 * j..32 * j + 32];
         let av_x = (x.iter().map(|v| v * v).sum::<f32>() / 32.0).sqrt();
         for (w, &v) in weights.iter_mut().zip(x) {
             *w = av_x + v.abs();
         }
-        let (scale, min) = make_qkx2_quants(
+        (scales[j], mins[j]) = make_qkx2_quants(
             x,
             &weights,
             &mut l[32 * j..32 * j + 32],
             &mut laux,
-            31,
+            NMAX as i32,
             -0.5,
             0.1,
             15,
             false,
         );
-        scales[j] = scale;
-        mins[j] = min;
     }
     let max_scale = scales.iter().copied().fold(0.0, f32::max);
     let max_min = mins.iter().copied().fold(0.0, f32::max);
@@ -1071,30 +1063,136 @@ fn qu_q5_k(values: &[f32], out: &mut [u8]) -> Result<()> {
         if dl != 0.0 {
             let ml = min * m as f32;
             for ii in 0..32 {
-                l[32 * j + ii] = clamp_code((values[32 * j + ii] + ml) / dl, 31);
+                l[32 * j + ii] = clamp_code((values[32 * j + ii] + ml) / dl, NMAX);
             }
         }
     }
-    out[16..48].fill(0);
-    let (mut u1, mut u2) = (1u8, 2u8);
-    for chunk in (0..256).step_by(64) {
-        for slot in 0..32 {
-            let mut l1 = l[chunk + slot];
-            if l1 > 15 {
-                l1 -= 16;
-                out[16 + slot] |= u1;
+    pack(out, &l);
+    Ok(())
+}
+
+/// `Q4_K` 打包：K4 仿射超块 + 单 nibble 权重落盘 `[16,144)`。
+fn qu_q4_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    pack_k4_affine::<15>(values, out, |out, l| {
+        for chunk in (0..256).step_by(64) {
+            for slot in 0..32 {
+                let l1 = l[chunk + slot] & 0xF;
+                let l2 = l[chunk + 32 + slot] & 0xF;
+                out[16 + chunk / 2 + slot] = l1 | (l2 << 4);
             }
-            let mut l2 = l[chunk + slot + 32];
-            if l2 > 15 {
-                l2 -= 16;
-                out[16 + slot] |= u2;
-            }
-            out[48 + chunk / 2 + slot] = l1 | (l2 << 4);
         }
-        u1 <<= 2;
-        u2 <<= 2;
+    })
+}
+
+/// 单次加权最小二乘拟合：按 `iscale` 取整并夹到 `[-32,31]`，权重 `x²`（突出大幅值元素）；
+/// 返回 `(Σw·x·l)²/Σw·l²` 能量与 LS 尺度 `Σw·x·l/Σw·l²`。能量最大等价于加权 MSE 最小。
+fn q6_ls_fit(x: &[f32], iscale: f32) -> (f64, f32) {
+    let (mut sumlx, mut suml2) = (0.0f32, 0.0f32);
+    for &v in x {
+        let q = nearest_int(iscale * v).clamp(-32, 31) as f32;
+        let w = v * v;
+        sumlx += w * v * q;
+        suml2 += w * q * q;
+    }
+    if suml2 <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let energy = (sumlx as f64).powi(2) / suml2 as f64;
+    (energy, sumlx / suml2)
+}
+
+/// 对称 6-bit 分组量化（对齐 ggml `make_qx_quants` rmse_type=1）：以 `-32/max` 为基准，在 `±0.9`
+/// 步内（步长 0.1）搜索加权 LS 最优组尺度，码域 `[-32,31]`；返回组尺度（`x ≈ scale·l`）。
+/// 基准取绝对值最大的有符元素，全负组不会像参考实现那样被整体置零。
+fn make_q6_quants(x: &[f32], l: &mut [i8]) -> f32 {
+    let max = max_abs_signed(x);
+    if max.abs() < 1e-8 {
+        l.fill(0);
+        return 0.0;
+    }
+    let (mut best_iscale, mut best, mut scale) = (-32.0 / max, 0.0f64, 0.0f32);
+    for step in -9..=9 {
+        let iscale = -(32.0 + 0.1 * step as f32) / max;
+        let (energy, ls) = q6_ls_fit(x, iscale);
+        if energy > best {
+            best = energy;
+            scale = ls;
+            best_iscale = iscale;
+        }
+    }
+    for (slot, &v) in l.iter_mut().zip(x) {
+        *slot = nearest_int(best_iscale * v).clamp(-32, 31) as i8;
+    }
+    scale
+}
+
+/// `Q6_K` 打包：16 组×16 有符 6-bit，`ql`(128B 低 4 位) + `qh`(64B 高 2 位) + 16B i8 尺度 + f16 超块尺度；布局对齐 `de_q6_k`。
+fn qu_q6_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    let mut l = [0i8; 256];
+    let mut scales = [0.0f32; 16];
+    for ib in 0..16 {
+        scales[ib] = make_q6_quants(
+            &values[16 * ib..16 * ib + 16],
+            &mut l[16 * ib..16 * ib + 16],
+        );
+    }
+    let max_abs = scales.iter().copied().fold(0.0f32, |m, s| m.max(s.abs()));
+    if max_abs < 1e-8 {
+        out.fill(0);
+        write_f16(out, 208, 0.0);
+        return Ok(());
+    }
+    let max_scale = scales
+        .iter()
+        .copied()
+        .fold(0.0f32, |m, s| if s.abs() == max_abs { s } else { m });
+    let iscale = -128.0 / max_scale;
+    write_f16(out, 208, 1.0 / iscale);
+    let d = read_f16(out, 208)?;
+    for ib in 0..16 {
+        let sc = nearest_int(iscale * scales[ib]).clamp(-128, 127) as i8;
+        out[192 + ib] = sc as u8;
+        let dj = d * sc as f32;
+        if dj != 0.0 {
+            for ii in 0..16 {
+                let q = nearest_int(values[16 * ib + ii] / dj).clamp(-32, 31);
+                l[16 * ib + ii] = (q + 32) as i8;
+            }
+        }
+    }
+    for j in (0..256).step_by(128) {
+        for slot in 0..32 {
+            let q1 = (l[j + slot] & 0xF) as u8;
+            let q2 = (l[j + slot + 32] & 0xF) as u8;
+            let q3 = (l[j + slot + 64] & 0xF) as u8;
+            let q4 = (l[j + slot + 96] & 0xF) as u8;
+            out[j / 2 + slot] = q1 | (q3 << 4);
+            out[j / 2 + 32 + slot] = q2 | (q4 << 4);
+            let qh = ((l[j + slot] >> 4) & 3)
+                | (((l[j + slot + 32] >> 4) & 3) << 2)
+                | (((l[j + slot + 64] >> 4) & 3) << 4)
+                | (((l[j + slot + 96] >> 4) & 3) << 6);
+            out[128 + j / 4 + slot] = qh as u8;
+        }
     }
     Ok(())
+}
+
+/// `Q5_K` 打包：K4 仿射超块 + 第 5 位平面 `[16,48)` + nibble 权重 `[48,176)`。
+fn qu_q5_k(values: &[f32], out: &mut [u8]) -> Result<()> {
+    pack_k4_affine::<31>(values, out, |out, l| {
+        out[16..48].fill(0);
+        let (mut u1, mut u2) = (1u8, 2u8);
+        for chunk in (0..256).step_by(64) {
+            for slot in 0..32 {
+                let (l1, l2) = (l[chunk + slot], l[chunk + slot + 32]);
+                out[16 + slot] |= u1 * (l1 >> 4) | u2 * (l2 >> 4);
+                out[48 + chunk / 2 + slot] = (l1 & 0xF) | ((l2 & 0xF) << 4);
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    })
 }
 
 /// `Q8_K`：`d`(f32) + `qs`(256 i8) + `bsums`(16 i16，配对求和)；292B/块。
@@ -1139,8 +1237,8 @@ static CODECS: [&'static dyn QuantCodec; 12] = [
         Layout::sym_i8(2, 32, None, 127.0),
     ),
     &legacy(DType::Q4_0, 32, 18, 4, 0, Layout::sym_nibble(2, 8.0, 8.0)),
-    &custom(DType::Q4_K, 256, 144, 4, 0, de_q4_k, None),
-    &custom(DType::Q6_K, 256, 210, 6, 0, de_q6_k, None),
+    &custom(DType::Q4_K, 256, 144, 4, 0, de_q4_k, Some(qu_q4_k)),
+    &custom(DType::Q6_K, 256, 210, 6, 0, de_q6_k, Some(qu_q6_k)),
     &legacy(DType::Q4_1, 32, 20, 4, 0, Layout::aff_nibble(4, 2, 15.0)),
     &legacy(
         DType::Q5_0,
@@ -1359,17 +1457,6 @@ mod tests {
         assert!((out[32] + 32.0).abs() < 1e-6);
     });
 
-    crate::rstest!(kquant_quantize_explicitly_unsupported, [] {
-        let mut packed = vec![0u8; 144];
-        let result = codec(DType::Q4_K)
-            .expect("q4_k")
-            .quantize_block(&[0.0; 256], &mut packed);
-        assert!(matches!(
-            result,
-            Err(FrameError::UnsupportedDtype("q4_k"))
-        ));
-    });
-
     crate::rstest!(q4_1_dequant_low_high_nibbles, [] {
         // d = 1.0，m = 0；qs[0] 低 nibble 4 → elem0，高 nibble 2 → elem16。
         let mut block = vec![0u8; 20];
@@ -1429,7 +1516,7 @@ mod tests {
     });
 
     crate::rstest!(kquant_roundtrip_zero_block, [] {
-        for dtype in [DType::Q2_K, DType::Q3_K, DType::Q5_K, DType::Q8_K] {
+        for dtype in [DType::Q2_K, DType::Q3_K, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::Q8_K] {
             let codec = codec(dtype).expect("registered codec");
             let mut block = vec![0u8; codec.block_bytes()];
             encode(dtype, &[0.0; 256], &mut block);
@@ -1445,7 +1532,7 @@ mod tests {
             *slot = ((i % 17) as f32 - 8.0) * 0.25;
         }
         let amp = values.iter().map(|v| v.abs()).fold(0.0, f32::max);
-        for dtype in [DType::Q2_K, DType::Q3_K, DType::Q5_K, DType::Q8_K] {
+        for dtype in [DType::Q2_K, DType::Q3_K, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::Q8_K] {
             let codec = codec(dtype).expect("registered codec");
             let mut block = vec![0u8; codec.block_bytes()];
             encode(dtype, &values, &mut block);
@@ -1527,7 +1614,7 @@ mod tests {
     });
 
     crate::rstest!(quantize_dequant_batch_roundtrip_packable_families, [] {
-        // 已实现块内量化的 10 族：批量打包 → 解码闭环，回环值落在量化误差宽限内。
+        // 已实现块内量化的 12 族：批量打包 → 解码闭环，回环值落在量化误差宽限内。
         let packable = [
             DType::Q8_0,
             DType::Q4_0,
@@ -1537,7 +1624,9 @@ mod tests {
             DType::Q8_1,
             DType::Q2_K,
             DType::Q3_K,
+            DType::Q4_K,
             DType::Q5_K,
+            DType::Q6_K,
             DType::Q8_K,
         ];
         for dtype in packable {
@@ -1559,19 +1648,59 @@ mod tests {
         }
     });
 
+    /// 确定性权重信号：伪高弦混合 × 慢变包络，使超块内各组幅值不均，压测超块尺度与组尺度量化。
+    fn precision_signal(blocks: usize) -> Vec<f32> {
+        (0..256 * blocks)
+            .map(|i| {
+                let t = i as f32;
+                let envelope = 1.0 + 0.9 * (t * 0.021).sin();
+                let wave = 0.7 * (t * 0.371).sin() + 0.3 * (t * 1.137).sin() * (t * 0.043).cos();
+                wave * envelope * (1.0 + 3.0 * (i / 256) as f32 / blocks as f32)
+            })
+            .collect()
+    }
+
+    /// 量化 SQNR（dB）：`10·log10(Σx² / Σ(x−x̂)²)`。
+    fn sqnr_db(x: &[f32], y: &[f32]) -> f64 {
+        let signal = x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        let noise = x
+            .iter()
+            .zip(y)
+            .map(|(a, b)| ((*a - *b) as f64).powi(2))
+            .sum::<f64>();
+        10.0 * (signal / noise).log10()
+    }
+
+    crate::rstest!(kquant_precision_floor_per_family, [] {
+        // 12 族打包精度底线（实测 −1 dB 余量）：逐族 SQNR 不低于登记值，锁定尺度搜索与码位映射不退化。
+        let floors: [(DType, f64); 12] = [
+            (DType::Q8_0, 47.5),
+            (DType::Q4_0, 22.5),
+            (DType::Q4_1, 23.5),
+            (DType::Q5_0, 28.5),
+            (DType::Q5_1, 29.5),
+            (DType::Q8_1, 47.5),
+            (DType::Q2_K, 11.5),
+            (DType::Q3_K, 17.0),
+            (DType::Q4_K, 24.0),
+            (DType::Q5_K, 30.0),
+            (DType::Q6_K, 36.5),
+            (DType::Q8_K, 43.5),
+        ];
+        let x = precision_signal(8);
+        for (dtype, floor) in floors {
+            let packed = quantize(dtype, &x).expect("packable family must encode");
+            let mut y = vec![0.0f32; x.len()];
+            dequant(dtype, &packed, &mut y).expect("packed round-trips decode");
+            let db = sqnr_db(&x, &y);
+            assert!(db >= floor, "{dtype:?} sqnr {db:.2} dB < floor {floor} dB");
+        }
+    });
+
     crate::rstest!(quantize_entry_rejects_non_integer_blocks, [] {
         // 元素数不足一块时显式形状错误，不静默截断尾部。
         let values = vec![0.1f32; 31];
         let result = crate::dtype::codec::quantize(DType::Q8_0, &values);
         assert!(matches!(result, Err(FrameError::Format { .. })));
-    });
-
-    crate::rstest!(quantize_entry_unsupported_for_decode_only_families, [] {
-        // Q4_K / Q6_K 仅解码在位（qu=None），批量打包显式不支持，不伪装可打包。
-        for dtype in [DType::Q4_K, DType::Q6_K] {
-            let values = vec![0.1f32; 256];
-            let result = crate::dtype::codec::quantize(dtype, &values);
-            assert!(matches!(result, Err(FrameError::UnsupportedDtype { .. })));
-        }
     });
 }

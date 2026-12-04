@@ -1,0 +1,258 @@
+{
+  "date": "2026-12-04",
+  "kind": "quant-precision-closure",
+  "audit_origin_commit": "e7f1d73",
+  "inspected_head": "12c3ec6",
+  "worktree": "量化闭环文件已限定路径提交（quant: 前缀）；src/device/driver.rs 存在并发在途的宏化重构，未提交、不入本次提交。锚点以磁盘为准，python3 docs/audit/quant/drift_scan.py 可复核",
+  "regression": {
+    "lib": {
+      "passed": 1147,
+      "failed": 0,
+      "ignored": 7
+    },
+    "testkit": {
+      "passed": 173,
+      "failed": 0,
+      "ignored": 22
+    },
+    "new_warnings": 0
+  },
+  "packable_families": [
+    "Q8_0",
+    "Q4_0",
+    "Q4_1",
+    "Q5_0",
+    "Q5_1",
+    "Q8_1",
+    "Q2_K",
+    "Q3_K",
+    "Q4_K",
+    "Q5_K",
+    "Q6_K",
+    "Q8_K"
+  ],
+  "decode_only_families": [],
+  "tolerance": {
+    "rtol_default": 0.001,
+    "profile_baseline_codec": {
+      "atol": 0.01,
+      "rtol": 0.001,
+      "note": "ToleranceSpec::for_dtype 对 codec 注册族统一回退档；早期紧/中/松三档分档已被并发回流统一为基线档"
+    },
+    "test_side": {
+      "numeric_per_element": "0.25 (reference_quant_matmul_numeric@5477)",
+      "packable_families": "1.0 逐元素 (reference_quant_matmul_packable_families_roundtrip@5515)"
+    }
+  },
+  "archive_counts": {
+    "kernels": 40,
+    "native": 33,
+    "native_fallback": 30,
+    "native_exact": 3
+  },
+  "anchors": {
+    "codec.rs": {
+      "registry_table": 1230,
+      "de_q4_k": 742,
+      "de_q6_k": 763,
+      "de_q6_k_low_nibble_mask_fix": 776,
+      "make_qkx2_quants": 564,
+      "qu_q4_k": 1075,
+      "make_q6_quants": 1107,
+      "qu_q6_k": 1130,
+      "test_zero_block": 1518,
+      "test_reconstruct_pattern": 1529,
+      "test_batch_packable": 1616,
+      "test_block_metadata": 1288,
+      "q6_ls_fit": 1089,
+      "test_precision_floor": 1674,
+      "test_precision_signal": 1652,
+      "qu_q5_k": 1182,
+      "qu_q2_k": 822,
+      "qu_q3_k": 921,
+      "qu_q8_k": 1207,
+      "pack_k4_affine": 1010,
+      "make_q3_quants": 641
+    },
+    "reference.rs": {
+      "read_view": 943,
+      "RefQuantMatmul": 3005,
+      "weight_dequant": 3036,
+      "factory_ref_qmatmul": 4888,
+      "test_numeric": 5459,
+      "test_packable_families": 5481,
+      "test_rejects_non_quant": 5520
+    },
+    "profile.rs": {
+      "ToleranceSpec": 315,
+      "for_dtype": 334
+    },
+    "device/registry.rs": {
+      "counts_assertion": 1825,
+      "ref_qmatmul_dtypes": 1839
+    },
+    "device/registry.toml": {
+      "ref_qmatmul_dtypes": 36
+    },
+    "device/operators.toml": {
+      "matmul_dtypes": 47
+    },
+    "testkit/cross.rs": {
+      "ShapeCase": 116,
+      "load_cases": 125,
+      "row_inputs": 183,
+      "check_stack": 207,
+      "run_matrix": 303,
+      "CrossRow": 45,
+      "test_quant": 391
+    },
+    "testkit/unit.rs": {
+      "quant_weight_on": 53
+    },
+    "verify.toml": {
+      "cross_quant": 51
+    }
+  },
+  "reference_quant_kernels": {
+    "present": [
+      "RefQuantMatmul (ref-qmatmul)"
+    ],
+    "removed_from_worktree": [
+      "RefQuantGemv / ref-qgemv (工作树已不存在；gemv 仅 f32 ref-gemv 兜底)"
+    ],
+    "slot_order": "[activation f32 M×K, weight quant K×N]"
+  },
+  "round3_pack_closure": {
+    "Q4_K": {
+      "block": "144B/256；d/dmin f16 [0,4) + 12B 6-bit 尺度零点 [4,16) + 128B nibble [16,144)；8 组×32",
+      "packer": "qu_q4_k@1019 复用 make_qkx2_quants(..., nmax=15, rmin=-0.5, rdelta=0.1, nstep=15, use_mad=false)",
+      "registry_slot": "Some(qu_q4_k) @1269"
+    },
+    "Q6_K": {
+      "block": "210B/256；ql [0,128) 低 4 位 + qh [128,192) 高 2 位 + scales [192,208) 16 i8 + d f16 [208,210)；码域 [-32,31]",
+      "packer": "qu_q6_k@1100；make_q6_quants@1086 对称 6-bit 组尺度 amax/32；16 组×16 量化 → 超块尺度 d + 组尺度 i8 → 重算码位偏移 +32 → 位平面写回",
+      "registry_slot": "Some(qu_q6_k) @1270",
+      "decoder_bug_fix": "de_q6_k q1/q2 低位原直接取整字节漏 & 0xF，高 nibble 串入码域；补两处掩码后前四元素精确还原（既有解码缺陷，非打包引入）"
+    },
+    "packing_quality": "就近饱和量化；Q6_K 未上 ggml RMSE 迭代择优，回环已在容差内；若后续精度超限可参照 make_q3_quants 的迭代择优主体补 RMSE 搜索"
+  },
+  "backend_bridge_slots": {
+    "status": "工作树 driver.rs 当前无 mmq/mmvq 槽位契约段（并发回流移除）；reference.rs:3004 注释仅保留‘后端 mmq/mmvq 融合内核留 P2’",
+    "mmq_symbol": "llm_mmq",
+    "mmvq_symbol": "llm_mmvq",
+    "exported_by_bridges": []
+  },
+  "p2_backlog": [
+    "真机 mmq/mmvq 融合内核：远端桥源码回填 llm_mmq/llm_mmvq 后，补槽位契约与真机双跑对账",
+    "cross 矩阵真机对账：12 族量化行已进矩阵（round6），零后端仅参考档自洽 + 缺桥 Skipped；真机栈在位后厂商 mmq 自动进入双跑",
+    "厂商工厂量化档分支：mmq 内核在位后补厂商量化键登记与能力画像",
+    "gemv 量化 mmvq dtype 细化：参考档 gemv 量化内核已不在工作树，待 mmvq 内核回填后重建档案",
+    "Q4_K/Q6_K 进一步精度：Q6_K 组尺度已升级加权 LS 搜索（+1.80 dB）；真机精度复测后视误差分布再定"
+  ],
+  "worktree_drift_note": "早期归档记录的 RefQuantGemv/ref-qgemv、driver.rs mmq/mmvq 槽位段、reference.rs dequant_view/f32_activation/dequant_weight 抽象、profile 三档容差、41/34/30/4 计数、cross.rs 467 量化行测试，在当前磁盘均已不成立；本表以 2026-12-04 磁盘现状为准。",
+  "round4_q6k_ls_search": {
+    "change": "make_q6_quants 由 amax/32 就近饱和升级为 ggml make_qx_quants(rmse_type=1) 同构加权 LS 尺度搜索：基准 -32/max，±0.9 步内步长 0.1，权重 x²，按 (Σwxl)²/Σwl² 能量择优",
+    "sqnr_db_measured": {
+      "Q6_K_before": 35.79,
+      "Q6_K_after": 37.59,
+      "delta": 1.8
+    },
+    "precision_floors_db": {
+      "Q8_0": 47.5,
+      "Q4_0": 22.5,
+      "Q4_1": 23.5,
+      "Q5_0": 28.5,
+      "Q5_1": 29.5,
+      "Q8_1": 47.5,
+      "Q2_K": 11.5,
+      "Q3_K": 17.0,
+      "Q4_K": 24.0,
+      "Q5_K": 30.0,
+      "Q6_K": 36.5,
+      "Q8_K": 43.5
+    },
+    "signal": "precision_signal(8)：伪高弦混合 × 慢变包络，8 超块",
+    "regression": {
+      "lib": "1147/0/7",
+      "testkit": "172/0/22",
+      "warnings": 0
+    }
+  },
+  "round5_k4_skeleton_refactor": {
+    "abstraction": "pack_k4_affine<const NMAX: u8>(values, out, pack: impl FnOnce(&mut [u8], &[u8; 256]))：Q4_K/Q5_K 共用 K4 仿射超块流水线，落盘闭包为唯一变化点；Q2_K/Q3_K/Q6_K/Q8_K 布局各异不合并",
+    "branchless": "Q5_K 第 5 位平面由 if 分支改为 u1*(l1>>4) | u2*(l2>>4) 位运算",
+    "dead_code_removed": "make_q3_quants do_rmse=false 分支（唯一调用点恒传 true），签名去掉布尔参数",
+    "zero_drift": "Q3_K/Q4_K/Q5_K 同一信号打包字节 cmp 逐字节一致（880/1152/1408 B）",
+    "line_balance": {
+      "src/dtype/codec.rs": {
+        "before": 1765,
+        "after": 1695,
+        "delta": -70
+      }
+    },
+    "regression": {
+      "lib": "1147/0/7",
+      "testkit": "172/0/22",
+      "warnings": 0
+    }
+  },
+  "round6_cross_quant_rows_restored": {
+    "problem": "并发回流移除 cross.rs 量化行，矩阵退化为 f32-only，真机 mmq 无量化对拍入口（P0）",
+    "design": "ShapeCase.weight: Option<DType> 同一 check_stack 跑 f32/量化行；verify.toml [[cross.quant]] dtypes 列表两条覆盖 12 族；选核键取权重槽精度；容差 ToleranceSpec::for_dtype 注入 dual_run；unit::quant_weight_on 复原",
+    "verification": "12 族逐族进矩阵基线 Matched + 路由硬断言：Q6_K 键选核命中 reference_quant_matmul（排除同核双跑假阳性）",
+    "line_delta": {
+      "testkit/src/cross.rs": {
+        "before": 338,
+        "after": 430
+      },
+      "testkit/src/unit.rs": 8,
+      "verify.toml": 14
+    },
+    "regression": {
+      "lib": "1147/0/7",
+      "testkit": "173/0/22",
+      "warnings": 0
+    }
+  },
+  "round7_drift_scan": {
+    "tool": "docs/audit/quant/drift_scan.py（只读）：归档锚点校验 + 测试名/公开项/函数名三点清单对比",
+    "points": "归档起点 e7f1d73 → HEAD 12c3ec6（30 个并发提交）→ 工作树",
+    "inventory": {
+      "test_names": "1551/1568/1568；被删 2（codec.rs 两项 decode-only 断言，被 12 族全可打包取代）",
+      "pub_items": "1877/1880/1881；被删 0",
+      "fn_names": "2447/2457/2460；被删 7（driver.rs 五个 run_* 测试辅助被 native_battery! 宏吸收；cross.rs load_shapes/matmul_inputs 被 load_cases/row_inputs 取代）",
+      "removed_by_concurrent_commits": 0
+    },
+    "driver_rs_macro_refactor": {
+      "owner": "并发在途，未提交",
+      "shape": "native_l3! / native_l4! / dl_ctx! / native_battery!；driver.rs 4396 → 3622 行（净 −774）",
+      "parity": "36 个真机测试名逐栈同名保留；容差（metal 1e-4，其余 1e-3）、形状档、生成器、hgemm 形状、符号映射、opencl 装配门控与 HEAD 原测试体一致",
+      "semantic_delta": "MUSA hgemm 输入信号系数由 0.3/0.5 统一为 0.371/0.523（形状 3×4×2、容差不变）；真机通过与否待 sha1 复测",
+      "feature_check": "cargo check --lib --tests：cuda / musa / opencl / vulkan / sycl / metal / rocm / backends-all 全部通过，0 warning"
+    },
+    "codec_numeric_recheck": {
+      "lines": "归档 1695 → 磁盘 1706，锚点整体后移 +3 / +7 / +13",
+      "sqnr_db": {
+        "Q8_0": 48.56,
+        "Q8_1": 48.56,
+        "Q4_0": 23.45,
+        "Q4_1": 24.28,
+        "Q5_0": 29.3,
+        "Q5_1": 30.57,
+        "Q2_K": 12.5,
+        "Q3_K": 18.06,
+        "Q4_K": 25.1,
+        "Q5_K": 31.17,
+        "Q6_K": 37.59,
+        "Q8_K": 44.59
+      },
+      "verdict": "临时探针复测 12 族 SQNR，与第 8.2 节逐值一致，数值路径未变；探针已删除"
+    },
+    "root_cause_of_prior_loss": "RefQuantGemv / llm_mmq / ref-qgemv 在 git 历史中从未出现：此前两次丢失的都是未提交工作被并发改写覆盖",
+    "regression": {
+      "lib": "1147/0/7",
+      "testkit": "173/0/22",
+      "warnings": 0
+    }
+  }
+}

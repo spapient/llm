@@ -1834,7 +1834,7 @@ mod tests {
         let native_exact: Vec<_> = native.iter().filter(|e| !e.fallback).collect();
         assert_eq!(native_exact.len(), 3);
         let find = |name: &str| native_exact.iter().find(|e| e.name == name).expect("exact kernel");
-        // 参考档量化 GEMM 逐族解码在位；打包夹具覆盖 10 个可打包族，Q4_K/Q6_K 仅解码留 P2。
+        // 参考档量化 GEMM 逐族解码在位；打包夹具覆盖 12 个可打包族（含 Q4_K/Q6_K）。
         assert_eq!(
             find("ref-qmatmul").dtypes,
             vec![
@@ -1846,7 +1846,9 @@ mod tests {
                 DType::Q8_1,
                 DType::Q2_K,
                 DType::Q3_K,
+                DType::Q4_K,
                 DType::Q5_K,
+                DType::Q6_K,
                 DType::Q8_K,
             ]
         );
