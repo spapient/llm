@@ -1,0 +1,692 @@
+# 能力账（宪法 C1 / T4）：backend/dtype/op/command/format/config-family/feature 逐条登记。
+# 生成：docs/audit/p0/capability_scan.py（权威源提取 + 测试词干匹配）；勿手改，改后重跑生成器。
+# 口径：impl = 能力主实现/登记文件（非全部实现点），不得在 xtask/examples/docs/testkit；
+#       test = 绑定的 test/bench id（词干匹配），空 = 测试缺口（T4 暴露，待补测试）。
+# 条目数与绑定 id 只增不减；校验器检测减少、非法路径与不存在的 test id。
+
+[[capability]]
+kind = "backend"
+name = "cuda"
+impl = "src/device/driver.rs"
+test = "test::gpu_cuda"
+
+[[capability]]
+kind = "backend"
+name = "metal"
+impl = "src/device/driver.rs"
+test = "test::gpu_metal"
+
+[[capability]]
+kind = "backend"
+name = "opencl"
+impl = "src/device/driver.rs"
+test = "test::gpu_opencl"
+
+[[capability]]
+kind = "backend"
+name = "sycl"
+impl = "src/device/driver.rs"
+test = "test::gpu_sycl"
+
+[[capability]]
+kind = "backend"
+name = "vulkan"
+impl = "src/device/driver.rs"
+test = "test::gpu_vulkan"
+
+[[capability]]
+kind = "backend"
+name = "rocm"
+impl = "src/device/driver.rs"
+# test = <测试缺口>
+# rocm 无真机 bench_case（真缺口）
+
+[[capability]]
+kind = "backend"
+name = "musa"
+impl = "src/device/driver.rs"
+test = "test::gpu_musa"
+
+[[capability]]
+kind = "backend"
+name = "cpu"
+impl = "src/reference.rs"
+test = "test::bench_cpu"
+
+[[capability]]
+kind = "dtype"
+name = "F32"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "F64"
+impl = "src/dtype/dtype.rs"
+test = "gate::tests::f64_at_coerces_integer"
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "F16"
+impl = "src/dtype/dtype.rs"
+test = "dtype::float::tests::f16_bf16_roundtrip"
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "BF16"
+impl = "src/dtype/dtype.rs"
+test = "dtype::float::tests::bf16_encode_special_and_roundtrip"
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "F8E4M3"
+impl = "src/dtype/codec.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "dtype"
+name = "F8E5M2"
+impl = "src/dtype/codec.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "dtype"
+name = "I8"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "I16"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "I32"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "I64"
+impl = "src/dtype/dtype.rs"
+test = "shrink::tests::i64_keeps_sign_toward_zero"
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "U8"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "U16"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "U32"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "U64"
+impl = "src/dtype/dtype.rs"
+test = "shrink::tests::u64_shrinks_monotonically"
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "Bool"
+impl = "src/dtype/dtype.rs"
+# test = <测试缺口>
+# 基础类型，由 op×dtype 对拍间接覆盖，无专属单元测试
+
+[[capability]]
+kind = "dtype"
+name = "Q8_0"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q8_0_dequant_signed_scale"
+
+[[capability]]
+kind = "dtype"
+name = "Q4_0"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q4_0_dequant_low_high_halves"
+
+[[capability]]
+kind = "dtype"
+name = "Q4_K"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q4_k_dequant_group_scale"
+
+[[capability]]
+kind = "dtype"
+name = "Q6_K"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q6_k_dequant_signed_mapping"
+
+[[capability]]
+kind = "dtype"
+name = "Q4_1"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q4_1_dequant_low_high_nibbles"
+
+[[capability]]
+kind = "dtype"
+name = "Q5_0"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q5_0_dequant_fifth_bit"
+
+[[capability]]
+kind = "dtype"
+name = "Q5_1"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q5_1_affine_dequant_mapping"
+
+[[capability]]
+kind = "dtype"
+name = "Q8_1"
+impl = "src/dtype/codec.rs"
+test = "dtype::codec::tests::q8_1_dequant_signed"
+
+[[capability]]
+kind = "dtype"
+name = "Q2_K"
+impl = "src/dtype/codec.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "dtype"
+name = "Q3_K"
+impl = "src/dtype/codec.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "dtype"
+name = "Q5_K"
+impl = "src/dtype/codec.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "dtype"
+name = "Q8_K"
+impl = "src/dtype/codec.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "op"
+name = "Matmul"
+impl = "src/reference.rs"
+test = "reference::tests::matmul_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Gemv"
+impl = "src/reference.rs"
+test = "reference::tests::gemv_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Add"
+impl = "src/reference.rs"
+test = "reference::tests::add_adjoint_reduces_broadcast_dim"
+
+[[capability]]
+kind = "op"
+name = "Sub"
+impl = "src/reference.rs"
+test = "reference::tests::sub_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Mul"
+impl = "src/reference.rs"
+test = "reference::tests::mul_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Scale"
+impl = "src/reference.rs"
+test = "reference::tests::scale_kernel_reuses_mul_adjoint"
+
+[[capability]]
+kind = "op"
+name = "Sqrt"
+impl = "src/reference.rs"
+test = "reference::tests::sqrt_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Recip"
+impl = "src/reference.rs"
+test = "reference::tests::recip_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Maximum"
+impl = "src/reference.rs"
+test = "reference::tests::maximum_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "ClampMax"
+impl = "src/reference.rs"
+test = "reference::tests::clamp_max_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "RmsNorm"
+impl = "src/reference.rs"
+test = "reference::tests::rms_norm_adjoint_weight_grad"
+
+[[capability]]
+kind = "op"
+name = "LayerNorm"
+impl = "src/reference.rs"
+test = "reference::tests::layer_norm_adjoint_weight_grad"
+
+[[capability]]
+kind = "op"
+name = "Softmax"
+impl = "src/reference.rs"
+test = "reference::tests::softmax_adjoint_residual_form"
+
+[[capability]]
+kind = "op"
+name = "Silu"
+impl = "src/reference.rs"
+test = "reference::tests::silu_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Gelu"
+impl = "src/reference.rs"
+test = "reference::tests::gelu_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Softplus"
+impl = "src/reference.rs"
+test = "reference::tests::softplus_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "HeavyTail"
+impl = "src/reference.rs"
+test = "reference::tests::heavy_tail_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Sigmoid"
+impl = "src/reference.rs"
+test = "reference::tests::sigmoid_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Attention"
+impl = "src/reference.rs"
+test = "reference::tests::attention_adjoint_backpropagates_q_k_v"
+
+[[capability]]
+kind = "op"
+name = "RoPE"
+impl = "src/reference.rs"
+test = "graph::tests::shape_inference_multi_slot_rope_and_mimoscan"
+
+[[capability]]
+kind = "op"
+name = "Embedding"
+impl = "src/reference.rs"
+test = "nn::basic::tests::embedding_dimensions_and_rank_reject"
+
+[[capability]]
+kind = "op"
+name = "Conv1dCausal"
+impl = "src/reference.rs"
+test = "reference::tests::conv1d_causal_adjoint_backpropagates_causal_mask_and_weights"
+
+[[capability]]
+kind = "op"
+name = "SsmScan"
+impl = "src/reference.rs"
+test = "reference::tests::ssm_scan_adjoint_backpropagates_state_skip_and_gate_slots"
+
+[[capability]]
+kind = "op"
+name = "MimoScan"
+impl = "src/reference.rs"
+test = "reference::tests::mimo_scan_adjoint_backpropagates_three_terms_and_skip_slots"
+
+[[capability]]
+kind = "op"
+name = "Split"
+impl = "src/reference.rs"
+test = "reference::tests::split_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "MimoRankProj"
+impl = "src/reference.rs"
+test = "reference::tests::mimo_rank_proj_compress_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "MimoGate"
+impl = "src/reference.rs"
+test = "reference::tests::mimo_gate_adjoint_backpropagates_gate_and_rank_slots"
+
+[[capability]]
+kind = "op"
+name = "TrapMix"
+impl = "src/reference.rs"
+test = "reference::tests::trap_mix_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "Gate"
+impl = "src/reference.rs"
+test = "reference::tests::gate_adjoint_chain_rule"
+
+[[capability]]
+kind = "op"
+name = "RouteTopK"
+impl = "src/reference.rs"
+# test = <测试缺口>
+# MoE 路由 top-k 无专属测试（sampler top_k 为不同语义，勿误绑）
+
+[[capability]]
+kind = "op"
+name = "Quantize"
+impl = "src/reference.rs"
+test = "dtype::codec::tests::quantize_all_zero_stays_zero"
+
+[[capability]]
+kind = "op"
+name = "Dequantize"
+impl = "src/reference.rs"
+test = "dtype::codec::tests::quantize_dequant_batch_roundtrip_packable_families"
+
+[[capability]]
+kind = "op"
+name = "AllReduce"
+impl = "src/reference.rs"
+# test = <测试缺口>
+# 集合通信 op，单卡仓无专属测试
+
+[[capability]]
+kind = "op"
+name = "AllGather"
+impl = "src/reference.rs"
+# test = <测试缺口>
+# 集合通信 op，无专属测试
+
+[[capability]]
+kind = "op"
+name = "ReduceScatter"
+impl = "src/reference.rs"
+# test = <测试缺口>
+# 集合通信 op，无专属测试
+
+[[capability]]
+kind = "op"
+name = "Broadcast"
+impl = "src/reference.rs"
+# test = <测试缺口>
+# 集合通信 op，与张量广播不同语义，无专属测试（勿绑张量广播）
+
+[[capability]]
+kind = "op"
+name = "Custom"
+impl = "src/reference.rs"
+# test = <测试缺口>
+# 自定义占位 op，无专属测试
+
+[[capability]]
+kind = "command"
+name = "version"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "command"
+name = "devices"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "command"
+name = "profile"
+impl = "src/cli/cmd.rs"
+test = "profile::tests::profile_defaults_valid"
+
+[[capability]]
+kind = "command"
+name = "operators"
+impl = "src/cli/cmd.rs"
+test = "fuzz::tests::operators_cover_all_branches"
+
+[[capability]]
+kind = "command"
+name = "frameworks"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "command"
+name = "drivers"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "command"
+name = "firmwares"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "command"
+name = "kernels"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "command"
+name = "compress"
+impl = "src/cli/cmd.rs"
+test = "compress::frame::tests::compress_block_roundtrips_bit_for_bit"
+
+[[capability]]
+kind = "command"
+name = "serve"
+impl = "src/cli/cmd.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "format"
+name = "L2m"
+impl = "src/format/format.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "format"
+name = "SafeTensors"
+impl = "src/format/format.rs"
+test = "format::stream::tests::safetensors_dtype_names_roundtrip"
+
+[[capability]]
+kind = "format"
+name = "Gguf"
+impl = "src/format/format.rs"
+test = "format::stream::tests::gguf_code_mapping_roundtrip"
+
+[[capability]]
+kind = "format"
+name = "Torch"
+impl = "src/format/format.rs"
+test = "format::container::tests::torch_bool_roundtrip_and_empty_rejected"
+
+[[capability]]
+kind = "format"
+name = "Numpy"
+impl = "src/format/format.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "config-family"
+name = "profile"
+impl = "src/profile.rs"
+test = "profile::tests::profile_defaults_valid"
+
+[[capability]]
+kind = "config-family"
+name = "llm"
+impl = "src/profile.rs"
+test = "profile::tests::llm_archive_foreign_sections_do_not_break_assembly"
+
+[[capability]]
+kind = "config-family"
+name = "tolerances"
+impl = "src/profile.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "config-family"
+name = "engine"
+impl = "src/engine/mod.rs"
+test = "engine::engine::tests::engine_accepts_lookup_tokenizer_round_trip"
+
+[[capability]]
+kind = "config-family"
+name = "format"
+impl = "src/format/mod.rs"
+test = "format::tests::format_archive_covers_every_format_with_dtype_table"
+
+[[capability]]
+kind = "config-family"
+name = "tensor"
+impl = "src/tensor/mod.rs"
+test = "pipeline::tests::tensor_parallel_column_and_row_match_single_card"
+
+[[capability]]
+kind = "config-family"
+name = "tokenizer"
+impl = "src/engine/tokenizer.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "config-family"
+name = "weight"
+impl = "src/weight/mod.rs"
+test = "weight::config::tests::weight_archive_overrides_remote_policy"
+
+[[capability]]
+kind = "config-family"
+name = "serve"
+impl = "src/cli/transport.rs"
+# test = <测试缺口>
+
+[[capability]]
+kind = "feature"
+name = "remote-tls"
+impl = "src/std/remote.rs"
+test = "std::remote::cache::tests::cache_tests::cache_dedups_repeat_read_without_refetch"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "remote-hole"
+impl = "src/std/remote.rs"
+test = "std::remote::cache::tests::cache_tests::cache_dedups_repeat_read_without_refetch"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "cuda"
+impl = "src/device/driver.rs"
+test = "test::gpu_cuda"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "metal"
+impl = "src/device/driver.rs"
+test = "test::gpu_metal"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "opencl"
+impl = "src/device/driver.rs"
+test = "test::gpu_opencl"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "sycl"
+impl = "src/device/driver.rs"
+test = "test::gpu_sycl"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "vulkan"
+impl = "src/device/driver.rs"
+test = "test::gpu_vulkan"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "rocm"
+impl = "src/device/driver.rs"
+# test = <测试缺口>
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "musa"
+impl = "src/device/driver.rs"
+test = "test::gpu_musa"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "cuda-cudnn"
+impl = "src/device/driver.rs"
+test = "test::gpu_cuda"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "cuda-nccl"
+impl = "src/device/driver.rs"
+test = "test::gpu_cuda"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "metal-mps"
+impl = "src/device/driver.rs"
+test = "test::gpu_metal"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
+
+[[capability]]
+kind = "feature"
+name = "metal-mpsgraph"
+impl = "src/device/driver.rs"
+test = "test::gpu_metal"
+# 编译门控 feature，由所属栈 bench/远程测试间接覆盖
