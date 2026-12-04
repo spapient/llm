@@ -16,9 +16,10 @@ use std::sync::OnceLock;
 const SHIPPED: &str = include_str!("../../.cargo/weight.toml");
 
 const ROOT_KEYS: &[&str] = &[
-    "meta", "shard", "adapter", "naming", "runtime", "lazy", "remote",
+    "meta", "shard", "adapter", "naming", "runtime", "lazy", "remote", "source",
 ];
 const SHARD_KEYS: &[&str] = &["max_shard_bytes"];
+const SOURCE_KEYS: &[&str] = &["kind", "path", "url"];
 const ADAPTER_KEYS: &[&str] = &["rules"];
 const NAMING_KEYS: &[&str] = &["allow", "deny", "remap"];
 const FILTER_KEYS: &[&str] = &["prefix"];
@@ -112,6 +113,17 @@ impl LazyConfig {
     }
 }
 
+/// 权重档案来源：装配期据此选 [`crate::format`] 装载门面；未配置时走全 1.0 参考占位袋。
+///
+/// 本地整包与远程 URL 为装配期直连来源；多分片索引与远程分片表归后续装配轮接入。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeightSource {
+    /// 本地整包权重档案路径（整包 / 惰性由档案 lazy 策略定）。
+    File(std::path::PathBuf),
+    /// 远程权重档案 URL（Range 惰性装载）。
+    Remote(String),
+}
+
 /// 装配好的权重策略档案。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WeightConfig {
@@ -125,6 +137,8 @@ pub struct WeightConfig {
     pub adapter: Vec<AdapterRule>,
     /// 档案登记的路径过滤 / 改名配置；随仓默认为直通（不过滤、不改名）。
     pub naming: NamingConfig,
+    /// 权重档案来源；`None` 时装配门面物化全 1.0 参考占位袋。
+    pub source: Option<WeightSource>,
 }
 
 /// 解析单条适配器规则表：源名 / 可选输出名 / 命中口径（`match`，缺省 `exact`）/ 算子链
@@ -327,6 +341,10 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         extract::<&Table>(&shipped, "naming").unwrap_or(&empty),
         extract::<&Table>(&over, "naming").unwrap_or(&empty),
     )?;
+    let source = parse_source(
+        extract::<&Table>(&shipped, "source").unwrap_or(&empty),
+        extract::<&Table>(&over, "source").unwrap_or(&empty),
+    )?;
 
     Ok(WeightConfig {
         shard: ShardConfig { max_shard_bytes },
@@ -335,6 +353,7 @@ fn assemble(overrides: &str) -> Result<WeightConfig> {
         remote,
         adapter,
         naming,
+        source,
     })
 }
 
@@ -428,6 +447,30 @@ fn parse_naming(base: &Table, over: &Table) -> Result<NamingConfig> {
     Ok(NamingConfig::new(FilterConfig::new(allow, deny), remap))
 }
 
+/// 解析权重来源段；段缺省或无 `kind` 即 `None`（装配回退参考占位袋）。
+///
+/// `file` 必填 `path`，`remote` 必填 `url`；未知 kind 或缺字段在装载期拒绝。
+fn parse_source(base: &Table, over: &Table) -> Result<Option<WeightSource>> {
+    reject_unknown(over, SOURCE_KEYS, "weight source")?;
+    let table = if over.is_empty() { base } else { over };
+    let Some(kind) = extract::<String>(table, "kind") else {
+        return Ok(None);
+    };
+    match kind.as_str() {
+        "file" => {
+            let path = required_str(table, "path", "weight source")?;
+            Ok(Some(WeightSource::File(std::path::PathBuf::from(path))))
+        }
+        "remote" => {
+            let url = required_str(table, "url", "weight source")?;
+            Ok(Some(WeightSource::Remote(url)))
+        }
+        other => Err(FrameError::Format(format!(
+            "weight source: unknown kind '{other}'"
+        ))),
+    }
+}
+
 fn archive() -> &'static WeightConfig {
     static CFG: OnceLock<WeightConfig> = OnceLock::new();
     CFG.get_or_init(|| {
@@ -479,6 +522,12 @@ pub fn naming_config() -> NamingConfig {
     archive().naming.clone()
 }
 
+/// 权重档案来源（档案装配结果）；`None` 时装配门面物化全 1.0 参考占位袋。
+#[must_use]
+pub fn weight_source() -> Option<WeightSource> {
+    archive().source.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +562,44 @@ mod tests {
         assert_eq!(cfg.remote.chunk_bytes, 4096);
         assert_eq!(cfg.remote.merge_gap, 1024);
         assert_eq!(cfg.remote.disk_dir.as_deref(), Some("/tmp/llm-cache"));
+    });
+
+    crate::rstest!(weight_archive_source_defaults_placeholder, [] {
+        let cfg = assemble("").expect("随仓档案装配");
+        assert!(cfg.source.is_none());
+    });
+
+    crate::rstest!(weight_archive_source_file_path, [] {
+        let cfg = assemble("[source]\nkind = \"file\"\npath = \"checkpoint.l2m\"\n")
+            .expect("文件来源装配");
+        let source = cfg.source.expect("source");
+        assert!(matches!(
+            &source,
+            WeightSource::File(p) if p.as_os_str() == "checkpoint.l2m"
+        ));
+    });
+
+    crate::rstest!(weight_archive_source_remote_url, [] {
+        let cfg = assemble("[source]\nkind = \"remote\"\nurl = \"https://example/c.bin\"\n")
+            .expect("远程来源装配");
+        let source = cfg.source.expect("source");
+        assert!(matches!(
+            source,
+            WeightSource::Remote(url) if url == "https://example/c.bin"
+        ));
+    });
+
+    crate::rstest!(weight_archive_source_rejects_unknown_kind, [] {
+        assert!(assemble("[source]\nkind = \"tapes\"\n").is_err());
+    });
+
+    crate::rstest!(weight_archive_source_rejects_missing_field, [] {
+        assert!(assemble("[source]\nkind = \"file\"\n").is_err());
+        assert!(assemble("[source]\nkind = \"remote\"\n").is_err());
+    });
+
+    crate::rstest!(weight_archive_source_rejects_unknown_key, [] {
+        assert!(assemble("[source]\nbogus = 1\n").is_err());
     });
 
     crate::rstest!(weight_archive_remote_defaults, [] {

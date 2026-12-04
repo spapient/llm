@@ -22,6 +22,14 @@ max_retries = 2
 # 单次连接与读写超时（毫秒）。
 timeout_ms = 10000
 
+# 权重档案来源；缺省本段即装配全 1.0 连通性参考占位袋。登记后由 format 门面按来源装载：
+#   kind = "file"    → 本地整包档案，必填 `path`；
+#   kind = "remote"  → 远程 URL（Range 惰性），必填 `url`。
+# 多分片索引 / 远程分片表归后续装配轮接入。
+# [source]
+# kind = "file"
+# path = "checkpoint.l2m"
+
 # ── Mamba-3 MIMO 1.5B checkpoint → 仓内蓝图路径映射 ──────────────────────────────
 # 先套 naming（过滤 / 改名），再套 adapter（转置 / 列切片）；规则表为整表覆盖口径，
 # 运行期档案提供同名段即替换本基线。几何区间对齐本机实测权重（intermediate 3840）。

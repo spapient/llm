@@ -17,6 +17,7 @@ use crate::nn::{
 use crate::pipeline::assemble_dispatcher;
 use crate::profile::{EngineConfig, ProfileConfig};
 use crate::std::error::{FrameError, Result};
+use crate::weight::{config, WeightBag};
 
 /// 单步输出：新 token + 文本片段 + 是否结束。
 #[derive(Clone, Debug)]
@@ -107,7 +108,7 @@ impl Engine {
             layers: vec![spec.clone()],
             families: vec![],
         };
-        let bag = reference_bag(&archive)?;
+        let bag = Self::load_bag(&archive)?;
         let registry = builtin_registry();
         let root = assemble(&registry, &spec, &bag)?;
         let model = AssembledModel::new(root, runner, ctx);
@@ -125,6 +126,18 @@ impl Engine {
             1,
             arch.layers,
         )
+    }
+
+    /// 装配期取权重袋：档案登记来源时走对应 format 装载门面；未登记物化全 1.0 参考占位袋。
+    ///
+    /// 条目名与蓝图参数树的对账由装配器 [`assemble`] 按袋内清单执行；来源装载失败直接上抛，
+    /// 不回退占位袋掩盖缺件 / 格式错。
+    fn load_bag(archive: &NnArchive) -> Result<WeightBag> {
+        match config::weight_source() {
+            Some(config::WeightSource::File(path)) => crate::format::read_file(&path),
+            Some(config::WeightSource::Remote(url)) => crate::format::read_lazy_remote(&url),
+            None => reference_bag(archive),
+        }
     }
 
     /// 主机占位总显存：档案未回填 `memory_bytes` 探测值时使用；实测探测留 P2。
