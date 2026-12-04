@@ -54,8 +54,12 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 ## 4. L4 隔离在途未复核
 
 - 隔离清单（本批提交均未 add）：`src/reference.rs`、`src/engine/*`、`src/weight/*`、`src/nn/*` 生产逻辑；driver 七栈 FFI 桥 unsafe 边界。
+- **#131 新发现外部在途**：`src/graph.rs` 常量折叠 `ConstantFolding` Pass +201 行（未提交），新用例
+  `graph::tests::constant_folding_chains_unary_then_binary_constants` 在 `graph.rs:339` 索引越界
+  （len 4 / index 4）失败；编译通过、其余 1118 测试通过。属另一路 WIP，本轮隔离不 add、不修复，
+  受控门禁基准以 r14（graph.rs 在途前）为准。
 - 工作树并行在途文件（不属本轮产物，提交时保留未 add）：`docs/refactor-prompt-contract-config.md`、`src/nn/nn-design.md`（D）、`docs/COMPARISON-2026-12-04-r23-24dim.md`、`docs/COMPARISON-2026-12-04-r24-24dim.md`、`src/nn/README.md`。
-- 复核轮入口：解除隔离后逐条核能力条目（C1）、跨层边（C2）、红线（Q1）与测试覆盖（C3）。
+- 复核轮入口：解除隔离后逐条核能力条目（C1）、跨层边（C2）、红线（Q1）与测试覆盖（C3）；graph.rs 在途须先修复越界用例再复核。
 
 ## 5. L5 transport HTTP/SSE 接线（P2 能力轮）
 

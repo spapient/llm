@@ -392,11 +392,12 @@ H-ctx-b：`context` 层号 0→2（同 `device/engine/pipeline`），trait 与 `
 ### 14.1 M3 复用率：子串包含判定的寄生与短名误命中
 
 - 现状 `reuse()`：pub 定义名在其他文件全文 `contains(name)`，≥2 文件计入 shared。词面近似，未做标识符解析。
-- 误命中谱（python 复刻 prod 段 code 行，排除注释）：子串口径 shared 492，词边界口径 454，dropped 38。
-  - 寄生子串：`ParallelConfig` 出现在 `CompressParallelConfig`、`Config` 出现在 `*Config`、`Digest`/`Sha256`/`Snapshot` 等同族前缀后缀拼接——词边界可正确排除。
-  - 短名：`i64/u8/f32/has/set/get/run/new/len/key/pos/dim/eps/ops/str/int/ran/k` 等 ≤3 字符名命中内建类型与其他标识符。
-- 收紧方向：引用判定改标识符词边界（前后非字母数字/下划线）+ 排除注释行；`Platform` 类仅 re-export 单文件的定义 refs<2，本不该 shared，词边界判定一致。
-- **阻塞（F11）**：基线 R 比率 0.5604 基于子串口径；改词边界即变更 M3 口径，须另开口径评审轮并重新冻结基线，不得夹带在减码轮。列 P2。
+- **#131 评审复核（对齐 audit `pub_names`/`reuse` 口径，全文含测试段）**：子串 shared 599 / 词边界 553，dropped 46；比率 0.5598 → 0.5168。逐条抽核 dropped 第二文件命中形态，**全部为同族寄生 / 测试名 / 方法名拼接，无真实引用误杀**：
+  - 同族寄生：`Config`←`*Config`、`ParallelConfig`←`CompressParallelConfig`、`Snapshot`←`OptimizerSnapshot`、`Loader`←`DataLoader`、`Node`←`GradNode`、`Digest/Sha256/Arithmetic/Numeric/Kind/Platform/Source/Runner/Report/Scheduler` 等前缀后缀拼接；
+  - 寄生子串：`from_config`←`loaded_from_config` 测试名、`from_archive`←`from_archives`、`zeros`←`leading_zeros()`/`and_zeros` 测试名；
+  - 短名偶现：`ran`(75)、`align`、`groups`、`elements`、`nodes`、`persist`、`touch`、`zeros`、`weighted`、`disable`、`roi` 等普通词。
+- 收紧方向：引用判定改标识符词边界（前后非字母数字/下划线）；该口径贴合宪法 M3“被引用 ≥2 次”语义，挤出假复用（F10）。
+- **阻塞（F11）**：冻结基线 R 0.5604 基于子串口径；改词边界即变更 M3 定义，R 会从 0.5604 回落至约 0.517（假复用挤出，非复用率真降）。须另开口径评审轮：采纳词边界 → 重冻基线 JSON → 旧子串口径快照并列保留对照，不得在减码轮内静默替换。本轮不改 `reuse()` 判定。
 
 ### 14.2 其余近似限制（口径冻结，不改）
 
