@@ -4,13 +4,14 @@
 //! 请求接入 → 调度 → 分配 KV → 模型前向 → 采样 → 解码 → 回收结束请求，一步一回 [step](Engine::step)。
 //! 对外服务端口与线帧 DTO 属上层传输件（`cli::transport`），本层只保留纯引擎闭环。
 
-use crate::engine::model::Model;
+use crate::engine::model::{AssembledModel, Model};
 use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use crate::engine::request::Request;
 use crate::engine::sampler::{sampler_for, Sampler, SamplingConfig};
 use crate::engine::scheduler::{Scheduler, SchedulerConfig};
-use crate::engine::tokenizer::Tokenizer;
-use crate::profile::EngineConfig;
+use crate::engine::tokenizer::{Tokenizer, TokenizerConfig};
+use crate::nn::{load_shipped_model_arch, reference_bag, stack_spec, NnArchive};
+use crate::profile::{EngineConfig, ProfileConfig};
 use crate::std::error::{FrameError, Result};
 
 /// 单步输出：新 token + 文本片段 + 是否结束。
@@ -82,6 +83,38 @@ impl Engine {
             model,
             tokenizer,
         ))
+    }
+
+    /// 随仓参考轨装配：档案超参 → 参考参数袋 → 参考轨模型 → 档案分词器 → 默认 KV 引擎。
+    ///
+    /// 几何对账：分词器词表对齐模型 vocab；KV 头数 / 头维 / 层数取栈超参。后端内核登记与
+    /// 设备档为本机 CPU native 参考轨；真实后端经 [`Engine::new`] 接缝注入。
+    pub fn from_shipped() -> Result<Self> {
+        let arch = load_shipped_model_arch()?.ok_or_else(|| {
+            FrameError::InvalidState("engine: shipped model arch section missing".into())
+        })?;
+        let spec = stack_spec(&arch);
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let bag = reference_bag(&archive)?;
+        let model = AssembledModel::host_reference_archive(&archive, &bag)?;
+
+        let tokenizer_config = TokenizerConfig::load_shipped()?;
+        tokenizer_config.reconcile_vocab(arch.vocab)?;
+        let tokenizer = tokenizer_config.build()?;
+
+        let profile = ProfileConfig::load_shipped()?;
+        Self::with_default_kv(
+            profile.engine,
+            Box::new(model),
+            Box::new(tokenizer),
+            crate::dtype::DType::F32,
+            arch.nheads(),
+            arch.headdim,
+            arch.layers,
+        )
     }
 
     /// 主机占位总显存：档案未回填 `memory_bytes` 探测值时使用；实测探测留 P2。
@@ -311,6 +344,18 @@ mod tests {
             }),
         )
     }
+
+    crate::rstest!(engine_from_shipped_assembles_reference_stack, [] {
+        let mut engine = Engine::from_shipped().expect("from shipped assembles");
+        let sampling = SamplingConfig {
+            max_new_tokens: 1,
+            ..SamplingConfig::default()
+        };
+        let id = engine.submit("the dog", sampling).expect("submit");
+        let out = engine.step().expect("step");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request_id, id);
+    });
 
     crate::rstest!(engine_loop_prefill_decode_finish_and_recycle, [] {
         let mut engine = test_engine();
