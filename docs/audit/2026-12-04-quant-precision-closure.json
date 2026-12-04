@@ -570,6 +570,287 @@
         "未引入 NCCL / MCCL 设备间通信",
         "bjb1 本轮未复验"
       ]
+    },
+    "systematic_matrix": {
+      "section": "12.12",
+      "entry": "cargo xtask machines",
+      "manifest": ".cargo/machines.toml",
+      "commits": {
+        "feature": "0fcf64d",
+        "fixes": [
+          "70ca5ef",
+          "74d64f7",
+          "cc55f8b"
+        ]
+      },
+      "verdict_rule": "各段退出码为 0、失败用例为 0、错误行为 0；声明特性栈的机器还须该栈用例真实通过数大于 0 且桥缓存中已链接的桥产物数大于 0",
+      "machines": [
+        {
+          "id": "nmb2",
+          "features": [
+            "cuda"
+          ],
+          "snapshot": "dbd63c7",
+          "lib_passed_failed_ignored": [
+            1184,
+            0,
+            9
+          ],
+          "testkit_passed_failed_ignored": [
+            173,
+            0,
+            22
+          ],
+          "device_cases": 12,
+          "bridge_artifacts": 2,
+          "passed": true
+        },
+        {
+          "id": "sha1",
+          "features": [
+            "musa"
+          ],
+          "snapshot": "dbd63c7",
+          "lib_passed_failed_ignored": [
+            1184,
+            0,
+            9
+          ],
+          "testkit_passed_failed_ignored": [
+            173,
+            0,
+            22
+          ],
+          "device_cases": 12,
+          "bridge_artifacts": 3,
+          "passed": true
+        },
+        {
+          "id": "win",
+          "features": [
+            "cuda",
+            "opencl",
+            "sycl",
+            "vulkan"
+          ],
+          "snapshot": "dbd63c7",
+          "lib_passed_failed_ignored": [
+            1201,
+            0,
+            9
+          ],
+          "testkit_passed_failed_ignored": [
+            173,
+            0,
+            22
+          ],
+          "device_cases": 39,
+          "bridge_artifacts": null,
+          "passed": true
+        },
+        {
+          "id": "v100",
+          "features": [
+            "cuda"
+          ],
+          "snapshot": "cc55f8b",
+          "lib_passed_failed_ignored": [
+            1184,
+            0,
+            9
+          ],
+          "testkit_passed_failed_ignored": [
+            173,
+            0,
+            22
+          ],
+          "device_cases": 12,
+          "bridge_artifacts": 1,
+          "passed": true
+        },
+        {
+          "id": "bjb1",
+          "features": [
+            "cuda"
+          ],
+          "snapshot": "cc55f8b",
+          "lib_passed_failed_ignored": [
+            1184,
+            0,
+            9
+          ],
+          "testkit_passed_failed_ignored": [
+            173,
+            0,
+            22
+          ],
+          "device_cases": 12,
+          "bridge_artifacts": 2,
+          "passed": true
+        },
+        {
+          "id": "mbp",
+          "features": [],
+          "snapshot": "cc55f8b",
+          "lib_passed_failed_ignored": [
+            1163,
+            0,
+            9
+          ],
+          "testkit_passed_failed_ignored": [
+            173,
+            0,
+            22
+          ],
+          "device_cases": null,
+          "bridge_artifacts": null,
+          "passed": true
+        }
+      ],
+      "reports": {
+        "cc55f8b_linux": "target/machines/1796405738",
+        "cc55f8b_mbp_win": "target/machines/1796406144",
+        "dbd63c7": "target/machines/1796406826"
+      },
+      "not_reverified": [
+        "v100 与 bjb1 的结果来自 cc55f8b；此后云主机入口拒绝连接，7c827ee 与 dbd63c7 未在其上复验"
+      ],
+      "caveats": [
+        "本机段运行的是工作树而非快照",
+        "Windows 的设备用例数来自逐条通过行，未采集桥产物数"
+      ]
+    },
+    "verification_depth": {
+      "section": "12.12",
+      "stress_evidence": {
+        "test": "<stack>_parallel_stress_two_cards",
+        "lines": {
+          "nmb2": "[parallel] vendor=nvidia stress workers=6 rounds=4 tp+pp",
+          "sha1": "[parallel] vendor=mthreads stress workers=6 rounds=4 tp+pp"
+        },
+        "skipped_by_design": [
+          "v100",
+          "bjb1"
+        ]
+      },
+      "miri": {
+        "full_run": "未完成：关闭隔离后 26 分钟通过 119 条、失败 3 条，停在 context::tests::execution_context_forwards_capability（单独运行 100 秒不结束，可复现；属工具限制）",
+        "finding": {
+          "tests": [
+            "dtype::float::tests::e4m3_special_and_normal",
+            "dtype::float::tests::e5m2_special_and_normal",
+            "dtype::float::tests::fp8_roundtrip_common_values"
+          ],
+          "symptom": "e4m3_to_f32(0x7E) 得 447.99988 而非 448.0；E5M2 满档得 57343.98 而非 57344.0；0.5 往返得 0.49999988",
+          "root_cause": "2f32.powi(n) 的结果取决于运行环境的数学库实现",
+          "fix_commit": "7c827ee",
+          "after_fix": "Miri 下 dtype:: 41 条全部通过"
+        }
+      },
+      "code_size": {
+        "trace_rs_lines": {
+          "before": 500,
+          "after": 335
+        },
+        "src_lines": {
+          "round_start": 63813,
+          "now": 63955
+        },
+        "duplication_scan": "按函数名未发现重复的测试辅助函数；reference.rs 测试模块 2110 行、102 条用例，彼此独立",
+        "large_reduction_achieved": false
+      }
+    },
+    "tensor_parallel_performance": {
+      "section": "12.12",
+      "mode": "release",
+      "snapshot": "cc55f8b",
+      "unit": "ms",
+      "rows": [
+        {
+          "machine": "nmb2",
+          "shape": [
+            1024,
+            1024,
+            1024
+          ],
+          "single_card": 5.1,
+          "tensor_parallel_2": 12.7
+        },
+        {
+          "machine": "nmb2",
+          "shape": [
+            2048,
+            2048,
+            2048
+          ],
+          "single_card": 26.8,
+          "tensor_parallel_2": 52.7
+        },
+        {
+          "machine": "nmb2",
+          "shape": [
+            4096,
+            4096,
+            4096
+          ],
+          "single_card": 183,
+          "tensor_parallel_2": 409
+        },
+        {
+          "machine": "nmb2",
+          "shape": [
+            1,
+            4096,
+            4096
+          ],
+          "single_card": 53.2,
+          "tensor_parallel_2": 160
+        },
+        {
+          "machine": "nmb2",
+          "shape": [
+            16,
+            4096,
+            4096
+          ],
+          "single_card": 51.7,
+          "tensor_parallel_2": 141
+        },
+        {
+          "machine": "sha1",
+          "shape": [
+            1024,
+            1024,
+            1024
+          ],
+          "single_card": 7.5,
+          "tensor_parallel_2": 13.3
+        },
+        {
+          "machine": "sha1",
+          "shape": [
+            2048,
+            2048,
+            2048
+          ],
+          "single_card": 40.8,
+          "tensor_parallel_2": 54.0
+        },
+        {
+          "machine": "sha1",
+          "shape": [
+            4096,
+            4096,
+            4096
+          ],
+          "single_card": 177,
+          "tensor_parallel_2": 314
+        }
+      ],
+      "conclusion": "张量并行在全部已测形状慢于单卡（nmb2 慢 2.0–3.0 倍，sha1 慢 1.3–1.8 倍）；内核接口无状态，每次调用重新上传权重，并行还要在主机侧切分、拼接并把激活上传两遍",
+      "bench_commit": "dbd63c7",
+      "next_step": "权重常驻显存：内核接口增加显式权重绑定，加载器装载时为各层权重绑定显存缓冲；桥已具备设备缓冲与按缓冲编号的矩阵乘",
+      "implemented": false
     }
   }
 }
