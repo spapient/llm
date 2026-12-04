@@ -1656,6 +1656,17 @@ mod native {
                 Self::host_slice(view, DType::F16)
             }
 
+            /// f32 视图物化：连续行主序类型化缓冲零拷贝借用，否则字节解码物化（与无状态前向同口径）。
+            fn f32_elems(view: &crate::tensor::TensorView) -> Result<(Cow<'_, [f32]>, Vec<usize>)> {
+                match Self::f32_slice(view) {
+                    Some((slice, dims)) => Ok((Cow::Borrowed(slice), dims)),
+                    None => {
+                        let v = read_view::<f32>(view)?;
+                        Ok((Cow::Owned(v.elems), v.dims))
+                    }
+                }
+            }
+
             /// 桥返回码释义：`-(3000 + s)` 是 cuBLAS 句柄创建失败的原始 status，
             /// 其中 8 表示 cuBLAS 不支持该设备架构（CUDA 13 起的 cuBLAS 不再支持 Volta 及更早架构）。
             fn rc_note(rc: i32) -> String {
@@ -1995,20 +2006,18 @@ mod native {
                 if !matches!(self.op, Op::MatMul) || b.dtype() != DType::F32 {
                     return Ok(None);
                 }
-                // 非连续/非主机视图不常驻（无状态 read_view 仍可用），回退而非报错。
-                let Some((sb, db)) = VendorKernel::f32_slice(b) else {
-                    return Ok(None);
-                };
-                if db.len() != 2 {
+                // 与无状态前向同口径：类型化缓冲零拷贝借用，否则字节解码物化；非二维不常驻。
+                let (elems, dims) = VendorKernel::f32_elems(b)?;
+                if dims.len() != 2 {
                     return Ok(None);
                 }
-                let (k, n) = (db[0], db[1]);
+                let (k, n) = (dims[0], dims[1]);
                 let bytes = k * n * 4;
                 let Some(mut b_buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
                     return Ok(None); // 缺缓冲/上下行符号：回退无状态
                 };
-                // SAFETY: sb 指向 host f32 切片，长度 k·n；索引经桥登记表校验。
-                if let Err(e) = unsafe { b_buf.upload(sb.as_ptr() as *const u8, bytes) } {
+                // SAFETY: elems 指向 host f32 切片，长度 k·n；索引经桥登记表校验。
+                if let Err(e) = unsafe { b_buf.upload(elems.as_ptr() as *const u8, bytes) } {
                     b_buf.release();
                     return Err(e);
                 }
@@ -2047,18 +2056,15 @@ mod native {
                 }
                 // 进程内多卡：本轮绑定执行上下文所在显卡，与无状态路径同口径。
                 self.ctx.bridge.bind(ctx.device().index);
-                let (sa, da) = VendorKernel::f32_slice(x).ok_or_else(|| {
-                    FrameError::InvalidState(
-                        "native resident matmul: 输入须为行主序连续主机视图".into(),
-                    )
-                })?;
-                if da.len() != 2 || da[1] != self.k {
-                    return Err(FrameError::shape_mismatch(
-                        &[self.k, self.n],
-                        &[da[0], da[1]],
-                    ));
+                let (elems, dims) = VendorKernel::f32_elems(x)?;
+                if dims.len() != 2 {
+                    return Err(FrameError::shape_mismatch(&[self.k, self.n], &dims));
                 }
-                let (m, n) = (da[0], self.n);
+                let (m, k_in) = (dims[0], dims[1]);
+                if k_in != self.k {
+                    return Err(FrameError::shape_mismatch(&[self.k, self.n], &dims));
+                }
+                let n = self.n;
                 if m * n == 0 {
                     return Ok(Vec::new());
                 }
@@ -2080,7 +2086,7 @@ mod native {
                 }
                 let [mut a_buf, mut c_buf] = slots.map(|slot| slot.expect("presence checked"));
                 // SAFETY: a 指向 host f32 切片，长度 m·k；索引经桥登记表校验。
-                if let Err(e) = unsafe { a_buf.upload(sa.as_ptr() as *const u8, ab) } {
+                if let Err(e) = unsafe { a_buf.upload(elems.as_ptr() as *const u8, ab) } {
                     DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
                     return Err(e);
                 }
