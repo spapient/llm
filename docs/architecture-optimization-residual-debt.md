@@ -9,13 +9,13 @@
 
 | 维度 | 值 | 基线（冻结，词边界口径） | 说明 |
 | --- | --- | --- | --- |
-| L 手写 LOC | 35651 行 / 154 文件 | 35651 / 154 | 采集器自身实现与测试计入 |
+| L 手写 LOC | 35643 行 / 154 文件 | 35651 / 154 | 采集器自身实现与测试计入 |
 | D 重复 | 簇 2076 / 重复行 44 / 0.0012 | 2076 / 44 / 0.0012 | 8 行规范化窗口 |
-| R 复用率 | 549 / 1061 = 0.5174 | 549 / 1061 = 0.5174 | 标识符词边界口径（R28 起）；旧子串口径归档 `2026-12-04-substring-baseline.json` 594/1059=0.5609 |
-| A 架构 | 环 0 / 跨层 4 / pub 1061 | 环 0 / 跨层 4 / pub 1061 | 跨层边见 §1 |
+| R 复用率 | 549 / 1060 = 0.5179 | 549 / 1061 = 0.5174 | 标识符词边界口径（R28 起）；旧子串口径归档 `2026-12-04-substring-baseline.json` 594/1059=0.5609 |
+| A 架构 | 环 0 / 跨层 3 / pub 1060 | 环 0 / 跨层 4 / pub 1061 | R30 解边 #1；跨层边见 §1 |
 | Q 质量 | unwrap+expect 57 / panic 6 / unsafe 60 / Error 出口 1 | 57 / 6 / 60 / 1 | R23/R26 排除注释、字符串字面量与标识符子串误命中后真实值 |
 
-门禁（r16/R28 轮全绿）：lib 1119 passed / 7 ignored / 0 failed；testkit 172 / 22 / 0；cli 81 / 0；agent 18 / 0；xtask 49 / 0；clippy 0 warning；fmt 净。
+门禁（r17/R30 轮全绿）：lib 1119 passed / 7 ignored / 0 failed；testkit 172 / 22 / 0；cli 81 / 0；agent 18 / 0；xtask 49 / 0；clippy 0 warning；fmt 净。
 
 ## 1. L1 架构残余跨层边（cross 4）
 
@@ -24,7 +24,7 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 | # | 边 | 锚点 | 事实定性 | 处置方案 | 优先级 | 解除/证伪条件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | profile → device | `src/profile.rs:20` `FrameworkRegistry`；`registry()` :1007–1014、`active_adapter()` :1017–1020 | L0 画像层调用 L2 装配注册表与 `Arc<dyn FrameworkAdapter>`。**#133 复核**：`registry()` 零外部消费点（仅被 `active_adapter` 自调）；`active_adapter()` 唯一生产消费点 `context.rs:41`（pipeline.rs:220 系同名 `KernelRegistry` 访问器，不相关）；registry/framework 不反向 use profile，无环 | 不依赖 #2 拆分：装配内联回 L2 `context::from_profile`，删 profile 两方法与 `FrameworkRegistry/FrameworkAdapter/Arc` import；测试断言迁 context 侧等价对拍 | P1（R29） | 拆分后 profile 不再构造注册表；若 `Platform/Ports` 链成环则回退 |
+| 1 | ~~profile → device~~ **已闭环 R30** | ~~`src/profile.rs:20` `FrameworkRegistry`；`registry()` :1007–1014、`active_adapter()` :1017–1020~~ | L0 画像层装配方法已内联回 L2 `context::from_profile`；profile 不再 import `FrameworkRegistry/FrameworkAdapter/Arc`；剩余 profile→device 边仅为 #2 条目族字段类型 | 装配内联 L2 完成；`FrameworkRegistry::from_archives(...).resolve(...)` 在 context 侧调用 | 已完成 | cross 4→3；cycles 0；适配解析行为由 `context_binds_active_adapter_from_profile` 对拍保留 |
 | 2 | profile → device | `src/profile.rs:21–24` 档案条目族 `DeviceConfig/DeviceArchive/FrameworkArchive/DriverArchive/FirmwareArchive/KernelArchive/DriverBinding/LinkMode`；字段 :791–805 | `ProfileConfig` 混 L0 中立画像 + L2 档案聚合 + L1 训练配置（职责混杂 M4） | 甲：Archive 条目族分轮下沉 L0 中立档案定义；乙：拆 `ProfileConfig` 为画像/档案/train 三结构体 | P1（甲分轮）/ P2（乙） | 甲：条目反向引用 `device` 装配实现成环即止；乙：破坏 `merge` :813 三层合并对拍即回退 |
 | 3 | profile → train | `src/profile.rs:35/:808` `TrainConfig/LossConfig/LossSet/LrSchedulerConfig/OptimizerConfig` | `train` 字段生产段零外部消费方，属预留能力（C1 不得删）；L0 持有 L1 配置 | 随 #2 乙方案拆分，train 配置归 L1 持有方；本轮保留 | P2 | 若出现 train 配置真实装配消费点，前置拆分 |
 | 4 | reference → device | `src/reference.rs:4847` `mod bridge` 内 `FrameworkArchive/KernelArchive` | **隔离段另案**，不属本批减码；reference 生产逻辑隔离 | 隔离复核轮单独处置 | P3 | 解除隔离后按端口持有/非法反向/层级归属三类重判 |

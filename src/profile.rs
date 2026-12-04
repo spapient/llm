@@ -17,10 +17,9 @@
 //! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
 
 use crate::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
-use crate::device::framework::FrameworkRegistry;
 use crate::device::{
-    DeviceArchive, DeviceConfig, DriverArchive, DriverBinding, FirmwareArchive, FrameworkAdapter,
-    FrameworkArchive, KernelArchive, LinkMode,
+    DeviceArchive, DeviceConfig, DriverArchive, DriverBinding, FirmwareArchive, FrameworkArchive,
+    KernelArchive, LinkMode,
 };
 use crate::meta::{archive_paths, ArchivePaths};
 use crate::std::error::{FrameError, Result};
@@ -34,7 +33,6 @@ use crate::prof::operator::{AttrMap, OpKind};
 use crate::shape::MemoryLayout;
 use crate::train::{LossConfig, LossSet, LrSchedulerConfig, OptimizerConfig, TrainConfig};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 /// 配置校验契约：所有配置在构建上下文前过一遍。
 pub trait Config: Sized {
@@ -1001,23 +999,6 @@ impl ProfileConfig {
     pub fn load_shipped() -> Result<Self> {
         Self::load_device_file(archive_paths())
     }
-
-    /// 由设备档案装配框架注册表：加速器栈仅注册档案登记、本机已编译对应 feature 且平台命中的栈；
-    /// 每栈 L3 端口由驱动 / 固件档案配置驱动生成。
-    pub fn registry(&self) -> FrameworkRegistry {
-        FrameworkRegistry::from_archives(
-            &self.archive,
-            &self.frameworks,
-            &self.drivers,
-            &self.firmwares,
-        )
-    }
-
-    /// 解析活动设备适配：遵循档案 `[active]` 段声明的设备与框架；声明栈未注册时回退设备兜底适配。
-    pub fn active_adapter(&self) -> Option<Arc<dyn FrameworkAdapter>> {
-        self.registry()
-            .resolve(&self.device.device, &self.device.framework)
-    }
 }
 
 // ── 算子档案 TOML 装配 ────────────────────────────────────────────────────────
@@ -1209,7 +1190,6 @@ fn parse_tolerances(table: Option<&Table>) -> Result<HashMap<DType, ToleranceSpe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::Framework;
     use crate::identity::IsaPreference;
     use crate::shape::MemoryLayout;
     use crate::std::toml::parse;
@@ -1400,8 +1380,6 @@ mod tests {
             .find(|d| d.model == "Apple Neural Engine")
             .unwrap();
         assert_eq!(ane.accelerator, Some("ane".to_string()));
-        let adapter = profile.active_adapter().expect("active device resolves an adapter");
-        assert_eq!(adapter.framework().as_str(), Framework::NATIVE);
     });
 
     crate::rstest!(shipped_operator_loader_loads, [] {

@@ -5,7 +5,7 @@
 
 use crate::api::ExecutionContext;
 use crate::capability::Capability;
-use crate::device::framework::FrameworkAdapter;
+use crate::device::framework::{FrameworkAdapter, FrameworkRegistry};
 use crate::identity::{DeviceId, Framework};
 use std::sync::Arc;
 
@@ -38,7 +38,13 @@ impl Context {
 
     /// 从运行画像装配活动上下文：按 `[active]` 段解析活动适配后绑定。
     pub fn from_profile(profile: &crate::profile::ProfileConfig) -> Self {
-        let adapter = profile.active_adapter();
+        let registry = FrameworkRegistry::from_archives(
+            &profile.archive,
+            &profile.frameworks,
+            &profile.drivers,
+            &profile.firmwares,
+        );
+        let adapter = registry.resolve(&profile.device.device, &profile.device.framework);
         Self::with_adapter(
             profile.device.device.clone(),
             profile.device.framework.clone(),
