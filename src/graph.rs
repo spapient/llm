@@ -196,6 +196,20 @@ impl Graph {
             reg.insert(*edge, slot);
         }
         let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
+
+        // 活跃计数：每条数据边被后继节点引用的次数，图输出边额外 +1 锁定为返回槽；
+        // 计数归零且非外部输入槽后，其寄存器回收进自由池复用，压低帧峰值槽位数。
+        let mut ref_count: HashMap<Edge, usize> = HashMap::new();
+        for node in &self.nodes {
+            for edge in &node.inputs {
+                *ref_count.entry(*edge).or_insert(0) += 1;
+            }
+        }
+        for edge in self.outputs() {
+            *ref_count.entry(*edge).or_insert(0) += 1;
+        }
+
+        let mut free: Vec<usize> = Vec::new();
         let mut next_reg = self.inputs().len();
 
         let mut kernels: Vec<Arc<dyn ExecutableKernel>> = Vec::new();
@@ -210,8 +224,12 @@ impl Graph {
 
             let mut out_slots = Vec::with_capacity(node.outputs.len());
             for _ in &node.outputs {
-                out_slots.push(next_reg);
-                next_reg += 1;
+                let slot = free.pop().unwrap_or_else(|| {
+                    let slot = next_reg;
+                    next_reg += 1;
+                    slot
+                });
+                out_slots.push(slot);
             }
             for (slot, &register) in out_slots.iter().enumerate() {
                 reg.insert(Edge { node: id, slot }, register);
@@ -244,6 +262,17 @@ impl Graph {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+
+            // 消费输入边：计数递减；死亡槽（非外部输入）回收入自由池供后续输出复用。
+            for edge in &node.inputs {
+                let count = ref_count.entry(*edge).or_insert(0);
+                *count -= 1;
+                if *count == 0 && !input_nodes.contains(&edge.node) {
+                    if let Some(slot) = reg.get(edge).copied() {
+                        free.push(slot);
+                    }
+                }
+            }
 
             let kernel = node.kernel.as_ref().ok_or_else(|| {
                 FrameError::InvalidState(format!("lower: node `{}` has no kernel", node.name))
@@ -1777,6 +1806,74 @@ mod tests {
             1e-5,
             "graph vm vs reference add",
         );
+    });
+
+    /// 扫描指令流引用到的最大寄存器号；无寄存器引用时返回 `None`。
+    fn max_register(code: &[VMInstruction]) -> Option<usize> {
+        let mut slots: Vec<usize> = Vec::new();
+        for inst in code {
+            match inst {
+                VMInstruction::Call {
+                    inputs, outputs, ..
+                } => {
+                    slots.extend(inputs);
+                    slots.extend(outputs);
+                }
+                VMInstruction::LoadConst { output, .. } => slots.push(*output),
+                VMInstruction::Ret(slots_ref) => slots.extend(slots_ref),
+                VMInstruction::If { cond, .. } => slots.push(*cond),
+                VMInstruction::Goto(_) => {}
+            }
+        }
+        slots.iter().copied().max()
+    }
+
+    crate::rstest!(lower_reuses_dead_slots_along_linear_chain, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[3]), Vec::new(), "x");
+        let c1 = graph.add_constant_node("c1", fixture_f32(&[3], &[1.0, 1.0, 1.0]));
+        let c2 = graph.add_constant_node("c2", fixture_f32(&[3], &[2.0, 2.0, 2.0]));
+        let c3 = graph.add_constant_node("c3", fixture_f32(&[3], &[3.0, 3.0, 3.0]));
+        let a1 = graph.add_node(
+            def_shape(OpKind::Add, &[3]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: c1, slot: 0 }],
+            "a1",
+        );
+        let a2 = graph.add_node(
+            def_shape(OpKind::Add, &[3]),
+            vec![Edge { node: a1, slot: 0 }, Edge { node: c2, slot: 0 }],
+            "a2",
+        );
+        let a3 = graph.add_node(
+            def_shape(OpKind::Add, &[3]),
+            vec![Edge { node: a2, slot: 0 }, Edge { node: c3, slot: 0 }],
+            "a3",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        graph.set_outputs(vec![Edge { node: a3, slot: 0 }]);
+
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts reference kernels");
+
+        let exec = graph.lower().expect("lower");
+        // 不复用时 7 个节点占 0..6 共 7 槽；死槽复用后峰值应明显低于累计节点数。
+        let peak = max_register(exec.code()).expect("code references registers");
+        assert!(peak < 6, "dead slots reused, peak register {peak}");
+
+        let input = fixture_f32(&[3], &[1.0, 2.0, 3.0]);
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor
+            .run(&exec, &[input])
+            .expect("reused-slots executable runs");
+        // a1=x+1, a2=a1+2, a3=a2+3 → [7,8,9]。
+        assert_close(&read_f32(&out[0]), &[7.0, 8.0, 9.0], 1e-5, "reused chain result");
     });
 
     crate::rstest!(attach_selector_rejects_unregistered_kind, [] {

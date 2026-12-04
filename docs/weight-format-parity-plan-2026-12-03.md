@@ -4463,4 +4463,33 @@ SNN 仅后置边缘后端算子槽。
   随 lower 分配器改造与复合内核接入后推进。
 
 
+## 19.70 lower 寄存器槽位生命周期复用（2026-12-04 round85）
+
+### 19.70.1 落地内容
+
+- `Graph::lower` 原按节点拓扑序递增分配寄存器，中间张量死后槽位不回收，帧峰值槽位数
+  随链长线性膨胀。本轮在 lowering 分配器内基于图边引用计数做死槽复用（方案 A：活跃计数
+  事实源是图边，lower 直接持有最准，复用属寄存器分配本职，不另做指令流 last-use 后处理）。
+- 初始化 `ref_count: HashMap<Edge, usize>`：节点入边每条 +1，图输出边每条再 +1 锁定为返回槽；
+  自由槽栈 `free: Vec<usize>` + `next_reg` 递增兜底。输出槽优先 `free.pop()`（LIFO），
+  空池才取新号。`Call` 消费输入边后计数递减，归零且源节点非外部输入时把对应槽压回自由池；
+  外部输入槽（`0..inputs.len()`）与 Ret 输出槽常驻不回收。常量叶输出槽同口径分配与回收。
+- 对拍 `lower_reuses_dead_slots_along_linear_chain`：三级 Add 链 `x→a1→a2→a3` 配三条常量叶，
+  复用后峰值寄存器号低于不复用累计节点槽数；VM 执行结果与手算 `[7.0,8.0,9.0]` 一致，
+  证明复用未覆写仍存活的输入/输出张量。辅助 `max_register` 扫描指令流引用的最大槽号。
+
+### 19.70.2 回归回执
+
+- lib default 1129 passed / 0 failed / 7 ignored；lib `remote-tls,remote-hole` 1129 / 0 / 7；
+  bin `llm` 90 / 0；testkit 172 / 0 / 22；agent 18 / 0；xtask 52 / 0；`cargo test --workspace` 0 failed。
+- clippy 本轮 `graph.rs` 0 error / 0 warning（既有非本轮警告未动）；`cargo fmt --all --check` clean。
+
+### 19.70.3 边界与后置
+
+- 引用计数按数据边独立计生死；同一输入槽被重复列入入边的极端情形未做入池去重，仓内算子链
+  每槽单引用，暂不触发。
+- 首版为 LIFO 栈式复用，未建活跃区间干涉图做全局着色/跨族槽位整形；指令流层 last-use 分析、
+  跨后端寄存器预算对齐留后置。算子融合依赖复合内核，仓内无现成件，继续保留预留。
+
+
 
