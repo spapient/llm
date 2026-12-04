@@ -339,6 +339,8 @@ D149	1796368310	R41-P1-2 storage 惰性物化错误留档簇收敛。S2 同构�
 #measure	1796368310	ncloc=35853 files=154 clusters_2086 dup_45 R0.5192 cross_3 traits68/12/26 Q50/6/60/1 p1-3_wip_closed
 D151	1796368465	R42-P1-3 nn registry 登记壳收敛。S2 同构副本：builtin_registry 14 条层族登记重复 register(factory(kind, Box::new(closure))) 三层包装壳，抽模块内宏 layer_entry! 收敛包装壳，闭包本体照写不进宏。实测 p1-3：L35890/154 D2085/45 R554/1067=0.5192 A0/3 traits68/12/26 Q50/6/60/1；lib 1126 passed/7 ignored/0 failed；1 宏 + 14 站点，无手写三层壳残留。红队：非宏折叠——算法闭包未折进宏，消除的是包装壳样板；factory/register 定义保留。回滚：checkout registry.rs + rm p1-3.json。
 #measure	1796368465	ncloc=35890 files=154 clusters_2085 dup_45 R0.5192 cross_3 traits68/12/26 Q50/6/60/1 registry_macro_closed
+D152	1796370090	R48-P2-4 expect 红线 B 类逐行复核重分类。假设：P0 标注 12 锚点为须改 Result 的跨层 B 类；实测逐行取证：11 处可证不变量归 A 类——registry 1336/1338/1339 随仓档案构建期(doc 已论证)、format 203 枚举 5 变体 ↔ SHIPPED 5 条一一对应、driver 285 supports 前置、driver 818 workspace_root 绝对路径 join、driver 1352 前置 presence 检查、protocol 199 rendezvous arrived==world 闸门、protocol 439/445 peer_stream None→Err 后 Some、frame 229 with_planar 前置校验；5 处补不变量来源注释(format:203/driver:818/protocol:199/439/445)，其余 6 处已有合规注释。仅 format:197 为接口受限真 B 类：overrides 外部档案解析可失败，但 OnceLock 闭包签名无法返回 Err，须改 archive() 装配接口，留装配轮。实测 p2-4：L36055/154 D2092/45/0.0012 R554/1067=0.5192 A0/3 pub1067 traits68/12/26 Q50/6/60/1(expect 计数不降，Q1 例外保留)；lib 1132/7/0 cli 90 testkit 172/22 agent 18 xtask 53；clippy 0 fmt 净。偏差：原 B 类定性高估须改 Result 数量，多数依赖并发闸门/枚举闭集/前置校验属可证不变量。回滚：checkout format.rs driver.rs protocol.rs profile.rs + rm p2-4.json。
+#measure	1796370090	ncloc=36055 files=154 clusters_2092 dup_45 R0.5192 cross_3 traits68/12/26 Q50/6/60/1 expect_classification_R48
 
 
 

@@ -196,6 +196,7 @@ fn f32_view(elems: Vec<f32>, dims: &[usize], device: &DeviceId) -> Result<Tensor
 }
 
 fn input_view(inputs: &[Option<Arc<TensorView>>], rank: usize) -> &TensorView {
+    // 不变量：`rendezvous` 在 `arrived == world` 闸门后才调闭包，world 个槽各被到达 rank 填充；rank 取自 0..world 循环或经 `validate_peer` 约束在界内。
     inputs[rank].as_ref().expect("rank input present").as_ref()
 }
 
@@ -436,12 +437,14 @@ impl CollectiveCommunicator for RpcCommunicator {
 impl P2PCommunicator for RpcCommunicator {
     fn send(&self, x: &TensorView, to: u32) -> Result<()> {
         let mut stream = self.peer_stream(to)?;
+        // 不变量：`peer_stream` 在槽位 `None` 时返回 `Err(InvalidState)`，`?` 之后成功分支必为 `Some`。
         let stream = stream.as_mut().expect("connection present");
         send_frame(stream, x)
     }
 
     fn recv(&self, from: u32) -> Result<TensorView> {
         let mut stream = self.peer_stream(from)?;
+        // 不变量：`peer_stream` 在槽位 `None` 时返回 `Err(InvalidState)`，`?` 之后成功分支必为 `Some`。
         let stream = stream.as_mut().expect("connection present");
         recv_frame(stream, &self.device)
     }

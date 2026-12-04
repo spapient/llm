@@ -814,6 +814,7 @@ mod native {
     fn spec_path(name: &str) -> PathBuf {
         crate::meta::archive_paths()
             .driver
+            // 不变量：`driver` 由 `workspace_root()`（`CARGO_MANIFEST_DIR` 绝对路径）join 相对档案名得到，父目录即根目录分量，非空。
             .parent()
             .expect("driver archive has parent dir")
             .join(format!("{name}.toml"))

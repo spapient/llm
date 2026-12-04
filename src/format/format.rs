@@ -200,6 +200,7 @@ fn archive() -> &'static Archive {
 
 /// 取格式的线规格（魔数 / 版本 / 上限 / 对齐 / 成员命名 / 精度码位表）。
 pub(crate) fn spec(kind: FormatKind) -> &'static Spec {
+    // 不变量：`SHIPPED` 五条格式与 `FormatKind` 五变体一一对应，`assemble` 遍历内置档按 `kind_of` 登记，键集合 ⊇ 入参 kind。
     archive().specs.get(&kind).expect("随仓档案登记全部格式")
 }
 
