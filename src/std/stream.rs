@@ -15,7 +15,7 @@ pub(crate) fn read_exact<R: Read>(stream: &mut R, buf: &mut [u8]) -> Result<()> 
 }
 
 /// 把缓冲区全量写入流；短写映射为内部错误。
-pub(crate) fn write_all<W: Write>(stream: &mut W, buf: &[u8]) -> Result<()> {
+pub fn write_all<W: Write>(stream: &mut W, buf: &[u8]) -> Result<()> {
     stream
         .write_all(buf)
         .map_err(|e| FrameError::Internal(format!("stream: {e}")))
@@ -35,4 +35,23 @@ pub fn read_prefixed<R: Read>(stream: &mut R) -> Result<Vec<u8>> {
     let mut payload = vec![0u8; len];
     read_exact(stream, &mut payload)?;
     Ok(payload)
+}
+
+/// 逐字节读到头结束标记 `\r\n\r\n`；超 `limit` 字节拒绝。`label` 进 IO / 超限错误前缀。
+/// HTTP 响应头（remote 客户端）与 HTTP 请求头（serve 服务端）读取共用本基座。
+pub fn read_head(read: &mut dyn Read, limit: usize, label: &str) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        Read::read_exact(read, &mut byte)
+            .map_err(|err| FrameError::Format(format!("{label}: read head {err}")))?;
+        head.push(byte[0]);
+        if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
+            break;
+        }
+        if head.len() > limit {
+            return Err(FrameError::Format(format!("{label}: head too large")));
+        }
+    }
+    Ok(head)
 }

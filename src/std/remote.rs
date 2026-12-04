@@ -13,6 +13,7 @@
 //! 见 [`cache`] 簇。
 
 use crate::std::error::{FrameError, Result};
+use crate::std::stream::read_head;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -361,24 +362,6 @@ impl HttpRemote {
             ))),
         }
     }
-}
-
-/// 逐字节读到头结束标记 `\r\n\r\n`；超 `limit` 字节拒绝。`label` 进 IO / 超限错误前缀。
-fn read_head(read: &mut dyn Read, limit: usize, label: &str) -> Result<Vec<u8>> {
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        Read::read_exact(read, &mut byte)
-            .map_err(|err| FrameError::Format(format!("{label}: read head {err}")))?;
-        head.push(byte[0]);
-        if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
-            break;
-        }
-        if head.len() > limit {
-            return Err(FrameError::Format(format!("{label}: head too large")));
-        }
-    }
-    Ok(head)
 }
 
 /// 读响应头与 body：有 `Content-Length` 按长度精确读（keep-alive 可复用）；

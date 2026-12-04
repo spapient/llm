@@ -8,7 +8,7 @@
 // 连接矩阵与服务端传输件先行对拍覆盖；CLI 生产入口装配接线后移除本豁免。
 #![allow(dead_code)]
 
-use super::wire::{Envelope, MessageKind};
+use super::wire::{read_http_request, Envelope, HttpResponse, MessageKind};
 use llm::api::contract::Result;
 use llm::engine::sampler::SamplingConfig;
 use llm::engine::Engine;
@@ -16,7 +16,7 @@ use llm::profile::Config;
 use llm::std::coord::{lock_mutex, validate_peer, validate_rank_world};
 use llm::std::error::FrameError;
 use llm::std::json::{self, Json};
-use llm::std::stream::{read_prefixed, write_prefixed};
+use llm::std::stream::{read_prefixed, write_all, write_prefixed};
 use llm::std::toml::{Table, Value};
 use llm::std::wire::{Cursor, Writer};
 use std::collections::HashMap;
@@ -742,6 +742,40 @@ impl<S: InferenceService> TcpServer<S> {
         Ok(())
     }
 
+    /// 处理一条 HTTP/1.1 连接：读请求 → JSON 映射 → 服务端口 → SSE 流帧或 JSON 同步响应。
+    /// 与前缀帧入口 [`handle_stream`](Self::handle_stream) 并列，协议选型由上层入口决定，不做帧型自动探测。
+    pub fn handle_http(&mut self, stream: &mut TcpStream) -> Result<()> {
+        let request = read_http_request(stream)?;
+        let mut req = GenerateRequest::from_json(&request.body)?;
+        // 服务端上限兜底：单请求生成长度不超过部署档 max_tokens，避免失控回路。
+        req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
+
+        if self.config.stream {
+            let head = HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: Vec::new(),
+            };
+            write_all(stream, &head.encode())?;
+            let mut chunks: Vec<StreamChunk> = Vec::new();
+            self.service.stream(&req, &mut |chunk| chunks.push(chunk))?;
+            for chunk in &chunks {
+                write_all(stream, chunk.encode_sse().as_bytes())?;
+            }
+        } else {
+            let resp = self.service.generate(&req)?;
+            let head = HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: resp.encode_json().into_bytes(),
+            };
+            write_all(stream, &head.encode())?;
+        }
+        Ok(())
+    }
+
     /// 接受下一条连接（阻塞）；accept 循环与并发派发留 P2 适配点。
     pub fn accept(&self) -> Result<TcpStream> {
         self.listener
@@ -763,9 +797,11 @@ mod tests {
     use llm::identity::DeviceId;
     use llm::profile::EngineConfig;
     use llm::shape::Shape;
+    use llm::std::stream::read_head;
     use llm::std::toml::parse;
     use llm::storage::Storage;
     use llm::tensor::TensorView;
+    use std::io::Read;
 
     fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
@@ -773,6 +809,33 @@ mod tests {
         let client = TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         (client, server)
+    }
+
+    /// 测试侧读一条 HTTP 响应：收头块 → 按 `Content-Length` 读满体 → 交 [`HttpResponse::decode`]。
+    fn read_http_response(read: &mut TcpStream) -> Result<HttpResponse> {
+        let head = read_head(read, 16 * 1024, "resp")?;
+        let mut body_len = 0usize;
+        for line in head.split(|b| *b == b'\n') {
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                continue;
+            };
+            let (k, v) = line.split_at(colon);
+            let value = String::from_utf8_lossy(v[1..].trim_ascii())
+                .trim()
+                .to_string();
+            if k.eq_ignore_ascii_case(b"content-length") {
+                body_len = value.parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 {
+            Read::read_exact(read, &mut body)
+                .map_err(|e| FrameError::Internal(format!("resp read body {e}")))?;
+        }
+        let mut bytes = head;
+        bytes.extend_from_slice(&body);
+        let (resp, _) = HttpResponse::decode(&bytes)?;
+        Ok(resp)
     }
 
     fn sample_chunk(request_id: u64, token: u32, text: &str, finished: bool) -> StreamChunk {
@@ -1001,6 +1064,44 @@ mod tests {
         let resp = handle.join().expect("join").expect("client");
         assert_eq!(resp.tokens, vec![1, 1]);
         assert!(resp.finished);
+    });
+
+    llm::rstest!(tcp_http_responds_json_over_post, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
+        let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body.as_bytes());
+
+        let handle = std::thread::spawn(move || -> Result<HttpResponse> {
+            write_all(&mut client, &request)?;
+            read_http_response(&mut client)
+        });
+        server.handle_http(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.header("content-type"),
+            Some("application/json")
+        );
+        let value = json::parse(std::str::from_utf8(&resp.body).expect("utf8")).expect("json");
+        let tokens: Vec<u32> = value
+            .get("tokens")
+            .and_then(Json::as_arr)
+            .expect("tokens")
+            .iter()
+            .map(|t| t.as_usize().expect("token") as u32)
+            .collect();
+        assert_eq!(tokens, vec![1, 1]);
     });
 
     llm::rstest!(tcp_stream_emits_one_frame_per_stream_chunk, [] {

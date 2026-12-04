@@ -72,14 +72,14 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 | A Engine 装配 | `Engine::new`(`engine/engine.rs:36`)、`Model::from_archive`(`engine/model.rs:66`)、`Dispatcher`、`Context::from_profile`(`context.rs:40`)、`EngineService`(`cli/transport.rs:511`) | 生产 CLI 命令族仅只读列举（version/devices/profile/operators/frameworks/drivers/firmwares/kernels/compress，`cmd.rs:44`），**无 serve/run/generate 命令**；`EngineService`/`TcpServer` 仅测试构造；profile→Dispatcher+Context+Model+Engine 装配主链路未在生产命令接线 | P1 |
 | B 后端设备选中 | `Context::from_profile` 经 `active_adapter` 解析活动适配；`FrameworkRegistry::from_archives` 按 feature/平台过滤 | `active_adapter` 错挂 L0 profile（边 #1，见 §1）；生产 list 命令只读档案，未走选中→绑定链路 | P1（随边 #1 下沉） |
 | C 真机内核发射 | `Engine.submit/step` → `Model.runner: Dispatcher` → `KernelRegistry` → `FrameworkAdapter`；七栈 FFI 桥 `device/driver.rs`（ADR-19-3 隔离） | 本机无 CUDA/ROCm/Vulkan/OpenCL SDK，仓内仅参考桩闭环；真机发射对拍须远端 win/region41/sha1 | P2（远端轮） |
-| D HTTP/SSE 闭环 | HTTP `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`）；TCP 前缀帧 `Envelope/GenerateRequest/Response/StreamChunk`；`TcpServer::bind/accept`(`transport.rs:586/635`)；**SSE 编解码已落地 R32**：`StreamChunk::encode_sse/decode_sse`（`transport.rs`，JSON 片段 data 行，3 条对拍）；**请求体 JSON→请求映射已落地 R33-b**：`GenerateRequest::from_json`（嵌套 `sampling`，缺省回退 `Default`，stop u32 越界显式拒绝，4 条对拍）；**出站响应 JSON 编码已落地 R33-d**：`GenerateResponse::encode_json`（`request_id/tokens/text/finished`，1 条回解对拍） | accept 循环与并发派发留 P2（`transport.rs:634` 注释）；服务回路未接 HTTP 解析；SSE 帧已可编解码，尚未接入 `TcpServer` 响应回路；HTTP 请求解析接入回路、多 `data:` 行合并列适配点 | P2 |
+| D HTTP/SSE 闭环 | HTTP `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`）；TCP 前缀帧 `Envelope/GenerateRequest/Response/StreamChunk`；`TcpServer::bind/accept`(`transport.rs:586/635`)；**SSE 编解码已落地 R32**：`StreamChunk::encode_sse/decode_sse`（`transport.rs`，JSON 片段 data 行，3 条对拍）；**请求体 JSON→请求映射已落地 R33-b**：`GenerateRequest::from_json`（嵌套 `sampling`，缺省回退 `Default`，stop u32 越界显式拒绝，4 条对拍）；**出站响应 JSON 编码已落地 R33-d**：`GenerateResponse::encode_json`（`request_id/tokens/text/finished`，1 条回解对拍）；**HTTP 回路已接入 R33-c**：`wire::read_http_request`（收头 + 按 CL 读体）、`TcpServer::handle_http`（请求→`from_json`→上限兜底→SSE 帧流 / JSON 同步响应），`read_head` 上移 `std::stream` 基座供 remote 客户端 + serve 服务端两消费点复用，1 条 POST→JSON 响应对拍 | accept 循环与并发派发留 P2；SSE 响应头未用 chunked（现状自补 `Content-Length: 0` 后追加事件帧，严格 HTTP 语义待补）；HTTP 流式（SSE over HTTP）对拍、多 `data:` 行合并列适配点 | P2 |
 
 ### 5.2 建议轮次（能力轮，新增 ≤50 行/项，不改 match 扩展后端）
 
 - R30 结构减码：解 cross 边 #1（已闭环，见 §1）。
 - R31 装配接线：补 CLI serve 命令，串 profile→Context/Dispatcher→Model→Engine→EngineService；**阻塞于档案回填**（见 §5.3），先 TCP 前缀帧闭环，HTTP/SSE 适配点列后。
 - R32 协议补齐：SSE 帧编解码（`StreamChunk::encode_sse/decode_sse`，**已闭环 R32**）；HTTP 解析接入 TcpServer 回路、SSE 帧接入响应输出列 R33。
-- R33 协议回路拆片：**R33-b 已闭环**——请求体 JSON→`GenerateRequest::from_json` 映射（4 对拍，r19）；**R33-d 已闭环**——`GenerateResponse::encode_json` 出站编码（1 对拍，r20）；待做 R33-c 回路 HTTP 分支（接 `HttpRequest::decode` + `from_json`，SSE/HTTP 响应写出）；`read_head` 流读基座待 c 接入服务端同批抽取（C4 第二消费点）。
+- R33 协议回路拆片：**b 已闭环**——`from_json` 请求映射（4 对拍，r19）；**d 已闭环**——`encode_json` 响应编码（1 对拍，r20）；**c 已闭环**——`read_http_request` 流读 + `handle_http` 回路（1 对拍，r21），`read_head` 上移 `std::stream` 基座（remote 客户端 + serve 服务端两消费点，C4 成立）。残余适配点：SSE 响应头 chunked 语义、HTTP 流式对拍、accept 循环并发派发。
 - 真机发射：远端对拍轮，本机不做。
 
 ### 5.3 装配入口取证（#135 函数级，阻塞按数据依赖分类）

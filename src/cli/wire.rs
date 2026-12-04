@@ -12,9 +12,11 @@ use llm::dtype::DType;
 use llm::identity::DeviceId;
 use llm::shape::Shape;
 use llm::std::error::FrameError;
+use llm::std::stream::read_head;
 use llm::std::wire::Cursor;
 use llm::storage::Storage;
 use llm::tensor::TensorView;
+use std::io::Read;
 
 // ── RPC 消息信封 ────────────────────────────────────────────────────────────
 
@@ -478,6 +480,28 @@ impl HttpRequest {
     pub fn header(&self, name: &str) -> Option<&str> {
         header_value(&self.headers, name)
     }
+}
+
+/// 从阻塞流读一条 HTTP 请求：先收头块，按 `Content-Length` 读满消息体，再交 [`HttpRequest::decode`]。
+/// 无 `Content-Length` 按空体处理，不臆测剩余字节为消息体。
+pub fn read_http_request(read: &mut dyn Read) -> Result<HttpRequest> {
+    let head = read_head(read, 16 * 1024, "http")?;
+    let head_parts = split_head(&head)?;
+    let headers = parse_header_lines(head_parts.rest)?;
+    let body_len = header_value(&headers, "content-length")
+        .map(|len| len.parse::<usize>())
+        .transpose()
+        .map_err(|_| FrameError::Format("http: bad content-length".into()))?
+        .unwrap_or(0);
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
+        Read::read_exact(read, &mut body)
+            .map_err(|e| FrameError::Internal(format!("http: read body {e}")))?;
+    }
+    let mut bytes = head;
+    bytes.extend_from_slice(&body);
+    let (req, _) = HttpRequest::decode(&bytes)?;
+    Ok(req)
 }
 
 impl HttpResponse {
