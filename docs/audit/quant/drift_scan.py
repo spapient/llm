@@ -151,7 +151,7 @@ def scan_inventory(base):
         print(f"{label}：{sizes}｜被删 {len(lost)}")
         grouped = collections.defaultdict(list)
         for path, name in sorted(lost):
-            stage = "并发提交" if (path, name) not in sets[1] else "未提交改动"
+            stage = "起点→HEAD 已提交" if (path, name) not in sets[1] else "HEAD→工作树 未提交"
             grouped[(stage, path)].append(name)
         for (stage, path), names in sorted(grouped.items()):
             shown = ", ".join(names[:8]) + (" …" if len(names) > 8 else "")
