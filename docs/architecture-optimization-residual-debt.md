@@ -200,3 +200,23 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..17}.json` 与冻结基线 `2026-12-04.json`（词边界口径，R28 起）并列保留；旧子串口径归档 `2026-12-04-substring-baseline.json`，未覆盖（F11/F12）。
 - 本批落地轮次：R21 context 层号修正（cross 5→4）、R23 红线计数收紧、R26 字符串字面量剥离、R28 复用词边界落地并重冻基线、R30 解 cross 边 #1（cross 4→3）；其余 R22/R24/R25/R27/R29/R31 为只读测绘。
 - 未发生：删功能换绿（F1）、注释代码（F2）、`#[cfg(any())]`（F3）、逻辑藏宏/TOML 字符串（F4）、降断言/跳用例/吞错误（F5）、搬 examples/docs/testkit（F6）、v2 平行重写（F7）、零消费者抽象留存（F8）、只加不删（F9）、trait 冒充复用（F10）、改统计口径（F11）、手填数字（F12）。
+
+## 8. R82 五项装配 / oracle 残留 P0 测绘（2026-12-04，只读不改码）
+
+> 基准五数（`docs/audit/2026-12-04-p2-22.json` 直出）：L 36595/154，D 2145 簇/45 行，R 0.5195，A 环 0/跨层 2，Q unwrap+expect 48 / panic 6 / unsafe 60 / Error 出口 1。门禁 lib 1148/0/7ig、bin 108/0、testkit 172/0/22ig，clippy 0、fmt 净。
+> 裁决通则：消费点计数 0 的预留桩不覆写、不抽共享（C4 / F8）；下列五项均挂真实装配或样本前置，本轮不写生产代码。
+
+| # | 项 | 现状锚点（取证） | 生产消费点 | 裁决 | 解除 / 落地触发条件 |
+| --- | --- | --- | --- | --- | --- |
+| 176 | 缓冲族 trait 槽 | `Bridge.alloc/free/upload/download` 已解析（`driver.rs:757–763`、`960–963`）；`native::DevBuf:1143` 经桥 alloc，仅 `sgemm_idx` 内联（`:1361–1403`）与测试直取桥指针；`NativeDriver::alloc_buffer:158` 默认回 `UnsupportedDevice`、`free_buffer:163` 幂等空；`VendorDriver<C>:276` 未覆写，且不持 `Bridge`（仅 `ctx: Arc<C>` + handle/destroy 指针） | **0**：`Engine.paged_kv.alloc`（`engine.rs:71`）是主机块表槽位，不经设备缓冲端口；`tile/dsl.rs:283` 为测试 | 挂前置。桥符号与 DevBuf 闭环在位；trait 装配路径未接通，不为单栈预埋覆写 | M3 serve/Engine 生产装配需要设备常驻缓冲（权重常驻 / 设备 KV）时，同批让 VendorDriver 持桥、覆写 alloc/free_buffer、DevBuf 进 trait 口 |
+| 177 | `Backend::Tensor` 对象 | `Backend` trait（`tensor.rs:31`）关联 `Buffer` / `Tensor<E: Scalar>`；唯一实现 `CpuBackend`/`CpuTensor` 在 `#[cfg(test)] generic_stub:151`；生产 GPU 走擦除 `dyn Kernel` + `TensorView` 轨 | **0**：泛型算子 / 模块 / 优化器未锚定 `Backend::Tensor` | 挂前置。不为七栈补 GPU Backend 实现（F8 零消费者抽象） | 出现以 `Backend::Tensor` 为签名锚点的泛型模块 / 优化器真实消费点；届时按 U1 泛型补后端实现 |
+| 178 | Foreign `opaque:0` | `NativeHandle::NULL raw=0`（`framework.rs:60`）；`placeholder_handle:428`：归属内 driver 端口 `None`→`NULL`，归属外→`UnsupportedDevice`；`VendorDriver.handle:281` 在 `supports(owned && ctx Some)` 返真机 raw，ctx None→错误；`CpuDriver:183` 返 NULL（CPU 无原生句柄，合法） | 占位降级路径在位且有测试覆盖；非待删缺陷 | 维持骨架期合法降级。强删归属内 NULL 会让无端口栈静默出零句柄，违「不静默出数」 | 所有编入栈 driver 端口齐全、ctx 真实注入后，移除归属内 NULL 分支；CPU NULL 保留 |
+| 179 | vulkan 独显优选 | `DetectedDevice{id, model}`（`hardware.rs:15`）无 `device_type`；opencl `:2961` / vulkan `:3494` `bridge_gpu().first()`；win 取证 GPU0 UHD750 集显(INTEGRATED) / GPU1 A3000 独显(DISCRETE) | **1**：仅 vulkan win 双 GPU 一例；opencl 为 GPU+CPU，sycl 同后端两枚，cuda/musa/metal 单卡 | 不落地。扩 `device_type` 画像 + 排序为单消费点抽象（C4 不达标） | 第二栈出现独显/集显双 GPU 且需选核策略时，再按 U1 抽泛型排序；当前集显对拍已通过 |
+| 175 | oracle 对拍 | `ledger::verify:91` 元数据对账（dtype/shape/numel/bytes/quant）；`verify::compare_outputs:59` / `all_matched:79` / atol+rtol 档；`source.rs:111/:117` load/read_f32 元素读取。缺口：无损零容差逐元素档、checkpoint 装载袋 vs 原文件对账夹具、端到端前向 oracle | 逐元素对账原语仅测试树；真实 checkpoint 样本缺失 | 待样本。不预埋无损对账内核 / 前向 oracle 档（F8） | 样本到位 → P1b 无损零容差对账（复用 `compare_outputs`）→ P1c 前向 oracle（首版仅终层 logits 采样，atol/rtol 按 dtype epsilon 分档） |
+
+### 8.1 共同前置与级联
+
+- #176 / #177 / #178 同属一条前置：**生产 Engine 装配真正持有设备缓冲与后端张量对象**（当前 M2/M3 为参考桩骨架，设备缓冲分配生产消费点 0）。三者随 M3 serve/装配入口与常驻权重批次同批落地，不并行预埋。
+- #175 独立前置：真实 checkpoint 样本；样本到位前仅口径定档（见 rollout §8.11），不写空实现。
+- #179 独立前置：第二双设备栈选核需求；当前不扩画像字段。
+
