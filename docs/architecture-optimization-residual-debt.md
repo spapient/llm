@@ -102,6 +102,22 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - unwrap+expect 57 / panic 6 / unsafe 60 / Error 出口 1（新词边界基线 r16）。Error 出口满足 Q2 单一枚举；红线存量按文件分布属后续质量轮逐处收敛，收敛前须证不变量并注释理由（Q1）。
 - 注意：testkit / xtask / agent 内联测试与夹具段的 unwrap 不计入生产红线由 `production_lines` 切除；采集器 ROOTS 内含测试夹具目录，口径以 JSON 生产段计数为准。
 
+### 6.1 红线分布与处置分类（R34 P0 只读测绘，r21 口径 57/6/60/1）
+
+**Error 出口**：全 ROOTS 仅 `src/std/error.rs:10 FrameError` 一枚 `*Error` 枚举，Q2 单一出口满足；其余错误经 `From` 收敛。
+
+**panic 6**：全部在 testkit（`prop.rs` 5、`fuzz.rs` 1），src 生产段零 `panic!`；测试夹具性质，优先级最低。
+
+**unsafe 60 分类**：
+- 排除（ADR-19-3 七栈 FFI 桥既定边界）：`device/driver.rs` 46，不参与去 unsafe。
+- 内存/FFI 边界保留候选：`storage.rs` 7（mmap 裸指针切片 + `Send/Sync` 标记 + fadvise FFI）、`alloc/measure.rs` 4（`GlobalAlloc` trait 必带 unsafe 方法）、`reference.rs` 2（隔离段）、`std/cache.rs` 1（libc fallocate）；内存合法性逐条核属内存安全专项，不列本轮减法。
+
+**unwrap+expect 57 的 src 生产段 28 处置分类**（其余 29 在 testkit/xtask/agent 支撑段）：
+- **C 锁 PoisonError 同构候选（S2，storage.rs 7）**：`:677/:722/:725/:733/:742/:748/:787` `cached.read()/write().unwrap()`；可 `map_err` 转 `FrameError::Internal`。`resident_len` 为 `Option` 出口，收敛需先评估签名；`materialized` 已在 `Result` 出口内，映射直接。
+- **A 可证不变量保留（Q1 许可，补注释理由）**：定长切片 `try_into().unwrap()` 4 处（`cli/protocol.rs:186`、`cli/transport.rs:149/:150`、`format/stream.rs:525`，长度固定 4）；闭集/同表遍历 expect：`weight/mod.rs:63`（FormatKind 编译期闭集）、`train/metric.rs:17`（batch 非空）、`format/mod.rs:126`（键来自同表遍历）、`graph.rs:755`（kept 同轮表内）。
+- **B 档案装配期 expect（改签名属跨层接口变更，单独轮）**：`device/registry.rs:1336/:1338/:1339`（随仓 registry.toml）、`format/format.rs:197/:203`（OnceLock 内置档案 + 闭集）、`driver.rs:285/:818/:1352`、`cli/protocol.rs:198/:438/:444`、`compress/frame.rs:229`、`storage.rs:753`（write 守卫内刚写入 Some，不变量成立）。
+- **优先级**：先 C（锁映射，同构可批量）→ A 补不变量注释 → B 档案装配 Result 化单列轮；testkit/xtask/agent 支撑段 expect 不进生产收敛。
+
 ## 7. 口径与反作弊声明
 
 - 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..17}.json` 与冻结基线 `2026-12-04.json`（词边界口径，R28 起）并列保留；旧子串口径归档 `2026-12-04-substring-baseline.json`，未覆盖（F11/F12）。
