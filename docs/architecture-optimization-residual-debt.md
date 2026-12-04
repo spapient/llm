@@ -24,7 +24,7 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 | # | 边 | 锚点 | 事实定性 | 处置方案 | 优先级 | 解除/证伪条件 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | profile → device | `src/profile.rs:20` `FrameworkRegistry`；`registry()` :1007–1008、`active_adapter()` :1017 构造/返回装配产物 | L0 画像层调用 L2 装配注册表与 `Arc<dyn FrameworkAdapter>` | 随 #2 ProfileConfig 拆分，装配方法归 L2 装配侧 | P1 | 拆分后 profile 不再构造注册表；若 `Platform/Ports` 链成环则回退 |
+| 1 | profile → device | `src/profile.rs:20` `FrameworkRegistry`；`registry()` :1007–1014、`active_adapter()` :1017–1020 | L0 画像层调用 L2 装配注册表与 `Arc<dyn FrameworkAdapter>`。**#133 复核**：`registry()` 零外部消费点（仅被 `active_adapter` 自调）；`active_adapter()` 唯一生产消费点 `context.rs:41`（pipeline.rs:220 系同名 `KernelRegistry` 访问器，不相关）；registry/framework 不反向 use profile，无环 | 不依赖 #2 拆分：装配内联回 L2 `context::from_profile`，删 profile 两方法与 `FrameworkRegistry/FrameworkAdapter/Arc` import；测试断言迁 context 侧等价对拍 | P1（R29） | 拆分后 profile 不再构造注册表；若 `Platform/Ports` 链成环则回退 |
 | 2 | profile → device | `src/profile.rs:21–24` 档案条目族 `DeviceConfig/DeviceArchive/FrameworkArchive/DriverArchive/FirmwareArchive/KernelArchive/DriverBinding/LinkMode`；字段 :791–805 | `ProfileConfig` 混 L0 中立画像 + L2 档案聚合 + L1 训练配置（职责混杂 M4） | 甲：Archive 条目族分轮下沉 L0 中立档案定义；乙：拆 `ProfileConfig` 为画像/档案/train 三结构体 | P1（甲分轮）/ P2（乙） | 甲：条目反向引用 `device` 装配实现成环即止；乙：破坏 `merge` :813 三层合并对拍即回退 |
 | 3 | profile → train | `src/profile.rs:35/:808` `TrainConfig/LossConfig/LossSet/LrSchedulerConfig/OptimizerConfig` | `train` 字段生产段零外部消费方，属预留能力（C1 不得删）；L0 持有 L1 配置 | 随 #2 乙方案拆分，train 配置归 L1 持有方；本轮保留 | P2 | 若出现 train 配置真实装配消费点，前置拆分 |
 | 4 | reference → device | `src/reference.rs:4847` `mod bridge` 内 `FrameworkArchive/KernelArchive` | **隔离段另案**，不属本批减码；reference 生产逻辑隔离 | 隔离复核轮单独处置 | P3 | 解除隔离后按端口持有/非法反向/层级归属三类重判 |
@@ -61,18 +61,33 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - 工作树并行在途文件（不属本轮产物，提交时保留未 add）：`docs/refactor-prompt-contract-config.md`、`src/nn/nn-design.md`（D）、`docs/COMPARISON-2026-12-04-r23-24dim.md`、`docs/COMPARISON-2026-12-04-r24-24dim.md`、`src/nn/README.md`。
 - 复核轮入口：解除隔离后逐条核能力条目（C1）、跨层边（C2）、红线（Q1）与测试覆盖（C3）；graph.rs 在途须先修复越界用例再复核。
 
-## 5. L5 transport HTTP/SSE 接线（P2 能力轮）
+## 5. L5 transport HTTP/SSE 接线（P2 能力轮，#135 测绘）
 
-- `InferenceService` 端口待 transport 入口接线后复核去留；HTTP Range 远程后端、SSE 服务闭环属能力轮，不在减法重构范围。
-- 接线完成前，相关端口与 `ProfileConfig` 档案聚合字段的复用/去留判定保留，不预先抽抽象（F8）。
+`InferenceService` 端口待 transport 入口接线后复核去留；HTTP Range 远程后端、SSE 服务闭环属能力轮，不在减法重构范围。接线完成前，相关端口与 `ProfileConfig` 档案聚合字段的复用/去留判定保留，不预先抽抽象（F8）。
+
+### 5.1 装配 / 选中 / 发射 / 协议四象限现状（锚点实时取证）
+
+| 象限 | 在位 | 缺口 | 优先级 |
+| --- | --- | --- | --- |
+| A Engine 装配 | `Engine::new`(`engine/engine.rs:36`)、`Model::from_archive`(`engine/model.rs:66`)、`Dispatcher`、`Context::from_profile`(`context.rs:40`)、`EngineService`(`cli/transport.rs:511`) | 生产 CLI 命令族仅只读列举（version/devices/profile/operators/frameworks/drivers/firmwares/kernels/compress，`cmd.rs:44`），**无 serve/run/generate 命令**；`EngineService`/`TcpServer` 仅测试构造；profile→Dispatcher+Context+Model+Engine 装配主链路未在生产命令接线 | P1 |
+| B 后端设备选中 | `Context::from_profile` 经 `active_adapter` 解析活动适配；`FrameworkRegistry::from_archives` 按 feature/平台过滤 | `active_adapter` 错挂 L0 profile（边 #1，见 §1）；生产 list 命令只读档案，未走选中→绑定链路 | P1（随边 #1 下沉） |
+| C 真机内核发射 | `Engine.submit/step` → `Model.runner: Dispatcher` → `KernelRegistry` → `FrameworkAdapter`；七栈 FFI 桥 `device/driver.rs`（ADR-19-3 隔离） | 本机无 CUDA/ROCm/Vulkan/OpenCL SDK，仓内仅参考桩闭环；真机发射对拍须远端 win/region41/sha1 | P2（远端轮） |
+| D HTTP/SSE 闭环 | HTTP `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`）；TCP 前缀帧 `Envelope/GenerateRequest/Response/StreamChunk`；`TcpServer::bind/accept`(`transport.rs:586/635`) | accept 循环与并发派发留 P2（`transport.rs:634` 注释）；服务回路未接 HTTP 解析；**SSE `text/event-stream` 帧（`event:`/`data:`）零命中**；`ServeConfig.stream` 布尔仅分块标记，未映射 SSE 帧 | P2 |
+
+### 5.2 建议轮次（能力轮，新增 ≤50 行/项，不改 match 扩展后端）
+
+- R29 结构减码：解 cross 边 #1（profile 装配方法内联回 L2 context，删 `registry()`/`active_adapter()` 与 `FrameworkRegistry/FrameworkAdapter/Arc` import）。
+- R30 装配接线：补 CLI serve 命令，串 profile→Context/Dispatcher→Model→Engine→EngineService；先 TCP 前缀帧闭环，HTTP/SSE 适配点列后。
+- R31 协议补齐：SSE 帧编解码（`StreamChunk`→`event:`/`data:`），HTTP 解析接入 TcpServer 回路。
+- 真机发射：远端对拍轮，本机不做。
 
 ## 6. Q 红线存量（后续质量轮）
 
-- unwrap+expect 59 / panic 7 / unsafe 61 / Error 出口 1。Error 出口满足 Q2 单一枚举；红线存量按文件分布属后续质量轮逐处收敛，收敛前须证不变量并注释理由（Q1）。
+- unwrap+expect 57 / panic 6 / unsafe 60 / Error 出口 1（新词边界基线 r16）。Error 出口满足 Q2 单一枚举；红线存量按文件分布属后续质量轮逐处收敛，收敛前须证不变量并注释理由（Q1）。
 - 注意：testkit / xtask / agent 内联测试与夹具段的 unwrap 不计入生产红线由 `production_lines` 切除；采集器 ROOTS 内含测试夹具目录，口径以 JSON 生产段计数为准。
 
 ## 7. 口径与反作弊声明
 
-- 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..13}.json` 与冻结基线 `2026-12-04.json` 并列保留，未覆盖基线（F11/F12）。
-- 本批落地轮次：R21 context 层号修正（cross 5→4）、R23 红线计数收紧（注释行 + unsafe 词边界）；其余 R22/R24 为只读测绘。
+- 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..16}.json` 与冻结基线 `2026-12-04.json`（词边界口径，R28 起）并列保留；旧子串口径归档 `2026-12-04-substring-baseline.json`，未覆盖（F11/F12）。
+- 本批落地轮次：R21 context 层号修正（cross 5→4）、R23 红线计数收紧、R26 字符串字面量剥离、R28 复用词边界落地并重冻基线；其余 R22/R24/R25/R27/R29 为只读测绘。
 - 未发生：删功能换绿（F1）、注释代码（F2）、`#[cfg(any())]`（F3）、逻辑藏宏/TOML 字符串（F4）、降断言/跳用例/吞错误（F5）、搬 examples/docs/testkit（F6）、v2 平行重写（F7）、零消费者抽象留存（F8）、只加不删（F9）、trait 冒充复用（F10）、改统计口径（F11）、手填数字（F12）。
