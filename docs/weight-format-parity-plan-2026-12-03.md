@@ -4332,4 +4332,42 @@ SNN 仅后置边缘后端算子槽。
   融合内核后置。
 
 
+## 19.66 Graph 常量折叠 Pass（2026-12-04 round81）
+
+### 19.66.1 落地内容
+
+- **`ConstantFolding` Pass**：复用既有 `Pass` 契约（`name` / `run`）；执行上下文由
+  构造器注入 `Box<dyn ExecutionContext>`（满足 `Pass` 的 Send+Sync 约束），不向 trait
+  签名夹带 ctx。求值直接复用节点已挂载的 `kernel.forward(ctx, args)`，与运行期走同一条
+  数学路径，不另写一套折叠算术、不臆造常量。
+- **折叠判据**：按拓扑序逐级展开；入边全部解析到常量视图才折叠，任一非常量 / 无内核 /
+  多输出（`results.len() != 1`）/ 求值异常则节点保持不动。入边先回溯本轮已折叠产物
+  （`folded` 映射）再查常量表，保证链式折叠逐级连通；折叠产物建常量叶
+  `fold_{node_index}` 入产物表供下游解析。
+- **重定向与回收**：先改写存活节点入边与图输出边指向折叠叶，再 `retain_nodes` 回收被
+  折叠原节点；Pass 只做重定向与回收，不另写删除语义。
+- **附带正确性修复**：`topo_order_checked` 由 `NodeId.index()` 当数组下标改为按
+  `NodeId` 哈希建度数 / 后继表；回收中间节点产生空洞后不再下标越界（原实现仅在删除尾部
+  节点时不暴露错位）。
+- **对拍用例**：`constant_folding_collapses_all_constant_binary_node`（双常量叶 Add，
+  折叠后内核表为空、仅 `LoadConst`，VM 空输入产出 `[4.0, 6.0]`）；
+  `constant_folding_keeps_node_with_runtime_input`（运行期入边非常量，保留 1 条 Call）；
+  `constant_folding_chains_unary_then_binary_constants`（常量→Sqrt→Add 逐级折叠，
+  产出 `[3.0]`）。
+- **登记**：仅新增图 Pass，不新增内核条目，registry 计数维持 40 / 33 / 30 / 3。
+
+### 19.66.2 回归回执
+
+- `cargo clean` 后：lib default 1119 passed / 0 failed / 7 ignored（含本轮 3 例）；lib
+  `remote-tls,remote-hole` 1119 / 0 / 7；bin `llm` 81 / 0；testkit 172 / 0 / 22；
+  agent 18 / 0；xtask 48 / 0；`cargo test --workspace` 0 failed。
+- clippy 0 error / 0 warning；`cargo fmt --all --check` clean。
+
+### 19.66.3 边界与后置
+
+- 多输出族（RoPE / MimoScan / Split 等）首版跳过；折叠求值返回 Err 当前按 `?` 上抛中断
+  流水线，个别非主机可读常量的降级跳过口径待参照既有 Pass 严格性后续明确。
+- 图优化预留轨：算子融合、内存规划后置；形状推导覆盖度与控制流特化折叠随 nn 在途推进。
+
+
 

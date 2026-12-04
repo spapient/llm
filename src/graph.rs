@@ -328,29 +328,34 @@ impl Graph {
     /// 队列按节点编号升序入队，DAG 下结果与构造序一致；环校验取代注释里
     /// “含环校验留给 Pass” 的 TODO 口径。
     pub fn topo_order_checked(&self) -> Result<Vec<NodeId>> {
-        let n = self.nodes.len();
-        let mut indegree = vec![0usize; n];
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indegree: HashMap<NodeId, usize> = HashMap::new();
+        let mut dependents: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for node in &self.nodes {
-            let dst = node.id.index();
+            indegree.entry(node.id).or_insert(0);
             for edge in &node.inputs {
-                let src = edge.node.index();
-                indegree[dst] += 1;
-                dependents[src].push(dst);
+                indegree.entry(node.id).and_modify(|degree| *degree += 1);
+                dependents.entry(edge.node).or_default().push(node.id);
             }
         }
-        let mut queue: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-        let mut order = Vec::with_capacity(n);
+        let mut queue: VecDeque<NodeId> = indegree
+            .iter()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut order = Vec::with_capacity(self.nodes.len());
         while let Some(id) = queue.pop_front() {
-            order.push(self.nodes[id].id);
-            for &dst in &dependents[id] {
-                indegree[dst] -= 1;
-                if indegree[dst] == 0 {
-                    queue.push_back(dst);
+            order.push(id);
+            if let Some(children) = dependents.get(&id) {
+                for &dst in children {
+                    let degree = indegree.entry(dst).or_insert(0);
+                    *degree -= 1;
+                    if *degree == 0 {
+                        queue.push_back(dst);
+                    }
                 }
             }
         }
-        if order.len() != n {
+        if order.len() != self.nodes.len() {
             return Err(FrameError::InvalidState(
                 "graph contains a cycle in dataflow edges".into(),
             ));
@@ -775,6 +780,95 @@ impl Pass for CommonSubexprElimination {
             }
         }
         graph.retain_nodes(|id| !canonical.contains_key(id));
+        Ok(())
+    }
+}
+
+/// 常量折叠：入边全部取自常量叶的计算节点，编译期经自身内核静态求值，产物折叠为新常量叶，
+/// 后继入边 / 图输出重定向到该叶；原节点随后由死分支清理回收。
+///
+/// 求值复用节点已挂载内核的前向路径，不另写折叠算术，避免双口径漂移；无内核、入边
+/// 非常量、多输出或求值异常的节点保持不动，不臆造常量。链式折叠按拓扑序逐级展开。
+pub struct ConstantFolding {
+    ctx: Box<dyn ExecutionContext>,
+}
+
+impl ConstantFolding {
+    pub fn new(ctx: impl ExecutionContext + 'static) -> Self {
+        Self { ctx: Box::new(ctx) }
+    }
+}
+
+impl Pass for ConstantFolding {
+    fn name(&self) -> &str {
+        "constant_folding"
+    }
+
+    fn run(&self, graph: &mut Graph) -> Result<()> {
+        let order = graph.topo_order_checked()?;
+        // 常量叶产物表：叶节点 id → 常量视图；折叠叶与原始常量叶同表解析。
+        let mut values: HashMap<NodeId, TensorView> = HashMap::new();
+        for node in &graph.nodes {
+            if let Some(name) = &node.constant {
+                if let Some(value) = graph.constants.get(name) {
+                    values.insert(node.id, value.clone());
+                }
+            }
+        }
+        let mut folded: HashMap<NodeId, NodeId> = HashMap::new();
+
+        for &id in &order {
+            let node = node_at(graph, id)?;
+            if node.constant.is_some() || node.inputs.is_empty() {
+                continue;
+            }
+            let mut args = Vec::with_capacity(node.inputs.len());
+            let mut all_constant = true;
+            for edge in &node.inputs {
+                // 入边先回溯到本轮已折叠产物，再在常量表解析；缺一则保持节点不动。
+                let source = folded.get(&edge.node).copied().unwrap_or(edge.node);
+                match values.get(&source) {
+                    Some(value) => args.push(value.clone()),
+                    None => {
+                        all_constant = false;
+                        break;
+                    }
+                }
+            }
+            if !all_constant {
+                continue;
+            }
+            let Some(kernel) = node.kernel.clone() else {
+                continue;
+            };
+            let results = kernel.forward(self.ctx.as_ref(), &args)?;
+            if results.len() != 1 {
+                continue;
+            }
+            let Some(result) = results.into_iter().next() else {
+                continue;
+            };
+            let leaf = graph.add_constant_node(format!("fold_{}", id.index()), result.clone());
+            values.insert(leaf, result);
+            folded.insert(id, leaf);
+        }
+
+        if folded.is_empty() {
+            return Ok(());
+        }
+        for node in &mut graph.nodes {
+            for edge in node.inputs.iter_mut() {
+                if let Some(&leaf) = folded.get(&edge.node) {
+                    edge.node = leaf;
+                }
+            }
+        }
+        for edge in graph.outputs.iter_mut() {
+            if let Some(&leaf) = folded.get(&edge.node) {
+                edge.node = leaf;
+            }
+        }
+        graph.retain_nodes(|id| !folded.contains_key(id));
         Ok(())
     }
 }
@@ -1615,5 +1709,109 @@ mod tests {
         }];
         let exec = Executable::new(Vec::new(), code);
         assert!(executor.run(&exec, &[]).is_err());
+    });
+
+    crate::rstest!(constant_folding_collapses_all_constant_binary_node, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let a = graph.add_constant_node("a", fixture_f32(&[2], &[1.0, 2.0]));
+        let b = graph.add_constant_node("b", fixture_f32(&[2], &[3.0, 4.0]));
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: a, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts kernels");
+
+        ConstantFolding::new(fixture_cpu_ctx())
+            .run(&mut graph)
+            .expect("fold constants");
+
+        let exec = graph.lower().expect("lower folded graph");
+        // 全常量节点被折叠为常量叶：无 Call 内核，仅载入折叠产物。
+        assert!(exec.kernels.is_empty(), "folded graph keeps no call kernel");
+        assert!(
+            exec.code()
+                .iter()
+                .any(|inst| matches!(inst, VMInstruction::LoadConst { .. }))
+        );
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor.run(&exec, &[]).expect("folded graph runs");
+        assert_close(&read_f32(&out[0]), &[4.0, 6.0], 1e-5, "folded add");
+    });
+
+    crate::rstest!(constant_folding_keeps_node_with_runtime_input, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "x");
+        let w = graph.add_constant_node("w", fixture_f32(&[2], &[3.0, 4.0]));
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "add",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts kernels");
+
+        ConstantFolding::new(fixture_cpu_ctx())
+            .run(&mut graph)
+            .expect("fold pass no-op on runtime input");
+
+        let exec = graph.lower().expect("lower");
+        // 运行期入边非常量：Add 节点保留为 Call，不被折叠。
+        assert_eq!(exec.kernels.len(), 1);
+    });
+
+    crate::rstest!(constant_folding_chains_unary_then_binary_constants, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let c = graph.add_constant_node("c", fixture_f32(&[1], &[4.0]));
+        let s = graph.add_node(
+            def_shape(OpKind::Sqrt, &[1]),
+            vec![Edge { node: c, slot: 0 }],
+            "sqrt",
+        );
+        let d = graph.add_constant_node("d", fixture_f32(&[1], &[1.0]));
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[1]),
+            vec![Edge { node: s, slot: 0 }, Edge { node: d, slot: 0 }],
+            "add",
+        );
+        graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts kernels");
+
+        ConstantFolding::new(fixture_cpu_ctx())
+            .run(&mut graph)
+            .expect("fold chain");
+
+        let exec = graph.lower().expect("lower folded chain");
+        assert!(exec.kernels.is_empty(), "chain folded to constants");
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor.run(&exec, &[]).expect("folded chain runs");
+        // sqrt(4)=2，2+1=3。
+        assert_close(&read_f32(&out[0]), &[3.0], 1e-5, "folded chain");
     });
 }
