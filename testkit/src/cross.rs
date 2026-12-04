@@ -394,18 +394,51 @@ mod tests {
         let ctx = Context::from_profile(&profile);
         let dispatcher = assemble_dispatcher(&profile);
         let report = run_matrix(&ctx, &dispatcher).expect("cross matrix runs");
-        let quant: Vec<_> = report.rows.iter().filter(|row| row.weight.is_some()).collect();
-        assert_eq!(quant.len(), 12, "12 packable families enter the matrix");
+        let quant = |backend: &str| -> Vec<&CrossRow> {
+            report
+                .rows
+                .iter()
+                .filter(|row| row.weight.is_some() && row.backend == backend)
+                .collect()
+        };
+        let reference = quant("cpu-reference");
+        let families: std::collections::HashSet<DType> = reference
+            .iter()
+            .map(|row| row.weight.expect("quant row"))
+            .collect();
+        assert_eq!(
+            families.len(),
+            12,
+            "12 packable families enter the matrix: {}",
+            report.summary()
+        );
         assert!(
-            quant
+            reference
                 .iter()
                 .all(|row| matches!(row.status, RowStatus::Matched { .. })),
             "{}",
             report.summary()
         );
         for dtype in [DType::Q8_0, DType::Q5_1, DType::Q4_K, DType::Q6_K] {
-            assert!(quant.iter().any(|row| row.weight == Some(dtype)), "{dtype} row missing");
+            assert!(families.contains(&dtype), "{dtype} row missing");
         }
+        let vendor: Vec<&CrossRow> = report
+            .rows
+            .iter()
+            .filter(|row| row.weight.is_some() && row.backend != "cpu-reference")
+            .collect();
+        let count =
+            |status: fn(&RowStatus) -> bool| vendor.iter().filter(|row| status(&row.status)).count();
+        let (matched, skipped, failed) = (
+            count(|s| matches!(s, RowStatus::Matched { .. })),
+            count(|s| matches!(s, RowStatus::Skipped { .. })),
+            count(|s| matches!(s, RowStatus::Failed { .. })),
+        );
+        eprintln!(
+            "quant rows | reference matched {} | vendor matched {matched} skipped {skipped} failed {failed}",
+            reference.len()
+        );
+        assert_eq!(failed, 0, "{}", report.summary());
 
         // 选核硬断言：量化键必须命中参考量化内核而非 f32 兜底——同核双跑天然 Matched，不能自证路由。
         let oracle = verify::reference_dispatcher();

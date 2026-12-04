@@ -633,9 +633,10 @@ impl Storage {
         }
         #[cfg(not(unix))]
         {
-            Err(FrameError::InvalidState(
-                "storage: mmap only available on unix".into(),
-            ))
+            Err(FrameError::InvalidState(format!(
+                "storage: mmap only available on unix: {}",
+                path.display()
+            )))
         }
     }
 
