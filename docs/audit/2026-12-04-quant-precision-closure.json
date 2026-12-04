@@ -316,7 +316,30 @@
           "vendor": "0/12/0 per card"
         },
         "method": "CUDA_VISIBLE_DEVICES=0/1 两遍；nvidia-smi 计算进程采样证实测试进程分别落在两张卡的总线地址",
-        "env_change": "rustup 1.100.0 minimal 经 rsproxy.cn 安装到 ~/.cargo；~/.cargo/config.toml 配置 crates.io 镜像源替换"
+        "env_change": "rustup 1.100.0 minimal 经 rsproxy.cn 安装到 ~/.cargo；~/.cargo/config.toml 配置 crates.io 镜像源替换",
+        "parallel_process_run": {
+          "date": "2026-12-04",
+          "method": "两个进程同时运行已编译测试程序（不经 cargo），CUDA_VISIBLE_DEVICES 分别为 0 / 1；每卡 lib 5 遍 + testkit 1 遍；带时间戳的 nvidia-smi 计算进程采样",
+          "card0": {
+            "bus": "00000000:3F:00.0",
+            "lib": "5 x 1167/0/7",
+            "testkit": "173/0/22"
+          },
+          "card1": {
+            "bus": "00000000:40:00.0",
+            "lib": "5 x 1167/0/7",
+            "testkit": "173/0/22"
+          },
+          "samples": {
+            "total": 20,
+            "card0": 12,
+            "card1": 10,
+            "both_in_same_sample": 10,
+            "first_both_timestamp": 1796398556.251
+          },
+          "scope": "进程级并行（两个进程各占一张卡同时工作）；进程内多卡不受支持：backend_factories() 每栈只登记 DeviceId::gpu(vendor, 0)，桥无选卡接口",
+          "verdict": "通过：同一时刻两张卡上各有一个测试进程，全部 0 failed"
+        }
       },
       "v100": {
         "stack": "cuda",
@@ -337,7 +360,28 @@
           "cuda_production_assembly_wires_gpu_and_cpu",
           "e2e::tests::shipped_archive_assembly_loop",
           "cross::tests::cross_backend_matrix_matches_oracle"
-        ]
+        ],
+        "cuda12_user_toolchain_run": {
+          "date": "2026-12-04",
+          "toolchain": "CUDA 12.6 用户态（/root/cuda12）：nvcc 12.6.85（conda nvidia 渠道组件）+ cudart/cccl 12.6.77 + cublas 12.6.4.1（pip）+ libcudadevrt.a（官方 redistrib cudart）；系统 /usr/local/cuda 保持 13.0",
+          "wiring": "仅环境变量：PATH / LIBRARY_PATH / LD_LIBRARY_PATH / NVCC_PREPEND_FLAGS=\"-cudart shared\" / 私有 TMPDIR=/root/cuda12-tmp；仓库与已编译 Rust 测试程序未改动",
+          "default_arch": {
+            "lib": "1167/0/7",
+            "testkit": "173/0/22",
+            "bridge": "sm_52 cubin + sm_52 PTX，V100 上由驱动即时编译"
+          },
+          "native_sm70": {
+            "lib": "1167/0/7",
+            "testkit": "173/0/22",
+            "bridge": "sm_70 cubin"
+          },
+          "bridge_needed": [
+            "libcublas.so.12",
+            "libcudart.so.12"
+          ],
+          "verdict": "通过：CUDA 真机用例全部通过，含 CUDA 13.0 下失败的 4 项与 testkit 的 2 项"
+        },
+        "latest_verdict": "系统 CUDA 13.0 下 4 项 cuBLAS 用例失败（见 verdict）；改用 CUDA 12.6 用户态工具链后全部通过，见 cuda12_user_toolchain_run"
       }
     },
     "quant_rows_fields": "matched/skipped/failed",
@@ -362,7 +406,8 @@
     "leftovers": [
       "stable cargo：Cargo.toml [lints.cargo] 报 unused manifest key（非本轮引入）",
       "并发方在途 reference.rs 工作树 3 条 dead_code 告警（非本轮引入，未触碰）",
-      "sha1 运行时仅枚举 1 张 S4000，与双卡说法不一致"
+      "sha1 运行时仅枚举 1 张 S4000，与双卡说法不一致",
+      "进程内多卡（张量 / 流水线并行）未实现：backend_factories() 每栈只登记 0 号设备，桥无选卡接口；双卡仅完成进程级并行验证"
     ],
     "local_regression": {
       "lib": "1147/0/7",

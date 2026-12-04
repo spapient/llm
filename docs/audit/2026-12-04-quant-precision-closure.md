@@ -295,3 +295,42 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
 - **改进（`fe6d875`）**：新增 `VendorKernel::rc_note`，把 `-(3000 + s)` 区间解码为可读原因并接入两处报错，附自检用例。v100 复跑后失败信息为 `native sgemm_idx rc=-3008（cuBLAS 句柄创建 status 8：cuBLAS 不支持该设备架构）`；nmb2 与 bjb1 复跑 lib cuda 均为 1167 通过 / 0 失败（含新增用例）。
 - **量化缺口累计**：九个厂商栈实例（MUSA；CUDA × 5：bjb1、nmb2 卡 0、nmb2 卡 1、Win、v100；OpenCL、SYCL、Vulkan）上，量化行厂商侧匹配 0、跳过 108、失败 0。
 - **未做**：v100 上要跑通 cuBLAS 路径需改用 CUDA 12.x 工具链，本次未改动该机工具链。
+
+### 12.8 补充：nmb2 双卡并行验证
+
+12.7 的双卡验证是两张卡先后各跑一遍。本节改为两张卡同时工作。受测对象不变：`6abec01` 快照加 `fe6d875` 的 `driver.rs`，直接运行 12.7 留下的已编译测试程序。
+
+| 项目 | 卡 0（`3F:00.0`） | 卡 1（`40:00.0`） |
+| --- | --- | --- |
+| 进程环境 | `CUDA_VISIBLE_DEVICES=0` | `CUDA_VISIBLE_DEVICES=1` |
+| lib 回归（连跑 5 遍） | 5 遍均 1167 / 0 / 7 | 5 遍均 1167 / 0 / 7 |
+| testkit | 173 / 0 / 22 | 173 / 0 / 22 |
+| 起止时间戳（秒） | 1796398555.767 → 1796398560.034 | 1796398555.767 → 1796398560.112 |
+
+- **并行取证**：两个进程不经 cargo 直接运行测试程序（cargo 的构建目录锁会把两个任务排成先后）。两个进程的启动时间相差 0.2 ms，并行约 4.3 s。运行期间持续采样 `nvidia-smi --query-compute-apps`，每条采样带时间戳，共 20 条：12 条看到卡 0，10 条看到卡 1，其中 **10 条在同一时刻看到两张卡上各有一个测试进程**（首次为 1796398556.251，卡 0 是 pid 9259，卡 1 是 pid 9260）。
+- **验证范围**：这是进程级并行，即两个进程各占一张卡同时工作。**一个进程同时使用两张卡目前不受支持，不在本节验证之内**：`src/pipeline.rs` 的 `backend_factories()` 对每个后端只登记 `DeviceId::gpu(vendor, 0)`，桥只按 0 号设备创建上下文，没有选择设备的接口（`llm_dev_count` / `llm_dev_name` 只用于枚举）。张量并行、流水线并行这类进程内多卡尚未实现。
+- **sha1 的双卡**：该容器内 `mthreads-gmi` 只枚举 1 张 S4000，没有可用的第二张卡，MUSA 双卡并行无法验证。
+
+### 12.9 补充：v100 用 CUDA 12.6 用户态工具链跑通
+
+12.7 中 v100 的 4 项 cuBLAS 用例失败，原因是 CUDA 13.0 不支持 Volta。本节不改动系统工具链，在用户目录下另备一套 CUDA 12.6，只通过环境变量让桥改用它。
+
+- **工具链组成**（目录 `/root/cuda12`；系统 `/usr/local/cuda` 仍为 13.0）：
+  1. nvcc 前端 12.6.85：`cuda-nvcc-tools`、`cuda-nvcc-impl`、`cuda-crt-tools`、`cuda-nvvm-tools`，取自 NVIDIA 的 conda 渠道 `conda.anaconda.org/nvidia`。pip 的 `nvidia-cuda-nvcc-cu12` 只有 `ptxas` 和 nvvm，没有 `nvcc` 主程序，不能单独使用。
+  2. 运行库 12.6.77、CCCL 12.6.77、cuBLAS 12.6.4.1：pip 包 `nvidia-cuda-runtime-cu12`、`nvidia-cuda-cccl-cu12`、`nvidia-cublas-cu12`。
+  3. `libcudadevrt.a` 等静态库：NVIDIA 官方 redistrib 的 cudart 组件 `cuda_cudart-linux-x86_64-12.6.77-archive.tar.xz`。
+- **两处必须的适配**：
+  1. nvcc 默认静态链接运行库并要求 `libcudadevrt`，而 pip 包只带动态版运行库，因此设置 `NVCC_PREPEND_FLAGS=-cudart shared`。
+  2. 桥的编译缓存目录只按桥源码的哈希命名，同一份源码在 CUDA 13.0 下已有缓存；因此设置私有的 `TMPDIR=/root/cuda12-tmp`，让桥重新编译。
+
+  其余是 `PATH`、`LIBRARY_PATH`、`LD_LIBRARY_PATH` 三个常规变量。仓库代码、`.cargo/device/cuda.toml` 与已编译的 Rust 测试程序都没有改动。
+- **结果**：
+
+| 桥的编译目标 | lib | testkit | 说明 |
+| --- | --- | --- | --- |
+| 仓库默认参数 | 1167 / 0 / 7 | 173 / 0 / 22 | 桥内嵌 sm_52 机器码与 sm_52 PTX，在 V100 上由驱动即时编译 |
+| `-arch=sm_70` | 1167 / 0 / 7 | 173 / 0 / 22 | 桥内嵌 Volta 原生机器码 |
+
+  `device::driver::cuda::tests` 下 9 项非忽略用例全部通过，其中包括 CUDA 13.0 下失败的 4 项；testkit 此前失败的 `shipped_archive_assembly_loop` 与 `cross_backend_matrix_matches_oracle` 也通过。桥产物的动态依赖是 `libcublas.so.12` 与 `libcudart.so.12`，可以确认运行的是 12.6 的库。
+- **结论**：v100 的 CUDA 栈验证通过。12.7 的 4 项失败确定是 CUDA 13.0 工具链与 Volta 架构不兼容，不是算子数值问题。量化行状态本轮没有单独取证；受测代码未变，厂商栈仍然没有量化 matmul 内核，12.5 的量化缺口结论不变。
+- **现场文件**：v100 上 `/root/cuda12`（工具链）、`/root/run-v100-cuda12.sh`（运行脚本）、`/root/llm-6abec01-r8-v100-cuda12{,-lib,-testkit,-summary}.log` 与 `/root/llm-6abec01-r8-v100-cuda12-sm70-{lib,testkit}.log`；nmb2 上 `/root/run-par-nmb2.sh` 与 `/root/llm-6abec01-nmb2-par{,-card0,-card1,-samples}.log`。
