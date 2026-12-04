@@ -145,6 +145,7 @@ enum Launch {
     Mutants,
     FeatureMatrix,
     Fuzz,
+    Machines,
 }
 
 /// 阶段专属执行路径单点分派；新增专属阶段只在此映射，不改启动主流程。
@@ -154,6 +155,7 @@ fn launch_strategy(stage: &Stage) -> Launch {
         "mutants" => Launch::Mutants,
         "check-features" => Launch::FeatureMatrix,
         "fuzz" => Launch::Fuzz,
+        "machines" => Launch::Machines,
         _ => Launch::Standard,
     }
 }
@@ -243,6 +245,18 @@ fn dry_run(stage: &Stage, gate: &GateConfig, fuzz: &FuzzGate) -> bool {
             }
             return true;
         }
+        Launch::Machines => {
+            return match crate::machines::planned() {
+                Ok(lines) => lines.iter().all(|line| {
+                    println!("    {line}");
+                    true
+                }),
+                Err(reason) => {
+                    eprintln!("    {reason}");
+                    false
+                }
+            };
+        }
         _ => {}
     }
     let (_, mut args) = command_line(stage, &[]);
@@ -267,6 +281,8 @@ fn launch(stage: &Stage, gate: &GateConfig, fuzz: &FuzzGate) -> bool {
         launch_feature_matrix(stage, gate)
     } else if matches!(launch_strategy(stage), Launch::Fuzz) {
         launch_fuzz(stage, fuzz)
+    } else if matches!(launch_strategy(stage), Launch::Machines) {
+        crate::machines::run()
     } else {
         launch_one(stage, &[], gate, fuzz)
     }
@@ -380,6 +396,8 @@ fn launch_one(stage: &Stage, extra: &[String], gate: &GateConfig, fuzz: &FuzzGat
         Launch::FeatureMatrix => spawn_standard(&program, &args, stage),
         // fuzz 阶段在 [`launch`] 前置分派到 [`launch_fuzz`]；此处只作穷尽兜底。
         Launch::Fuzz => launch_fuzz(stage, fuzz),
+        // machines 阶段在 [`launch`] 前置分派到 [`crate::machines::run`]；此处只作穷尽兜底。
+        Launch::Machines => crate::machines::run(),
     };
     let elapsed = format_elapsed(started);
     if passed {

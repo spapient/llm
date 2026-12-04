@@ -1,0 +1,56 @@
+# 真机矩阵清单：`cargo xtask machines` 的唯一事实源。
+#
+# 每台机器只登记 ssh 别名、快照根目录、特性栈与工具链环境，不存任何凭据（别名由本机
+# ~/.ssh/config 解析）。执行口径：`git archive HEAD` 出快照 → 分发 → 远端按固定分段标记跑
+# 「构建 → lib → testkit」，计数与裁决回到本机解析，报告落 `target/machines/<时间戳>/`。
+# `LLM_MACHINES=nmb2,sha1` 选子集（缺省按 `machines` 顺序全量）。
+
+[matrix]
+# 远端快照目录为 `<root>/<prefix>-<短哈希>`。
+prefix = "llm"
+# 执行顺序即报告顺序。
+machines = ["mbp", "nmb2", "sha1", "v100", "bjb1", "win"]
+
+# 本机（默认特性）：矩阵的自检锚点，保证远端口径与本机可比。
+[machine.mbp]
+os = "macos"
+local = true
+
+# nmb2：2×RTX 3080 Ti，CUDA 13.0，nvcc 与 mcc 在 /usr/local 下，rustup 在 ~/.cargo。
+[machine.nmb2]
+os = "linux"
+features = ["cuda"]
+env = ["PATH=/usr/local/cuda/bin:/usr/local/musa/bin:$PATH"]
+
+# sha1：2×MTT S4000，MUSA 栈（mcc 编桥）。
+[machine.sha1]
+os = "linux"
+features = ["musa"]
+env = ["PATH=/usr/local/cuda/bin:/usr/local/musa/bin:$PATH"]
+
+# v100：V100 sm70，系统 CUDA 13 的 cuBLAS 不支持该架构，改用 /root/cuda12 用户态工具链；
+# 每次先清桥缓存，避免旧桥产物掩盖编译问题。
+[machine.v100]
+os = "linux"
+features = ["cuda"]
+env = [
+    "CUDA_HOME=/root/cuda12",
+    "PATH=/root/cuda12/bin:$PATH",
+    "LIBRARY_PATH=/root/cuda12/lib",
+    "LD_LIBRARY_PATH=/root/cuda12/lib:/root/cuda12-pip/nvidia/cublas/lib",
+    "NVCC_PREPEND_FLAGS=-cudart shared",
+    "TMPDIR=/root/cuda12-tmp",
+]
+setup = ["mkdir -p /root/cuda12-tmp", "rm -rf /root/cuda12-tmp/llm-native"]
+
+# bjb1：A800 单卡，CUDA 13.0。
+[machine.bjb1]
+os = "linux"
+features = ["cuda"]
+env = ["PATH=/usr/local/cuda/bin:$PATH"]
+
+# win：RTX A3000，cmd 壳，四栈同开。
+[machine.win]
+os = "windows"
+root = "C:\\Users\\fei"
+features = ["cuda", "opencl", "sycl", "vulkan"]

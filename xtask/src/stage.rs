@@ -85,7 +85,7 @@ impl Stage {
 /// 已登记分类键白名单；阶段表 `category` 必须命中其一。
 pub const CATEGORIES: &[&str] = &[
     "lint", "compile", "unit", "prop", "sec", "arch", "cov", "doc", "bench", "miri", "fuzz",
-    "mutants",
+    "mutants", "machine",
 ];
 
 /// 门禁阶段表；顺序即默认集与 `all` 展开顺序。
@@ -217,6 +217,9 @@ pub const STAGES: &[Stage] = &[
         ],
         false,
     ),
+    // 真机矩阵：按 `.cargo/machines.toml` 把 `HEAD` 快照分发到各真机统一回归，裁决与报告在本机；
+    // 依赖 ssh 别名，只按需点选，不进默认集与 CI。
+    Stage::external("ssh", "machines", "machine", "machines", &[], false),
     Stage::cargo("miri", "miri", "miri", &["+nightly", "miri", "test"], false),
     Stage::cargo("fuzz", "fuzz", "fuzz", &["fuzz"], false),
     // 变异测试是重量级门禁（每个变异体一次编译 + 测试套件），不进默认集。

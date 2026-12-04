@@ -5,6 +5,7 @@
 //! `llm::std::i18n::render` 取自随仓 `.cargo/i18n` 字典。
 
 mod audit;
+mod machines;
 mod matrix;
 mod runner;
 mod stage;
