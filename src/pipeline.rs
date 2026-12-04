@@ -419,9 +419,9 @@ fn card_groups(degree: usize) -> impl Iterator<Item = (Vec<DeviceId>, KernelFact
 }
 
 /// 张量并行装配：画像 `tensor_world ≥ 2` 且某栈显卡数足够时，把该栈的 f32 矩阵乘包成
-/// 跨卡 [`ShardedKernel`]（列并行）。分片内核由各卡工厂直接实例化，任一卡缺该内核
-/// （参考条目 / 未接通的栈）则该条目不并行。须先于单卡内核登记：同键候选按策略档位、
-/// 代价稳定排序，同档位时队首即分片内核。
+/// 跨卡 [`ShardedKernel`]（列并行）。后端门控与单卡登记同口径（`frameworks` 未放行的后端
+/// 条目不并行）；分片内核由各卡工厂直接实例化，任一卡缺该内核（参考条目 / 未接通的栈）
+/// 则该条目不并行。须先于单卡内核登记：同键候选按策略档位、代价稳定排序，同档位时队首即分片内核。
 pub fn register_tensor_parallel(dispatcher: &mut Dispatcher, profile: &ProfileConfig) {
     let degree = profile.parallel.tensor_world.max(1) as usize;
     if degree < 2 {
@@ -433,7 +433,11 @@ pub fn register_tensor_parallel(dispatcher: &mut Dispatcher, profile: &ProfileCo
         .kernels
         .iter()
         .filter(|entry| {
-            !entry.fallback && entry.kind == OpKind::Matmul && entry.dtypes.contains(&DType::F32)
+            !entry.fallback
+                && entry.kind == OpKind::Matmul
+                && entry.dtypes.contains(&DType::F32)
+                && (entry.backend == "native"
+                    || crate::device::framework::compiled(&entry.backend, &profile.frameworks))
         })
         .map(|entry| entry.name.as_str())
         .collect();

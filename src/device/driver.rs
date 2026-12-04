@@ -3494,6 +3494,7 @@ mod vendor_test {
         };
         let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
         let mut profile = crate::profile::ProfileConfig::default();
+        profile.frameworks = crate::test::fixture_frameworks();
         profile.parallel.tensor_world = 2;
         profile.kernels = archive;
         let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
@@ -3545,6 +3546,7 @@ mod vendor_test {
         };
         let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
         let mut profile = crate::profile::ProfileConfig::default();
+        profile.frameworks = crate::test::fixture_frameworks();
         profile.kernels = archive;
         let parallel = crate::profile::ParallelConfig {
             pipeline_world: 2,
