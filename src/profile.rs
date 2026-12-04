@@ -2257,4 +2257,71 @@ kind = "constant"
         };
         assert!(cfg.validate().is_err());
     });
+
+    // ── 容差表双向校验（宪法 T3/Q4）：`.cargo/tolerances.toml` 各档 == `for_dtype` 代码默认 ──
+
+    fn load_tolerance_table() -> crate::std::toml::Table {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cargo/tolerances.toml");
+        crate::std::toml::load_table(&path).expect("容差表可装载")
+    }
+
+    /// 逐档比对容差表与 `for_dtype` 代码默认；任一不一致返回失配描述。双向校验与 canary 共用。
+    fn tolerance_table_check(table: &crate::std::toml::Table) -> std::result::Result<(), String> {
+        let cases: [(&str, DType); 7] = [
+            ("f64", DType::F64),
+            ("f32", DType::F32),
+            ("f16", DType::F16),
+            ("bf16", DType::BF16),
+            ("f8", DType::F8E4M3),
+            ("quant", DType::Q4_0),
+            ("exact", DType::I32),
+        ];
+        for (key, dtype) in cases {
+            let node = table
+                .get(key)
+                .ok_or_else(|| format!("容差表缺 [{key}] 段"))?;
+            let atol = node
+                .get("atol")
+                .and_then(crate::std::toml::Value::as_float)
+                .ok_or_else(|| format!("[{key}] 缺 atol"))? as f32;
+            let rtol = node
+                .get("rtol")
+                .and_then(crate::std::toml::Value::as_float)
+                .ok_or_else(|| format!("[{key}] 缺 rtol"))? as f32;
+            let spec = ToleranceSpec::for_dtype(dtype);
+            if atol != spec.atol || rtol != spec.rtol {
+                return Err(format!(
+                    "[{key}] 表(atol={atol}, rtol={rtol}) != for_dtype(atol={}, rtol={})",
+                    spec.atol, spec.rtol
+                ));
+            }
+        }
+        // 同档变体须与代表档一致：F8E5M2 与 F8E4M3 同档，Bool 与整型逐位精确。
+        if ToleranceSpec::for_dtype(DType::F8E5M2) != ToleranceSpec::for_dtype(DType::F8E4M3) {
+            return Err("F8E5M2 与 F8E4M3 容差档不一致".into());
+        }
+        if ToleranceSpec::for_dtype(DType::Bool) != ToleranceSpec::for_dtype(DType::I32) {
+            return Err("Bool 与整型应为逐位精确同档".into());
+        }
+        Ok(())
+    }
+
+    crate::rstest!(tolerance_table_matches_for_dtype_defaults, [] {
+        let table = load_tolerance_table();
+        tolerance_table_check(&table).expect("容差表各档须与 for_dtype 代码默认一致");
+    });
+
+    // Q6 自证：故意把 f32 档 atol 改错，校验必须报错，证明双向校验能检出漂移。
+    crate::rstest!(tolerance_table_canary_detects_drift, [] {
+        let mut table = load_tolerance_table();
+        table
+            .get_mut("f32")
+            .and_then(crate::std::toml::Value::as_table_mut)
+            .expect("f32 段为表")
+            .insert("atol".into(), crate::std::toml::Value::Float(9.9));
+        assert!(
+            tolerance_table_check(&table).is_err(),
+            "canary：被篡改的容差表必须被双向校验检出"
+        );
+    });
 }

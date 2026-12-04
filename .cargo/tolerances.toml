@@ -1,0 +1,39 @@
+# 数值对拍容差契约表（宪法 T3 / Q4）
+#
+# 用途：op × dtype × backend 对 CPU f32 参考（oracle）的逐元素容差唯一对外事实源视图。
+# 判定：|a − e| ≤ atol + rtol · |e|；NaN 按失配处理。
+#
+# 事实源分工（Q4 schema）：代码事实源是 src/profile.rs 的 `ToleranceSpec::for_dtype`，
+# 本表是它的契约视图，由 profile.rs 的双向校验测试 `tolerance_table_matches_for_dtype_defaults`
+# 逐档锁定一致，canary `tolerance_table_canary_detects_drift` 自证校验能检出漂移。
+# 修改容差必须同步改 `for_dtype` 与本表（双向校验会强制一致）。
+#
+# 口径：对齐 torch.testing.assert_close 的 dtype 分级表；量化档为保守宽限，scheme 细分留 P2 校准。
+
+[f64] # DType::F64
+atol = 1e-7
+rtol = 1e-7
+
+[f32] # DType::F32
+atol = 1e-5
+rtol = 1.3e-6
+
+[f16] # DType::F16
+atol = 1e-5
+rtol = 1e-3
+
+[bf16] # DType::BF16
+atol = 1e-5
+rtol = 1.6e-2
+
+[f8] # DType::F8E4M3 / F8E5M2（同档）
+atol = 1e-2
+rtol = 5e-2
+
+[quant] # 量化 codec 族（代表 DType::Q4_0）；scheme 细分容差留 P2 校准
+atol = 1e-2
+rtol = 1e-3
+
+[exact] # 整型 / 布尔：逐位精确（atol = rtol = 0）
+atol = 0.0
+rtol = 0.0
