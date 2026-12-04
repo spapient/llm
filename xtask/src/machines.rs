@@ -120,7 +120,8 @@ impl Machine {
             lines.push(format!("export PATH=\"{path}:$PATH\""));
             lines.push("source ~/.cargo/env 2>/dev/null || true".to_owned());
         }
-        lines.extend(self.env.iter().map(|kv| format!("export '{kv}'")));
+        // 双引号保留 `$PATH` 等远端展开；单引号会把 `$PATH` 变成字面量并抹掉原有 PATH。
+        lines.extend(self.env.iter().map(|kv| format!("export \"{kv}\"")));
         lines.extend(self.setup.iter().cloned());
         for (section, _) in SECTION_COMMANDS {
             lines.push(format!("echo \"{MARK}section {section}\""));
@@ -346,7 +347,7 @@ fn load() -> Result<(String, String, Vec<Machine>), String> {
     select(prefix, machines, &picked).map(|(prefix, machines)| (prefix, path, machines))
 }
 
-/// 清单 → 机器清单：`machines` 决定执行顺序；环境与就绪命令以单引号包裹下发，值内不得再含单引号。
+/// 清单 → 机器清单：`machines` 决定执行顺序；环境与就绪命令以双引号包裹下发，值内不得含会破坏引用的字符。
 fn parse_manifest(text: &str) -> Result<(String, String, Vec<Machine>), String> {
     let table = toml::parse(text).map_err(|cause| format!("{MANIFEST}: {cause}"))?;
     let matrix = table
@@ -392,9 +393,11 @@ fn parse_manifest(text: &str) -> Result<(String, String, Vec<Machine>), String> 
                 .env
                 .iter()
                 .chain(&machine.setup)
-                .any(|item| item.contains('\''))
+                .any(|item| shell_active(item))
             {
-                true => Err(format!("{MANIFEST}: {id} 的 env / setup 不得含单引号")),
+                true => Err(format!(
+                    "{MANIFEST}: {id} 的 env / setup 不得含双引号、反引号或反斜杠"
+                )),
                 false => Ok(machine),
             }
         })
@@ -421,6 +424,11 @@ fn select(
                 .collect(),
         )),
     }
+}
+
+/// 是否含会破坏双引号引用的字符（`$` 保留给 `$PATH` 等远端展开）。
+fn shell_active(item: &str) -> bool {
+    item.contains(['"', '`', '\\'])
 }
 
 /// 取字符串字段；缺省回退 `fallback`。
@@ -869,8 +877,12 @@ features = ["cuda"]
         assert!(unknown.is_err());
     });
 
-    rstest!(rejects_single_quote_in_env_and_unknown_order_entry, [] {
-        let bad = MANIFEST_TEXT.replace("/tmp/llm-native", "/tmp/'x'");
+    rstest!(rejects_shell_active_env_and_unknown_order_entry, [] {
+        let bad = MANIFEST_TEXT.replace("/tmp/llm-native", "/tmp/\"x\"");
+        assert!(!shell_active("PATH=/usr/local/cuda/bin:$PATH"));
+        assert!(shell_active("NVCC_PREPEND_FLAGS=-cudart \"shared\""));
+        assert!(shell_active("a`b"));
+        assert!(shell_active("a\\b"));
         assert!(parse_manifest(&bad).is_err());
         let bad = MANIFEST_TEXT.replace(r#"machines = ["mbp", "nmb2", "win"]"#, r#"machines = ["ghost"]"#);
         assert!(parse_manifest(&bad).is_err());
@@ -881,7 +893,8 @@ features = ["cuda"]
         let script = machines[1].sh_script(BASE_PATH, "llm", "abc1234");
         assert!(script.contains("export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH\""));
         assert!(script.contains("cd /root/llm-abc1234 ||"));
-        assert!(script.contains("export 'PATH=/usr/local/cuda/bin:$PATH'"));
+        assert!(script.contains("export \"PATH=/usr/local/cuda/bin:$PATH\""));
+        assert!(!script.contains("export '"));
         assert!(script.contains("rm -rf /tmp/llm-native"));
         assert!(script.contains("echo \"LLM_MATRIX section lib\""));
         assert!(script.contains("cargo test --lib --features cuda,musa 2>&1 | grep -E"));
