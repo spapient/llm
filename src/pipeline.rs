@@ -7,7 +7,9 @@
 //!   `tensor_world` 驱动装配（[`register_tensor_parallel`]）；
 //! - 数据并行的通信点在算子层（`OpKind::AllReduce` 等），不在本层重复。
 
-use crate::api::{ExecutionContext, Kernel, KernelRegistry, OpKey, Operator, P2PCommunicator};
+use crate::api::{
+    BoundOperator, ExecutionContext, Kernel, KernelRegistry, OpKey, Operator, P2PCommunicator,
+};
 use crate::context::Context;
 use crate::device::{FrameworkArchive, KernelArchive};
 use crate::dtype::DType;
@@ -201,7 +203,8 @@ impl ExecutionContext for ShardContext {
 /// 张量并行内核：分片内核各绑一张卡并发计算，主机侧按 [`Shard`] 切片输入、合并输出。
 ///
 /// 分片 0 留在调用线程，其余各起一线程。分片输入为主机连续 f32（厂商内核本就经主机
-/// 上行）；权重每次调用重切一次，设备驻留权重分片属后续接线。
+/// 上行）；无状态路径每轮重切权重，常驻路径经 [`Kernel::bind`] 把列段一次性驻卡
+/// （见 [`BoundShardedKernel`]）。
 pub struct ShardedKernel {
     def: OpDef,
     key: OpKey,
@@ -406,6 +409,80 @@ impl Kernel for ShardedKernel {
     /// 相对代价按分片数摊薄；分片代价缺省 0 时与单卡内核同序，装配侧先于单卡登记即队首。
     fn autotune_cost(&self, inputs: &[TensorView]) -> f64 {
         self.shards[0].1.autotune_cost(inputs) / self.shards.len() as f64
+    }
+
+    /// 列并行常驻：B 各列段在 `bind` 时一次性上传到所属卡，之后每轮只搬 A / C，主机侧仅
+    /// 拼接分片输出。任一卡不支持常驻（参考内核 / 桥缺符号）则整体回退无状态。
+    /// 行并行首版不常驻：部分积主机求和前仍须逐轮搬运 A 列段，常驻收益被掩盖。
+    fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
+        if self.shard != Shard::Column || b.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        let dims = b.shape().dims();
+        if dims.len() != 2 {
+            return Ok(None);
+        }
+        let (k, n) = (dims[0], dims[1]);
+        let b_host = read_view::<f32>(b)?.elems;
+        let widths = widths(n, self.shards.len());
+        let mut parts = Vec::with_capacity(self.shards.len());
+        for (span, (device, kernel)) in spans(&widths).zip(&self.shards) {
+            let shard_view = Self::columns(&b_host, n, span, device.clone())?;
+            let Some(bound) = kernel.bind(&shard_view)? else {
+                return Ok(None);
+            };
+            parts.push((device.clone(), bound));
+        }
+        Ok(Some(Arc::new(BoundShardedKernel {
+            parts,
+            widths,
+            k,
+            n,
+        })))
+    }
+}
+
+/// 列并行常驻前向句柄：`bind` 时各分片权重列段已驻卡，`forward` 每轮并发搬运 A / C 后
+/// 主机侧拼接。分片 0 在调用线程、其余各起一线程，与无状态路径同构。
+struct BoundShardedKernel {
+    parts: Vec<(DeviceId, Arc<dyn BoundOperator>)>,
+    widths: Vec<usize>,
+    k: usize,
+    n: usize,
+}
+
+impl BoundOperator for BoundShardedKernel {
+    fn forward(&self, ctx: &dyn ExecutionContext, x: &TensorView) -> Result<Vec<TensorView>> {
+        let dims = x.shape().dims();
+        if dims.len() != 2 || dims[1] != self.k {
+            return Err(FrameError::shape_mismatch(
+                &[2, self.k],
+                &[dims.len(), dims[1]],
+            ));
+        }
+        let m = dims[0];
+        let outs = std::thread::scope(|scope| -> Result<Vec<Vec<f32>>> {
+            let remote: Vec<_> = self.parts[1..]
+                .iter()
+                .map(|(device, bound)| {
+                    let x = x.clone();
+                    scope.spawn(move || bound.forward(&ShardContext(device.clone()), &x))
+                })
+                .collect();
+            let mut outs = vec![ShardedKernel::host(self.parts[0].1.forward(ctx, x)?)?];
+            for handle in remote {
+                let outputs = handle.join().map_err(|_| {
+                    FrameError::InvalidState("tensor parallel resident shard panicked".into())
+                })??;
+                outs.push(ShardedKernel::host(outputs)?);
+            }
+            Ok(outs)
+        })?;
+        let out = concat_columns(&outs, m, &self.widths);
+        Ok(vec![TensorView::contiguous(
+            Storage::from_host_f32(out, ctx.device()),
+            Shape::new(&[m, self.n]),
+        )?])
     }
 }
 

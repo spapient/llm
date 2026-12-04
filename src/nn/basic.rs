@@ -4,8 +4,9 @@
 //! 每层只声明族标识、属性表与前向本体。SSM/MIMO 族见 [`super::ssm`]。
 
 use crate::api::run_one;
-use crate::api::{Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
+use crate::api::{BoundOperator, Edge, ExecutionContext, KernelRegistry, KernelRunner, Recorder};
 use crate::container_store;
+use crate::identity::DeviceId;
 use crate::leaf_store;
 use crate::nn::kind::LayerKind;
 use crate::nn::layer::Layer;
@@ -14,8 +15,10 @@ use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::prof::parameter::Parameter;
 use crate::prof::store::ParamStore;
+use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
+use std::sync::{Arc, Mutex};
 
 /// 无参数单输入激活族：仅持存储、前向把单输入喂给同一算子；族 / 算子 / 标签作参数。
 macro_rules! stateless_layer {
@@ -155,14 +158,24 @@ fn ensure_rank2(weight: &Parameter) -> Result<()> {
     weight.tensor().shape().rank_checked(2)
 }
 
+/// 权重常驻槽：绑定设备 + 常驻前向句柄。设备不匹配（换卡执行）时前向自动回退无状态。
+struct ResidentMatmul {
+    device: DeviceId,
+    bound: Arc<dyn BoundOperator>,
+}
+
 // ── 线性层 ──────────────────────────────────────────────────────────────
 
 /// 线性层：`y = xW + b`。权重形状 `[in, out]`（行主序），偏置可选。
+///
+/// 推理轨可经 [`Linear::bind_resident`] 把权重一次性上传常驻显存，此后 `forward_one`
+/// 每轮只搬激活；训练轨（`forward_one_tracked`）权重逐轮更新，不使用常驻槽。
 pub struct Linear {
     store: ParamStore,
     weight: usize,
     bias: Option<usize>,
     attrs: AttrMap,
+    resident: Mutex<Option<ResidentMatmul>>,
 }
 
 impl Linear {
@@ -182,6 +195,7 @@ impl Linear {
             weight,
             bias,
             attrs,
+            resident: Mutex::new(None),
         })
     }
 
@@ -200,6 +214,46 @@ impl Linear {
     pub fn out_dim(&self) -> usize {
         self.weight_param().tensor().shape().dim(1)
     }
+
+    /// 装载期绑定常驻权重（推理轨专用）：以首个批次视图为选核输入，把权重一次性上传
+    /// 到执行设备。选中内核不支持常驻（参考内核 / 非 f32 / 量化）时保持无状态回退。
+    ///
+    /// 约束：权重经 [`Parameter::set_tensor`](crate::prof::parameter::Parameter::set_tensor)
+    /// 替换后须由装载方再次调用本方法（rebind）；换卡执行按设备不匹配自动回退无状态；
+    /// 训练轨不使用常驻槽。
+    pub fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        let w = self.weight_param().tensor().clone();
+        let kernel = registry.select(
+            OpKind::Matmul,
+            ctx.device(),
+            w.dtype(),
+            MemoryLayout::RowMajor,
+            &[x.clone(), w.clone()],
+        )?;
+        let bound = kernel.bind(&w)?;
+        let mut slot = self
+            .resident
+            .lock()
+            .map_err(|_| FrameError::InvalidState("linear resident slot poisoned".into()))?;
+        *slot = bound.map(|b| ResidentMatmul {
+            device: ctx.device(),
+            bound: b,
+        });
+        Ok(())
+    }
+
+    /// 常驻槽读取：句柄存在且绑定设备与执行设备一致时返回句柄克隆；未绑定 / 异卡 /
+    /// 锁中毒一律回退无状态。
+    fn resident_for(&self, device: &DeviceId) -> Option<Arc<dyn BoundOperator>> {
+        let slot = self.resident.lock().ok()?;
+        let slot = slot.as_ref()?;
+        (slot.device == *device).then(|| slot.bound.clone())
+    }
 }
 
 impl Layer for Linear {
@@ -217,13 +271,19 @@ impl Layer for Linear {
         registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let y = run_one(
-            ctx,
-            registry,
-            OpKind::Matmul,
-            &[x.clone(), self.weight_param().tensor().clone()],
-            "matmul",
-        )?;
+        let y = match self.resident_for(&ctx.device()) {
+            Some(bound) => {
+                let outs = bound.forward(ctx, x)?;
+                crate::tensor::first_view(outs, "resident matmul")?
+            }
+            None => run_one(
+                ctx,
+                registry,
+                OpKind::Matmul,
+                &[x.clone(), self.weight_param().tensor().clone()],
+                "matmul",
+            )?,
+        };
         if let Some(bias) = self.bias_param() {
             return run_one(
                 ctx,

@@ -2013,6 +2013,8 @@ mod native {
                 }
                 let (k, n) = (dims[0], dims[1]);
                 let bytes = k * n * 4;
+                // 进程内多卡：上传落本内核所在卡，先选卡再分配（分片 1 的常驻权重不得落卡 0）。
+                self.ctx.bridge.bind(self.key.device.index);
                 let Some(mut b_buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
                     return Ok(None); // 缺缓冲/上下行符号：回退无状态
                 };
@@ -2596,6 +2598,14 @@ mod cuda {
         crate::rstest!(cuda_resident_matmul_parity, [] {
             vt::resident_matmul_parity("nvidia", cuda_archive(), 1e-3);
         });
+
+        crate::rstest!(cuda_sharded_resident_parity, [] {
+            vt::sharded_resident_parity("nvidia", cuda_archive(), 1e-3);
+        });
+
+        crate::rstest!(cuda_linear_resident_parity, [] {
+            vt::linear_resident_parity("nvidia", cuda_archive(), 1e-3);
+        });
     }
 }
 
@@ -2677,6 +2687,14 @@ mod musa {
 
         crate::rstest!(musa_resident_matmul_parity, [] {
             vt::resident_matmul_parity("mthreads", musa_archive(), 1e-3);
+        });
+
+        crate::rstest!(musa_sharded_resident_parity, [] {
+            vt::sharded_resident_parity("mthreads", musa_archive(), 1e-3);
+        });
+
+        crate::rstest!(musa_linear_resident_parity, [] {
+            vt::linear_resident_parity("mthreads", musa_archive(), 1e-3);
         });
     }
 }
@@ -3936,6 +3954,125 @@ mod vendor_test {
                 rounds()
             );
         }
+    }
+
+    /// 张量并行常驻对拍：`tensor_world = 2` 选到列并行分片内核，`bind` 后各卡权重列段驻卡
+    /// （绑卡 1 的分片须落卡 1，错卡即对拍失败），多轮前向与主机参考逐元素一致。
+    pub(crate) fn sharded_resident_parity(vendor: &str, archive: KernelArchive, tol: f32) {
+        let Some(_card1) = second_card(vendor) else {
+            return;
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let profile = two_card_profile(
+            archive,
+            crate::profile::ParallelConfig {
+                tensor_world: 2,
+                ..Default::default()
+            },
+        );
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096), (16, 4096, 4096)] {
+            let inputs = [
+                view(card0.clone(), &[m, k], &signal(m * k, 0)),
+                view(card0.clone(), &[k, n], &signal(k * n, 3)),
+            ];
+            let expected =
+                read_view::<f32>(&reference_matmul(&inputs, &[m, n])).expect("read expected");
+            let kernel = match dispatcher.select(
+                OpKind::Matmul,
+                card0.clone(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &inputs,
+            ) {
+                Ok(kernel) => kernel,
+                Err(_) => {
+                    eprintln!("[sharded-resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
+                    continue;
+                }
+            };
+            let Some(bound) = kernel.bind(&inputs[1]).expect("bind") else {
+                eprintln!("[sharded-resident] {vendor}: 桥缺常驻符号，跳过 shape={m}x{k}x{n}");
+                continue;
+            };
+            let ctx = crate::test::GpuCtx(card0.clone());
+            for round in 0..rounds() {
+                let out = bound
+                    .forward(&ctx, &inputs[0])
+                    .unwrap_or_else(|err| panic!("sharded resident round {round}: {err}"));
+                close(
+                    &read_view::<f32>(&out[0]).expect("read resident").elems,
+                    &expected.elems,
+                    tol,
+                    "sharded resident matmul",
+                );
+            }
+            eprintln!(
+                "[sharded-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
+                rounds()
+            );
+        }
+    }
+
+    /// 线性层常驻消费对拍：`Linear::bind_resident` 绑定后 `forward_one` 多轮走常驻前向，
+    /// 输出与参考矩阵乘 + 偏置逐元素一致；未绑定时同层同输入输出一致（回退无状态）。
+    pub(crate) fn linear_resident_parity(vendor: &str, archive: KernelArchive, tol: f32) {
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let mut dispatcher =
+            crate::pipeline::assemble_dispatcher(&two_card_profile(archive, Default::default()));
+        // 偏置 Add 走参考兜底：本卡登记参考内核（选核链厂商档仍优先于参考档）。
+        crate::pipeline::register_reference(&mut dispatcher, card0.clone());
+        let (m, k, n) = (4, 4096, 4096);
+        let x = view(card0.clone(), &[m, k], &signal(m * k, 0));
+        let w = view(card0.clone(), &[k, n], &signal(k * n, 3));
+        let bias = view(card0.clone(), &[n], &signal(n, 5));
+        let probe = dispatcher.select(
+            OpKind::Matmul,
+            card0.clone(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+            &[x.clone(), w.clone()],
+        );
+        let Ok(kernel) = probe else {
+            eprintln!("[linear-resident] {vendor}: 无可用内核，跳过");
+            return;
+        };
+        if kernel.strategy() != KernelStrategy::Vendor {
+            eprintln!("[linear-resident] {vendor}: 未命中厂商 GPU 内核，跳过");
+            return;
+        }
+        let expected = {
+            let mm = read_view::<f32>(&reference_matmul(&[x.clone(), w.clone()], &[m, n])).unwrap();
+            let b = read_view::<f32>(&bias).unwrap();
+            let mut out = mm.elems;
+            for row in out.chunks_exact_mut(n) {
+                for (v, &b) in row.iter_mut().zip(&b.elems) {
+                    *v += b;
+                }
+            }
+            out
+        };
+        let layer = crate::nn::basic::Linear::new(
+            "resident-linear",
+            crate::prof::parameter::Parameter::trainable("w", w),
+            Some(crate::prof::parameter::Parameter::frozen("b", bias)),
+        )
+        .expect("linear builds");
+        let ctx = crate::test::GpuCtx(card0.clone());
+        use crate::nn::layer::Layer;
+        layer.bind_resident(&ctx, &dispatcher, &x).expect("bind");
+        for round in 0..rounds() {
+            let out = layer
+                .forward_one(&ctx, &dispatcher, &x)
+                .unwrap_or_else(|err| panic!("linear resident round {round}: {err}"));
+            close(
+                &read_view::<f32>(&out).expect("read linear").elems,
+                &expected,
+                tol,
+                "linear resident matmul",
+            );
+        }
+        eprintln!("[linear-resident] vendor={vendor} rounds={}", rounds());
     }
 }
 

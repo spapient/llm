@@ -358,6 +358,89 @@ fn bench_resident(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
     );
 }
 
+/// 张量并行常驻对照：`tensor_world = 2` 装配后 `bind` 一次（各卡权重列段驻卡），每轮只搬
+/// A / C 并主机侧拼接，与单卡常驻同形状并列归档；本栈不足两张卡时跳过。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn bench_tp_resident(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
+    let two_cards = crate::pipeline::backend_stacks()
+        .iter()
+        .any(|(devices, _)| devices.len() >= 2 && devices[0].vendor.as_str() == vendor);
+    if !two_cards {
+        eprintln!("[bench] {vendor} tp2-resident: 本栈不足两张卡，跳过");
+        return;
+    }
+    let mut profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+    profile.parallel.tensor_world = 2;
+    let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+    let gpu = DeviceId::gpu(Vendor::new(vendor), 0);
+    let a = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("a view");
+    let b = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("b view");
+    let Ok(kernel) = dispatcher.select(
+        OpKind::Matmul,
+        gpu.clone(),
+        DType::F32,
+        MemoryLayout::RowMajor,
+        &[a.clone(), b.clone()],
+    ) else {
+        eprintln!("[bench] {vendor} tp2-resident: 无可用内核，跳过");
+        return;
+    };
+    let Some(bound) = kernel.bind(&b).expect("bind") else {
+        eprintln!("[bench] {vendor} tp2-resident: 桥缺常驻符号，跳过");
+        return;
+    };
+    let ctx = GpuCtx(gpu);
+    let mut resident = || bound.forward(&ctx, &a).map(|_| ());
+    warmup(3, &mut resident);
+    let (per, best) = per_iter(iters, &mut resident);
+    let id = format!(
+        "gpu_{}_tp2_resident_matmul_{m}_f32",
+        Vendor::new(vendor).as_str()
+    );
+    report(&id, iters, 2 * m * k * n, per, best);
+}
+
+/// 线性层常驻对照：层生产路径 `Linear::forward_one` 无状态（每轮重传权重）vs
+/// `bind_resident`（权重驻卡）对照，判据同 [`bench_resident`]。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn bench_linear_resident(vendor: &str, m: usize, k: usize, n: usize, iters: usize) {
+    use crate::nn::layer::Layer;
+    let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+    let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+    let gpu = DeviceId::gpu(Vendor::new(vendor), 0);
+    let x = write_view(&[m, k], &vec![0.5f32; m * k], gpu.clone()).expect("x view");
+    let w = write_view(&[k, n], &vec![0.25f32; k * n], gpu.clone()).expect("w view");
+    let layer = crate::nn::basic::Linear::new(
+        "bench-linear",
+        crate::prof::parameter::Parameter::frozen("w", w),
+        None,
+    )
+    .expect("linear builds");
+    let ctx = GpuCtx(gpu);
+    let mut stateless = || layer.forward_one(&ctx, &dispatcher, &x).map(|_| ());
+    warmup(3, &mut stateless);
+    let (stateless_per, _) = per_iter(iters, &mut stateless);
+    layer
+        .bind_resident(&ctx, &dispatcher, &x)
+        .expect("bind resident");
+    let mut resident = || layer.forward_one(&ctx, &dispatcher, &x).map(|_| ());
+    warmup(3, &mut resident);
+    let (resident_per, resident_best) = per_iter(iters, &mut resident);
+    let id = format!(
+        "gpu_{}_linear_resident_matmul_{m}_f32",
+        Vendor::new(vendor).as_str()
+    );
+    let speedup = stateless_per.as_secs_f64() / resident_per.as_secs_f64();
+    report(&id, iters, 2 * m * k * n, resident_per, resident_best);
+    eprintln!(
+        "[{id}] stateless={:.0}ns resident={:.0}ns speedup={speedup:.2}x",
+        stateless_per.as_nanos(),
+        resident_per.as_nanos()
+    );
+}
+
 /// 预热 `n` 次；任一次前向失败即 panic（后续计时不可信）。
 #[cfg(test)]
 fn warmup(n: usize, forward: &mut impl FnMut() -> Result<()>) {
@@ -511,6 +594,54 @@ bench_case!(gpu_resident_cuda, {
 bench_case!(gpu_resident_musa, {
     #[cfg(feature = "musa")]
     run_resident("mthreads");
+});
+
+/// 张量并行常驻档：`tensor_world = 2` 常驻分片 vs 同形状单卡常驻对照（判据见 [`bench_tp_resident`]）。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn run_tp_resident(vendor: &str) {
+    for (m, k, n, iters) in [
+        (1, 4096, 4096, 20),
+        (16, 4096, 4096, 20),
+        (64, 4096, 4096, 10),
+        (1024, 1024, 1024, 10),
+    ] {
+        bench_resident(vendor, m, k, n, iters);
+        bench_tp_resident(vendor, m, k, n, iters);
+    }
+}
+
+bench_case!(gpu_tp_resident_cuda, {
+    #[cfg(feature = "cuda")]
+    run_tp_resident("nvidia");
+});
+
+bench_case!(gpu_tp_resident_musa, {
+    #[cfg(feature = "musa")]
+    run_tp_resident("mthreads");
+});
+
+/// 线性层常驻档：层生产路径（`Linear::forward_one`）无状态 vs `bind_resident` 对照。
+#[cfg(test)]
+#[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
+fn run_linear_resident(vendor: &str) {
+    for (m, k, n, iters) in [
+        (1, 4096, 4096, 20),
+        (16, 4096, 4096, 20),
+        (64, 4096, 4096, 10),
+    ] {
+        bench_linear_resident(vendor, m, k, n, iters);
+    }
+}
+
+bench_case!(gpu_linear_resident_cuda, {
+    #[cfg(feature = "cuda")]
+    run_linear_resident("nvidia");
+});
+
+bench_case!(gpu_linear_resident_musa, {
+    #[cfg(feature = "musa")]
+    run_linear_resident("mthreads");
 });
 
 bench_case!(bench_cpu, {
