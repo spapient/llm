@@ -134,22 +134,25 @@
 
 合计 −1,216 行（−17.0%）；手写 `impl ReferenceKernel` 25→3、`fn run_typed<E` 26→4。P3-8 预算 −2,170，实测为其 56%：预算按“全部同形外壳”估算，差额是复核后保留的手写项——量化 / FP8 矩阵乘（dtype 特化、覆写 `name()`）、Embedding / RoPE 反传（公式本体不通用化，§1 N1），不计为负债。
 
-reference 之后按候选表转入 `train/`（§4 给 `train/` 的模式是 Strategy + Observer）：
+reference 之后按候选表逐模块推进（模式见 §4）：
 
-| 轮次 | 内容 | loss.rs 行数 | 提交 |
-|---|---|---|---|
-| R96 P4-1 | 损失门面解析收敛：域名单一事实源（`LossKind::domain()`）、回归 / 散度叶子只解析一次、配置逐项断言；`unreachable!` 4→0 | 1,344→1,304（生产代码行 737→688） | `812f002` |
+| 轮次 | 模块 | 内容 | 行数 | 提交 |
+|---|---|---|---|---|
+| R96 P4-1 | `train/loss.rs` | 损失门面解析收敛：域名单一事实源（`LossKind::domain()`）、回归 / 散度叶子只解析一次、配置逐项断言；`unreachable!` 4→0 | 1,344→1,304（生产代码行 737→688） | `812f002` |
+| R97 P4-2 | `prof/module.rs` | 契约对齐：`collect_parameters` 梯度槽置空、`import_grads` 跳过冻结参数、形状对账助手；骨架折叠经证伪否决 | 354→391（生产代码行 151→147，测试 +31） | `b327519` |
 
-近重复质量 252→153（同文件近重复对 9→6）。教训：首版按“规则表 + 分类解析帧”落地只减 8 行——规则表被 rustfmt 展开成 5 行一块，解析帧的结构体 + impl + 签名开销抵消了它去掉的重复；按分段实测重写后才 −40。对拍 4,249 条里 150 条差异全部是 NaN 口径修复，对应基线三处真缺陷：NaN 超参静默通过校验、NaN 温度下 `js_div` 返回 0.0 / `kl_div` 返回 NaN、`huber_grad` 对 NaN delta panic。剩余 6 对是门面 fwd / grad 骨架与“前向求和 vs 反传逐元素写入”的叶子（返回类型不同，帧化无净收益），计为保留项。
+`train/loss.rs`：近重复质量 252→153（同文件近重复对 9→6）。教训：首版按“规则表 + 分类解析帧”落地只减 8 行——规则表被 rustfmt 展开成 5 行一块，解析帧的结构体 + impl + 签名开销抵消了它去掉的重复；按分段实测重写后才 −40。对拍 4,249 条里 150 条差异全部是 NaN 口径修复，对应基线三处真缺陷：NaN 超参静默通过校验、NaN 温度下 `js_div` 返回 0.0 / `kl_div` 返回 NaN、`huber_grad` 对 NaN delta panic。剩余 6 对是门面 fwd / grad 骨架与“前向求和 vs 反传逐元素写入”的叶子（返回类型不同，帧化无净收益），计为保留项。
+
+`prof/module.rs`：近重复质量 122→27。三个遍历方法（`import_grads` / `import_tensors` / `load`）同形是树遍历骨架的自然形状，折成“带上下文的树折叠 + 闭包”净收益约 0 行且多一层间接，按 F8 否决，计为保留项（与 §4 对 `prof/` 的“预期减量 0、不新增平行抽象”一致）。测绘发现两处文档承诺与实现不符并按文档改实现：汇集参数集时带入层实例旧梯度（反传累加会叠加到已有梯度，手工训练环会跨步重复计梯）、`import_grads` 未保护冻结参数的梯度槽。两个模块的共同结论：先按 §1 判定是不是问题——真缺陷往往在“文档承诺 vs 实现”的缝里，而不在近重复分数高的地方。
 
 ### 下一批候选（蓝图后取证：近重复扫描 + 按模块生产码）
 
 | 候选 | 近重复分 | 形态 | 状态 |
 |---|---:|---|---|
-| `prof/module.rs` | 122 | `import_grads` ~ `import_tensors` ~ `load` | **下一批** |
-| `train/optimizer.rs` | 100 | 2×validate、2×from_table、capture_adamw~sgd | 排队 |
+| `train/optimizer.rs` | 100 | 2×validate、2×from_table、capture_adamw~sgd | **下一批** |
 | `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54 | 跨文件 `load_shipped`（0.94） | 排队 |
 | `train/loss.rs` | 252→153 | fwd / grad 成对同形 18 组（cross_entropy_weighted~grad 0.88 等） | 已闭环 R96（−40 行，剩 6 对为保留项） |
+| `prof/module.rs` | 122→27 | `import_grads` ~ `import_tensors` ~ `load` | 已闭环 R97（契约对齐；骨架折叠否决，计为保留项） |
 | `device/registry.rs` / `device/driver.rs` / `profile.rs` | 198 / 70 / — | 同构度高 | 并发会话活跃区，暂避 |
 | `format/container.rs` / `storage.rs` | 105 / 67 | — | 并发会话活跃区，暂避 |
 
