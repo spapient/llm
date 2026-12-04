@@ -254,5 +254,74 @@
       "testkit": "173/0/22",
       "warnings": 0
     }
+  },
+  "round8_real_machine_regression": {
+    "snapshot_commit": "9723b73",
+    "fix_commit": "54fd327",
+    "snapshot_sha256_16": "16e53266f6666023",
+    "machines": {
+      "sha1": {
+        "stack": "musa",
+        "device": "1 x MTT S4000 48GB（gmi 仅枚举 1 张）",
+        "lib": "1166/0/7",
+        "testkit": "173/0/22",
+        "vendor_behavior_tests": 8,
+        "quant_rows": {
+          "reference": "12/0/0",
+          "vendor": "0/12/0"
+        }
+      },
+      "win": {
+        "stack": "cuda,opencl,sycl,vulkan",
+        "device": "RTX A3000 12GB / 621.14",
+        "lib": "1183/0/7",
+        "testkit": "173/0/22",
+        "vendor_behavior_tests": 31,
+        "quant_rows": {
+          "reference": "12/0/0",
+          "vendor": "0/48/0"
+        }
+      },
+      "bjb1": {
+        "stack": "cuda",
+        "device": "1 x A800-SXM4-80GB / 580.126.09 / nvcc 13.0.88",
+        "lib": "1166/0/7",
+        "testkit": "173/0/22",
+        "vendor_behavior_tests": 8,
+        "quant_rows": {
+          "reference": "12/0/0",
+          "vendor": "0/12/0"
+        },
+        "env_change": "rustup 1.100.0 minimal 经 rsproxy.cn 安装到 ~/.cargo；~/.cargo/config.toml 配置 crates.io 镜像源替换"
+      }
+    },
+    "quant_rows_fields": "matched/skipped/failed",
+    "vendor_quant_kernel_coverage": {
+      "stacks": 6,
+      "families": 12,
+      "vendor_matched": 0,
+      "vendor_skipped": 72,
+      "vendor_failed": 0
+    },
+    "fixes": [
+      "testkit cross_quant_rows：量化行按栈 × 族展开，断言改为参考档按族去重恰为 12 且全部 Matched、厂商栈允许桥缺失跳过但不得 Failed，并打印各栈取证",
+      "storage mmap_block：非 unix 分支使用 path 组装错误信息，消除 Windows 四栈构建 unused variable 告警"
+    ],
+    "drift_scan": {
+      "anchors": 43,
+      "stale_on_disk": 6,
+      "stale_cause": "reference.rs 并发在途未提交重构（+213/-377）",
+      "anchors_exact_on_head": "reference.rs 7/7"
+    },
+    "leftovers": [
+      "stable cargo：Cargo.toml [lints.cargo] 报 unused manifest key（非本轮引入）",
+      "并发方在途 reference.rs 工作树 3 条 dead_code 告警（非本轮引入，未触碰）",
+      "sha1 运行时仅枚举 1 张 S4000，与双卡说法不一致"
+    ],
+    "local_regression": {
+      "lib": "1147/0/7",
+      "testkit": "173/0/22",
+      "features": "default"
+    }
   }
 }

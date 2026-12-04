@@ -237,3 +237,45 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
 `RefQuantGemv`、`llm_mmq`、`ref-qgemv` 在 git 历史中从未出现——此前两次丢失的都是未提交工作被覆盖。本轮将量化闭环文件与本归档限定路径提交（`quant:` 前缀），`driver.rs` 的并发在途重构不入本次提交。
 
 回归：lib 1147 / testkit 173，0 failed，0 warning。
+
+## 12. 八轮：三机真机回归与量化行断言栈无关化
+
+### 12.1 目标与快照
+
+把已提交的 HEAD（`9723b73`，并发方六栈电池宏化）同步到三台真机，按栈跑 lib 与 testkit 全量回归，让跨后端矩阵的量化行在真实厂商栈上执行。快照由 `git archive 9723b73` 导出，三机 sha256 前 16 位一致（`16e53266f6666023`），各自解压到独立目录（`/root/llm-9723b73`、`C:\Users\fei\llm-9723b73`），不触碰并发方的 `llm-sync-20261204`。
+
+### 12.2 机器与环境
+
+| 机器 | 栈 | 设备（运行时实测） | 环境 |
+| --- | --- | --- | --- |
+| sha1 | MUSA | 1 × MTT S4000 48GB（`mthreads-gmi` 仅枚举 1 张，与"双卡"说法不一致，待复核） | rustc 1.100.0 既有 |
+| Win | CUDA / OpenCL / SYCL / Vulkan | RTX A3000 12GB，驱动 621.14 | rustc 1.100.0-nightly 既有 |
+| bjb1 | CUDA | 1 × A800-SXM4-80GB，驱动 580.126.09，nvcc 13.0.88 | 原无 Rust：经 rsproxy.cn 镜像安装 rustup 1.100.0 minimal 到 `~/.cargo`（官方源实测 35 KB/s，镜像 1.17 MB/s），并在 `~/.cargo/config.toml` 配置 crates.io 镜像源替换（`Cargo.lock` 校验和不变） |
+
+### 12.3 结果（`9723b73` + 修正提交 `54fd327`）
+
+| 机器 | lib | testkit | 厂商真机行为用例 | 量化行取证（matched / skipped / failed） |
+| --- | --- | --- | --- | --- |
+| sha1 | 1166 / 0 / 7 ignored | 173 / 0 / 22 | MUSA 8 项 | 参考档 12 / 0 / 0；MUSA 栈 0 / 12 / 0 |
+| Win | 1183 / 0 / 7 | 173 / 0 / 22 | CUDA 8、OpenCL 9、SYCL 8、Vulkan 6，共 31 项 | 参考档 12 / 0 / 0；四栈合计 0 / 48 / 0 |
+| bjb1 | 1166 / 0 / 7 | 173 / 0 / 22 | CUDA 8 项 | 参考档 12 / 0 / 0；CUDA 栈 0 / 12 / 0 |
+
+厂商用例覆盖 probe、驱动句柄、固件、缓冲回环、索引 GEMM、f32 矩阵乘、fp16 矩阵乘与生产装配，全部执行并通过（非 ignored）。
+
+### 12.4 发现与修正
+
+1. 断言缺陷（上一轮自己写的测试）：`cross_quant_rows_cover_families_on_reference` 把"量化行数"当成"族数"。矩阵按「栈 × 形状」展开，真实后端在场时行数 = 12 × 栈数（sha1 24、Win 48），三台机器都在该断言处误报；同时它要求全部量化行 Matched，会把"厂商栈无量化内核而回退参考档"的合法跳过判成失败。修正为：参考档按族去重须恰为 12 且全部 Matched；厂商栈量化行允许桥缺失跳过，但不得 Failed；打印各栈 matched / skipped / failed。三机复跑通过。
+2. Windows 专属告警：`storage.rs` 的 `mmap_block` 在非 unix 分支未使用 `path`，四栈构建报 `unused variable`。改为把路径带入错误信息，Win 四栈 `cargo check --lib --tests` 中该告警消失。
+3. 减码对账：`cross.rs` 431 → 464（+33，全部为断言与取证输出），`storage.rs` +4 / −3。
+
+### 12.5 结论：低比特 GEMM 生产路径的量化缺口
+
+六个真实厂商栈（MUSA、CUDA × 2、OpenCL、SYCL、Vulkan）上，12 个可打包族的量化 matmul 行合计**厂商侧匹配 0、跳过 72（6 栈 × 12 族）、失败 0**：所有厂商栈都没有量化权重 matmul 内核，选核一律回退主机参考档。参考档的 12 族精度闭环成立，但"低比特 GEMM 在厂商内核上运行并与 oracle 对账"尚未开始，这是当前精度权重下唯一未闭合的生产路径。下一步的最小闭环：先在一个 CUDA 栈上接通单族量化 matmul 桥，让真机矩阵的量化行由 skipped 转为 matched，再横向铺开。
+
+### 12.6 漂移巡检与遗留
+
+- `python3 docs/audit/quant/drift_scan.py`：锚点 43 项，报失效 6 项，全部在 `reference.rs`，原因是并发方未提交的在途重构（工作树 +213 / −377）。用脚本同一定位逻辑对已提交 HEAD 复核，`reference.rs` 的 7 个锚点全部精确命中，锚点不改。测试名被删仍为已知的 2 项；公开项与函数名的未提交变动均在并发方的 `reference.rs`。
+- 遗留告警（非本轮引入）：stable cargo 读取 `[lints.cargo]` 时报 `unused manifest key`（三台 stable 工具链均出现）；并发方在途的 `reference.rs` 工作树当前有 3 条 dead_code 告警。
+- 提交：`54fd327`（仅 `src/storage.rs`、`testkit/src/cross.rs`）与本次归档提交；并发方的在途文件不入提交。撤销：`git reset --soft 54fd327^`。
+
+回归（MBP，默认零后端，工作树含并发方在途改动）：lib 1147 / testkit 173，0 failed。
