@@ -333,6 +333,43 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 **停机结论**：本机可落地的生产减负已收敛；A 类待外部触发，B/C 类留结构轮与质量轮。R82–R85 连续四轮无有效假设被推翻，按 §7 反空转停止磨轮，后续轮次须以上述前置解除或结构轮排期为起点。
 
+## 12. R86 zero_impl 契约清单分类取证（2026-12-04）
+
+### 12.1 采集机理
+
+`audit.rs:246` `production_lines` 切出首个 `#[cfg(test)]`/`mod tests` 之前的生产段；`trait_impls` 只在生产段行收集（`:277`）。因此报告里的 `zero_impl` 实际口径是「**生产段零 impl**」，混合两类：生产定义 + test 段桩实现的契约轨，与全仓零 impl 的预留锚点。主分 L/D/R/Q 不受影响；zero_impl 仅作 A 维清单旁注，不参与 gate 退出码。
+
+### 12.2 12 项逐个定性（p2-23 清单）
+
+**A. test 段桩实现契约轨（10 项，生产定义、测试桩覆盖，非死契约）**
+
+| trait | 定义锚点 | test 桩 impl |
+|---|---|---|
+| Backend | `tensor.rs:31` | `tensor.rs:151`（cfg(test):132 后） |
+| KernelOp | `prof/operator.rs:322` | `tensor.rs:180` |
+| Forward | `prof/module.rs:152` | `tensor.rs:196` |
+| BackendTensorLike | `tensor.rs:16` | `tensor.rs:166` |
+| TileLowering | `tile/dsl.rs:103` | `tile/dsl.rs:548`（cfg(test):242 后） |
+| Loader | `weight/source.rs:58` | `source.rs:168`（cfg(test):122 后） |
+| Reader | `weight/source.rs:52` | `source.rs:185` |
+| CheckpointIo | `train/checkpoint.rs:39` | `checkpoint.rs:159`（cfg(test):45 后） |
+| Property | `testkit/prop.rs:20` | `testkit/prop.rs:312` 起（cfg(test):240 后） |
+| Shrinkable | `testkit/shrink.rs:14` | `testkit/prop.rs:246` |
+
+**B. 全仓零 impl 预留前向契约（2 项，蓝图 N7 登记，合法保留）**
+
+| trait | 定义锚点 | 登记/注释 |
+|---|---|---|
+| LayerCore | `nn/layer.rs:108` | doc:106–107「P2 预留轨，无内置实现、无生产调用方，v1 生产代码不得引用」 |
+| TilePrimitiveKernel | `tile/primitives.rs:54` | `architecture-pattern-blueprint.md:19` N7 预留契约；仅 `tile/mod.rs:14` 再导出，无 bound/dyn/注册表引用 |
+
+### 12.3 处置结论
+
+- **删除候选：0**。A 类有 test 桩覆盖，B 类有蓝图 N7 显式登记；无「生产无 impl、test 无桩、无蓝图登记」的真死契约，Q5 不触发删除。
+- **采集器改进提案（留 B8 结构轮，本轮不改冻结口径）**：impl 计数旁注 test 段桩数，把清单拆为 `prod_zero`（test 亦无桩）与 `test_stub_only`；或把字段名正名为 `prod_zero_impl` 以对齐口径。改动仅限 A 维旁注分类，不调 L/D/R/Q 阈值、不改既有字段数值。
+- **边界**：`Property`/`Shrinkable` 非名提取误报（上轮 §11.3 存疑已澄清），二者为 testkit 框架真实 trait，impl 在 test 段。
+
+
 
 
 
