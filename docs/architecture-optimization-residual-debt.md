@@ -220,3 +220,26 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - #175 独立前置：真实 checkpoint 样本；样本到位前仅口径定档（见 rollout §8.11），不写空实现。
 - #179 独立前置：第二双设备栈选核需求；当前不扩画像字段。
 
+## 9. R83 装配链路现状复核（2026-12-04，代码锚点对照，纠偏 §5 陈旧定性）
+
+> 复核基准五数沿用 `p2-22`：L 36595 / D 2145·45 / R 0.5195 / A 环 0·跨层 2 / Q 48·6·60·1。本轮只读代码锚点，不改生产码。
+> 目的：§5.1/§5.4/§5.5 为早期测绘定性，后续轮次已落地部分接线；逐条对照当前代码，区分「入口已闭环」与「本体仍主机桩」，避免把已闭环项误判为待办（S3 双份事实漂移）。
+
+| 前序留续项 | 当前代码锚点 | 对拍作证 | 裁决 |
+| --- | --- | --- | --- |
+| M3 serve 命令族（§5.1 A / §5.4 M3） | `cmd.rs:102` 登记 `serve`；`cli.rs:107` `Handler::Serve => app::serve`；`app.rs:212` `Engine::assemble_engine(profile)` → `TcpServer::bind` → `server.serve()` | `transport.rs:1452 serve_shipped_engine_responds_over_frame` | **已闭环**：生产命令分派与服务入口在位 |
+| M2 runner/ctx 生产注入（§5.4 M2） | `engine.rs:100` `assemble_dispatcher(profile)`、`:101` `Context::from_profile(profile)`、`:114` `AssembledModel::new(root, runner, ctx)` | `assembly_loop` / e2e 装配对拍 | **已闭环**：runner/ctx 经装配函数注入，不再固定 CPU 桩 |
+| T1 词表装配读取（§5.4 T1） | `engine.rs:116–118` `TokenizerConfig::load_shipped` → `reconcile_vocab(arch.vocab)` → `build()`；`.cargo/tokenizer.toml` 16 piece 参考档，`nn.toml vocab=16` 对账 | 词表唯一/范围校验、vocab 对账用例 | **接线已闭环**：读取接缝在位；随仓为参考小词表，真词表随样本前置 |
+| M1 权重装载四源（§5.4 M1） | `engine.rs:136–149` File / Shard / Remote / RemoteShards 四源 `format::read_*` → `decorate`（命名 + 转置/列切片适配链）；无来源回 `reference_bag` 全 1.0 占位 | 装载袋元数据/几何对账 `ledger::verify` | **装载代码已闭环**；`weight.toml [source]` 仍注释占位，无真实 checkpoint 文件/URL |
+| §5.5 accept 并发派发 | `transport.rs:887` `serve()` `thread::scope` + `loop` + `scope.spawn`；`:852` `service: Arc<Mutex<S>>`；`:718 ConnLimiter` + `:864` 注入；`:890` 取许可满员 `continue` | `:1241 connection_slots_isolate_concurrent_peers`、`:1897 limiter_rejects_when_full_and_releases_on_drop`、`:1649 clamp_tokens` | **已闭环**：thread-per-connection + 锁串行化 + 连接上限 + 令牌兜底在位 |
+
+**仍挂前置（复核后保留）**：
+
+- **T2 KV 栈型与超参**：`engine.rs:125–126` heads/head_dim 仍硬编码 `1`，`layers=arch.layers`；`nn.toml` 为 MIMO 参考小几何（d_model 8 / vocab 16 / layers 1）。PagedKv 通用占位槽，Transformer式 heads/dim 回填须先判定栈型，前置未变。
+- **真实 checkpoint 样本（#175 / M1 数据面）**：装载代码在位，样本文件缺失；无损逐元素对账与前向 oracle 待样本触发。
+- **设备常驻缓冲 / Backend 对象（#176 / #177 / #178）**：装配入口闭环 **不等于** 引擎本体设备化——权重仍在主机 `WeightBag`，KV 为主机块表（`paged_kv.alloc`），算子走擦除 `dyn Kernel` 轨，无设备缓冲分配生产调用方。前置仍是「常驻权重 / 设备 KV 进装配」，非 serve 命令有无。
+- **#179 vulkan 独显优选**：单消费点，保留前置。
+
+**微欠账（不阻塞，列质量轮）**：`transport.rs:896–897` 单连接错误 `let _ = err;` 未记日志；连接级隔离为既定口径（doc:886），后续有日志出口时补记录，不静默吞缺陷。
+
+
