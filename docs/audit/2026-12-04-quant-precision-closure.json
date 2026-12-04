@@ -262,13 +262,37 @@
     "machines": {
       "sha1": {
         "stack": "musa",
-        "device": "1 x MTT S4000 48GB（gmi 仅枚举 1 张）",
+        "device": "2 x MTT S4000 48GB（总线 00000000:16:00.0 / 00000000:30:00.0；初稿误记为 1 张，见 parallel_process_run）",
         "lib": "1166/0/7",
         "testkit": "173/0/22",
         "vendor_behavior_tests": 8,
         "quant_rows": {
           "reference": "12/0/0",
           "vendor": "0/12/0"
+        },
+        "verified_5800ad7": "lib 1167/0/7, testkit 173/0/22（单遍串行）",
+        "parallel_process_run": {
+          "date": "2026-12-04",
+          "snapshot_commit": "5800ad7",
+          "snapshot_sha256_16": "1440cabfc04dc166",
+          "method": "两个进程组同时运行已编译测试程序（不经 cargo），MUSA_VISIBLE_DEVICES 分别为 0 / 1；每卡 lib 20 遍 + testkit 10 遍；进程内用 musaGetDeviceProperties 读物理卡总线地址；mthreads-gmi 采样",
+          "card0": {
+            "pci_bus_id": "0x16",
+            "lib": "20 x 1167/0/7",
+            "testkit": "10 x 173/0/22"
+          },
+          "card1": {
+            "pci_bus_id": "0x30",
+            "lib": "20 x 1167/0/7",
+            "testkit": "10 x 173/0/22"
+          },
+          "samples": {
+            "total": 251,
+            "both_cards_memory_in_use": 154,
+            "both_cards_running_test_binary": 92,
+            "first_both_test_timestamp": 1796400150.4735947
+          },
+          "verdict": "通过：两张卡同时各有测试程序运行，全部 0 failed"
         }
       },
       "win": {
@@ -339,6 +363,29 @@
           },
           "scope": "进程级并行（两个进程各占一张卡同时工作）；进程内多卡不受支持：backend_factories() 每栈只登记 DeviceId::gpu(vendor, 0)，桥无选卡接口",
           "verdict": "通过：同一时刻两张卡上各有一个测试进程，全部 0 failed"
+        },
+        "parallel_process_run_5800ad7": {
+          "date": "2026-12-04",
+          "snapshot_commit": "5800ad7",
+          "snapshot_sha256_16": "1440cabfc04dc166",
+          "card0": {
+            "bus": "00000000:3F:00.0",
+            "lib": "5 x 1167/0/7",
+            "testkit": "5 x 173/0/22"
+          },
+          "card1": {
+            "bus": "00000000:40:00.0",
+            "lib": "5 x 1167/0/7",
+            "testkit": "5 x 173/0/22"
+          },
+          "samples": {
+            "total": 30,
+            "card0": 17,
+            "card1": 18,
+            "both": 11,
+            "first_both_timestamp": 1796400152.3259776
+          },
+          "verdict": "通过：全部 0 failed"
         }
       },
       "v100": {
@@ -406,7 +453,6 @@
     "leftovers": [
       "stable cargo：Cargo.toml [lints.cargo] 报 unused manifest key（非本轮引入）",
       "并发方在途 reference.rs 工作树 3 条 dead_code 告警（非本轮引入，未触碰）",
-      "sha1 运行时仅枚举 1 张 S4000，与双卡说法不一致",
       "进程内多卡（张量 / 流水线并行）未实现：backend_factories() 每栈只登记 0 号设备，桥无选卡接口；双卡仅完成进程级并行验证"
     ],
     "local_regression": {
@@ -414,6 +460,20 @@
       "testkit": "173/0/22",
       "features": "default"
     },
-    "decode_commit": "fe6d875"
+    "decode_commit": "fe6d875",
+    "test_fixture_race_fix": {
+      "commit": "5800ad7",
+      "symptom": "sha1 旧快照 9723b73 双卡并行时，卡 0 的 5 遍 lib 中 1 遍失败：format::tests::read_lazy_file_assembles_deferred_then_materializes 读取 /tmp/llm-lazy-gguf.bin 报文件不存在",
+      "root_cause": "src/format/mod.rs（5 处）与 src/storage.rs（7 处）的测试以不含进程号的固定文件名在系统临时目录写样本文件，同机并发测试进程互相覆盖/删除",
+      "repro_mbp": {
+        "before": "4 进程 x 12 遍共 48 次，失败 35 次",
+        "after": "48 次全部通过"
+      },
+      "diff": "+12/-12（文件名加 std::process::id()）",
+      "local_regression": "lib 1147/0/7, testkit 173/0/22（MBP 默认特性）"
+    },
+    "corrections": [
+      "sha1 实为 2×MTT S4000；12.2 表格与 12.8 初稿的“仅 1 张”记录有误，已在 12.10 更正"
+    ]
   }
 }

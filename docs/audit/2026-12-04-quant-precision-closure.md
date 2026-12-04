@@ -248,7 +248,7 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
 
 | 机器 | 栈 | 设备（运行时实测） | 环境 |
 | --- | --- | --- | --- |
-| sha1 | MUSA | 1 × MTT S4000 48GB（`mthreads-gmi` 仅枚举 1 张，与"双卡"说法不一致，待复核） | rustc 1.100.0 既有 |
+| sha1 | MUSA | 2 × MTT S4000 48GB（总线 `16:00.0` 与 `30:00.0`；本表初稿误记为 1 张，见 12.10 更正） | rustc 1.100.0 既有 |
 | Win | CUDA / OpenCL / SYCL / Vulkan | RTX A3000 12GB，驱动 621.14 | rustc 1.100.0-nightly 既有 |
 | bjb1 | CUDA | 1 × A800-SXM4-80GB，驱动 580.126.09，nvcc 13.0.88 | 原无 Rust：经 rsproxy.cn 镜像安装 rustup 1.100.0 minimal 到 `~/.cargo`（官方源实测 35 KB/s，镜像 1.17 MB/s），并在 `~/.cargo/config.toml` 配置 crates.io 镜像源替换（`Cargo.lock` 校验和不变） |
 
@@ -309,7 +309,7 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
 
 - **并行取证**：两个进程不经 cargo 直接运行测试程序（cargo 的构建目录锁会把两个任务排成先后）。两个进程的启动时间相差 0.2 ms，并行约 4.3 s。运行期间持续采样 `nvidia-smi --query-compute-apps`，每条采样带时间戳，共 20 条：12 条看到卡 0，10 条看到卡 1，其中 **10 条在同一时刻看到两张卡上各有一个测试进程**（首次为 1796398556.251，卡 0 是 pid 9259，卡 1 是 pid 9260）。
 - **验证范围**：这是进程级并行，即两个进程各占一张卡同时工作。**一个进程同时使用两张卡目前不受支持，不在本节验证之内**：`src/pipeline.rs` 的 `backend_factories()` 对每个后端只登记 `DeviceId::gpu(vendor, 0)`，桥只按 0 号设备创建上下文，没有选择设备的接口（`llm_dev_count` / `llm_dev_name` 只用于枚举）。张量并行、流水线并行这类进程内多卡尚未实现。
-- **sha1 的双卡**：该容器内 `mthreads-gmi` 只枚举 1 张 S4000，没有可用的第二张卡，MUSA 双卡并行无法验证。
+- **sha1 的双卡**：本节初稿写作“该容器内 `mthreads-gmi` 只枚举 1 张 S4000，MUSA 双卡并行无法验证”，该记录有误。`mthreads-gmi` 实测列出 2 张 S4000，sha1 的双卡并行验证与更正见 12.10。
 
 ### 12.9 补充：v100 用 CUDA 12.6 用户态工具链跑通
 
@@ -334,3 +334,20 @@ Q6_K 提升 **+1.80 dB**；其余族未改动、数值不变。底线 36.5 dB �
   `device::driver::cuda::tests` 下 9 项非忽略用例全部通过，其中包括 CUDA 13.0 下失败的 4 项；testkit 此前失败的 `shipped_archive_assembly_loop` 与 `cross_backend_matrix_matches_oracle` 也通过。桥产物的动态依赖是 `libcublas.so.12` 与 `libcudart.so.12`，可以确认运行的是 12.6 的库。
 - **结论**：v100 的 CUDA 栈验证通过。12.7 的 4 项失败确定是 CUDA 13.0 工具链与 Volta 架构不兼容，不是算子数值问题。量化行状态本轮没有单独取证；受测代码未变，厂商栈仍然没有量化 matmul 内核，12.5 的量化缺口结论不变。
 - **现场文件**：v100 上 `/root/cuda12`（工具链）、`/root/run-v100-cuda12.sh`（运行脚本）、`/root/llm-6abec01-r8-v100-cuda12{,-lib,-testkit,-summary}.log` 与 `/root/llm-6abec01-r8-v100-cuda12-sm70-{lib,testkit}.log`；nmb2 上 `/root/run-par-nmb2.sh` 与 `/root/llm-6abec01-nmb2-par{,-card0,-card1,-samples}.log`。
+
+### 12.10 补充：sha1 双卡并行验证、卡数更正与测试样本文件竞争修复
+
+- **卡数更正**：12.2 表格与 12.8 初稿把 sha1 记录为“只有 1 张 S4000”，这是记录错误。`mthreads-gmi` 实测列出 2 张 MTT S4000 48GB，总线地址分别为 `00000000:16:00.0` 与 `00000000:30:00.0`。12.2 中 sha1 的回归只在默认的 0 号卡上运行过，那部分结果不受影响。
+- **首次并行运行暴露的问题**：在旧快照（`9723b73`）上按 12.8 的方式并行运行时，卡 0 的 5 遍 lib 回归中有 1 遍失败（1165 通过 / 1 失败），卡 1 的 5 遍全部通过。失败项是主机侧测试 `format::tests::read_lazy_file_assembles_deferred_then_materializes`，报错为读取 `/tmp/llm-lazy-gguf.bin` 时文件不存在，与显卡无关。
+- **根因**：`src/format/mod.rs` 与 `src/storage.rs` 共 12 处测试用固定的文件名在系统临时目录写样本文件，文件名不含进程号。同一台机器上两个测试进程并发时，会互相覆盖或删除对方的样本文件。在 MBP 上复现：4 个进程各跑 12 遍 `format::tests::` 与 `storage::tests::`，共 48 次，失败 35 次。
+- **修复（`5800ad7`）**：这 12 处文件名统一加上 `std::process::id()`，与仓内其他测试的既有写法一致（`src/format/mod.rs` 5 处、`src/storage.rs` 7 处，+12 / −12 行，没有新增代码行）。修复后同样的 48 次全部通过；MBP 默认特性回归 lib 1147 / 0 / 7、testkit 173 / 0 / 22。
+- **修复后的双卡并行验证**（快照 `5800ad7`，sha256 前 16 位 `1440cabfc04dc166`）：
+
+| 机器 | 栈 | 每张卡的进程环境 | 每张卡运行内容 | 两张卡同时工作的证据 |
+| --- | --- | --- | --- | --- |
+| sha1 | MUSA，2 × MTT S4000 | `MUSA_VISIBLE_DEVICES=0` / `=1` | lib 20 遍 + testkit 10 遍，全部通过 | 251 条采样中 92 条同时看到两张卡上各有测试程序；两个进程读到的物理卡总线地址分别为 `0x16` 与 `0x30` |
+| nmb2 | CUDA，2 × RTX 3080 Ti | `CUDA_VISIBLE_DEVICES=0` / `=1` | lib 5 遍 + testkit 5 遍，全部通过 | 30 条采样中 11 条同时看到两张卡上各有测试程序 |
+
+  两台机器上每张卡的 lib 回归都是 1167 通过 / 0 失败 / 7 忽略，testkit 都是 173 通过 / 0 失败 / 22 忽略。修复前失败的那项测试位于 lib 回归中，在 sha1 的两张卡上各运行了 20 遍，全部通过。两台机器各自的单遍串行回归同样全部通过。
+- **验证范围不变**：仍是进程级并行。一个进程同时使用两张卡尚未实现，见 12.8。
+- **现场文件**：两台机器上 `/root/llm-5800ad7`（快照目录）与 `/root/llm-5800ad7-{musa,cuda}.log`（单遍回归）。sha1 上另有 `/root/run-par-sha1.sh`、`/root/llm-5800ad7-sha1-par{,-card0,-card1,-samples}.log` 与 `/root/musa_dev_probe.c`；nmb2 上另有 `/root/run-par-nmb2.sh` 与 `/root/llm-5800ad7-nmb2-par{,-card0,-card1,-samples}.log`。
