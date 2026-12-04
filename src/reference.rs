@@ -1759,8 +1759,9 @@ pub(crate) mod host {
         Ok(out)
     }
 
-    /// RMSNorm 反传：返回 `(grad_x, grad_w)`。先归约到归一化空间，再按 `inv_rms` 回映。
-    pub(crate) fn rms_norm_grad<E: HostScalar>(
+    /// RMS / LayerNorm 反传统一：`CENTER=false` 为 RMSNorm、`CENTER=true` 为中心化
+    /// LayerNorm。两分支保留原公式运算顺序（位级一致），`xhat`/`gxhat` 缓冲提循环外复用。
+    pub(crate) fn norm_grad<E: HostScalar, const CENTER: bool>(
         x: &Slice<E>,
         w: &Slice<E>,
         gout: &Slice<E>,
@@ -1774,75 +1775,56 @@ pub(crate) mod host {
         let d_inv = E::one() / E::from_f64(d as f64);
         let mut grad_x = vec![E::zero(); x.numel()];
         let mut grad_w = vec![E::zero(); d];
+        let mut xhat = vec![E::zero(); d];
+        let mut gxhat = vec![E::zero(); d];
         for row in 0..rows {
-            let mut mean_sq = E::zero();
-            for j in 0..d {
-                let v = x.elems[row * d + j];
-                mean_sq = mean_sq + v * v;
-            }
-            let inv = E::one() / (mean_sq * d_inv + eps).sqrt();
-            let mut dot = E::zero();
-            let mut xhat = vec![E::zero(); d];
-            let mut gxhat = vec![E::zero(); d];
-            for j in 0..d {
-                let idx = row * d + j;
-                xhat[j] = x.elems[idx] * inv;
-                gxhat[j] = w.elems[j] * gout.elems[idx];
-                dot = dot + gxhat[j] * xhat[j];
-            }
-            for j in 0..d {
-                let idx = row * d + j;
-                grad_x[idx] = inv * (gxhat[j] - xhat[j] * dot * d_inv);
-                grad_w[j] = grad_w[j] + gout.elems[idx] * xhat[j];
-            }
-        }
-        Ok((grad_x, grad_w))
-    }
-
-    /// LayerNorm 反传：返回 `(grad_x, grad_w)`。
-    pub(crate) fn layer_norm_grad<E: HostScalar>(
-        x: &Slice<E>,
-        w: &Slice<E>,
-        gout: &Slice<E>,
-        eps: E,
-    ) -> Result<(Vec<E>, Vec<E>)> {
-        let d = *x.dims.last().ok_or_else(|| mismatch(&[1], &[]))?;
-        if w.dims.len() != 1 || w.dims[0] != d {
-            return Err(mismatch(&[d], &w.dims));
-        }
-        let rows = x.numel() / d;
-        let d_inv = E::one() / E::from_f64(d as f64);
-        let mut grad_x = vec![E::zero(); x.numel()];
-        let mut grad_w = vec![E::zero(); d];
-        for row in 0..rows {
-            let mut mean = E::zero();
-            for j in 0..d {
-                mean = mean + x.elems[row * d + j];
-            }
-            mean = mean * d_inv;
-            let mut var = E::zero();
-            for j in 0..d {
-                let diff = x.elems[row * d + j] - mean;
-                var = var + diff * diff;
-            }
-            let inv_std = E::one() / (var * d_inv + eps).sqrt();
-            let mut xhat = vec![E::zero(); d];
-            let mut gxhat = vec![E::zero(); d];
-            let mut dot = E::zero();
-            let mut sum_gxhat = E::zero();
-            for j in 0..d {
-                let idx = row * d + j;
-                xhat[j] = (x.elems[idx] - mean) * inv_std;
-                gxhat[j] = w.elems[j] * gout.elems[idx];
-                dot = dot + gxhat[j] * xhat[j];
-                sum_gxhat = sum_gxhat + gxhat[j];
-            }
-            for j in 0..d {
-                let idx = row * d + j;
-                grad_x[idx] = inv_std
-                    * d_inv
-                    * (gxhat[j] * E::from_f64(d as f64) - sum_gxhat - xhat[j] * dot);
-                grad_w[j] = grad_w[j] + gout.elems[idx] * xhat[j];
+            if CENTER {
+                let mut mean = E::zero();
+                for j in 0..d {
+                    mean = mean + x.elems[row * d + j];
+                }
+                mean = mean * d_inv;
+                let mut var = E::zero();
+                for j in 0..d {
+                    let diff = x.elems[row * d + j] - mean;
+                    var = var + diff * diff;
+                }
+                let inv_std = E::one() / (var * d_inv + eps).sqrt();
+                let mut dot = E::zero();
+                let mut sum_gxhat = E::zero();
+                for j in 0..d {
+                    let idx = row * d + j;
+                    xhat[j] = (x.elems[idx] - mean) * inv_std;
+                    gxhat[j] = w.elems[j] * gout.elems[idx];
+                    dot = dot + gxhat[j] * xhat[j];
+                    sum_gxhat = sum_gxhat + gxhat[j];
+                }
+                for j in 0..d {
+                    let idx = row * d + j;
+                    grad_x[idx] = inv_std
+                        * d_inv
+                        * (gxhat[j] * E::from_f64(d as f64) - sum_gxhat - xhat[j] * dot);
+                    grad_w[j] = grad_w[j] + gout.elems[idx] * xhat[j];
+                }
+            } else {
+                let mut mean_sq = E::zero();
+                for j in 0..d {
+                    let v = x.elems[row * d + j];
+                    mean_sq = mean_sq + v * v;
+                }
+                let inv = E::one() / (mean_sq * d_inv + eps).sqrt();
+                let mut dot = E::zero();
+                for j in 0..d {
+                    let idx = row * d + j;
+                    xhat[j] = x.elems[idx] * inv;
+                    gxhat[j] = w.elems[j] * gout.elems[idx];
+                    dot = dot + gxhat[j] * xhat[j];
+                }
+                for j in 0..d {
+                    let idx = row * d + j;
+                    grad_x[idx] = inv * (gxhat[j] - xhat[j] * dot * d_inv);
+                    grad_w[j] = grad_w[j] + gout.elems[idx] * xhat[j];
+                }
             }
         }
         Ok((grad_x, grad_w))
@@ -2767,12 +2749,12 @@ mod kernels {
     use super::host::{
         arity, attention, attention_grad, binary, conv1d_causal, conv1d_causal_grad, embedding,
         embedding_grad, gelu, gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail,
-        heavy_tail_grad, layer_norm, layer_norm_grad, matmul, matmul_grad_a, matmul_grad_b,
-        mimo_gate, mimo_gate_grad, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad,
-        read_ids, read_view, recip_grad, reduce_to, rms_norm, rms_norm_grad, rope, rope_grad,
-        route_topk, route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad,
-        softplus, softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad,
-        trap_mix, unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        heavy_tail_grad, layer_norm, matmul, matmul_grad_a, matmul_grad_b, mimo_gate,
+        mimo_gate_grad, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, norm_grad,
+        read_ids, read_view, recip_grad, reduce_to, rms_norm, rope, rope_grad, route_topk,
+        route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus,
+        softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix,
+        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3338,7 +3320,7 @@ mod kernels {
     }, adjoint = RmsNormAdjoint);
     ref_grad!(RmsNormAdjoint, "rms_norm", [g]; [x, w], {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
-        let (gx, gw) = rms_norm_grad(&x, &w, &g, eps)?;
+        let (gx, gw) = norm_grad::<E, false>(&x, &w, &g, eps)?;
         Ok(grads_like(&[&x, &w], vec![gx, gw]))
     }, doc = "RMSNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
 
@@ -3348,7 +3330,7 @@ mod kernels {
     }, adjoint = LayerNormAdjoint);
     ref_grad!(LayerNormAdjoint, "layer_norm", [g]; [x, w], {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
-        let (gx, gw) = layer_norm_grad(&x, &w, &g, eps)?;
+        let (gx, gw) = norm_grad::<E, true>(&x, &w, &g, eps)?;
         Ok(grads_like(&[&x, &w], vec![gx, gw]))
     }, doc = "LayerNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
 
