@@ -905,8 +905,26 @@ macro_rules! native_battery {
     };
 }
 
-/// libloading 族进程级上下文 holder：给 Ctx 类型与一次性装载表达式，展开 `Send/Sync` 凭据 +
-/// `OnceLock` 静态 + `context()` 取值；四壳只写差异（如何 `load`），样板只此一份。
+/// 进程内双卡与常驻权重对拍电池（[`vendor_test`] 共享实现；单卡机跳过双卡项）：
+/// `names` 以「共享用例 = 本栈用例名」成对列出，逐对展开为一条回归用例。
+#[cfg(any(feature = "cuda", feature = "musa"))]
+#[allow(unused_macros)] // 仅各栈 cfg(test) 电池调用
+macro_rules! native_parity {
+    (
+        vendor = $vendor:expr, archive = $archive:expr, tol = $tol:expr,
+        names = ($($call:ident = $name:ident),+ $(,)?)
+    ) => {
+        $(
+            crate::rstest!($name, [] {
+                $crate::device::driver::vendor_test::$call($vendor, $archive, $tol);
+            });
+        )+
+    };
+}
+
+/// libloading 族进程级上下文 holder：给 Ctx 类型与一次性装载表达式，展开 `OnceLock` 静态 +
+/// `context()` 取值；四壳只写差异（如何 `load`），样板只此一份。Ctx 只持元数据（设备句柄以
+/// `usize` 存放），`Send + Sync` 由编译器自动推导，不手写 `unsafe impl`。
 #[cfg(any(
     feature = "opencl",
     feature = "rocm",
@@ -916,10 +934,6 @@ macro_rules! native_battery {
 #[allow(unused_macros)]
 macro_rules! dl_ctx {
     ($ctx:ident, $load:expr) => {
-        // SAFETY: 快照仅持有进程内 dlopen 句柄 / 不透明设备指针 / 纯元数据，只读跨线程共享安全。
-        unsafe impl Send for $ctx {}
-        unsafe impl Sync for $ctx {}
-
         static CONTEXT: std::sync::OnceLock<Option<std::sync::Arc<$ctx>>> =
             std::sync::OnceLock::new();
 
@@ -1085,6 +1099,7 @@ mod native {
     #[allow(dead_code)]
     pub(crate) const CAP_BF16: i32 = 2;
 
+    /// 仅持 `Library` 与函数指针，`Send + Sync` 由编译器自动推导。
     pub(crate) struct Bridge {
         _lib: libloading::Library,
         pub count: FnDevCount,
@@ -1118,10 +1133,6 @@ mod native {
         #[allow(dead_code)]
         pub download: Option<FnDownload>,
     }
-    // SAFETY: 进程内 dlopen 句柄 + 函数指针，只读共享安全。
-    unsafe impl Send for Bridge {}
-    unsafe impl Sync for Bridge {}
-
     #[allow(dead_code)] // L3 枚举/句柄/能力实测仅 metal/cuda/sycl 使用，opencl 只用 L4 契约
     impl Bridge {
         /// 设备名（两段式：固定缓冲，失败给空串）。
@@ -1150,6 +1161,12 @@ mod native {
         pub fn caps_of(&self, idx: i32) -> i32 {
             // SAFETY: 可选桥符号，缺失回退 0（能力回退档案）。
             self.cap_flags.map(|f| unsafe { f(idx) }).unwrap_or(0)
+        }
+
+        /// 设备计数（`llm_dev_count`）：枚举与各栈装载判定共用的单一入口。
+        pub fn device_count(&self) -> i32 {
+            // SAFETY: 桥符号为 C ABI。
+            unsafe { (self.count)() }
         }
 
         /// 能力实测：`cap_flags` → fp16/bf16，余量回退档案；metal/cuda/musa/sycl 共用。
@@ -1363,8 +1380,7 @@ mod native {
     /// 通用设备枚举：`llm_dev_count` + `llm_dev_name`，vendor 由调用方给定。
     #[allow(dead_code)] // opencl 仅 L4 使用桥；L3 枚举属 metal/cuda/sycl
     pub(crate) fn enumerate(b: &Bridge, vendor: fn(&str) -> &'static str) -> Vec<DetectedDevice> {
-        // SAFETY: 桥符号为 C ABI。
-        let n = unsafe { (b.count)() };
+        let n = b.device_count();
         if n <= 0 {
             return Vec::new();
         }
@@ -1393,8 +1409,7 @@ mod native {
         // 同 bridge：中毒降级口径统一在 [`LazyCache`]；共享态落地后在该处改上抛。
         CTXS.get_or_insert_with(&name, |_| {
             let bridge = bridge(name)?;
-            // SAFETY: 桥符号为 C ABI；无设备则不接通。
-            if unsafe { (bridge.count)() } <= 0 {
+            if bridge.device_count() <= 0 {
                 return None;
             }
             Some(Arc::new(Ctx { bridge }))
@@ -1703,15 +1718,40 @@ mod native {
             }
         }
 
+        /// 主机类型化元素：给出该类型对应的 dtype 与从存储取连续切片的途径（仅 f32 / u16 两型）。
+        trait HostElem: Sized {
+            /// 该元素类型对应的 dtype；视图 dtype 与之不符即拒绝取片。
+            const DTYPE: DType;
+
+            /// 从类型化归属缓冲取 `[off, end)` 元素切片；缓冲类型不符或越界返回 `None`。
+            fn slice(storage: &crate::storage::Storage, off: usize, end: usize) -> Option<&[Self]>;
+        }
+
+        impl HostElem for f32 {
+            const DTYPE: DType = DType::F32;
+
+            fn slice(storage: &crate::storage::Storage, off: usize, end: usize) -> Option<&[Self]> {
+                storage.host_f32()?.get(off..end)
+            }
+        }
+
+        impl HostElem for u16 {
+            const DTYPE: DType = DType::F16;
+
+            fn slice(storage: &crate::storage::Storage, off: usize, end: usize) -> Option<&[Self]> {
+                storage.host_u16()?.get(off..end)
+            }
+        }
+
         impl VendorKernel {
-            /// 行主序连续主机视图 → 零拷贝 `&[T]` + 形状；dtype/布局/连续性不符、非类型化归属缓冲
-            /// 或越界返回 `None`，调用方回退 `read_view` 通用解码（f16 无通用解码则报错）。
-            /// 类型化切片直接取自存储的 `Vec<f32>/Vec<u16>`，不在对齐 1 的字节缓冲上派生引用。
-            fn host_slice<T>(
+            /// 行主序连续主机视图 → 零拷贝 `&[T]` + 形状：视图 dtype 须等于 `T::DTYPE`；布局 / 连续性
+            /// 不符、非类型化归属缓冲或越界返回 `None`，调用方回退 `read_view` 通用解码（f16 无通用
+            /// 解码则报错）。元素类型与 dtype 的对应由 [`HostElem`] 在类型层固定，切片直接取自存储的
+            /// `Vec<f32>/Vec<u16>`，不在对齐 1 的字节缓冲上派生引用。
+            fn host_slice<T: HostElem>(
                 view: &crate::tensor::TensorView,
-                dtype: DType,
             ) -> Option<(&[T], Vec<usize>)> {
-                if view.dtype() != dtype
+                if view.dtype() != T::DTYPE
                     || view.layout() != crate::shape::MemoryLayout::RowMajor
                     || !view.is_contiguous()
                 {
@@ -1720,33 +1760,19 @@ mod native {
                 let numel = view.numel_checked().ok()?;
                 let off = view.elem_offset();
                 let end = off.checked_add(numel)?;
-                let dims = view.shape().dims().to_vec();
-                let storage = view.storage();
-                match dtype {
-                    DType::F32 => {
-                        let s = storage.host_f32()?;
-                        let typed = s.get(off..end)?;
-                        // SAFETY: 本臂仅由 `f32_slice` 以 `T = f32` 单态化；偏移/长度已经 `get` 校验。
-                        Some((unsafe { &*(typed as *const [f32] as *const [T]) }, dims))
-                    }
-                    DType::F16 => {
-                        let s = storage.host_u16()?;
-                        let typed = s.get(off..end)?;
-                        // SAFETY: 本臂仅由 `f16_slice` 以 `T = u16` 单态化；偏移/长度已经 `get` 校验。
-                        Some((unsafe { &*(typed as *const [u16] as *const [T]) }, dims))
-                    }
-                    _ => None,
-                }
+                Some((
+                    T::slice(view.storage(), off, end)?,
+                    view.shape().dims().to_vec(),
+                ))
             }
 
-            /// f32 连续主机视图零拷贝借用（4 字节/元素）。
             fn f32_slice(view: &crate::tensor::TensorView) -> Option<(&[f32], Vec<usize>)> {
-                Self::host_slice(view, DType::F32)
+                Self::host_slice(view)
             }
 
             /// f16（binary16 位模式，u16 承载，2 字节/元素）连续主机视图零拷贝借用。
             fn f16_slice(view: &crate::tensor::TensorView) -> Option<(&[u16], Vec<usize>)> {
-                Self::host_slice(view, DType::F16)
+                Self::host_slice(view)
             }
 
             /// f32 视图物化：连续行主序类型化缓冲零拷贝借用，否则字节解码物化（与无状态前向同口径）。
@@ -2248,7 +2274,7 @@ mod native {
                 let storage = f32_storage(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
                 let view = TensorView::contiguous(storage, Shape::new(&[2, 3])).expect("view");
                 let (slice, dims) =
-                    VendorKernel::host_slice::<f32>(&view, DType::F32).expect("f32 slice");
+                    VendorKernel::host_slice::<f32>(&view).expect("f32 slice");
                 assert_eq!(dims, vec![2, 3]);
                 assert_eq!(slice, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
             });
@@ -2257,19 +2283,19 @@ mod native {
                 let f32 = f32_storage(vec![1.0, 2.0, 3.0, 4.0]);
                 let f32_view = TensorView::contiguous(f32, Shape::new(&[2, 2])).expect("view");
                 // f32 存储按 f16(u16) 取片：dtype 不符回 None。
-                assert!(VendorKernel::host_slice::<u16>(&f32_view, DType::F16).is_none());
+                assert!(VendorKernel::host_slice::<u16>(&f32_view).is_none());
 
                 let u16 = Storage::from_host_u16(vec![1u16, 2, 3, 4], DeviceId::cpu());
                 let u16_view = TensorView::contiguous(u16, Shape::new(&[2, 2])).expect("view");
                 // f16 存储按 f32 取片：元素宽度不符回 None。
-                assert!(VendorKernel::host_slice::<f32>(&u16_view, DType::F32).is_none());
+                assert!(VendorKernel::host_slice::<f32>(&u16_view).is_none());
             });
 
             crate::rstest!(host_slice_f16_contiguous_ok, [] {
                 let u16 = Storage::from_host_u16(vec![1u16, 2, 3, 4], DeviceId::cpu());
                 let view = TensorView::contiguous(u16, Shape::new(&[2, 2])).expect("view");
                 let (slice, dims) =
-                    VendorKernel::host_slice::<u16>(&view, DType::F16).expect("f16 slice");
+                    VendorKernel::host_slice::<u16>(&view).expect("f16 slice");
                 assert_eq!(dims, vec![2, 2]);
                 assert_eq!(slice, &[1u16, 2, 3, 4]);
             });
@@ -2281,7 +2307,7 @@ mod native {
                 let view =
                     TensorView::new(storage, shape, strides, MemoryLayout::ColMajor).expect("view");
                 assert_eq!(view.layout(), MemoryLayout::ColMajor);
-                assert!(VendorKernel::host_slice::<f32>(&view, DType::F32).is_none());
+                assert!(VendorKernel::host_slice::<f32>(&view).is_none());
             });
 
             crate::rstest!(host_slice_rejects_non_contiguous, [] {
@@ -2289,7 +2315,7 @@ mod native {
                 let cont = TensorView::contiguous(storage, Shape::new(&[2, 3])).expect("view");
                 let transposed = cont.transpose(0, 1).expect("transpose");
                 assert!(!transposed.is_contiguous());
-                assert!(VendorKernel::host_slice::<f32>(&transposed, DType::F32).is_none());
+                assert!(VendorKernel::host_slice::<f32>(&transposed).is_none());
             });
 
             // ── 工厂层纯守卫：均在触达 `ctx` / 真机桥前回 `None`，不打开 FFI。 ──
@@ -2631,30 +2657,18 @@ mod cuda {
                      cuda_matmul_matches_reference, cuda_hgemm_matches_reference, cuda_production_assembly_wires_gpu_and_cpu)
         }
 
-        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）。
-        crate::rstest!(cuda_tensor_parallel_two_cards, [] {
-            vt::tensor_parallel_two_cards("nvidia", cuda_archive(), 1e-3);
-        });
-
-        crate::rstest!(cuda_pipeline_two_cards, [] {
-            vt::pipeline_two_cards("nvidia", cuda_archive(), 1e-3);
-        });
-
-        crate::rstest!(cuda_parallel_stress_two_cards, [] {
-            vt::parallel_stress_two_cards("nvidia", cuda_archive(), 1e-3);
-        });
-
-        crate::rstest!(cuda_resident_matmul_parity, [] {
-            vt::resident_matmul_parity("nvidia", cuda_archive(), 1e-3);
-        });
-
-        crate::rstest!(cuda_sharded_resident_parity, [] {
-            vt::sharded_resident_parity("nvidia", cuda_archive(), 1e-3);
-        });
-
-        crate::rstest!(cuda_linear_resident_parity, [] {
-            vt::linear_resident_parity("nvidia", cuda_archive(), 1e-3);
-        });
+        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）；常驻权重对拍三件套。
+        native_parity! {
+            vendor = "nvidia", archive = cuda_archive(), tol = 1e-3,
+            names = (
+                tensor_parallel_two_cards = cuda_tensor_parallel_two_cards,
+                pipeline_two_cards = cuda_pipeline_two_cards,
+                parallel_stress_two_cards = cuda_parallel_stress_two_cards,
+                resident_matmul_parity = cuda_resident_matmul_parity,
+                sharded_resident_parity = cuda_sharded_resident_parity,
+                linear_resident_parity = cuda_linear_resident_parity,
+            )
+        }
     }
 }
 
@@ -2721,30 +2735,18 @@ mod musa {
                      musa_matmul_matches_reference, musa_hgemm_matches_reference, musa_production_assembly_wires_gpu_and_cpu)
         }
 
-        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）。
-        crate::rstest!(musa_tensor_parallel_two_cards, [] {
-            vt::tensor_parallel_two_cards("mthreads", musa_archive(), 1e-3);
-        });
-
-        crate::rstest!(musa_pipeline_two_cards, [] {
-            vt::pipeline_two_cards("mthreads", musa_archive(), 1e-3);
-        });
-
-        crate::rstest!(musa_parallel_stress_two_cards, [] {
-            vt::parallel_stress_two_cards("mthreads", musa_archive(), 1e-3);
-        });
-
-        crate::rstest!(musa_resident_matmul_parity, [] {
-            vt::resident_matmul_parity("mthreads", musa_archive(), 1e-3);
-        });
-
-        crate::rstest!(musa_sharded_resident_parity, [] {
-            vt::sharded_resident_parity("mthreads", musa_archive(), 1e-3);
-        });
-
-        crate::rstest!(musa_linear_resident_parity, [] {
-            vt::linear_resident_parity("mthreads", musa_archive(), 1e-3);
-        });
+        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）；常驻权重对拍三件套。
+        native_parity! {
+            vendor = "mthreads", archive = musa_archive(), tol = 1e-3,
+            names = (
+                tensor_parallel_two_cards = musa_tensor_parallel_two_cards,
+                pipeline_two_cards = musa_pipeline_two_cards,
+                parallel_stress_two_cards = musa_parallel_stress_two_cards,
+                resident_matmul_parity = musa_resident_matmul_parity,
+                sharded_resident_parity = musa_sharded_resident_parity,
+                linear_resident_parity = musa_linear_resident_parity,
+            )
+        }
     }
 }
 
@@ -2793,9 +2795,9 @@ mod opencl {
             .as_ref()
     }
 
-    /// 进程级 OpenCL GPU 设备快照：(设备句柄, 型号, 厂商字符串)。
+    /// 进程级 OpenCL GPU 设备快照：(设备句柄的 `usize` 形式, 型号, 厂商字符串)。
     pub(crate) struct OpenclCtx {
-        devices: Vec<(ClDeviceId, String, String)>,
+        devices: Vec<(usize, String, String)>,
     }
 
     /// 一次性装载：dlopen + 枚举 GPU 快照；无运行库 / 无设备返回 None。
@@ -2831,7 +2833,7 @@ mod opencl {
         }
     }
 
-    fn enumerate() -> Option<Vec<(ClDeviceId, String, String)>> {
+    fn enumerate() -> Option<Vec<(usize, String, String)>> {
         let lib = library()?;
         let e = entry("opencl")?;
         let platform_sym = e.driver_symbols.get("platform")?;
@@ -2881,7 +2883,7 @@ mod opencl {
                 for dev in devices {
                     let name = device_string(&get_info, dev, CL_DEVICE_NAME);
                     let vendor = device_string(&get_info, dev, CL_DEVICE_VENDOR);
-                    out.push((dev, name, vendor));
+                    out.push((dev as usize, name, vendor));
                 }
             }
             if out.is_empty() {
@@ -2906,10 +2908,7 @@ mod opencl {
 
     /// 句柄取真实设备指针（非零）。
     fn handle(ctx: &OpenclCtx) -> usize {
-        ctx.devices
-            .first()
-            .map(|(d, _, _)| *d as usize)
-            .unwrap_or(0)
+        ctx.devices.first().map(|(d, _, _)| *d).unwrap_or(0)
     }
 
     dl_ports!(context, list_devices, handle, passthrough_measure);
@@ -3400,8 +3399,7 @@ mod sycl {
     /// 一次性装载：取 native oneMKL 桥并确认至少一台设备；无桥 / 无设备返回 None。
     fn load() -> Option<SyclCtx> {
         let bridge = native::bridge("sycl")?;
-        // SAFETY: 桥符号为 C ABI；无设备则不接通。
-        if unsafe { (bridge.count)() } <= 0 {
+        if bridge.device_count() <= 0 {
             return None;
         }
         Some(SyclCtx { bridge })
