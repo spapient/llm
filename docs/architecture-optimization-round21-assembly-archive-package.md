@@ -94,13 +94,59 @@ profile (画像) ────┘                                                
 
 本轮可独立落地的新增抽象：无（接缝件在位，等待消费点成形）。
 
+#### 2.3.1 实现落点裁决（R65 方案冻结，待并行在途收口后落地）
+
+**在位接缝（无需新造结构，逐条核过签名）**：
+
+| 职责 | 在位件 | 锚点 |
+| --- | --- | --- |
+| 画像 → 调度器 | `assemble_dispatcher(&profile)` | `pipeline.rs:82` |
+| 画像 → 上下文 | `Context::from_profile(&profile)` | `context.rs:36` |
+| 档案超参 | `load_shipped_model_arch() -> Result<Option<MambaArch>>` | `assembly.rs:351` |
+| 超参 → 蓝图树 | `stack_spec(&arch) -> LayerSpec` | `assembly.rs:439` |
+| 档案蓝图 | `NnArchive::load()` | `assembly.rs:37` |
+| 参考袋 | `reference_bag(&archive) -> Result<WeightBag>` | `assembly.rs:60` |
+| spec 树装配 | `assemble(&registry, &spec, &bag)` | `assembly.rs:24` |
+| 档案装配 | `assemble_archive(&mut registry, &archive, &bag)` | `assembly.rs:37` |
+| 注入构造 | `AssembledModel::new(root, runner, ctx)` | `model.rs:44` |
+| 档案注入接缝 | `Model::from_archive(archive, bag, runner, ctx)` | `model.rs:66` |
+| 分词器装载 | `TokenizerConfig::load_shipped()` | `tokenizer.rs:44` |
+| 词表对账 | `reconcile_vocab(model_vocab)` | `tokenizer.rs:62` |
+| 分词器装箱 | `TokenizerConfig::build() -> LookupTokenizer` | `tokenizer.rs:78` |
+| 引擎装配 | `Engine::new(config, kv, model, tokenizer)` | `engine.rs:37` |
+| 服务适配 | `EngineService::new(engine)` | `transport.rs:761` |
+| 服务绑定 | `TcpServer::bind(config, service)` | `transport.rs:839` |
+
+**分层裁决（C2 依赖方向）**：
+- 装配门面落 **L2 `engine` 层**，签名草案 `pub fn assemble_engine(profile: &ProfileConfig) -> Result<Engine>`；内部串 runner/ctx/档案/参考袋/Model/Tokenizer/KV 块表。
+- L2 **不依赖** L3 `ServeConfig`/`TcpServer`（依赖方向 L3→L2，禁反向）；`ServeConfig` 装载、`EngineService::new`、`TcpServer::bind`、`serve()` 全留 L3 `serve` 处理器。
+- `app.rs` 注释约束：检视处理器只取值/渲染，不做档案装载与设备装配；门面在 L2，L3 仅调用。
+
+**装配伪码（门面内，两轨对齐 `from_shipped_archive:104-117`）**：
+1. `runner = assemble_dispatcher(profile)`；`ctx = Context::from_profile(profile)`。
+2. arch 轨（`load_shipped_model_arch() == Some(arch)`）：`spec = stack_spec(&arch)`；`archive = NnArchive{layers: vec![spec.clone()], families: []}`；`bag = reference_bag(&archive)?`；`root = assemble(&builtin_registry(), &spec, &bag)?`；`model = AssembledModel::new(root, runner, ctx)`；`vocab = arch.vocab`。
+3. archive 轨（None）：`archive = NnArchive::load()?`；`bag = reference_bag(&archive)?`；`model = AssembledModel::from_archive(&archive, &bag, runner, ctx)?`；`vocab` 取档案顶层词表口径。
+4. `tok_cfg = TokenizerConfig::load_shipped()?`；`tok_cfg.reconcile_vocab(vocab)?`；`tok = tok_cfg.build()?`。
+5. KV 块表按 T2 结论仅配额：`PagedKvManager` 块数由 `profile.engine` 预算推导，heads/dim 占位不回填几何语义。
+6. `Engine::new(profile.engine.clone(), kv, Box::new(model), Box::new(tok))`。
+
+**C4/Q3 处置**：门面当前生产消费点 = `serve` 单点（类比既有 `from_shipped_archive` 单点档案门面）；作为 L2 命令边界装配门面，不抽 trait/泛型复用层。新增 pub 门面须补 doc + ≥1 lib 装配连通测试（Q3）。
+
+**体量预算（能力轮，C5 ≤50 行/项）**：门面 ~35 行；`serve` L3 接线 ~10 行；连通测试 ~20 行。拆两轮：R66 落 L2 门面 + lib 连通测试；R67 接 L3 serve（`cmd.rs:105` `needs_profile: true` + `TcpServer` 绑定）。
+
+**前置与风险**：
+- 参考袋全 1.0：装配形状对账有既有测试背书，前向数值正确性不保证（真实 checkpoint 装载归后续后端轮）。
+- 参考轨算子对 MIMO 前向的覆盖度未验证；缺算子时 step 派发回退错误，留后端轮补齐，不在本轮硬塞。
+- 并行在途 `registry/reference/driver/profile/operators.toml` 收口前不叠源码，避免窗口被 reset 冲掉。
+
+
 ### 2.4 T1 词表段（挂 M2，本轮不动代码）
 
 既有 R39-P0 证伪结论（residual-debt §5.4 :123）：仅契约层独立在位；读取接缝级联缺失——`ProfileConfig` 无 tokenizer 字段、`PROFILE_ROOT_KEYS` 无 `tokenizer` 段、`apply_profile_layer` 无 tokenizer 分支；`tokenizer.vocab_size` 与 `arch.vocab` 跨配置对账需同时持有两者的装配上下文，该上下文要到 M2 成形才存在。现写词表 TOML 或预埋配置字段均违 §4-C / F8。本轮维持不动。
 
 ### 2.5 M3 serve 命令闭环（挂 M2 + T1，本轮不动代码）
 
-在位桩：`TcpServer::bind/accept/handle_stream/handle_http`、`EngineService::new(engine)` 适配层（`cli/transport.rs:756-761`）；R32/R33/R51/R52 协议回路已闭环；R53 accept 并发派发方案在档（thread-per-connection + `Arc<Mutex<dyn InferenceService>>` 串行化，不引 tokio / 不自研池）。`serve` 命令位 `app.rs:211` 在位但直返 `NotImplemented` `:223`，未构造 Engine/Service。缺口：M2 编排产出真实 Model → 装 Engine（KV 块表按 T2 结论仅配额）→ `EngineService` 绑 `TcpServer`；与 M2 同一闭环落地。
+在位桩：`TcpServer::bind/accept/handle_stream/handle_http`、`EngineService::new(engine)` 适配层（`cli/transport.rs:756-761`）；R32/R33/R51/R52 协议回路已闭环；R53 accept 并发派发方案在档（thread-per-connection + `Arc<Mutex<dyn InferenceService>>` 串行化，不引 tokio / 不自研池）。`serve` 命令位 `app.rs:211` 在位但直返 `NotImplemented` `:223`，未构造 Engine/Service。R67 接线边界：`cmd.rs:105` `needs_profile: true` → L3 `serve` 调 L2 `assemble_engine(profile)` 拿 `Engine` → `EngineService::new` → `TcpServer::bind(serve_config, service)` → `serve()`；Engine 装配不进 L3。
 
 ## 3. P0 五件套
 
