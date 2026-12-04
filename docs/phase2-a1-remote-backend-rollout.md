@@ -184,10 +184,33 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 ### 8.4 待回填 / 待接线缺口（按栈）
 
 - **region41 cuda**：仓内缓冲族 + sgemm_idx 源码已在位（8.1），旧副本未编出；同步当前仓后复测真机回环与索引 GEMM。sm70 运行库 12.6 硬约束不变。
-- **sha1 musa**：接 hgemm Rust 索引入参并补 `musa_hgemm_matches_reference` 对拍用例；缓冲族真机回环复测（仓内桥源码已在）；`Backend::Tensor` 对象槽列为后续装配轮。
-- **Win sycl**：裁决运行期库路径接入方式——仓内装载逻辑补 oneAPI compiler/mkl bin DLL 搜索目录，或部署约定外部 source setvars；裁决前 sycl 标「编译链可达、注入后接通」，不记默认已接通（旧仓回退别栈仍挂 Sycl 标签教训为红线）。
+- **sha1 musa**：缓冲族真机回环与 `sgemm_idx` 已在 2026-12-04 副本复测通过（见 §8.6）；残留：接 hgemm Rust 索引入参并补 `musa_hgemm_matches_reference` 对拍用例；`Backend::Tensor` 对象槽列为后续装配轮。
+- **Win sycl**：2026-12-04 实证 mkl 目录无 `mkl_sycl*.dll`（oneMKL SYCL 运行时整组缺失），compiler bin 仅有 sycl9.dll；先补齐运行时 DLL（重装/补包 oneMKL SYCL 组件），再裁决仓内装载逻辑是否补 oneAPI compiler/mkl bin DLL 搜索目录，或部署约定外部 source setvars；裁决前 sycl 标「编译链可达、缺运行库未接通」，不记默认已接通（旧仓回退别栈仍挂 Sycl 标签教训为红线）。
 - **Win vulkan**：核验 A3000 侧 Vulkan 设备选用；e2e 与 opencl 同 vendor intel 撞首栈，单独取 gpu 命中。
 - **全局**：Foreign `opaque:0` 退出各栈生产路径；softmax 全栈 reference 兜底（无厂商 DNN C ABI，红线不手写 kernel）；缺 cudnn/nccl/oneDNN 栈本批不启用对应子能力。
+
+### 8.6 R56 当前仓复测（2026-12-04，副本 `llm-sync-20261204`）
+
+> 口径：本机 macOS 无 SDK，结论以远端实测日志为准；副本经 rsync/tar 同步当前工作树快照（排除 `target/`、`.git/` 与 P0 隔离档）。
+
+**连通性（SSH BatchMode 短超时实证）**：region41 `Connection refused`（未开机，复测挂起）；sha1 在线；win 通道可达（Win11 26300.9974）。
+
+| 栈 · 机 | 副本 | 本轮实测 | 要点 / 残留 |
+| --- | --- | --- | --- |
+| sha1 · musa（S4000） | `/root/llm-sync-20261204`（driver.rs 4299 行） | driver **23 passed / 0 failed**；全 lib **1151 passed / 1 failed** | 真机：`musa_buffer_roundtrip`（alloc→upload→download→free 回环）、`musa_sgemm_idx_matches_reference`、`musa_matmul_matches_reference` + 三件套（probe 枚举 S4000 / real_handle / firmware real）；最新桥 `/tmp/llm-native/musa/c86da29dcd367c4f/libmusa_bridge.so` 导出 13 符号（dev 族 + alloc/free/upload/download/destroy/host_unregister/sgemm/sgemm_idx/hgemm）。残留：hgemm 符号在位但 Rust 索引入参用例未接；softmax reference 兜底；Foreign `opaque:0` 未退出。唯一失败 `std::remote::tests::conn_tests::dial_rejects_https_without_tls_feature`：dial 先 `connect_tcp` 后判 TLS feature，443 无监听返 Format 而非 InvalidState，属测试顺序缺陷、环境敏感，非 musa 回归，本机 stable 基线绿 |
+| Win · cuda（A3000 sm86） | `C:\Users\fei\llm-sync-20261204`（driver.rs 4299 行） | driver **9 passed / 0 failed**（0.51s） | probe / real_handle / firmware / map / production assembly / `buffer_roundtrip` / `sgemm_idx` / `matmul` / **`hgemm_matches_reference`**；cuBLAS 真机对拍一致 |
+| Win · opencl（UHD750 NEO） | 同上 | driver **10 passed / 0 failed**（0.27s） | map / library loaded / probe / firmware / real_handle / `buffer_roundtrip` / `sgemm_idx` / `hgemm` / production / `matmul`；真机对拍一致 |
+| Win · sycl（oneAPI 2026.0） | 同上 | driver **9 passed**，但 **`context()` None 静默早退，非真机接通**（0.00s，无主机 oracle 计算耗时） | 实证：`C:\Program Files (x86)\Intel\oneAPI\mkl\lib\intel64` 与 `mkl\bin\intel64` 下**无任何 mkl_sycl\*.dll**（oneMKL SYCL 运行时整组缺失）；compiler/bin 仅见 `sycl9.dll`/`sycl-jit.dll`。桥装载失败→`load()` 返 None→真机用例 `is_none() return` 记 ok（假通过）。残留：补回 oneMKL SYCL 运行时 DLL 或将 oneAPI compiler/mkl bin 纳入进程 DLL 搜索路径后再复测；未接通前不记已闭环 |
+| Win · vulkan（UHD750） | 同上 | driver **7 passed / 0 failed**（0.28s，含真实计算耗时） | probe / map / `buffer_roundtrip` / `sgemm_idx` / `hgemm` / `matmul` / production；残留：A3000 侧 Vulkan 设备选用未专项核验；e2e 与 opencl 同 vendor intel 撞首栈 |
+
+**Win 环境处置（本轮实测）**：
+- 首跑编译 `rustc-LLVM ERROR: no space on device`（C: Free 0）；枚举 13 个旧副本 `target/` 合计约 28GB，清理旧副本构建缓存（源码旧副本保留未删，仅可再生的 `target/`）后释放 **22.2GB**，当前副本 target 保留。
+- 工具链：active default 为 nightly-2026-09-01（GAT 报 E0220），`+stable` 解析到 1.99.0 不满足 rust-version 1.100；须显式 `cargo +1.100.0`（`1.100.0-x86_64-pc-windows-msvc`）。
+- 首跑 E0761（module `tensor` 同时存在 `src\tensor.rs` 与 `src\tensor\mod.rs`）+ 次生 E0220：根因是旧快照残留 `src\tensor.rs`（23611 字节，本机仅 `src/tensor/mod.rs`），删残留与 AppleDouble `._*` 侧车后 check 通过；唯一告警 `storage.rs:629 mmap_block(path)` unused variable `path`（`#[cfg(not(unix))]` 分支不用参，平台 cfg 差异，非回归）。
+
+**Win default lib 基线**：1126 passed / 2 failed / 7 ignored。两处失败均为 Windows 平台适配缺口，非本轮重构回归：
+- `format::tests::read_shard_pack_merges_two_shards`（`src/format/mod.rs:1075`）：`storage: mmap only available on unix`——用例走 mmap 存储但缺 `#[cfg(unix)]` 守卫，Win 应平台跳过而非删断言。
+- `std::remote::tests::conn_tests::dial_rejects_https_without_tls_feature`：同 sha1，dial 先连 TCP 后判 TLS feature 的顺序缺陷，环境敏感。
 
 ### 8.5 边界与红线
 
