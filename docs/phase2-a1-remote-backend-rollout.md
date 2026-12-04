@@ -246,6 +246,23 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 - 接线在位：`engine.rs load_bag` 档案驱动四源 `WeightSource::File/Shard/Remote/RemoteShards`（`weight/config.rs:120`）；远程链 `HttpRemote::open` → `CachedRemote` 缓存装饰 → `LazyRemote` 区间按需读 → `assemble_lazy` 解码；`read_lazy_remote_shards` 多分片 Range 切片拼接 + 区间对账；naming/adapter 映射规则族在位；四源与 loopback 对拍有测试覆盖。
 - 真实缺口：`.cargo/weight.toml [source]` 段注释缺省 `None` → 走 `reference_bag` 全 1.0 连通性占位；无真实 checkpoint 样本与数值 oracle 对拍；archive 手写 `[[layer]]` 轨 vocab 反解口径未定；e2e gpu 命中 reason（None=精确键）取证钩子待加固。
 
+### 8.9 R78 后端轮真实装载 oracle 对拍前置测绘（P0，不改码）
+
+**档案包构成（小几何参考档，四件齐备）**：蓝图 `.cargo/nn/nn.toml` + `module.toml`；词表 `.cargo/tokenizer.toml` `pieces`（下标即 id）；画像 `.cargo/profile.toml`；权重 `.cargo/weight.toml`（`[source]` 注释）。vocab 由 `reconcile_vocab` 在 `nn.toml [model] vocab` 数与 `tokenizer.toml pieces` 间对账。
+
+**已在位对账接缝**：
+- 装载四源 + decorate（naming 过滤/改名 → adapter 转置/列切片）；naming/adapter 表已按 Mamba-3 1.5B 几何（intermediate 3840 / gate 7680）配置。
+- 元数据 / 完整性对账：`ledger::verify`（条目数 / 参数 / 字节 / lossless / dtype / shape / numel / quant 布局）、`check_geometry`（驻留段长 = 精度 × 形状几何字节）、`manifest::verify_entries`。
+- 数值容差原语：`test::assert_close(left, right, tol, label)`（绝对 + 相对容差）+ `DType::finfo().epsilon`；driver 层 matmul/hgemm 真机对拍已用此口径。
+
+**缺口分级（无样本不硬造、不预埋实现，守 F1/F8）**：
+1. **阻塞前置**：仓内 / 远端无真实 checkpoint 文件（safeTensors / GGUF / torch pickle / numpy 任一）；`[source]` 指过去前无数值可对。
+2. **装载无损对账缺口**：ledger 只对元数据，未逐元素比对「原始文件张量值 vs 装载袋张量值」；无损格式该比对应零容差。接口与口径待样本到位后补，本轮不写空实现。
+3. **端到端前向 oracle 缺口**：reference 桩全 1.0 无数值语义，无参考基线输出可对账；需参考实现导出 oracle hidden / logits 落档，Rust 侧前向后按 dtype 容差对账（f32 近精确，f16/bf16 按 epsilon 档位）。
+4. **口径未定**：手写 `[[layer]]` 轨 embedding spec 反解 vocab 数；前向 oracle 容差档位与采样点（每层 hidden / 仅终层 logits）。
+
+**前置排序**：P1a 取一份真实 checkpoint 落仓外样本目录并接 `[source]`，先跑装载 + 元数据 / 几何对账；P1b 补装载无损逐元素零容差对账；P1c 参考实现导出 oracle 档，接端到端前向容差对账；vocab 反解随档案包一并定。
+
 ### 8.5 边界与红线
 
 - 本机无各栈 SDK，清单结论以远端实测日志为准；旧快照 L3/L4 通过仅证环境链路可行，当前仓 L5 接线状态须同步后复测。

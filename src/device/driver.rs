@@ -809,6 +809,7 @@ mod native {
         flags: Vec<String>,
         libs: Vec<String>,
         output: String,
+        runtime_dirs: Vec<String>,
     }
 
     fn spec_path(name: &str) -> PathBuf {
@@ -829,6 +830,7 @@ mod native {
             flags: extract_array::<String>(b, "flags"),
             libs: extract_array::<String>(b, "libs"),
             output: extract(b, "output")?,
+            runtime_dirs: extract_array::<String>(b, "runtime_dirs"),
         })
     }
 
@@ -920,6 +922,23 @@ mod native {
             return None;
         };
         let cfg = build_cfg(&table, platform)?;
+        // Windows：oneAPI 等运行库 bin 不在默认进程 PATH——编译期 env（setvars）只作用
+        // 编译子进程，不继承到测试 / 服务进程，桥间接依赖（sycl9.dll、mkl_sycl_blas.6.dll）
+        // 解析失败会退 ctx None。档案可选 runtime_dirs 在加载桥前前置进进程 PATH，供
+        // LoadLibraryW 末位搜索；字段缺失为空，其他栈不参与。仅桥首次加载经 BRIDGES 缓存跑一次。
+        #[cfg(target_os = "windows")]
+        if !cfg.runtime_dirs.is_empty() {
+            let current = std::env::var("PATH").unwrap_or_default();
+            let joined = cfg.runtime_dirs.join(";");
+            std::env::set_var(
+                "PATH",
+                if current.is_empty() {
+                    joined
+                } else {
+                    format!("{joined};{current}")
+                },
+            );
+        }
         let artifact = compile(name, &source, &cfg)?;
         // SAFETY: 自编译的桥动态库，符号为统一 C ABI 契约；可选符号缺失按 None 降级。
         unsafe {
@@ -4196,6 +4215,23 @@ mod tests {
                 assert!(src.contains(sym), "{stack} 缺缓冲符号 {sym}");
             }
         }
+    });
+
+    // sycl Windows 运行库目录回归：编译期 setvars 不继承到测试 / 服务进程，档案须显式
+    // 声明 runtime_dirs，driver 加载桥前置进进程 PATH；缺失则桥间接依赖解析退 ctx None。
+    crate::rstest!(sycl_windows_runtime_dirs_declared, [] {
+        use crate::meta::archive_paths;
+        use crate::std::toml::{extract, extract_array, parse, Table};
+
+        let dir = archive_paths().driver.parent().expect("driver archive parent");
+        let text = std::fs::read_to_string(dir.join("sycl.toml")).expect("sycl archive");
+        let table = parse(&text).expect("valid toml");
+        let build = extract::<&Table>(&table, "build").expect("build table");
+        let windows = extract::<&Table>(build, "windows").expect("windows table");
+        let dirs: Vec<String> = extract_array(windows, "runtime_dirs");
+        assert!(!dirs.is_empty(), "sycl windows 须声明 runtime_dirs 供运行期 PATH 解析");
+        assert!(dirs.iter().any(|d| d.contains("compiler")), "缺 compiler bin 目录");
+        assert!(dirs.iter().any(|d| d.contains("mkl")), "缺 mkl bin 目录");
     });
 
     #[cfg(any(

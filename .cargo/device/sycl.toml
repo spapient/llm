@@ -288,3 +288,9 @@ env = "call \"D:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\
 flags = ["/fsycl", "/EHsc", "/LD", "/O2"]
 libs = ["mkl_sycl_blas_dll.lib", "mkl_sycl_dll.lib", "mkl_core_dll.lib", "mkl_tbb_thread_dll.lib", "tbb.lib", "sycl.lib"]
 output = "sycl_bridge.dll"
+# 运行库 bin：编译期 setvars 只注入编译子进程，不继承到测试 / 服务进程；driver 在加载桥前
+# 把下列目录前置进进程 PATH，供间接依赖（sycl9.dll、mkl_sycl_blas.6.dll）由 LoadLibraryW 解析。
+runtime_dirs = [
+    "C:\\PROGRA~2\\Intel\\oneAPI\\compiler\\latest\\bin",
+    "C:\\PROGRA~2\\Intel\\oneAPI\\mkl\\latest\\bin",
+]
