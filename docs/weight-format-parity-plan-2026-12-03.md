@@ -4552,4 +4552,32 @@ SNN 仅后置边缘后端算子槽。
   再补集合通信族。
 
 
+## 19.73 寄存器区间图着色分配（2026-12-04 round88）
+
+### 19.73.1 落地内容
+
+- lower 寄存器分配从上一轮的引用计数 LIFO 栈升级为活跃区间驱动的区间图贪心着色：
+  预计算每条数据边的 `last_use`（最后消费节点的拓扑位置，图输出边锁定到序尾）；遍历到节点时
+  仅在边到达最后使用位置后释放其槽位，存活区间保持占用，互不共槽。
+- 选色取自由池最小编号（`take_free` 扫池取 min 后 `swap_remove`），寄存器编号紧凑；池空才
+  递增新号。区间图为完美图，按定义序贪心着色峰值等于最大并发活跃数（色数下界），不引入重型
+  干涉邻接表。
+- 对拍 `lower_coloring_keeps_live_branches_on_distinct_slots`：并行两分支在汇合前同时活跃，
+  断言两分支槽位不同、汇合输出槽不与任一存活分支共槽；VM 结果 `[7,7]` 与参考一致。
+  既有线性链死槽复用测试不回归。
+
+### 19.73.2 回归回执
+
+- lib default 1133 passed / 0 failed / 7 ignored；lib `remote-tls,remote-hole` 1133 / 0 / 7；
+  bin `llm` 90 / 0；testkit 172 / 0 / 22；agent 18 / 0；xtask 53 / 0；`cargo test --workspace` 0 failed。
+- clippy 本轮 `graph.rs` 0 error / 0 warning；`cargo fmt --all --check` clean。
+
+### 19.73.3 边界与后置
+
+- 当前 lower 只发射直线流（Call/LoadConst/Ret），Goto/If 仅 VM 执行层骨架；着色器按拓扑活跃
+  区间工作，控制流块的跨块生命周期与 Phi 槽位待控制流 lowering 接入后补。
+- 未构建显式干涉邻接表（区间图性质下贪心最优）；跨后端寄存器压力预算对齐、并发张量分池
+  （常量/输入/中间分色）留后置。
+
+
 

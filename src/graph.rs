@@ -190,6 +190,8 @@ impl Graph {
     /// 同一内核句柄（[`Arc::ptr_eq`]）在表内只存一份。节点未挂句柄报不变量错误。
     pub fn lower(&self) -> Result<Executable> {
         let order = self.topo_order_checked()?;
+        let pos: HashMap<NodeId, usize> =
+            order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
         let mut reg: HashMap<Edge, usize> = HashMap::new();
         for (slot, edge) in self.inputs().iter().enumerate() {
@@ -197,16 +199,21 @@ impl Graph {
         }
         let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
 
-        // 活跃计数：每条数据边被后继节点引用的次数，图输出边额外 +1 锁定为返回槽；
-        // 计数归零且非外部输入槽后，其寄存器回收进自由池复用，压低帧峰值槽位数。
-        let mut ref_count: HashMap<Edge, usize> = HashMap::new();
+        // 活跃区间：每条数据边的最后消费位置 `last_use`；图输出边锁定到序尾（常驻返回槽）。
+        // 区间图贪心着色：只在最后一次消费后释放其寄存器，存活区间互不共槽，峰值槽位取
+        // 最大并发活跃数（区间图色数下界，贪心达最优）。
+        let mut last_use: HashMap<Edge, usize> = HashMap::new();
         for node in &self.nodes {
+            let u = pos[&node.id];
             for edge in &node.inputs {
-                *ref_count.entry(*edge).or_insert(0) += 1;
+                last_use
+                    .entry(*edge)
+                    .and_modify(|m| *m = (*m).max(u))
+                    .or_insert(u);
             }
         }
         for edge in self.outputs() {
-            *ref_count.entry(*edge).or_insert(0) += 1;
+            last_use.insert(*edge, order.len());
         }
 
         let mut free: Vec<usize> = Vec::new();
@@ -224,7 +231,7 @@ impl Graph {
 
             let mut out_slots = Vec::with_capacity(node.outputs.len());
             for _ in &node.outputs {
-                let slot = free.pop().unwrap_or_else(|| {
+                let slot = take_free(&mut free).unwrap_or_else(|| {
                     let slot = next_reg;
                     next_reg += 1;
                     slot
@@ -263,11 +270,11 @@ impl Graph {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            // 消费输入边：计数递减；死亡槽（非外部输入）回收入自由池供后续输出复用。
+            // 消费输入边：到达最后一次使用位置后，死亡槽（非外部输入）回收入自由池；
+            // 仍被后继引用的存活区间保持占用，不与后续张量共槽。
+            let u = pos[&id];
             for edge in &node.inputs {
-                let count = ref_count.entry(*edge).or_insert(0);
-                *count -= 1;
-                if *count == 0 && !input_nodes.contains(&edge.node) {
+                if last_use.get(edge).copied() == Some(u) && !input_nodes.contains(&edge.node) {
                     if let Some(slot) = reg.get(edge).copied() {
                         free.push(slot);
                     }
@@ -611,6 +618,12 @@ fn arity_shape(kind: &OpKind, expected: usize, actual: usize) -> FrameError {
     FrameError::InvalidState(format!(
         "shape infer {kind:?}: expected {expected} inputs, got {actual}"
     ))
+}
+
+/// 从自由槽池取最小编号寄存器，保持编号紧凑；池空返回 `None` 由分配器递增新号。
+fn take_free(free: &mut Vec<usize>) -> Option<usize> {
+    let idx = free.iter().enumerate().min_by_key(|(_, slot)| *slot)?.0;
+    Some(free.swap_remove(idx))
 }
 
 /// 按算子族从输入形状推导各输出槽形状；不支持静态推导的族返回 `Ok(None)`，不臆造形状。
@@ -2211,6 +2224,68 @@ mod tests {
             .expect("reused-slots executable runs");
         // a1=x+1, a2=a1+2, a3=a2+3 → [7,8,9]。
         assert_close(&read_f32(&out[0]), &[7.0, 8.0, 9.0], 1e-5, "reused chain result");
+    });
+
+    /// 取第 `index` 条 `Call` 指令的首输出槽（`LoadConst` 不计入）。
+    fn call_output_at(code: &[VMInstruction], index: usize) -> Option<usize> {
+        code.iter()
+            .filter_map(|inst| match inst {
+                VMInstruction::Call { outputs, .. } => outputs.first().copied(),
+                _ => None,
+            })
+            .nth(index)
+    }
+
+    crate::rstest!(lower_coloring_keeps_live_branches_on_distinct_slots, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "x");
+        let c1 = graph.add_constant_node("c1", fixture_f32(&[2], &[2.0, 2.0]));
+        let c2 = graph.add_constant_node("c2", fixture_f32(&[2], &[3.0, 3.0]));
+        // 并行两分支 a、b 在汇合前同时活跃，干涉区间不得共槽。
+        let a = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: c1, slot: 0 }],
+            "a",
+        );
+        let b = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: c2, slot: 0 }],
+            "b",
+        );
+        let c = graph.add_node(
+            def_shape(OpKind::Add, &[2]),
+            vec![Edge { node: a, slot: 0 }, Edge { node: b, slot: 0 }],
+            "c",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        graph.set_outputs(vec![Edge { node: c, slot: 0 }]);
+
+        graph
+            .attach_from_selector(
+                &registry,
+                DeviceId::cpu(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+            )
+            .expect("selector mounts reference kernels");
+
+        let exec = graph.lower().expect("lower");
+        let a_slot = call_output_at(exec.code(), 0).expect("a call output");
+        let b_slot = call_output_at(exec.code(), 1).expect("b call output");
+        let c_slot = call_output_at(exec.code(), 2).expect("c call output");
+        assert_ne!(a_slot, b_slot, "live parallel branches must not share a slot");
+        // 汇合输出定义时两分支仍存活，其槽位不得与任一存活分支共槽。
+        assert_ne!(c_slot, a_slot, "join output stays clear of live branch a");
+        assert_ne!(c_slot, b_slot, "join output stays clear of live branch b");
+
+        let input = fixture_f32(&[2], &[1.0, 1.0]);
+        let mut executor = VMExecutor::new(fixture_cpu_ctx());
+        let out = executor
+            .run(&exec, &[input])
+            .expect("colored executable runs");
+        // a=x+2=[3,3], b=x+3=[4,4], c=a+b=[7,7]。
+        assert_close(&read_f32(&out[0]), &[7.0, 7.0], 1e-5, "colored branch result");
     });
 
     crate::rstest!(attach_selector_rejects_unregistered_kind, [] {
