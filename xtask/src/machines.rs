@@ -109,7 +109,19 @@ impl Machine {
         format!("cargo {scope}{tail}")
     }
 
-    /// bash 脚本：进入快照目录、装载工具链环境，逐段「打标记 → 执行 → 回传退出码」。
+    /// 输出筛选：通用规则之外，保留已声明特性栈的逐条通过行，供设备用例计数。
+    fn filter(&self) -> String {
+        match self.features.is_empty() {
+            true => FILTER.to_owned(),
+            false => format!(
+                r"{FILTER}|^test [^ ]*({})[^ ]* \.\.\. ok",
+                self.features.join("|")
+            ),
+        }
+    }
+
+    /// bash 脚本：进入快照目录、装载工具链环境，逐段「打标记 → 执行 → 回传退出码」，
+    /// 末尾回传桥缓存中已链接的桥产物数。
     fn sh_script(&self, path: &str, prefix: &str, hash: &str) -> String {
         let mut lines: Vec<String> = vec!["set -u".to_owned()];
         if !self.local {
@@ -126,10 +138,22 @@ impl Machine {
         for (section, _) in SECTION_COMMANDS {
             lines.push(format!("echo \"{MARK}section {section}\""));
             lines.push(format!(
-                "{} 2>&1 | grep -E '{FILTER}' | tail -n 200",
-                self.command(section)
+                "{} 2>&1 | grep -E '{}' | tail -n 200",
+                self.command(section),
+                self.filter()
             ));
             lines.push(format!("echo \"{MARK}rc=${{PIPESTATUS[0]}}\""));
+        }
+        if !self.local && !self.windows && !self.features.is_empty() {
+            let dirs = self
+                .features
+                .iter()
+                .map(|feature| format!("\"${{TMPDIR:-/tmp}}/llm-native/{feature}\""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!(
+                "echo \"{MARK}bridge=$(find {dirs} -name '*.so*' -type f 2>/dev/null | wc -l)\""
+            ));
         }
         lines.push(format!("echo \"{MARK}section end\""));
         lines.join("\n")
@@ -199,6 +223,8 @@ impl Section {
 struct Report {
     sections: BTreeMap<&'static str, Section>,
     stack_cases: u32,
+    /// 桥缓存中已链接的桥产物数；`None` 表示该机脚本未回传（本机与 Windows）。
+    bridge: Option<u32>,
     parallel: Vec<String>,
 }
 
@@ -229,10 +255,11 @@ impl Report {
             .sum()
     }
 
-    /// 裁决：各段通过，且声明了特性栈的机器必须有该栈用例真实通过（防桥编译失败后的无效通过）。
+    /// 裁决：各段通过，且声明了特性栈的机器必须同时满足两条——该栈用例真实通过、
+    /// 桥缓存里有已链接的桥产物（防桥编译失败后用例按无设备跳过却显示 ok 的无效通过）。
     fn passed(&self, features: &[String]) -> bool {
         SECTION_COMMANDS.iter().all(|(id, _)| self.section(id).ok())
-            && (features.is_empty() || self.stack_cases > 0)
+            && (features.is_empty() || (self.stack_cases > 0 && self.bridge != Some(0)))
     }
 
     fn json(&self) -> Json {
@@ -248,6 +275,11 @@ impl Report {
         obj([
             ("sections", Json::Arr(rows)),
             ("device_cases", num(self.stack_cases)),
+            (
+                "bridge_artifacts",
+                self.bridge
+                    .map_or(Json::Null, |count| Json::Num(f64::from(count))),
+            ),
             (
                 "parallel",
                 Json::Arr(
@@ -679,7 +711,7 @@ fn parse(text: &str, features: &[String]) -> Report {
     report
 }
 
-/// 处理分段标记行：切换当前段，或为当前段记录 cargo 退出码；其余标记不打断当前段。
+/// 处理标记行：切换当前段、为当前段记录 cargo 退出码，或记录桥产物数；其余标记不打断当前段。
 fn marker(rest: &str, current: Option<&'static str>, report: &mut Report) -> Option<&'static str> {
     if let Some(name) = rest.strip_prefix("section ") {
         return SECTION_COMMANDS
@@ -691,6 +723,9 @@ fn marker(rest: &str, current: Option<&'static str>, report: &mut Report) -> Opt
         if let Some(section) = current.map(|id| report.sections.entry(id).or_default()) {
             section.rc = code.trim().parse().ok();
         }
+    }
+    if let Some(count) = rest.strip_prefix("bridge=") {
+        report.bridge = count.trim().parse().ok();
     }
     current
 }
@@ -738,19 +773,22 @@ fn is_stack_case(line: &str, features: &[String]) -> bool {
 /// 汇总表与 JSON 报告；返回是否全机通过。
 fn report(plan: &Plan, runs: &[Run]) -> bool {
     println!(
-        "\n{:<8} {:<8} {:<24} {:>10} {:>11} {:>7} {:>5}  verdict",
-        "machine", "os", "stacks", "lib p/f/i", "testkit p/f/i", "device", "err"
+        "\n{:<8} {:<8} {:<24} {:>10} {:>11} {:>7} {:>6} {:>5}  verdict",
+        "machine", "os", "stacks", "lib p/f/i", "testkit p/f/i", "device", "bridge", "err"
     );
     for run in runs {
         let (lib, kit) = (run.report.section("lib"), run.report.section("testkit"));
         println!(
-            "{:<8} {:<8} {:<24} {:>10} {:>11} {:>7} {:>5}  {}",
+            "{:<8} {:<8} {:<24} {:>10} {:>11} {:>7} {:>6} {:>5}  {}",
             run.machine.id,
             run.machine.os,
             run.machine.features.join(","),
             counts(lib),
             counts(kit),
             run.report.stack_cases,
+            run.report
+                .bridge
+                .map_or("-".to_owned(), |count| count.to_string()),
             run.report.error_lines(),
             verdict(run.passed())
         );
@@ -900,6 +938,10 @@ features = ["cuda"]
         assert!(script.contains("cargo test --lib --features cuda,musa 2>&1 | grep -E"));
         assert!(script.contains("cargo test -p testkit --features llm/cuda,llm/musa 2>&1"));
         assert!(script.contains("echo \"LLM_MATRIX rc=${PIPESTATUS[0]}\""));
+        assert!(script.contains("|^test [^ ]*(cuda|musa)[^ ]* \\.\\.\\. ok' | tail -n 200"));
+        assert!(script.contains(
+            "echo \"LLM_MATRIX bridge=$(find \"${TMPDIR:-/tmp}/llm-native/cuda\" \"${TMPDIR:-/tmp}/llm-native/musa\" -name '*.so*' -type f 2>/dev/null | wc -l)\""
+        ));
         assert!(script.ends_with("echo \"LLM_MATRIX section end\""));
     });
 
@@ -948,6 +990,24 @@ features = ["cuda"]
         let crashed = parse(&transcript("").replace("LLM_MATRIX rc=0", "LLM_MATRIX rc=101"), &["cuda".to_owned()]);
         assert_eq!(crashed.section("testkit").rc, Some(101));
         assert!(!crashed.passed(&["cuda".to_owned()]));
+    });
+
+    rstest!(transcript_requires_compiled_bridge_artifacts, [] {
+        let tail = format!("{MARK}section end");
+        let bridge = |count: &str| {
+            parse(
+                &transcript("").replace(&tail, &format!("{MARK}bridge={count}\n{tail}")),
+                &["cuda".to_owned()],
+            )
+        };
+        assert_eq!(bridge("2").bridge, Some(2));
+        assert!(bridge("2").passed(&["cuda".to_owned()]));
+        // 用例逐条通过但桥缓存里没有已链接产物：按无效通过处理。
+        assert!(!bridge("0").passed(&["cuda".to_owned()]));
+        // 未回传桥产物数的机器（本机与 Windows）只看用例。
+        let absent = parse(&transcript(""), &["cuda".to_owned()]);
+        assert_eq!(absent.bridge, None);
+        assert!(absent.passed(&["cuda".to_owned()]));
     });
 
     rstest!(tally_reads_every_result_field, [] {
