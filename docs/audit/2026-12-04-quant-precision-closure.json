@@ -996,6 +996,30 @@
         "pipeline-parallel-first policy for PCIe decode"
       ],
       "report": "docs/audit/2026-12-05-tensor-parallel-deep-dive.md"
+    },
+    "p1_fixed_overhead_optimization": {
+      "commits": [
+        "f12b821",
+        "ae727d5"
+      ],
+      "date": "2026-12-05",
+      "parity": "nmb2/sha1 resident+sharded+linear 3 形状 ×8 轮逐元素一致（ae727d5 修复池槽精确匹配与 worker 退出序后复测全绿）",
+      "tp2_vs_single": {
+        "nmb2": {
+          "m1": "0.102 vs 0.113 ms (0.90x 反超)",
+          "m16": "0.297 vs 0.299 (0.99x)",
+          "m64": "1.077 vs 0.901 (1.20x)",
+          "1024": "4.87 vs 2.82 (1.73x)"
+        },
+        "sha1": {
+          "m1": "1.180 vs 1.047 (1.13x)",
+          "m16": "1.278 vs 1.113 (1.15x)",
+          "m64": "1.828 vs 1.444 (1.27x)",
+          "1024": "3.479 vs 1.873 (1.86x)"
+        }
+      },
+      "single_gain": "nmb2 1024^3 3.46->2.82 ms; sha1 3.45->1.873 ms",
+      "next": "P2 桥侧异步流（sha1 同步地板 ~1ms）+ 设备侧归约/CUDA graph；传输量不对称（A 双份+C 分片+拼接）"
     }
   }
 }
