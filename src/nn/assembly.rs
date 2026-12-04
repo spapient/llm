@@ -10,6 +10,7 @@
 //! 规范化时去掉前导点。参数规格 [`ParamSpec::dims`] 非空即在装配期对账张量形状，
 //! 空表表示该轴任意（由工厂 / 后端档案按族对账）。
 
+use crate::nn::kind::LayerKind;
 use crate::prof::operator::{AttrMap, AttrValue};
 use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
@@ -427,6 +428,27 @@ fn ssm_geom_attrs(arch: &MambaArch) -> AttrMap {
     attrs
 }
 
+/// 单入单出层蓝图构造：`kind / attrs / params / children` 由各族构造函数给定；`inputs` /
+/// `outputs` 恒为 1，`op_chain` 留空（SSM 族按子层引用组合，不走算子链）。
+fn layer_spec(
+    kind: LayerKind,
+    name: &str,
+    attrs: AttrMap,
+    params: Vec<ParamSpec>,
+    children: Vec<LayerSpec>,
+) -> LayerSpec {
+    LayerSpec {
+        kind,
+        name: name.to_string(),
+        inputs: 1,
+        outputs: 1,
+        attrs,
+        params,
+        children,
+        op_chain: vec![],
+    }
+}
+
 /// 由架构超参生成顶层串联蓝图：`Embedding → N×MambaLayer → RmsNorm → Linear(unembed)`。
 ///
 /// 叶子参数规格只填可由超参直接确定的维度（嵌入 / 归一化 / 投影）；SSM 子层的段边界与
@@ -447,29 +469,13 @@ pub fn stack_spec(arch: &MambaArch) -> LayerSpec {
         /* bias */ false,
     ));
 
-    LayerSpec {
-        kind: super::kind::LayerKind::Sequential,
-        name: "model".to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs: AttrMap::default(),
-        params: vec![],
-        children,
-        op_chain: vec![],
-    }
+    let attrs = AttrMap::default();
+    layer_spec(LayerKind::Sequential, "model", attrs, vec![], children)
 }
 
 fn rmsnorm_spec(name: &str, dim: usize) -> LayerSpec {
-    LayerSpec {
-        kind: super::kind::LayerKind::RmsNorm,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs: rmsnorm_attrs(),
-        params: vec![weight_param("weight", 1, vec![dim], true)],
-        children: vec![],
-        op_chain: vec![],
-    }
+    let params = vec![weight_param("weight", 1, vec![dim], true)];
+    layer_spec(LayerKind::RmsNorm, name, rmsnorm_attrs(), params, vec![])
 }
 
 fn linear_spec(name: &str, r#in: usize, out: usize, bias: bool) -> LayerSpec {
@@ -477,29 +483,13 @@ fn linear_spec(name: &str, r#in: usize, out: usize, bias: bool) -> LayerSpec {
     if bias {
         params.push(weight_param("bias", 1, vec![out], true));
     }
-    LayerSpec {
-        kind: super::kind::LayerKind::Linear,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs: AttrMap::default(),
-        params,
-        children: vec![],
-        op_chain: vec![],
-    }
+    layer_spec(LayerKind::Linear, name, AttrMap::default(), params, vec![])
 }
 
 fn embedding_spec(name: &str, vocab: usize, dim: usize) -> LayerSpec {
-    LayerSpec {
-        kind: super::kind::LayerKind::Embedding,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs: AttrMap::default(),
-        params: vec![weight_param("weight", 2, vec![vocab, dim], false)],
-        children: vec![],
-        op_chain: vec![],
-    }
+    let params = vec![weight_param("weight", 2, vec![vocab, dim], false)];
+    let attrs = AttrMap::default();
+    layer_spec(LayerKind::Embedding, name, attrs, params, vec![])
 }
 
 fn mamba_layer_spec(name: &str, arch: &MambaArch) -> LayerSpec {
@@ -508,16 +498,9 @@ fn mamba_layer_spec(name: &str, arch: &MambaArch) -> LayerSpec {
     let norm2 = rmsnorm_spec("norm2", arch.d_model);
     let mlp = gated_mlp_spec("mlp", arch.d_model, arch.intermediate);
 
-    LayerSpec {
-        kind: super::kind::LayerKind::MambaLayer,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs: AttrMap::default(),
-        params: vec![],
-        children: vec![norm1, block, norm2, mlp],
-        op_chain: vec![],
-    }
+    let attrs = AttrMap::default();
+    let children = vec![norm1, block, norm2, mlp];
+    layer_spec(LayerKind::MambaLayer, name, attrs, vec![], children)
 }
 
 fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
@@ -537,30 +520,14 @@ fn mamba_block_spec(name: &str, arch: &MambaArch) -> LayerSpec {
         );
     }
 
-    LayerSpec {
-        kind: super::kind::LayerKind::MimoBlock,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs,
-        params: vec![],
-        children: vec![in_proj, mixer, out_proj],
-        op_chain: vec![],
-    }
+    let children = vec![in_proj, mixer, out_proj];
+    layer_spec(LayerKind::MimoBlock, name, attrs, vec![], children)
 }
 
 fn mamba_mixer_spec(name: &str, arch: &MambaArch) -> LayerSpec {
     let attrs = ssm_geom_attrs(arch);
-    LayerSpec {
-        kind: super::kind::LayerKind::MimoMixer,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs,
-        params: mamba3_mixer_params(arch),
-        children: vec![],
-        op_chain: vec![],
-    }
+    let params = mamba3_mixer_params(arch);
+    layer_spec(LayerKind::MimoMixer, name, attrs, params, vec![])
 }
 
 /// Mamba-3 mixer 子层参数规格：维度全部由架构超参推导，装配期按 [`ParamSpec::dims`]
@@ -593,16 +560,8 @@ fn gated_mlp_spec(name: &str, d_model: usize, intermediate: usize) -> LayerSpec 
     let gate = linear_spec("gate", d_model, 0, false);
     let up = linear_spec("up", d_model, 0, false);
     let down = linear_spec("down", 0, d_model, false);
-    LayerSpec {
-        kind: super::kind::LayerKind::GatedMlp,
-        name: name.to_string(),
-        inputs: 1,
-        outputs: 1,
-        attrs,
-        params: vec![],
-        children: vec![gate, up, down],
-        op_chain: vec![],
-    }
+    let children = vec![gate, up, down];
+    layer_spec(LayerKind::GatedMlp, name, attrs, vec![], children)
 }
 
 fn weight_param(name: &str, rank: usize, dims: Vec<usize>, trainable: bool) -> ParamSpec {
@@ -880,6 +839,22 @@ mod tests {
         let block = &layer_zero.children()[1];
         let block_names: Vec<&str> = block.children().iter().map(|c| c.name()).collect();
         assert_eq!(block_names, vec!["in_proj", "mixer", "out_proj"]);
+    });
+
+    crate::rstest!(stack_spec_tree_is_single_port_with_empty_op_chain, [] {
+        // 构造函数恒定字段契约：`stack_spec` 产物全树逐节点均为单入单出且 `op_chain` 为空
+        // （SSM 族按子层引用组合，不走算子链）。节点数 = 顶层 + 嵌入 + 终归一化 + 反嵌入
+        // + 每层 11 个节点。
+        let arch = mimo_1_5b_arch();
+        let mut queue = vec![stack_spec(&arch)];
+        let mut nodes = 0;
+        while let Some(spec) = queue.pop() {
+            assert_eq!((spec.inputs, spec.outputs), (1, 1), "{}", spec.name);
+            assert!(spec.op_chain.is_empty(), "{}", spec.name);
+            nodes += 1;
+            queue.extend(spec.children);
+        }
+        assert_eq!(nodes, 4 + 11 * arch.layers);
     });
 
     crate::rstest!(archive_assembles_full_tree_from_stack_spec, [] {
