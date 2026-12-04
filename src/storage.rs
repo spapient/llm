@@ -1054,7 +1054,7 @@ mod tests {
 
     #[cfg(unix)]
     crate::rstest!(mmap_block_borrows_file_bytes, [] {
-        let path = std::env::temp_dir().join("llm-storage-mmap-test.bin");
+        let path = std::env::temp_dir().join(format!("llm-storage-mmap-test-{}.bin", std::process::id()));
         std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).expect("write fixture");
         let block = Storage::mmap_block(&path).expect("mmap");
         assert_eq!(block.len(), 8);
@@ -1066,12 +1066,12 @@ mod tests {
 
     #[cfg(unix)]
     crate::rstest!(mmap_missing_file_rejected, [] {
-        let path = std::env::temp_dir().join("llm-storage-mmap-absent.bin");
+        let path = std::env::temp_dir().join(format!("llm-storage-mmap-absent-{}.bin", std::process::id()));
         assert!(Storage::mmap_block(&path).is_err());
     });
 
     crate::rstest!(lazy_file_reads_interval_and_rejects_missing, [] {
-        let path = std::env::temp_dir().join("llm-storage-lazy-file.bin");
+        let path = std::env::temp_dir().join(format!("llm-storage-lazy-file-{}.bin", std::process::id()));
         std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
         let source = LazyFile::open(&path).expect("open");
         assert_eq!(LazySource::len(&source), 6);
@@ -1081,13 +1081,13 @@ mod tests {
         let bytes = storage.materialized().expect("materialize");
         assert_eq!(&*bytes, &[20, 30, 40]);
 
-        let absent = std::env::temp_dir().join("llm-storage-lazy-file-absent.bin");
+        let absent = std::env::temp_dir().join(format!("llm-storage-lazy-file-absent-{}.bin", std::process::id()));
         assert!(LazyFile::open(&absent).is_err());
         let _ = std::fs::remove_file(&path);
     });
 
     crate::rstest!(lazy_file_reuses_handle_and_reseeks_across_intervals, [] {
-        let path = std::env::temp_dir().join("llm-storage-lazy-file-reuse.bin");
+        let path = std::env::temp_dir().join(format!("llm-storage-lazy-file-reuse-{}.bin", std::process::id()));
         std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
         let source = Arc::new(LazyFile::open(&path).expect("open"));
         // 两段共享同一把复用句柄；第一段物化后句柄停在偏移 4，第二段回到偏移 0，验证每次读取重新定位而非沿用停留偏移。
@@ -1102,7 +1102,7 @@ mod tests {
 
     #[cfg(unix)]
     crate::rstest!(lazy_mmap_reads_interval_and_rejects_bounds, [] {
-        let path = std::env::temp_dir().join("llm-storage-lazy-mmap.bin");
+        let path = std::env::temp_dir().join(format!("llm-storage-lazy-mmap-{}.bin", std::process::id()));
         std::fs::write(&path, [10u8, 20, 30, 40, 50, 60]).expect("write fixture");
         let source = LazyMmap::open(&path).expect("open mmap lazy");
         assert_eq!(LazySource::len(&*source), 6);
@@ -1123,7 +1123,7 @@ mod tests {
 
     #[cfg(unix)]
     crate::rstest!(lazy_source_factory_selects_file_and_mmap, [] {
-        let path = std::env::temp_dir().join("llm-storage-lazy-factory.bin");
+        let path = std::env::temp_dir().join(format!("llm-storage-lazy-factory-{}.bin", std::process::id()));
         std::fs::write(&path, [1u8, 2, 3, 4]).expect("write fixture");
         let mmap = lazy_source(&path, LazyBackend::Mmap).expect("mmap backend");
         let file = lazy_source(&path, LazyBackend::File).expect("file backend");

@@ -619,7 +619,7 @@ mod tests {
                 .expect("valid name");
             let mut archive = Vec::new();
             write(kind, &bag, &mut archive).expect("write");
-            let path = std::env::temp_dir().join(format!("llm-format-{}.bin", kind.short_name()));
+            let path = std::env::temp_dir().join(format!("llm-format-{}-{}.bin", kind.short_name(), std::process::id()));
             std::fs::write(&path, &archive).expect("write fixture");
             let back = read_file(&path).expect("mmap read");
             assert_eq!(back.format(), kind);
@@ -652,7 +652,7 @@ mod tests {
             .expect("valid name");
             let mut archive = Vec::new();
             write(kind, &bag, &mut archive).expect("write");
-            let path = std::env::temp_dir().join(format!("llm-lazy-{}.bin", kind.short_name()));
+            let path = std::env::temp_dir().join(format!("llm-lazy-{}-{}.bin", kind.short_name(), std::process::id()));
             std::fs::write(&path, &archive).expect("write fixture");
 
             let mut lazy = read_lazy_file(&path).expect("lazy read");
@@ -692,7 +692,7 @@ mod tests {
         // 翻转数据段最后一个字节；惰性装配期不读 chunk，篡改推迟到物化取出字节后对账拒绝。
         let last = archive.len() - 1;
         archive[last] ^= 0xFF;
-        let path = std::env::temp_dir().join("llm-lazy-l2mf-tamper.bin");
+        let path = std::env::temp_dir().join(format!("llm-lazy-l2mf-tamper-{}.bin", std::process::id()));
         std::fs::write(&path, &archive).expect("write fixture");
 
         let mut lazy = read_lazy_file(&path).expect("lazy read");
@@ -717,7 +717,7 @@ mod tests {
             )
             .expect("valid name");
             let ext = kind.extensions()[0];
-            let path = std::env::temp_dir().join(format!("llm-lazyc-{}.{}", kind.short_name(), ext));
+            let path = std::env::temp_dir().join(format!("llm-lazyc-{}-{}.{}", kind.short_name(), std::process::id(), ext));
             write_file(kind, &bag, &path).expect("write file");
 
             let mut lazy = read_lazy_file(&path).expect("lazy read");
@@ -846,7 +846,7 @@ mod tests {
             )
             .expect("valid name");
             let ext = kind.extensions()[0];
-            let path = std::env::temp_dir().join(format!("llm-inspect-{}.{}", kind.short_name(), ext));
+            let path = std::env::temp_dir().join(format!("llm-inspect-{}-{}.{}", kind.short_name(), std::process::id(), ext));
             write_file(kind, &bag, &path).expect("write");
 
             let inspected = inspect_lazy_file(&path).expect("inspect");
