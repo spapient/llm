@@ -1,0 +1,165 @@
+# round21 · 保真档案包与装配环序 M1→T2→M2→T1→M3 P0 测绘
+
+> 取证时点 2026-12-04；本轮 **不改任何生产代码**（宪法 §6 P0 / §11）。所有结论带源码锚点；五数 (A,Q,R,D,L) 来自 `cargo run -p xtask -- audit --json`，落 `docs/audit/2026-12-04-p2-11.json`，非手填（F12）。
+> 裁决顺序：功能正确 > 质量门禁 > 架构不变量 > 复用率 > 代码量。
+> 环序（用户定死，不调换）：**M1 权重装载 → T2 KV 几何/栈型 → M2 runner/ctx 注入 → T1 词表段 → M3 serve 命令闭环**；T1、M3 必须等前段装配上下文成形后再动。
+
+## 0. 基线五数（audit 直出）
+
+| 维度 | 字段 | p2-11 现值 | 冻结基线 `2026-12-04.json` |
+| --- | --- | ---: | ---: |
+| M1 L | files / code | 154 / 36359 | 153 / 35651 |
+| M2 D | clusters / duplicated_lines / pct | 2122 / 45 / 0.0012 | 2076 / 44 / 0.0012 |
+| M3 R | shared_pub / total_impl / ratio | 555 / 1071 / 0.5182 | 549 / 1061 / 0.5174 |
+| M4 A | cycles / cross_layer / pub_items | 0 / 2 / 1071 | 0 / 4 / 1061 |
+| M5 Q | prod_unwrap_expect / panic / unsafe / error_enum | 48 / 6 / 60 / 1 | 57 / 6 / 60 / 1 |
+
+- 跨层边（audit `A.cross_layer_edges`）：`profile→device`、`profile→train`（R55 在档待解，本轮不碰）。
+- L 含并行在途增量（`src/reference.rs`、`src/registry.rs`、`src/test.rs`、`.cargo/device/registry.toml`、`src/cli/transport.rs`），非本轮 Δ；本轮零源码改动，ΔL=0。
+
+## 1. 保真档案包四件现状（锚点到行）
+
+| 件 | 在位事实 | 生产缺口 | 归属环 |
+| --- | --- | --- | --- |
+| **nn archive** | `.cargo/nn/nn.toml [model]` 栈超参：`d_model=8 / vocab=16 / layers=1 / intermediate=12 / d_state=4 / expand=1 / headdim=4 / ngroups=1 / rank=2 / rope_fraction=0.5`；`.cargo/nn/module.toml` 族登记；`MambaArch` 字段 `assembly.rs:177-190`；`load_shipped_model_arch()` `assembly.rs:325-332`；`stack_spec(arch)` 整树派生 `assembly.rs:413-438` | 无独立缺失；档案生成轨在位。手写 `[[layer]]` 条目轨为回退 | M1 输入 |
+| **profile** | `.cargo/profile.toml`（precision/parallel/quant/train）；`.cargo/engine.toml` 引擎预算基线；`ProfileConfig::load_shipped()` `profile.rs:1008`；`EngineConfig` 经 `Engine::new(config,…)` `engine.rs:37` | 无 tokenizer 段、无 KV 头数/头维段；属 T1/T2 回填项，挂对应环 | M2 输入 |
+| **tokenizer** | 契约层在位：`TokenizerConfig` `tokenizer.rs:23`、`from_table` `:34`、`build` `:44`（pieces 唯一 / 特殊 id 范围校验）；`LookupTokenizer` `:77`；`Tokenizer` trait `:13` | **无档案路径槽**：`ArchivePaths` `meta.rs:72-101` 无 tokenizer 键；无随仓词表 TOML；生产消费点计数 0，仅测试夹具硬编码 pieces（`engine.rs:372`、`transport.rs:1268`、`tokenizer.rs:153`） | T1（挂 M2） |
+| **权重清单 / 袋** | `WeightBag` `weight/mod.rs:406`、`insert` `:442`、`names` `:581`；`ShardManifest`（名→分片路由）`weight/manifest.rs:34`、`route` `:94`、`verify_entries` `:103`；无损账本 sidecar `weight/ledger.rs`（名/dtype/形状/numel/字节对账）；装配回填 `resolve_params` `assembly.rs:102-117` + `check_param_shape` `:120` | **无"清单→袋"生产装配入口**；无随仓确定性袋；真实 checkpoint 文件 / 远程装载入口缺失（本机无模型权重包） | M1 起手 |
+
+### 1.1 权重几何的唯一事实源（S3 双份事实规避，架构裁决）
+
+参数名 / 形状 / dtype / 可训练标志全部由 `stack_spec` 按 `MambaArch` 超参派生：
+
+- embedding：`[vocab, d_model]` 冻结 `embedding_spec` `assembly.rs:470-481`；
+- unembed：`[d_model, vocab]` 无偏 `linear_spec` `:453-468`；
+- rmsnorm：`[dim]` `:440-451`；mamba layer 子树 `:483-521`；SSM 段几何由 `ssm.rs` 形状对账（`B/C/Δ` `[head,rank,state]`、`mimo_x/z/o` `[head,rank,headdim]`）。
+
+**裁决**：权重清单档案不得手抄形状 / dtype——那会与 `ParamSpec` 树形成双份事实（S3）。清单侧只登记可对账的装载事实：条目点分路径、分片路由、量化 codec；几何以 spec 树为准，装载时 `check_param_shape` fail-closed 对账。
+
+## 2. 环序依赖与各环接缝
+
+```
+nn archive (超参) ──┐
+                    ├─ M1 权重装载 ── T2 KV 几何/栈型 ── M2 runner/ctx 注入 ── T1 词表段 ── M3 serve
+profile (画像) ────┘                                                       ▲            ▲
+                                                                           └── 挂 M2 ──┘
+```
+
+### 2.1 M1 权重装载（本轮起手环，可独立连通）
+
+在位接缝：
+- 超参 → 树：`load_shipped_model_arch()` → `stack_spec(&arch)`（`assembly.rs:325/413`）。
+- 树 → 参数表：`assemble_archive` / `assemble` 递归 `assemble_into`（`assembly.rs:77-99`），`resolve_params` 按点分路径 `{parent}.{layer}.{param}` 从袋取条目，形状对账（`:102-117`）。
+- 袋结构：`WeightBag::new(format)` 空袋 + `insert`；条目名路由 `ShardManifest`；几何对账 `ledger`。
+
+最小可闭环形态（不依赖 T1/M2/M3）：
+1. 档案超参 → `stack_spec` 派生整树 `ParamSpec`；
+2. 沿 spec 树枚举条目清单（路径 / 形状 / dtype 导出对账表，代码派生，非手抄）；
+3. 参考轨确定性袋：按 spec 形状生成 f32 占位张量入袋（复用测试 `fill_spec_bag` `model.rs:189-209` 同构递归）；
+4. `assemble` 回填 + `check_param_shape` 全绿，证明档案→树→袋→装配连通。
+
+留后续真实后端轮（本轮不预埋）：真实 checkpoint 数值装载、文件 / Range 远程装载入口、量化 codec 条目还原、初始化分布语义。占位袋只够装配连通性对拍，不够数值对拍。
+
+### 2.2 T2 KV 几何 / 栈型（先判栈型，不回填头数）
+
+在位接缝：`Engine::with_default_kv(config, model, tokenizer, kv_dtype, num_kv_heads, head_dim, num_layers, kv_dtype)` `engine.rs:61-69`；`estimate_blocks` / `kv_config` `:70-98`；`PagedKvManager` `engine/paged_kv.rs`。
+
+缺口与前置判定：
+- `EngineConfig` 无 `num_kv_heads/head_dim/num_layers` 字段；`profile.toml [engine]` 仅 batch/seq/block/budget（residual-debt §5.3 :112）。
+- **栈型判定优先**：本栈为 Mamba-3 MIMO，SSM 状态在 mixer 内部（`d_state/rank/head`），`PagedKv` 是通用占位槽。未判定该栈是否走 Transformer 式 KV cache 前，不回填 heads/dim（F8 零消费者配置）。
+- 若判定不走 KV cache：T2 落地为"栈型标记 + 占位槽旁路"，而非凑 head 超参。
+
+### 2.3 M2 runner/ctx 注入（依赖 M1 袋成形）
+
+在位接缝：
+- 注入型装配 `Model::from_archive(archive, bag, runner, ctx)` `model.rs:66-91`；
+- 画像 → 调度器 `Dispatcher::from_profile(&profile)`；画像 → 上下文 `Context::from_profile(&profile)`；`assemble_dispatcher` `pipeline.rs:82-99`；
+- 现状 `from_shipped_archive(&bag)` `model.rs:104-117` 内部固定 `host_reference` CPU 桩 runner/ctx，生产未走注入接缝。
+
+缺口：缺一个把 `ProfileConfig → Dispatcher/Context → Model::from_archive` 串起来的顶层装配函数；该函数是 T1/M3 的上游承载。依赖 M1 袋成形后落地。
+
+### 2.4 T1 词表段（挂 M2，本轮不动代码）
+
+既有 R39-P0 证伪结论（residual-debt §5.4 :123）：仅契约层独立在位；读取接缝级联缺失——`ProfileConfig` 无 tokenizer 字段、`PROFILE_ROOT_KEYS` 无 `tokenizer` 段、`apply_profile_layer` 无 tokenizer 分支；`tokenizer.vocab_size` 与 `arch.vocab` 跨配置对账需同时持有两者的装配上下文，该上下文要到 M2 成形才存在。现写词表 TOML 或预埋配置字段均违 §4-C / F8。本轮维持不动。
+
+### 2.5 M3 serve 命令闭环（挂 M2 + T1，本轮不动代码）
+
+在位桩：`TcpServer::bind/accept/handle_stream/handle_http`、`EngineService` 测试桩（`cli/transport.rs`，整段 `#![allow(dead_code)]`）；R32/R33/R51/R52 协议回路已闭环；R53 accept 并发派发方案在档（thread-per-connection + `Arc<Mutex<dyn InferenceService>>` 串行化，不引 tokio / 不自研池）。缺口：CLI 无 serve/run/generate 分派；真实 Engine 装配函数未就位。待 M2 装配函数 + T1 词表接入后同批落地。
+
+## 3. P0 五件套
+
+### 3.1 重复清单（S1–S4 分类，带锚点）
+
+| S 类 | 位置 | 事实 | 处置方向 |
+| --- | --- | --- | --- |
+| S3 双份事实 | 权重几何：spec 树 vs 未来清单手抄 | 形状/dtype/可训练由 `stack_spec` 派生 | 清单只登记路径/分片/codec，几何 spec 单源；不手抄 |
+| S2 同构副本 | 测试填袋递归：`fill_spec_bag` `model.rs:189`；`assembly.rs:811/848/1177` 多条填袋装配用例 | 同一"按 spec 递归入袋"流程，载体为测试夹具 | 生产确定性袋若落地，再判是否抽共享递归（U1）；消费点 <2 不抽（C4） |
+| S4 转发层 | `from_shipped_archive` 内部包 `host_reference` 固定桩 | 与 `from_archive` 注入接缝双轨 | M2 轮收口：生产走注入接缝后，桩轨退回测试用途 |
+| S1 笛卡尔积 | 不新增；dtype×op/backend×capability 既有表驱动族不在本轮改动面 | — | 维持 |
+
+### 3.2 复用候选（实现数 · 消费点 · 预计 ΔR）
+
+| 候选 | 实现数 | 当前消费点 | 预估 ΔR | 准入裁决 |
+| --- | --- | --- | --- | --- |
+| spec 树递归枚举条目清单 | 1 | 测试填袋 1 | 待生产袋落地后计 | 消费点 <2，不抽（C4）；M1 实现轮再核 |
+| 确定性占位袋填充 | 1 | 测试 `fill_spec_bag` 1 | 同上 | 同上；禁止宏折叠（F3 非法形态） |
+| 档案路径槽（ArchivePaths） | 14 槽在位 | 各档案装载 1 消费点/槽 | — | tokenizer 槽随 T1 轮加，本轮不加（F8） |
+
+### 3.3 架构问题
+
+- 环数 0（audit `A.cycles=0`）；跨层边 2 条 profile→device / profile→train，R55 分轮方案在档。
+- 装配双轨：`host_reference` 桩轨 vs `from_archive` 注入轨，生产轨未接（§2.3）。
+- 端口 trait 审计：`Tokenizer/Model/InferenceService` 列 single_impl（audit `A.traits.single_impl`），均为边界端口实现，非伪抽象，保留（不判 S4 删除）。
+
+### 3.4 质量欠账（audit `Q`）
+
+- 生产段 unwrap/expect 48、panic 6、unsafe 60、Error 出口 1（已收敛到单枚举）。
+- 测试内 `bag.insert(...).expect("bag insert")`、`host_reference_archive` expect 属测试段，不计生产 Q1。
+- 本轮无新增生产代码，Q 不预期变动。
+
+### 3.5 假设清单（可证伪，M1 实现轮逐条验）
+
+- **H1**：第一份保真包的权重条目清单可完全由 `stack_spec(arch)` 派生，无需手写形状；若派生树缺任一条目形状 → 假设错，回退补手写清单并记 S3 例外。
+- **H2**：参考轨确定性袋可复用测试同构递归生成，`check_param_shape` 全绿；若生产袋需要初始化分布 / 归一化语义 → 占位袋仅够连通性对拍，数值对拍留真实权重轮。
+- **H3**：M1 可在不接 T1/M2/M3 下独立闭环"档案超参 → 树 → 清单 → 袋 → 装配"对拍；Engine 单步回路仍待 M2/T1。
+- **H4（T2 前置）**：Mamba MIMO 栈不依赖 Transformer 式 PagedKv；若前向回路实测需要 KV cache 状态留存 → 栈型判定推翻，T2 回填 heads/dim。
+
+## 4. 隔离清单（本轮 diff 不触及）
+
+| 发现 | 位置 | 为何不属本轮 | 优先级 | 批准 |
+| --- | --- | --- | --- | --- |
+| 量化 gemv 参考档断点 | `src/reference.rs`（E0432 `RefQuantGemv` 未定义） | 并行在途能力线，隔离不碰 | P0 并行 | 待并行会话 |
+| 服务装配在途 | `src/cli/transport.rs`、`.cargo/serve.toml` | M3 环，挂 M2/T1 | P1 | 后续装配轮 |
+| registry/test/device 档案在途 | `src/registry.rs`、`src/test.rs`、`.cargo/device/registry.toml` | 并行在途，归属待核对 | P1 | 待并行会话 |
+| profile 跨层边 #2/#3 | profile→device, profile→train | R55 分轮方案，非本轮 | P2 | 后续轮 |
+| tokenizer 档案槽与读取接缝 | `meta.rs`/`profile.rs`/`tokenizer.rs` | T1 挂 M2，前置上下文不存在 | P2 | T1 轮 |
+
+本轮仅允许写：本测绘档 + p2-11 audit 快照；台账 / 轮次表在 M1 实现轮有可执行改动后再记账。
+
+## 5. 红队三问（本轮最可能错的三处）
+
+1. **"权重清单可纯代码派生"是否过度乐观？** 反驳证据：`ssm.rs` 几何对账已覆盖 B/C/Δ/mimo 段形状；`stack_spec` 全树参数规格在位，测试 `stack_spec_assembles_full_tree_from_weight_bag` `assembly.rs:811` 已按派生树填袋装配成功。残余风险：量化条目 codec 与分片路由不在 spec 树，需清单登记——已在 §1.1 边界划清。
+2. **"M1 可独立闭环"是否暗藏对 T2/M2 的隐式依赖？** 反驳证据：`assemble` 回填只依赖 spec + bag，不触达 runner/ctx/KV/tokenizer；`assemble_into` `assembly.rs:90-98` 入参仅 registry/archive/bag/path。Engine 单步前向才需 M2/T1，本轮只到装配装箱。
+3. **占位袋是否被误当成数值保真权重包？** 反驳证据：§2.1 已明确占位袋仅连通性对拍，数值对拍留真实 checkpoint 轮；`ledger` 对账的是几何事实，不记逐位哈希（`weight/ledger.rs:1-7`）。
+
+三条均有反驳证据；若 M1 实现轮 H1/H2 证伪，按 §6 反思记偏差与 S 类归属。
+
+## 6. 失败模式自检（§9）
+
+1. 抽象膨胀：本轮零 trait 新增，R 不预期上升 —— 未命中。
+2. 假复用：共享递归消费点 =1，已标不抽 —— 未命中。
+3. 宏折叠：无宏引入 —— 未命中。
+4. 双份事实：已裁决几何 spec 单源 —— 未命中，实现轮须守住。
+5. 顺手扩张：隔离清单 §4 列明 —— 未命中。
+6. 指标漂移：口径同冻结基线，audit 同命令 —— 未命中。
+7. 能力缩水：本轮不改能力条目 / 用例 —— 未命中。
+
+## 7. 后续轮次与停机条件
+
+- **R59（M1 实现轮，下一轮）**：spec 树 → 条目清单导出 → 参考轨确定性袋 → assemble 连通对拍；先验 H1/H2/H3。新增能力代码 ≤50 行/项（C5），复用递归须消费点 ≥2（C4）。
+- T2 轮：栈型判定（H4）→ 按需旁路或回填 KV 几何。
+- M2 轮：profile → Dispatcher/Context → `from_archive` 顶层装配函数；收口桩轨。
+- T1 轮：M2 上下文成形后加 tokenizer 档案槽 + 读取接缝 + `arch.vocab` 对账。
+- M3 轮：serve 命令分派 + accept 并发派发（R53 方案）同批落地。
+
+停机判定（§7）：以 audit 五数为准；本轮 P0 无 Δ。连续 2 轮 ΔL/L<2%、R 不再升、D 命中 0、A 无环无跨层、Q 全绿、新增后端/dtype/算子 ≤50 行不改 match、无待删旧路径，方收敛。
