@@ -134,14 +134,22 @@
 
 合计 −1,216 行（−17.0%）；手写 `impl ReferenceKernel` 25→3、`fn run_typed<E` 26→4。P3-8 预算 −2,170，实测为其 56%：预算按“全部同形外壳”估算，差额是复核后保留的手写项——量化 / FP8 矩阵乘（dtype 特化、覆写 `name()`）、Embedding / RoPE 反传（公式本体不通用化，§1 N1），不计为负债。
 
+reference 之后按候选表转入 `train/`（§4 给 `train/` 的模式是 Strategy + Observer）：
+
+| 轮次 | 内容 | loss.rs 行数 | 提交 |
+|---|---|---|---|
+| R96 P4-1 | 损失门面解析收敛：域名单一事实源（`LossKind::domain()`）、回归 / 散度叶子只解析一次、配置逐项断言；`unreachable!` 4→0 | 1,344→1,304（生产代码行 737→688） | `812f002` |
+
+近重复质量 252→153（同文件近重复对 9→6）。教训：首版按“规则表 + 分类解析帧”落地只减 8 行——规则表被 rustfmt 展开成 5 行一块，解析帧的结构体 + impl + 签名开销抵消了它去掉的重复；按分段实测重写后才 −40。对拍 4,249 条里 150 条差异全部是 NaN 口径修复，对应基线三处真缺陷：NaN 超参静默通过校验、NaN 温度下 `js_div` 返回 0.0 / `kl_div` 返回 NaN、`huber_grad` 对 NaN delta panic。剩余 6 对是门面 fwd / grad 骨架与“前向求和 vs 反传逐元素写入”的叶子（返回类型不同，帧化无净收益），计为保留项。
+
 ### 下一批候选（蓝图后取证：近重复扫描 + 按模块生产码）
 
 | 候选 | 近重复分 | 形态 | 状态 |
 |---|---:|---|---|
-| `train/loss.rs` | 252 | fwd / grad 成对同形 18 组（cross_entropy_weighted~grad 0.88 等） | **下一批** |
-| `prof/module.rs` | 122 | `import_grads` ~ `import_tensors` ~ `load` | 排队 |
+| `prof/module.rs` | 122 | `import_grads` ~ `import_tensors` ~ `load` | **下一批** |
 | `train/optimizer.rs` | 100 | 2×validate、2×from_table、capture_adamw~sgd | 排队 |
 | `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54 | 跨文件 `load_shipped`（0.94） | 排队 |
+| `train/loss.rs` | 252→153 | fwd / grad 成对同形 18 组（cross_entropy_weighted~grad 0.88 等） | 已闭环 R96（−40 行，剩 6 对为保留项） |
 | `device/registry.rs` / `device/driver.rs` / `profile.rs` | 198 / 70 / — | 同构度高 | 并发会话活跃区，暂避 |
 | `format/container.rs` / `storage.rs` | 105 / 67 | — | 并发会话活跃区，暂避 |
 
