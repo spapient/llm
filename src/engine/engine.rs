@@ -4,13 +4,17 @@
 //! 请求接入 → 调度 → 分配 KV → 模型前向 → 采样 → 解码 → 回收结束请求，一步一回 [step](Engine::step)。
 //! 对外服务端口与线帧 DTO 属上层传输件（`cli::transport`），本层只保留纯引擎闭环。
 
+use crate::context::Context;
 use crate::engine::model::{AssembledModel, Model};
 use crate::engine::paged_kv::{PagedKvConfig, PagedKvManager};
 use crate::engine::request::Request;
 use crate::engine::sampler::{sampler_for, Sampler, SamplingConfig};
 use crate::engine::scheduler::{Scheduler, SchedulerConfig};
 use crate::engine::tokenizer::{Tokenizer, TokenizerConfig};
-use crate::nn::{load_shipped_model_arch, reference_bag, stack_spec, NnArchive};
+use crate::nn::{
+    assemble, builtin_registry, load_shipped_model_arch, reference_bag, stack_spec, NnArchive,
+};
+use crate::pipeline::assemble_dispatcher;
 use crate::profile::{EngineConfig, ProfileConfig};
 use crate::std::error::{FrameError, Result};
 
@@ -85,34 +89,40 @@ impl Engine {
         ))
     }
 
-    /// 随仓参考轨装配：档案超参 → 参考参数袋 → 参考轨模型 → 档案分词器 → 默认 KV 引擎。
+    /// L2 装配门面：画像 → 调度器 / 上下文 → 档案超参 → 参考袋 → 模型 / 分词器 → KV 块表引擎。
     ///
-    /// 几何对账：分词器词表对齐模型 vocab；KV 头数 / 头维 / 层数取栈超参。后端内核登记与
-    /// 设备档为本机 CPU native 参考轨；真实后端经 [`Engine::new`] 接缝注入。
-    pub fn from_shipped() -> Result<Self> {
+    /// 后端内核登记与设备档由画像装配注入（[`assemble_dispatcher`] / [`Context::from_profile`]）；
+    /// 参考袋为全 1.0 连通性占位，真实权重数值装载归后端轮。KV 头数 / 头维按 T2 结论占位为
+    /// 1（本 MIMO 栈不持有 Transformer 式 KV 张量缓存），层数取栈超参；手写蓝图条目轨的词表
+    /// 对账口径待该轨启用后再补，本门面覆盖档案生成轨。
+    pub fn assemble_engine(profile: &ProfileConfig) -> Result<Self> {
+        let runner = assemble_dispatcher(profile);
+        let ctx = Context::from_profile(profile);
+
         let arch = load_shipped_model_arch()?.ok_or_else(|| {
             FrameError::InvalidState("engine: shipped model arch section missing".into())
         })?;
         let spec = stack_spec(&arch);
         let archive = NnArchive {
-            layers: vec![spec],
+            layers: vec![spec.clone()],
             families: vec![],
         };
         let bag = reference_bag(&archive)?;
-        let model = AssembledModel::host_reference_archive(&archive, &bag)?;
+        let registry = builtin_registry();
+        let root = assemble(&registry, &spec, &bag)?;
+        let model = AssembledModel::new(root, runner, ctx);
 
         let tokenizer_config = TokenizerConfig::load_shipped()?;
         tokenizer_config.reconcile_vocab(arch.vocab)?;
         let tokenizer = tokenizer_config.build()?;
 
-        let profile = ProfileConfig::load_shipped()?;
         Self::with_default_kv(
             profile.engine,
             Box::new(model),
             Box::new(tokenizer),
             crate::dtype::DType::F32,
-            arch.nheads(),
-            arch.headdim,
+            1,
+            1,
             arch.layers,
         )
     }
@@ -345,8 +355,9 @@ mod tests {
         )
     }
 
-    crate::rstest!(engine_from_shipped_assembles_reference_stack, [] {
-        let mut engine = Engine::from_shipped().expect("from shipped assembles");
+    crate::rstest!(engine_assemble_engine_wires_reference_stack, [] {
+        let profile = ProfileConfig::load_shipped().expect("profile");
+        let mut engine = Engine::assemble_engine(&profile).expect("assemble engine");
         let sampling = SamplingConfig {
             max_new_tokens: 1,
             ..SamplingConfig::default()

@@ -3,12 +3,13 @@
 //! 本层只做取值与格式化，不做参数解析、档案装载与退出码编排；上下文装配与派发归
 //! CLI 编排根（`lib.rs`）。检视命令只读随仓档案，不启设备句柄；真实推理 / 训练装配留 P2。
 
+use llm::engine::Engine;
 use llm::prof::operator::{AttrMap, AttrValue};
 use llm::profile::{ProfileConfig, TensorSpec};
 use llm::{FrameError, Result};
 use std::collections::HashMap;
 
-use super::transport::ServeConfig;
+use super::transport::{EngineService, ServeConfig, TcpServer};
 
 /// 处理器上下文：入口按命令需要装载画像后下发；处理器经 [`Ctx::profile`] 取只读引用。
 pub struct Ctx<'a> {
@@ -206,9 +207,10 @@ pub fn list_compress(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// 启动推理服务：装载并校验部署档。模型 / 分词器档案装配链接通后，在此绑定服务端口并起
-/// accept 循环；本轮服务协议面（HTTP / 前缀帧 / 鉴权 / 限流）由传输层 loopback 对拍闭环。
-pub fn serve(_ctx: &Ctx) -> Result<()> {
+/// 启动推理服务：画像装载后经 L2 门面装配引擎，绑定端口进入 accept 循环。
+/// 后端内核 / 设备档由画像装配注入；服务适配与端口绑定属本层传输件，引擎装配不进 L3。
+pub fn serve(ctx: &Ctx) -> Result<()> {
+    let profile = ctx.profile()?;
     let config = ServeConfig::load_shipped()?;
     let connections = match config.max_connections {
         0 => "unlimited".to_owned(),
@@ -220,9 +222,9 @@ pub fn serve(_ctx: &Ctx) -> Result<()> {
         yes_no(config.stream),
         config.max_tokens
     );
-    Err(FrameError::NotImplemented(
-        "serve: model/tokenizer archive assembly pending wiring",
-    ))
+    let engine = Engine::assemble_engine(profile)?;
+    let server = TcpServer::bind(config, EngineService::new(engine))?;
+    server.serve()
 }
 
 /// 字符串条目渲染为逗号分隔串；空清单落空串，供设备 / 精度 / 指令集集合并列复用。

@@ -1001,6 +1001,7 @@ mod tests {
     use llm::engine::Engine;
     use llm::identity::DeviceId;
     use llm::profile::EngineConfig;
+    use llm::profile::ProfileConfig;
     use llm::shape::Shape;
     use llm::std::stream::read_head;
     use llm::std::toml::parse;
@@ -1319,6 +1320,39 @@ mod tests {
         let resp = handle.join().expect("join").expect("client");
         assert_eq!(resp.tokens, vec![1, 1]);
         assert!(resp.finished);
+    });
+
+    llm::rstest!(serve_shipped_engine_responds_over_frame, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let profile = ProfileConfig::load_shipped().expect("profile");
+        let engine = Engine::assemble_engine(&profile).expect("shipped engine assembles");
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            ..Default::default()
+        };
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let req = GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        };
+        let payload = req.encode();
+        let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
+            write_prefixed(&mut client, &payload)?;
+            let resp_payload = read_prefixed(&mut client)?;
+            let (resp, consumed) = GenerateResponse::decode(&resp_payload)?;
+            assert_eq!(consumed, resp_payload.len());
+            Ok(resp)
+        });
+        server.handle_stream(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert!(resp.tokens.len() <= 2);
+        assert!(resp.tokens.iter().all(|&t| t < 16));
     });
 
     llm::rstest!(tcp_http_responds_json_over_post, [] {

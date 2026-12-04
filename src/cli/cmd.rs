@@ -102,7 +102,7 @@ pub const COMMANDS: &[Command] = &[
         id: "serve",
         summary: "start inference service over HTTP and framed channels",
         handler: Handler::Serve,
-        needs_profile: false,
+        needs_profile: true,
     },
 ];
 
@@ -218,7 +218,7 @@ mod tests {
     rstest!(parse_serve_command_hits_table, [] {
         let selection = parse(vec!["serve".to_owned()]).expect("command known");
         assert_eq!(selection.command.expect("hit").handler, Handler::Serve);
-        assert!(!selection.command.expect("hit").needs_profile);
+        assert!(selection.command.expect("hit").needs_profile);
     });
 
     rstest!(parse_global_flags_alongside_command, [] {
