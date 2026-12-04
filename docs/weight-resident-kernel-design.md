@@ -1,0 +1,123 @@
+# 权重常驻显存 · 内核层绑定契约设计（Weight-Resident Kernel）
+
+状态：接口设计定稿，**未动代码**。
+
+范围：本文只补“内核如何复用一份已上传的权重缓冲”这一块。Storage 接缝、设备缓冲分配/拷贝/释放原语、内存池簿籍不在本文，见既有文档 `device-storage-resident-design.md`（ADR-S-001…S-006，P2-1…P2-4）与 `phase2-a1-s3a-device-buffer-plan.md`（定稿 A，`DevBuf` / `llm_sgemm_idx`）。
+
+## 1. 为什么现在做：真机实测依据
+
+2026-12-05 发布模式实测（归档 12.12，`docs/audit/2026-12-04-quant-precision-closure.md`）：
+
+- 单卡 nmb2，M=1、K=N=4096 解码：**53.2 ms/次**，其中计算量仅约 0.03 GFLOP，耗时几乎全部花在每次调用重新上传 64 MB 权重。
+- 张量并行（tensor_world=2）在所有已测形状慢于单卡 1.3–3.0 倍，根因同一条：内核接口无状态，权重每次调用重新上传，并行还要额外在主机侧切分、拼接并把激活上传两遍。
+- 结论：**权重一次上传、跨调用复用**是端到端最大收益项；它同时是让张量并行有意义的前提。
+
+`Storage` 层设计已把“设备常驻缓冲”与“权重/激活分簿籍”定稿，但没有任何文档落到内核消费面：`VendorKernel::forward` 如何用一份已驻留的 B 缓冲跑很多次前向。本文补这块。
+
+## 2. 现状核对（逐锚点）
+
+- 内核擦除端口：`Operator::forward(ctx, inputs)` / `Kernel::key()/strategy()/autotune_cost()` 在 `src/api/operator.rs:36,60`；`Inputs<'a> = &'a [TensorView]`、`Outputs = Vec<TensorView>` 在 `src/api/contract.rs:11,14`；另有 `ExecutableKernel::forward(ctx, inputs)` 只暴露前向（`operator.rs:76`）。
+- 厂商内核 `VendorKernel`（`src/device/driver.rs:1605`）持 `Arc<Ctx>`；`Ctx.bridge: Arc<Bridge>`。f32 矩阵乘 `forward`（`driver.rs:1851`）零拷贝借主机切片后走 `sgemm_idx`（`driver.rs:1720`）：每次 `DevBuf::alloc` A/B/C → `upload` A+B → `llm_sgemm_idx(m,n,k, a_idx,b_idx,c_idx)` → `download` C → `release_all`。
+- `DevBuf`（`driver.rs:1509`）是桥登记表索引句柄（`index: i64`，负为错误），持 `free/upload/download` 函数指针，显式 `release` 幂等置 `-1`，首版不挂 Drop（s3a 裁决 6.4）。`llm_sgemm_idx` 已在 metal/cuda/sycl/vulkan 接通并真机对拍、musa 桥同构回填（s3a 文档第 6 行注记）。
+- f16 走主机指针 `hgemm`（`driver.rs:1789`），**没有 `llm_hgemm_idx`**，故首版常驻只覆盖 f32。
+- 消费点：线性层把权重作为 `Parameter` 存进 `store`，前向 `run_one(ctx, registry, op, &[x, weight], label)`（`src/nn/basic.rs:220-224`）。权重是逐调用从 `store` 取出的 `TensorView`，内核不保存任何权重状态。
+- 张量并行：`ShardedKernel`（`src/pipeline.rs:205`）持 `Vec<(DeviceId, Arc<dyn Kernel>)>`，`forward`（`pipeline.rs:321`）每次把 B 主机切分、逐片重新上传。
+
+**缺口**：没有“把 B 上传一次并跨调用复用”的内核接口，也没有对应的生命周期契约。
+
+## 3. 接口提案
+
+在 `src/api/operator.rs` 增两个擦除端口（与 `Operator`/`Kernel` 同层，缺省不实现即不支持）：
+
+```rust
+/// 一次前向、只传激活；权重在 bind 时已上传到设备并随句柄存活。
+pub trait BoundOperator: Port {
+    fn forward(&self, ctx: &dyn ExecutionContext, x: &TensorView) -> Result<Outputs>;
+}
+
+/// 可把权重绑定为设备常驻缓冲的内核（f32 矩阵乘）；选做能力，不并进 `Kernel`。
+pub trait ResidentKernel: Kernel {
+    /// 把权重 `b` 上传到内核所在设备并返回可复用的前向句柄。
+    /// 桥缺 alloc/upload/sgemm_idx 任一符号时返回 `Ok(None)`，调用方保留无状态路径。
+    fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>>;
+}
+```
+
+实现方：
+
+- `VendorKernel`（f32 MatMul）：`bind` 校验 `b` 为行主序连续 f32 二维视图，`DevBuf::alloc(k*n*4)` + `upload(b)`，把 B 的 `index` 收进 `BoundVendorKernel`；其 `forward` 每轮只 `DevBuf::alloc` A/C、`upload` A、`llm_sgemm_idx(…, b_idx, c_idx)`、`download` C、释放 A/C，**不动 B**。
+- `ShardedKernel`：`bind` 逐片对 B 的列段 bind（列并行）；`BoundShardedKernel::forward` 只把 A 逐片上传，复用各片常驻 B，输出按既有 `concat_columns`/`sum_parts` 拼回。
+- 其余内核不实现 `ResidentKernel`，`bind` 不存在 → 调用方走原 `forward([x, w])` 路径，行为不变。
+
+## 4. 决策（ADR）
+
+### ADR-W-001 常驻是独立可选端口，不进 `Kernel`/`Dispatcher::select`
+
+- `Dispatcher::select` 以 `(kind, device, dtype, layout)` 为键，不携带权重身份；常驻是“某一层自己的权重”的生命周期，归属层/加载器，不属于内核派发表。
+- 决策：新增 `ResidentKernel`（可选 trait）+ `BoundOperator`；`Dispatcher`、`Operator::forward` 签名一律不改。
+- 后果：启用常驻的调用点显式判断 `ResidentKernel`，无命中回退无状态；派发路径零改动、零回归面。
+- 备选：*给 `Kernel` 加 `forward_bound` 方法* —— 否决。会把权重生命周期语义塞进所有内核，绝大多数内核无此能力，且 `Kernel` 是派发键的载体，混入权重态破坏键的纯度。
+
+### ADR-W-002 绑定显式、按句柄生命周期回收，绝不按权重身份缓存
+
+- 现状风险：按指针/内容哈希缓存“同一份权重”会在原地改写、地址复用、权重替换时陈旧命中。
+- 决策：`bind(b) -> Arc<dyn BoundOperator>` 显式构造，句柄 `Drop` 释放设备缓冲；权重改写/替换由调用方显式 rebind（drop 旧句柄 + bind 新权重）。契约不提供运行时陈旧检测。
+- 后果：无隐式缓存，无陈旧窗口；句柄即所有权，`Arc` 共享收口生命周期。
+- 备选：*按 `TensorView` 身份自动缓存* —— 否决。身份 ≠ 内容，加载期改写 / 原地覆盖都会陈旧命中，量化精度红线不容许。
+
+### ADR-W-003 常驻 B 由绑定句柄独占，Drop 幂等释放（区别于逐调用 `DevBuf`）
+
+- 现状：逐调用 `DevBuf` 显式 `release`、不挂 Drop（s3a 6.4），因为 A/B/C 三句柄同活一轮、多处出口。
+- 决策：常驻句柄内部持有的 B 是 1:1 独占、索引不外泄、不可 `Clone`，在 `Bound*Kernel` 的 `Drop` 里幂等 `release`。逐调用 A/C 仍走显式 `release_all`。
+- 后果：常驻缓冲不悬挂不重复 free；与 s3a 6.4 不冲突——6.4 约束的是同一轮多出口的临时句柄，常驻句柄的生命周期与 `Arc` 最后一次 drop 精确对齐。
+- 备选：*常驻句柄也要求调用方显式 `close`* —— 否决。与 `Arc<dyn BoundOperator>` 的共享所有权相抵触，漏关即泄漏。
+
+### ADR-W-004 首版 f32-only，f16 待桥补 `llm_hgemm_idx`
+
+- 现状：`llm_sgemm_idx` 已接通；`llm_hgemm_idx` 不存在，f16 只有主机指针 `hgemm`。
+- 决策：`ResidentKernel::bind` 首版只接受 f32 连续二维；f16 权重请求直接 `Ok(None)` 回退无状态。
+- 后果：fp8/量化权重（经参考量化内核，非厂商 f32 GEMM）天然不命中常驻，走既有路径；不伪接通。
+- 备选：*首版在 Rust 侧把 f16 塞进 f32 缓冲* —— 否决。破坏 dtype 契约、引入隐式转换与精度风险。
+
+### ADR-W-005 调用点归属层/加载器，不在派发层
+
+- 决策：线性层（`src/nn/basic.rs`）在权重装载或首次前向时，若选中的内核实现 `ResidentKernel`，则 `bind` 并缓存 `Option<Arc<dyn BoundOperator>>`；前向优先 `bound.forward(ctx, x)`，`None` 回退 `run_one([x, w])`。权重替换时 rebind。
+- 后果：改动收敛在层装配与 `VendorKernel`/`ShardedKernel` 实现，`Dispatcher`/`run_one`/`reference.rs` 零改动。
+- 备选：*在 `Dispatcher::run` 内做常驻* —— 否决。派发层不持有层权重，无法跨调用记住句柄。
+
+### ADR-W-006 消费方与基准同批落地，不预埋无消费槽
+
+- 现状红线（s3a 第 5 节）：新增端口/槽无生产消费方即 clippy dead_code，禁 `#[allow]`。
+- 决策：`ResidentKernel`/`BoundOperator` 与（a）`VendorKernel` f32 实现、（b）线性层消费点、（c）常驻基准 `bench_resident`（对照 12.12 的 M=1/16 数据）同一批落地，避免只出 trait 骨架。
+- 后果：每处新端口都有真实调用链，可用真机数值验收（见 §6）。
+
+## 5. 落地顺序
+
+| 步 | 内容 | 验收 |
+| --- | --- | --- |
+| W-1 | `ResidentKernel` + `BoundOperator` 端口；`VendorKernel` f32 `bind`/`BoundVendorKernel` | 本机 `--no-run` + clippy 0 告警；桥符号缺失时 `Ok(None)` |
+| W-2 | 常驻基准 `bench_resident`：M=1/16、K=N=4096，无状态 vs 常驻，同机同形状 | nmb2/sha1 真机数值，见 §6 |
+| W-3 | 线性层消费点：权重装载 bind，前向优先常驻，替换 rebind | lib/testkit 回归不变，量化对拍不变 |
+| W-4 | `ShardedKernel::bind`（列并行，f32） | 双卡机 `tensor_parallel_two_cards` 数值一致 + 常驻对拍 |
+| W-5 | f16 `llm_hgemm_idx`（桥侧，各 native 栈） | 后续独立批次，不在本设计闭包内 |
+
+## 6. 验收标准（可测量）
+
+- 单卡常驻解码（nmb2，M=1，K=N=4096）：无状态 53.2 ms/次 → 常驻预期 **≤ 3 ms/次**（只剩 A 上传 + C 下载 + 计算）。
+- 双卡常驻张量并行（同形状）：预期相对无状态并行 160 ms 降到个位数毫秒，且与单卡常驻同精度（对拍容差沿用 `parallel_stress_two_cards`）。
+- 数值一致性：常驻路径与无状态路径同输入输出逐元素一致（对拍参考实现），量化行断言不因常驻而变。
+- 质量门禁：`cargo test -p llm --lib`、`-p testkit`、`clippy --workspace --all-features --all-targets` 0 告警；矩阵 `cargo xtask machines` 各机 PASS 且桥产物证据非 0。
+
+## 7. 风险与缓解
+
+- **陈旧权重**：无隐式缓存、句柄显式、权重替换 rebind（ADR-W-002）；层/加载器是唯一改写权重的所有者，职责单点。
+- **缓冲泄漏/悬挂**：常驻句柄独占索引、Drop 幂等释放（ADR-W-003）；逐调用 A/C 沿用显式 `release_all`。
+- **跨卡误绑**：`bind` 记录绑定时的 `DeviceId`，`forward` 断言 `ctx.device() == bound_device`，不一致返回 `UnsupportedDevice`（不隐式拷贝）。
+- **内存占用**：常驻 B 长期占用显存；与激活临时缓冲分簿籍（既有 ADR-S-002），常驻按模型权重大小显式记账，不在激活空闲链回收。
+- **f16/量化不命中**：显式 `Ok(None)` 回退，不伪接通（ADR-W-004）。
+
+## 8. 与既有文档的关系
+
+- `device-storage-resident-design.md`：Storage 接缝 + 簿籍层（`StorageKind::Device`、alloc/free/copy 端口、MemoryPool）。本文不依赖其 P2-1/P2-3/P2-4 先落地——常驻走内核侧 `DevBuf`（s3a 定稿 A），可先行取得解码收益；`StorageKind::Device` 与池化仍按原计划推进，二者在“权重分簿籍、Drop 释放”口径上对齐。
+- `phase2-a1-s3a-device-buffer-plan.md`：设备缓冲原语与 `llm_sgemm_idx` 的现状；本文复用其 `DevBuf` 与“内核经 Ctx/bridge 分配”定稿 A，仅新增“跨调用复用 B”的生命周期契约。
+- 归档 `docs/audit/2026-12-04-quant-precision-closure.md` 12.12 节的“下一步方向”即本文的正式落地件。
