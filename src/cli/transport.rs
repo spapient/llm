@@ -1330,7 +1330,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
@@ -1364,7 +1364,7 @@ mod tests {
             api_key: Some("secret".into()),
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
@@ -1393,7 +1393,7 @@ mod tests {
             api_key: Some("secret".into()),
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
@@ -1423,7 +1423,7 @@ mod tests {
             api_key: Some("secret".into()),
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
@@ -1490,7 +1490,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
@@ -1529,7 +1529,7 @@ mod tests {
             api_key: Some("secret".into()),
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
@@ -1555,7 +1555,7 @@ mod tests {
             api_key: Some("secret".into()),
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
@@ -1583,7 +1583,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let body = r#"{"prompt":"the","sampling":{"max_new_tokens":2}}"#;
@@ -1617,7 +1617,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
@@ -1655,7 +1655,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
@@ -1686,7 +1686,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
         let req = GenerateRequest {
