@@ -1458,7 +1458,7 @@ mod native {
         use crate::tensor::TensorView;
         use std::borrow::Cow;
         use std::collections::HashMap;
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         /// 厂商内核档位：配置标签（MPS 类名 / cuBLAS 函数名）→ 统一契约操作。
         #[derive(Clone, Copy)]
@@ -1597,6 +1597,73 @@ mod native {
                         let _ = unsafe { free(self.index) };
                     }
                     self.index = -1;
+                }
+            }
+        }
+
+        /// 常驻句柄的激活缓冲复用池：A/C 槽跨前向复用，避免每轮驱动的 alloc/free 往返
+        /// （CUDA/MUSA 驱动全局分配器是逐调用路径的主要固定开销）。槽位不足按需增长，
+        /// 归还时只保留最近使用的 ≤4 块（解码形状稳定，桶数有界；并发前向各借各的槽）。
+        struct BufPool {
+            free: Mutex<Vec<DevBuf>>,
+        }
+
+        impl BufPool {
+            fn new() -> Self {
+                Self {
+                    free: Mutex::new(Vec::new()),
+                }
+            }
+
+            /// 取一块 ≥`bytes` 的空闲槽；池空则现场分配（调用方保证已选卡）。
+            /// 返回 `Ok(None)` 表示桥缺 alloc 符号（与 [`DevBuf::alloc`] 同语义）。
+            fn acquire(&self, bridge: &Bridge, bytes: usize) -> Result<Option<DevBuf>> {
+                let mut free = self
+                    .free
+                    .lock()
+                    .map_err(|_| FrameError::InvalidState("native buf pool poisoned".into()))?;
+                if let Some(pos) = free.iter().position(|buf| buf.bytes >= bytes) {
+                    return Ok(Some(free.remove(pos)));
+                }
+                drop(free);
+                DevBuf::alloc(bridge, bytes)
+            }
+
+            /// 归还空闲槽；池已满（4 块）则直接释放，内存占用有界。
+            fn release(&self, mut buf: DevBuf) {
+                if let Ok(mut free) = self.free.lock() {
+                    if free.len() < 4 {
+                        free.push(buf);
+                        return;
+                    }
+                }
+                buf.release();
+            }
+        }
+
+        /// 池借出守卫：离开作用域归还缓冲（错误路径同样归还，缓冲内容无关紧要）。
+        struct Pooled<'a> {
+            pool: &'a BufPool,
+            buf: Option<DevBuf>,
+        }
+
+        impl<'a> Pooled<'a> {
+            fn take(buf: DevBuf, pool: &'a BufPool) -> Self {
+                Self {
+                    pool,
+                    buf: Some(buf),
+                }
+            }
+
+            fn get(&self) -> &DevBuf {
+                self.buf.as_ref().expect("pooled buffer borrowed")
+            }
+        }
+
+        impl Drop for Pooled<'_> {
+            fn drop(&mut self) {
+                if let Some(buf) = self.buf.take() {
+                    self.pool.release(buf);
                 }
             }
         }
@@ -2029,18 +2096,21 @@ mod native {
                     k,
                     n,
                     device: self.key.device.clone(),
+                    pool: BufPool::new(),
                 })))
             }
         }
 
         /// 权重常驻前向句柄：B 在 `bind` 时上传一次，之后每轮只搬 A/C；
         /// 索引不外泄，`Drop` 幂等释放常驻缓冲（区别于逐调用 `DevBuf` 显式 release）。
+        /// A/C 经 [`BufPool`] 跨前向复用，避免每轮驱动的 alloc/free 往返。
         pub(crate) struct BoundVendorKernel {
             ctx: Arc<Ctx>,
             b: DevBuf,
             k: usize,
             n: usize,
             device: DeviceId,
+            pool: BufPool,
         }
 
         impl BoundOperator for BoundVendorKernel {
@@ -2074,37 +2144,35 @@ mod native {
                     FrameError::InvalidState("native: llm_sgemm_idx absent".into())
                 })?;
                 let (ab, cb) = (m * self.k * 4, m * n * 4);
-                let mut slots = [
-                    DevBuf::alloc(&self.ctx.bridge, ab)?,
-                    DevBuf::alloc(&self.ctx.bridge, cb)?,
-                ];
-                if slots.iter().any(Option::is_none) {
-                    for slot in slots.iter_mut().flatten() {
-                        slot.release();
-                    }
-                    return Err(FrameError::InvalidState(
-                        "native: llm_alloc absent for resident matmul".into(),
-                    ));
-                }
-                let [mut a_buf, mut c_buf] = slots.map(|slot| slot.expect("presence checked"));
+                let missing_alloc = || {
+                    FrameError::InvalidState("native: llm_alloc absent for resident matmul".into())
+                };
+                let a = Pooled::take(
+                    self.pool
+                        .acquire(&self.ctx.bridge, ab)?
+                        .ok_or_else(missing_alloc)?,
+                    &self.pool,
+                );
+                let c = Pooled::take(
+                    self.pool
+                        .acquire(&self.ctx.bridge, cb)?
+                        .ok_or_else(missing_alloc)?,
+                    &self.pool,
+                );
                 // SAFETY: a 指向 host f32 切片，长度 m·k；索引经桥登记表校验。
-                if let Err(e) = unsafe { a_buf.upload(elems.as_ptr() as *const u8, ab) } {
-                    DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
-                    return Err(e);
-                }
+                unsafe { a.get().upload(elems.as_ptr() as *const u8, ab) }?;
                 // SAFETY: 三缓冲长度匹配 m·k / k·n / m·n；B 为 bind 时上传的常驻缓冲。
                 let rc = unsafe {
                     f(
                         m as i32,
                         n as i32,
                         self.k as i32,
-                        a_buf.index(),
+                        a.get().index(),
                         self.b.index(),
-                        c_buf.index(),
+                        c.get().index(),
                     )
                 };
                 if rc != 0 {
-                    DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
                     return Err(FrameError::InvalidState(format!(
                         "native sgemm_idx {}",
                         VendorKernel::rc_note(rc)
@@ -2112,11 +2180,7 @@ mod native {
                 }
                 let mut out = vec![0f32; m * n];
                 // SAFETY: out 长度 m·n，字节区间 cb 有效可写。
-                if let Err(e) = unsafe { c_buf.download(out.as_mut_ptr() as *mut u8, cb) } {
-                    DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
-                    return Err(e);
-                }
-                DevBuf::release_all(&mut [&mut a_buf, &mut c_buf]);
+                unsafe { c.get().download(out.as_mut_ptr() as *mut u8, cb) }?;
                 Ok(vec![crate::tensor::TensorView::contiguous(
                     crate::storage::Storage::from_host_f32(out, ctx.device()),
                     crate::shape::Shape::new(&[m, n]),

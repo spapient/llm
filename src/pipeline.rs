@@ -25,8 +25,7 @@ use crate::std::error::{FrameError, Result};
 use crate::storage::Storage;
 use crate::strategy::KernelStrategy;
 use crate::tensor::{first_view, TensorView};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 /// 单个流水阶段：一段图 + 绑定的设备上下文。
 pub struct PipelineStage {
@@ -433,8 +432,13 @@ impl Kernel for ShardedKernel {
             };
             parts.push((device.clone(), bound));
         }
+        let workers = parts[1..]
+            .iter()
+            .map(|(device, bound)| ShardWorker::spawn(device.clone(), bound.clone()))
+            .collect();
         Ok(Some(Arc::new(BoundShardedKernel {
             parts,
+            workers,
             widths,
             k,
             n,
@@ -443,12 +447,51 @@ impl Kernel for ShardedKernel {
 }
 
 /// 列并行常驻前向句柄：`bind` 时各分片权重列段已驻卡，`forward` 每轮并发搬运 A / C 后
-/// 主机侧拼接。分片 0 在调用线程、其余各起一线程，与无状态路径同构。
+/// 主机侧拼接。远程分片各配一个 bind 时建好的常驻 worker（免每轮建线程）；分片 0 留在
+/// 调用线程。`Drop` 关掉 job 通道后 join 全部 worker。
 struct BoundShardedKernel {
     parts: Vec<(DeviceId, Arc<dyn BoundOperator>)>,
+    workers: Vec<ShardWorker>,
     widths: Vec<usize>,
     k: usize,
     n: usize,
+}
+
+/// 常驻分片 worker：job 通道收激活视图，结果通道回主机 f32 分片输出。
+/// `out` 以 `Mutex` 包一层：`Receiver` 只 `Send` 不 `Sync`，句柄须过 `Port` 的 `Send + Sync` 界。
+struct ShardWorker {
+    job: mpsc::Sender<TensorView>,
+    out: Mutex<mpsc::Receiver<Result<Vec<f32>>>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl ShardWorker {
+    fn spawn(device: DeviceId, bound: Arc<dyn BoundOperator>) -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<TensorView>();
+        let (out_tx, out_rx) = mpsc::channel::<Result<Vec<f32>>>();
+        let handle = std::thread::spawn(move || {
+            while let Ok(x) = job_rx.recv() {
+                let out = bound
+                    .forward(&ShardContext(device.clone()), &x)
+                    .and_then(ShardedKernel::host);
+                let _ = out_tx.send(out);
+            }
+        });
+        Self {
+            job: job_tx,
+            out: Mutex::new(out_rx),
+            handle,
+        }
+    }
+}
+
+impl Drop for BoundShardedKernel {
+    fn drop(&mut self) {
+        let workers = std::mem::take(&mut self.workers); // 先丢 job 通道通知退出
+        for worker in workers {
+            let _ = worker.handle.join();
+        }
+    }
 }
 
 impl BoundOperator for BoundShardedKernel {
@@ -461,28 +504,55 @@ impl BoundOperator for BoundShardedKernel {
             ));
         }
         let m = dims[0];
-        let outs = std::thread::scope(|scope| -> Result<Vec<Vec<f32>>> {
-            let remote: Vec<_> = self.parts[1..]
-                .iter()
-                .map(|(device, bound)| {
-                    let x = x.clone();
-                    scope.spawn(move || bound.forward(&ShardContext(device.clone()), &x))
-                })
-                .collect();
-            let mut outs = vec![ShardedKernel::host(self.parts[0].1.forward(ctx, x)?)?];
-            for handle in remote {
-                let outputs = handle.join().map_err(|_| {
-                    FrameError::InvalidState("tensor parallel resident shard panicked".into())
-                })??;
-                outs.push(ShardedKernel::host(outputs)?);
+        let mut dispatched = 0usize;
+        for worker in &self.workers {
+            if worker.job.send(x.clone()).is_err() {
+                return Err(self.drain(
+                    dispatched,
+                    FrameError::InvalidState("tensor parallel resident shard worker gone".into()),
+                ));
             }
-            Ok(outs)
-        })?;
+            dispatched += 1;
+        }
+        let first = match self.parts[0].1.forward(ctx, x) {
+            Ok(outputs) => match ShardedKernel::host(outputs) {
+                Ok(host) => host,
+                Err(e) => return Err(self.drain(dispatched, e)),
+            },
+            Err(e) => return Err(self.drain(dispatched, e)),
+        };
+        let mut outs = vec![first];
+        for worker in &self.workers {
+            let outputs = worker
+                .out
+                .lock()
+                .map_err(|_| {
+                    FrameError::InvalidState("tensor parallel resident shard worker gone".into())
+                })?
+                .recv()
+                .map_err(|_| {
+                    FrameError::InvalidState("tensor parallel resident shard worker gone".into())
+                })??;
+            outs.push(outputs);
+        }
         let out = concat_columns(&outs, m, &self.widths);
         Ok(vec![TensorView::contiguous(
             Storage::from_host_f32(out, ctx.device()),
             Shape::new(&[m, self.n]),
         )?])
+    }
+}
+
+impl BoundShardedKernel {
+    /// 错误路径清空前 `sent` 个已派发远端的结果并按序丢弃：job/out 通道对齐，
+    /// 下一次前向不读到陈旧结果。worker 全灭后句柄不可复用，调用方应 rebind。
+    fn drain(&self, sent: usize, e: FrameError) -> FrameError {
+        for worker in &self.workers[..sent.min(self.workers.len())] {
+            if let Ok(out) = worker.out.lock() {
+                let _ = out.recv();
+            }
+        }
+        e
     }
 }
 
