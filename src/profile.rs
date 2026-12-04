@@ -84,7 +84,8 @@ impl Config for EngineConfig {
                 "max_seq_len must be >= block_size".into(),
             ));
         }
-        if self.gpu_memory_utilization <= 0.0 || self.gpu_memory_utilization > 1.0 {
+        // 正向判定 "(0,1]"：NaN 上的比较为假，自然落进拒绝分支。
+        if !(self.gpu_memory_utilization > 0.0 && self.gpu_memory_utilization <= 1.0) {
             return Err(FrameError::InvalidState(
                 "gpu_memory_utilization must be in (0,1]".into(),
             ));
@@ -396,7 +397,7 @@ impl BenchSpec {
                 self.name
             )));
         }
-        if self.measure_secs <= 0.0 {
+        if self.measure_secs.is_nan() || self.measure_secs <= 0.0 {
             return Err(FrameError::InvalidState(format!(
                 "bench {}: measure_secs must be > 0",
                 self.name
@@ -1572,6 +1573,12 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+        // NaN 不落在 (0,1] 内，同样拒绝。
+        let nan = EngineConfig {
+            gpu_memory_utilization: f32::NAN,
+            ..Default::default()
+        };
+        assert!(nan.validate().is_err());
     });
 
     crate::rstest!(engine_rejects_zero_memory_bytes, [] {
@@ -1672,6 +1679,7 @@ mod tests {
 
     crate::rstest!(bench_rejects_nonpositive_duration, [] {
         assert!(sample_bench(100, 0.0).validate().is_err());
+        assert!(sample_bench(100, f32::NAN).validate().is_err());
     });
 
     crate::rstest!(bench_valid_sample, [] {

@@ -139,7 +139,8 @@ impl LayerSpec {
             )));
         }
         if let Some(eps) = self.attrs.f32("eps") {
-            if eps <= 0.0 {
+            // NaN 上的“非正”比较为假，显式拒绝。
+            if eps.is_nan() || eps <= 0.0 {
                 return Err(FrameError::InvalidState(format!(
                     "layer `{}` eps must be > 0",
                     self.name
@@ -678,6 +679,10 @@ mod tests {
         let mut neg = baseline();
         neg.attrs = attr_eps(-1.0);
         assert!(neg.validate().is_err());
+
+        let mut nan = baseline();
+        nan.attrs = attr_eps(f32::NAN);
+        assert!(nan.validate().is_err());
     });
 
     crate::rstest!(duplicate_param_name_rejected, [] {
