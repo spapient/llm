@@ -35,6 +35,25 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - **乙 拆 ProfileConfig**：波及 `merge` :813、`resolve` :832、`load_device_file` 装载链路；持有/传参方含 `registry::from_profile`、`pipeline::assemble_dispatcher`、`context::from_profile`、`cli/app.rs` 六字段直读、`driver.rs` 七处 `load_shipped`。拆分增跨结构体接线代码，违反 C5 净增为负；列后批结构负债。
 - **丙 profile 上调 L2**：可消 profile→device 同层，但残留 profile→train(L1) 反向，且把 `precision/parallel/quant/engine/operators` 纯中立画像抬错层，违反职责单一（C2）；**否决**。
 
+### 1.2 #2/#3 profile 族分轮落地清单（R55 复核）
+
+**定义归属（取证行号）**：
+
+- #2 device 族全在 `device/registry.rs`(L2)：`DeviceConfig`:27（字段 `device: DeviceId` / `framework: Framework`，字段类型 L0，类型壳在 L2）、`DeviceEntry`:46、`DeviceArchive`:102、`LinkMode`:282、`FrameworkArchive`:385、`DriverArchive`:745、`FirmwareArchive`:993、`KernelArchive`:1261、`DriverBinding`。
+- #3 train 族全在 `train/`(L1)：`TrainConfig` `mod.rs:33`、`LossConfig` `loss.rs:123`、`LossSet` `loss.rs:405`、`OptimizerConfig` `optimizer.rs:527`、`LrSchedulerConfig` `scheduler.rs:78`。
+- profile 引用：use :21–24（device）、:35（train）；字段 :790(device)/:796(archive)/:798–804(frameworks/drivers/firmwares/kernels)/:807(train)；`merge` :814/:820–824/:826。
+
+**消费点取证**：device 档案族生产消费点仅 `cli/app.rs:38/53/117/140/160/176` 只读列举（L3 合法方向）；装配侧 engine/pipeline/context 尚未读取档案族（M3 阻塞）。train 族生产段零外部消费，仅测试内（预留能力 C1 不删）。
+
+**分轮顺序**：
+
+1. **前置分离（registry.rs 内）**：把 `DeviceEntry` 值块（字段全 L0 类型）与目录方法 / `parse_*` / `validate` / `merge_by_key` / 测试解耦；先证值块无 L2 回环依赖。此轮只在 registry.rs 内移动，不改 profile 边。
+2. **#2 条目族下沉**：`DeviceEntry`/`DeviceConfig` 等纯值类型随分离结果下沉 L0 中立档案模块；Archive 聚合壳（持条目表 + 装配方法）留 L2。profile 字段类型改引下沉值族，消 #2 反向边；`merge` 三层合并对拍保留。
+3. **#3 train 族**：train 配置归 L1 train 装配入口独立读取 `[train]` 段，`ProfileConfig` 去 train 字段。阻塞：须先有 train 装配消费点（§4-C）；与 #2 拆分解耦，单列 train 轮。
+4. **乙方案（拆 ProfileConfig 画像/档案/train 三结构体）**：仅在甲方案条目下沉后仍混层时评估；当前拆分增跨结构体接线代码，违反 C5 净增为负，列后批结构负债。
+
+**本轮不动**：registry.rs 解析/校验交织未解耦前，切值块 diff 超限；train 无消费点不预埋独立装配入口（F8）。
+
 ## 2. L2 采集器口径负债（冻结基线内不动）
 
 | # | 维度 | 现状近似 | 收紧方向 | 阻塞 | 优先级 |
