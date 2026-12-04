@@ -72,14 +72,27 @@ profile (画像) ────┘                                                
 
 **裁决**：本 Mamba-3 MIMO 栈不回填 Transformer 式 `num_kv_heads/head_dim` 到 profile/engine 档案（F8 零消费者配置）；块表配额职责保留。后续若接 Transformer 栈，再按其超参填头几何；栈型与"不持有 KV 张量缓存"的边界注释留装配上下文成形后补（M2 轮）。
 
-### 2.3 M2 runner/ctx 注入（依赖 M1 袋成形）
+### 2.3 M2 runner/ctx 注入（P0 测绘：接缝在位，编排消费点被 M3 阻塞）
 
-在位接缝：
-- 注入型装配 `Model::from_archive(archive, bag, runner, ctx)` `model.rs:66-91`；
-- 画像 → 调度器 `Dispatcher::from_profile(&profile)`；画像 → 上下文 `Context::from_profile(&profile)`；`assemble_dispatcher` `pipeline.rs:82-99`；
-- 现状 `from_shipped_archive(&bag)` `model.rs:104-117` 内部固定 `host_reference` CPU 桩 runner/ctx，生产未走注入接缝。
+在位件与消费点计数（生产 = 非测试；audit 口径逐条核锚点）：
 
-缺口：缺一个把 `ProfileConfig → Dispatcher/Context → Model::from_archive` 串起来的顶层装配函数；该函数是 T1/M3 的上游承载。依赖 M1 袋成形后落地。
+| 接缝 | 锚点 | 生产消费点 | 测试消费点 |
+| --- | --- | --- | --- |
+| `Dispatcher::from_profile` | `registry.rs:97` | 0（经 assemble_dispatcher，亦测试） | `registry.rs:690` |
+| `assemble_dispatcher(profile)` | `pipeline.rs:82` | 0 | `driver.rs:2069/2400/2613/3111/3625/3952`（六处均在 testmod 内）、`test.rs:229/318`、`pipeline.rs:251` |
+| `Context::from_profile` | `context.rs:36` | 0 | `pipeline.rs:252`、`context.rs:102/113` |
+| `Model::from_archive` | `model.rs:66` | 0（`host_reference_archive:96` 内部喂桩，该便利构造生产亦 0 消费） | `model.rs:241/255` |
+| `from_shipped_archive` | `model.rs:104` | 0 | `model.rs:288` |
+
+现状桩轨：`from_shipped_archive` 两轨（arch 轨 `host_reference:110` / archive 轨 `host_reference_archive:114`）内部固定 CPU 桩 runner/ctx，未走注入接缝；`host_reference/host_reference_archive/cpu_reference` 生产外部无调用。
+
+**环依赖裁决**：
+- 顶层编排 `ProfileConfig → runner(assemble_dispatcher) + ctx(Context::from_profile) → Model::from_archive` 落 L2（engine/pipeline；依赖方向 L2→L0 profile、L2→L1 nn/weight 合法，层表 `audit.rs:18-21`）。
+- 生产 CLI `serve` `app.rs:211` 当前直返 `NotImplemented("model/tokenizer archive assembly pending wiring")` `:223`，未构造 Engine/Service；`transport.rs` `FixedModel` 全在 `#[cfg(test)] mod` `:992`。编排函数唯一生产消费点要等 M3 serve 接真实 Model 才成立。
+- 按 F8/C4：M2 不预埋零消费者顶层编排；`from_shipped_archive` 生产消费点 0，桩轨收口暂不动（改动无真实收益）。**M2 编排与 M3 serve 接线互为前提，须同一小步闭环落地**：L2 编排函数 + CLI serve 首个生产消费点接线 `EngineService::new(engine)`，strangler 内联替换，不并行双轨（C6）。
+- T1 `reconcile_vocab` 随该编排上下文同时持 `arch.vocab` 与 tokenizer 后接线。
+
+本轮可独立落地的新增抽象：无（接缝件在位，等待消费点成形）。
 
 ### 2.4 T1 词表段（挂 M2，本轮不动代码）
 
@@ -87,7 +100,7 @@ profile (画像) ────┘                                                
 
 ### 2.5 M3 serve 命令闭环（挂 M2 + T1，本轮不动代码）
 
-在位桩：`TcpServer::bind/accept/handle_stream/handle_http`、`EngineService` 测试桩（`cli/transport.rs`，整段 `#![allow(dead_code)]`）；R32/R33/R51/R52 协议回路已闭环；R53 accept 并发派发方案在档（thread-per-connection + `Arc<Mutex<dyn InferenceService>>` 串行化，不引 tokio / 不自研池）。缺口：CLI 无 serve/run/generate 分派；真实 Engine 装配函数未就位。待 M2 装配函数 + T1 词表接入后同批落地。
+在位桩：`TcpServer::bind/accept/handle_stream/handle_http`、`EngineService::new(engine)` 适配层（`cli/transport.rs:756-761`）；R32/R33/R51/R52 协议回路已闭环；R53 accept 并发派发方案在档（thread-per-connection + `Arc<Mutex<dyn InferenceService>>` 串行化，不引 tokio / 不自研池）。`serve` 命令位 `app.rs:211` 在位但直返 `NotImplemented` `:223`，未构造 Engine/Service。缺口：M2 编排产出真实 Model → 装 Engine（KV 块表按 T2 结论仅配额）→ `EngineService` 绑 `TcpServer`；与 M2 同一闭环落地。
 
 ## 3. P0 五件套
 
