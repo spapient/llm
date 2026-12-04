@@ -76,10 +76,25 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 ### 5.2 建议轮次（能力轮，新增 ≤50 行/项，不改 match 扩展后端）
 
-- R29 结构减码：解 cross 边 #1（profile 装配方法内联回 L2 context，删 `registry()`/`active_adapter()` 与 `FrameworkRegistry/FrameworkAdapter/Arc` import）。
-- R30 装配接线：补 CLI serve 命令，串 profile→Context/Dispatcher→Model→Engine→EngineService；先 TCP 前缀帧闭环，HTTP/SSE 适配点列后。
-- R31 协议补齐：SSE 帧编解码（`StreamChunk`→`event:`/`data:`），HTTP 解析接入 TcpServer 回路。
+- R30 结构减码：解 cross 边 #1（已闭环，见 §1）。
+- R31 装配接线：补 CLI serve 命令，串 profile→Context/Dispatcher→Model→Engine→EngineService；**阻塞于档案回填**（见 §5.3），先 TCP 前缀帧闭环，HTTP/SSE 适配点列后。
+- R32 协议补齐：SSE 帧编解码（`StreamChunk`→`event:`/`data:`），HTTP 解析接入 TcpServer 回路。
 - 真机发射：远端对拍轮，本机不做。
+
+### 5.3 装配入口取证（#135 函数级，阻塞按数据依赖分类）
+
+| 构造环节 | 在位入口 | 生产缺口 / 阻塞 |
+| --- | --- | --- |
+| 画像 → 调度器 | `Dispatcher::from_profile(&profile)`（`registry.rs:100`，注册算子配置） | 在位；未传入 `Model` 构造 |
+| 画像 → 上下文 | `Context::from_profile(&profile)`（`context.rs:40`，R30 内联适配解析） | 在位；未传入 `Model` 构造 |
+| 模型装配 | `Model::from_shipped_archive(&bag)`（`model.rs:104`，内部 `host_reference` 固定 CPU 桩 runner/ctx）；`Model::from_archive(archive, bag, runner, ctx)`（:66）可注入 | 生产未调 `from_archive` 注入 profile 的 runner/ctx；`WeightBag` 档案装载链路待接 |
+| 分词器 | `TokenizerConfig{pieces,eos,unk}.build()`（`engine/tokenizer.rs:52`） | **无词表档案段**：`profile.toml`/`nn.toml` 无 `[tokenizer]`/pieces；生产构造缺数据源 |
+| KV / Engine | `Engine::new(config, kv, model, tokenizer)`（`engine.rs:36`）；`with_default_kv(..., num_kv_heads, head_dim, num_layers, kv_dtype)`（:61） | **模型超参未回填**：`profile.toml [engine]` 仅 batch/seq/block/budget，无 `num_kv_heads/head_dim`；`nn.toml [model]` 仅 `layers=1`；`with_default_kv` 推导输入缺两项 |
+| 服务回路 | `EngineService::new(engine)` + `stream/generate`（`cli/transport.rs:511/521/559`）；`TcpServer::bind/accept`（:586/635） | 在位（测试桩闭环）；生产 CLI 无 serve 命令装配入口；accept 循环/并发派发留 P2 |
+| HTTP | `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`） | 编解码在位；TcpServer 回路未接 HTTP 解析 |
+| SSE | 无 | `text/event-stream` 帧（`event:`/`data:`/`\r\n\r\n`）零命中；`ServeConfig.stream` 仅布尔分块标记 |
+
+**阻塞定性**：生产 Engine 装配的真实阻塞是档案数据（KV 超参、词表、权重包），非代码结构；仓内为参考桩骨架。档案回填前不预埋空壳 serve 命令（F8 / `context.rs:3` 骨架立场）。无数据依赖的协议项（R32 SSE 编解码、HTTP 回路接入）可先行落地并对拍。
 
 ## 6. Q 红线存量（后续质量轮）
 
@@ -88,6 +103,6 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 ## 7. 口径与反作弊声明
 
-- 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..16}.json` 与冻结基线 `2026-12-04.json`（词边界口径，R28 起）并列保留；旧子串口径归档 `2026-12-04-substring-baseline.json`，未覆盖（F11/F12）。
-- 本批落地轮次：R21 context 层号修正（cross 5→4）、R23 红线计数收紧、R26 字符串字面量剥离、R28 复用词边界落地并重冻基线；其余 R22/R24/R25/R27/R29 为只读测绘。
+- 所有五数由 `cargo run -p xtask -- audit --json` 产出；快照 `docs/audit/2026-12-04-r{1..17}.json` 与冻结基线 `2026-12-04.json`（词边界口径，R28 起）并列保留；旧子串口径归档 `2026-12-04-substring-baseline.json`，未覆盖（F11/F12）。
+- 本批落地轮次：R21 context 层号修正（cross 5→4）、R23 红线计数收紧、R26 字符串字面量剥离、R28 复用词边界落地并重冻基线、R30 解 cross 边 #1（cross 4→3）；其余 R22/R24/R25/R27/R29/R31 为只读测绘。
 - 未发生：删功能换绿（F1）、注释代码（F2）、`#[cfg(any())]`（F3）、逻辑藏宏/TOML 字符串（F4）、降断言/跳用例/吞错误（F5）、搬 examples/docs/testkit（F6）、v2 平行重写（F7）、零消费者抽象留存（F8）、只加不删（F9）、trait 冒充复用（F10）、改统计口径（F11）、手填数字（F12）。
