@@ -28,7 +28,7 @@ pub trait Module: Send + Sync {
         Vec::new()
     }
 
-    /// 递归扁平化全部参数（含子树）；装配层据此把模型树汇集进 [`ParameterSet`](crate::prof::parameter::ParameterSet)。
+    /// 递归扁平化全部参数（含子树）；装配层据此把模型树汇集进 [`ParameterSet`]。
     fn flatten_parameters(&self) -> Vec<&Parameter> {
         let mut out = self.parameters();
         for child in self.children() {
@@ -37,11 +37,16 @@ pub trait Module: Send + Sync {
         out
     }
 
-    /// 递归汇集整棵参数树为独立 [`ParameterSet`](crate::prof::parameter::ParameterSet)：参数张量按句柄
+    /// 递归汇集整棵参数树为独立 [`ParameterSet`]：参数张量按句柄
     /// 克隆（不复制存储字节），梯度槽置空，供反传引擎落梯度；与层实例解耦，避免反传期间借用层树可变句柄。
+    /// 层实例上残留的旧梯度不带入——反传累加会叠加到已有梯度，带入即跨步重复计梯。
     fn collect_parameters(&self) -> ParameterSet {
         let flat = self.flatten_parameters();
-        ParameterSet::new(flat.into_iter().cloned().collect())
+        let mut set = ParameterSet::new(flat.into_iter().cloned().collect());
+        for p in set.iter_mut() {
+            p.zero_grad();
+        }
+        set
     }
 
     /// 把参数集里已算梯度按名回填回参数树：递归匹配 [`parameters_mut`](Self::parameters_mut)，
@@ -50,18 +55,13 @@ pub trait Module: Send + Sync {
     /// 反传落进独立参数集后，经本方法把梯度回写到层实例自身参数，优化器步长再据此更新权重。
     fn import_grads(&mut self, set: &ParameterSet) -> Result<()> {
         for p in self.parameters_mut() {
-            let Some(src) = set.get(p.name()) else {
+            if !p.requires_grad() {
                 continue;
-            };
-            let Some(g) = src.grad() else {
-                continue;
-            };
-            if g.shape() != p.tensor().shape() {
-                return Err(FrameError::shape_mismatch(
-                    p.tensor().shape().dims(),
-                    g.shape().dims(),
-                ));
             }
+            let Some(g) = set.get(p.name()).and_then(|src| src.grad()) else {
+                continue;
+            };
+            check_shape(p, g)?;
             p.set_grad(Some(g.clone()));
         }
         for c in self.children_mut() {
@@ -71,19 +71,14 @@ pub trait Module: Send + Sync {
     }
 
     /// 把参数集里已更新的权重张量按名回填回参数树：递归匹配 [`parameters_mut`](Self::parameters_mut)，
-    /// 几何形状对账后 `set_tensor`；集内未登记的参数保持原张量不变。优化器步长在独立参数集上更新后，
+    /// 几何形状对账后 `set_tensor`；集内未登记的参数保持原张量不变（冻结参数的权重照常回填）。优化器步长在独立参数集上更新后，
     /// 经本方法把新权重回写到层实例自身参数。
     fn import_tensors(&mut self, set: &ParameterSet) -> Result<()> {
         for p in self.parameters_mut() {
             let Some(src) = set.get(p.name()) else {
                 continue;
             };
-            if src.tensor().shape() != p.tensor().shape() {
-                return Err(FrameError::shape_mismatch(
-                    p.tensor().shape().dims(),
-                    src.tensor().shape().dims(),
-                ));
-            }
+            check_shape(p, src.tensor())?;
             p.set_tensor(src.tensor().clone());
         }
         for c in self.children_mut() {
@@ -122,12 +117,7 @@ pub trait Module: Send + Sync {
             let Some(t) = state.get(&key) else {
                 continue;
             };
-            if t.shape() != p.tensor().shape() {
-                return Err(FrameError::shape_mismatch(
-                    p.tensor().shape().dims(),
-                    t.shape().dims(),
-                ));
-            }
+            check_shape(p, t)?;
             // 形状一致：回填权重数据并清掉旧梯度；设备侧真正写入仍由后端 Kernel 落地。
             p.set_tensor(t.clone());
             p.set_grad(None);
@@ -143,6 +133,15 @@ pub trait Module: Send + Sync {
     fn children_mut(&mut self) -> Vec<&mut (dyn Module + '_)> {
         Vec::new()
     }
+}
+
+/// 回填形状对账：来源张量与参数张量几何不一致即报 ShapeMismatch。
+fn check_shape(p: &Parameter, src: &TensorView) -> Result<()> {
+    let want = p.tensor().shape();
+    if src.shape() != want {
+        return Err(FrameError::shape_mismatch(want.dims(), src.shape().dims()));
+    }
+    Ok(())
 }
 
 /// 泛型前向契约：模块在具体后端 `B` / 精度 `E` 上单态化。
@@ -350,5 +349,43 @@ mod tests {
             fixture_f32(&[3], &[1.0, 2.0, 3.0]),
         )]);
         assert!(tree.import_tensors(&set).is_err());
+    });
+
+    crate::rstest!(module_collect_parameters_drops_stale_grads, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[1], &[2.0])));
+        let mut set = ParameterSet::new(vec![Parameter::trainable("w", fixture_f32(&[1], &[2.0]))]);
+        set.get_mut("w").unwrap().set_grad(Some(fixture_f32(&[1], &[0.5])));
+        tree.import_grads(&set).expect("import grads");
+        assert!(tree.parameters()[0].grad().is_some());
+
+        // 汇集出的参数集梯度槽置空：反传累加不叠加层实例上残留的旧梯度。
+        let fresh = tree.collect_parameters();
+        assert!(fresh.iter().all(|p| p.grad().is_none()));
+        // 层实例自身的梯度槽不受汇集影响。
+        assert!(tree.parameters()[0].grad().is_some());
+    });
+
+    crate::rstest!(module_import_grads_keeps_frozen_slot, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::trainable("w", fixture_f32(&[1], &[1.0])));
+        tree.add_param(Parameter::frozen("b", fixture_f32(&[1], &[0.0])));
+        let mut set = tree.collect_parameters();
+        set.get_mut("w").unwrap().set_grad(Some(fixture_f32(&[1], &[0.1])));
+        set.get_mut("b").unwrap().set_grad(Some(fixture_f32(&[1], &[9.0])));
+        tree.import_grads(&set).expect("import grads");
+
+        let by_name: HashMap<&str, &Parameter> =
+            tree.parameters().iter().map(|p| (p.name(), *p)).collect();
+        assert_eq!(read_f32(by_name["w"].grad().unwrap()), &[0.1]);
+        assert!(by_name["b"].grad().is_none());
+    });
+
+    crate::rstest!(module_import_tensors_writes_frozen_weights, [] {
+        let mut tree = ModuleTree::new("net");
+        tree.add_param(Parameter::frozen("b", fixture_f32(&[1], &[0.0])));
+        let set = ParameterSet::new(vec![Parameter::frozen("b", fixture_f32(&[1], &[5.0]))]);
+        tree.import_tensors(&set).expect("import tensors");
+        assert_eq!(read_f32(tree.parameters()[0].tensor()), &[5.0]);
     });
 }
