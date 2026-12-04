@@ -4788,11 +4788,9 @@ mod bridge {
     };
     use crate::api::ExecutionContext;
     use crate::api::{Kernel, OpKey, Operator};
-    use crate::device::{FrameworkArchive, KernelArchive};
     use crate::dtype::DType;
     use crate::identity::DeviceId;
     use crate::prof::operator::{Adjoint, OpDef};
-    use crate::registry::Dispatcher;
     use crate::shape::MemoryLayout;
     use crate::std::error::{FrameError, Result};
     use crate::tensor::TensorView;
@@ -4920,62 +4918,6 @@ mod bridge {
             ("ref-mimo-gate", RefMimoGate),
             ("ref-trap-mix", RefTrapMix),
         )
-    }
-
-    /// 配置驱动的内核装配（L4）：按 `registry.toml` 逐条登记，后端门控、注入工厂按名实例化、
-    /// 兜底 / 精确双轨与精度集合均由配置决定。`native` 参考路径常驻；其余后端须本机已编译对应
-    /// feature（`compiled`）。工厂未提供的内核名骨架期跳过，不伪接通。装配遍历 / 门控 / 双轨
-    /// 逻辑与具体后端解耦：新增内核只改档案 + 工厂键，新增后端只注入其工厂，本函数不动。
-    pub fn register_kernels(
-        dispatcher: &mut Dispatcher,
-        archive: &KernelArchive,
-        device: DeviceId,
-        frameworks: &FrameworkArchive,
-        factory: KernelFactoryFn,
-    ) {
-        let layout = MemoryLayout::RowMajor;
-        for entry in &archive.kernels {
-            if entry.backend != "native"
-                && !crate::device::framework::compiled(&entry.backend, frameworks)
-            {
-                continue;
-            }
-            if entry.fallback {
-                // 族兜底按 kind 登记（精度无关）；取首档精度构造实例。
-                let dtype = entry.dtypes.first().copied().unwrap_or(DType::F32);
-                if let Some(kernel) = factory(&entry.name, device.clone(), dtype, layout) {
-                    dispatcher.register_fallback(entry.kind.clone(), kernel);
-                }
-            } else {
-                // 精确键按配置精度集合逐档登记；空表回退 F32。
-                let dtypes = if entry.dtypes.is_empty() {
-                    &[DType::F32][..]
-                } else {
-                    &entry.dtypes[..]
-                };
-                for &dtype in dtypes {
-                    if let Some(kernel) = factory(&entry.name, device.clone(), dtype, layout) {
-                        dispatcher.register(kernel);
-                    }
-                }
-            }
-        }
-    }
-
-    /// 把随仓参考内核登记为各算子族回退实现（配置驱动）。
-    ///
-    /// 参考档在策略链中作为对拍基准：硬件 / 库内核同键命中时优先，未命中精确键回退到本实现。
-    /// 登记清单由 `registry.toml` 决定（native 后端常驻），不再硬编码类型清单；
-    /// 上层 `Dispatcher` 只见 [`Kernel`] 抽象。
-    pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
-        let archive = crate::device::registry::shipped_kernel_archive();
-        register_kernels(
-            dispatcher,
-            &archive,
-            device,
-            &FrameworkArchive::default(),
-            reference_factory,
-        );
     }
 }
 
@@ -5253,12 +5195,12 @@ mod compare {
     }
 }
 
-pub use bridge::{reference_factory, register_kernels, register_reference, KernelFactoryFn};
+pub use bridge::{reference_factory, KernelFactoryFn};
 pub use compare::{allclose, compare, CompareReport, Mismatch};
 
 #[cfg(test)]
 mod tests {
-    use super::bridge::{reference_factory, register_kernels, register_reference, HostKernel};
+    use super::bridge::{reference_factory, HostKernel};
     use super::host::read_view;
     use super::host::{
         expand_axis, mimo_block_seq, mimo_step, mimo_step_seq, reshape, split_projections,
@@ -5280,6 +5222,7 @@ mod tests {
     use crate::api::Operator;
     use crate::dtype::DType;
     use crate::identity::DeviceId;
+    use crate::pipeline::{register_kernels, register_reference};
     use crate::prof::operator::{Adjoint, OpKind};
     use crate::prof::parameter::{Parameter, ParameterSet};
     use crate::registry::Dispatcher;

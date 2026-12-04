@@ -6,11 +6,14 @@
 
 use crate::api::{KernelRegistry, P2PCommunicator};
 use crate::context::Context;
+use crate::device::{FrameworkArchive, KernelArchive};
+use crate::dtype::DType;
 use crate::graph::{Executable, Graph, VMExecutor};
 use crate::identity::DeviceId;
 use crate::profile::{ParallelConfig, ProfileConfig};
-use crate::reference::{reference_factory, register_kernels, KernelFactoryFn};
+use crate::reference::{reference_factory, KernelFactoryFn};
 use crate::registry::Dispatcher;
+use crate::shape::MemoryLayout;
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
 
@@ -98,6 +101,62 @@ pub fn assemble_dispatcher(profile: &ProfileConfig) -> Dispatcher {
         );
     }
     dispatcher
+}
+
+/// 配置驱动的内核装配：按 `registry.toml` 逐条登记，后端门控、注入工厂按名实例化、
+/// 兜底 / 精确双轨与精度集合均由配置决定。`native` 参考路径常驻；其余后端须本机已编译
+/// feature（`compiled`）。工厂未提供的内核名骨架期跳过，不伪接通。装配遍历 / 门控 / 双轨
+/// 逻辑与具体后端解耦：新增内核只改档案 + 工厂键，新增后端只注入其工厂，本函数不动。
+pub fn register_kernels(
+    dispatcher: &mut Dispatcher,
+    archive: &KernelArchive,
+    device: DeviceId,
+    frameworks: &FrameworkArchive,
+    factory: KernelFactoryFn,
+) {
+    let layout = MemoryLayout::RowMajor;
+    for entry in &archive.kernels {
+        if entry.backend != "native"
+            && !crate::device::framework::compiled(&entry.backend, frameworks)
+        {
+            continue;
+        }
+        if entry.fallback {
+            // 族兜底按 kind 登记（精度无关）；取首档精度构造实例。
+            let dtype = entry.dtypes.first().copied().unwrap_or(DType::F32);
+            if let Some(kernel) = factory(&entry.name, device.clone(), dtype, layout) {
+                dispatcher.register_fallback(entry.kind.clone(), kernel);
+            }
+        } else {
+            // 精确键按配置精度集合逐档登记；空表回退 F32。
+            let dtypes = if entry.dtypes.is_empty() {
+                &[DType::F32][..]
+            } else {
+                &entry.dtypes[..]
+            };
+            for &dtype in dtypes {
+                if let Some(kernel) = factory(&entry.name, device.clone(), dtype, layout) {
+                    dispatcher.register(kernel);
+                }
+            }
+        }
+    }
+}
+
+/// 把随仓参考内核登记为各算子族回退实现（配置驱动）。
+///
+/// 参考档在策略链中作为对拍基准：硬件 / 库内核同键命中时优先，未命中精确键回退到本实现。
+/// 登记清单由 `registry.toml` 决定（native 后端常驻），不再硬编码类型清单；
+/// 上层 `Dispatcher` 只见 [`Kernel`](crate::api::Kernel) 抽象。
+pub fn register_reference(dispatcher: &mut Dispatcher, device: DeviceId) {
+    let archive = crate::device::registry::shipped_kernel_archive();
+    register_kernels(
+        dispatcher,
+        &archive,
+        device,
+        &FrameworkArchive::default(),
+        reference_factory,
+    );
 }
 
 /// 设备流水：阶段序列 + 共享选核注册表抽象 + 并行配置。

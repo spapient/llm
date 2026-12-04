@@ -4054,9 +4054,10 @@ mod vendor_test {
     use crate::device::registry::{KernelArchive, KernelEntry};
     use crate::dtype::DType;
     use crate::identity::{DeviceId, Vendor};
+    use crate::pipeline::register_kernels;
     use crate::prof::operator::OpKind;
     use crate::reference::host::read_view;
-    use crate::reference::{register_kernels, KernelFactoryFn};
+    use crate::reference::KernelFactoryFn;
     use crate::registry::Dispatcher;
     use crate::shape::MemoryLayout;
     use crate::strategy::KernelStrategy;

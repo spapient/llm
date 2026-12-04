@@ -20,11 +20,11 @@ use llm::context::Context;
 #[cfg(test)]
 use llm::identity::DeviceId;
 #[cfg(test)]
+use llm::pipeline::register_reference;
+#[cfg(test)]
 use llm::profile::ToleranceSpec;
 #[cfg(test)]
 use llm::reference::compare;
-#[cfg(test)]
-use llm::reference::register_reference;
 #[cfg(test)]
 use llm::registry::Dispatcher;
 #[cfg(test)]

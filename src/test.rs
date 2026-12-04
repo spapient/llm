@@ -55,11 +55,11 @@ use crate::identity::Vendor;
 #[cfg(test)]
 use crate::meta::archive_paths;
 #[cfg(test)]
+use crate::pipeline::register_reference;
+#[cfg(test)]
 use crate::prof::operator::OpKind;
 #[cfg(test)]
 use crate::reference::host::write_view;
-#[cfg(test)]
-use crate::reference::register_reference;
 #[cfg(test)]
 use crate::registry::Dispatcher;
 #[cfg(test)]

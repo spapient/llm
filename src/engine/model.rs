@@ -12,7 +12,7 @@ use crate::nn::{
     assemble, assemble_archive, builtin_registry, load_shipped_model_arch, stack_spec, Layer,
     NnArchive,
 };
-use crate::reference::register_reference;
+use crate::pipeline::register_reference;
 use crate::registry::Dispatcher;
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
