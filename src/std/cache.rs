@@ -527,6 +527,7 @@ impl CachedRemote {
 // 按片内相对偏移读取后拼接进输出缓冲。分片表在装配期校验有序、连续、不重叠。
 
 /// 分片装配输入：全局 `[start, end)` 区间与其远程 URL；门面据此逐片探测并包装缓存端口。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteShardSource {
     pub start: usize,
     pub end: usize,

@@ -23,10 +23,10 @@ max_retries = 2
 timeout_ms = 10000
 
 # 权重档案来源；缺省本段即装配全 1.0 连通性参考占位袋。登记后由 format 门面按来源装载：
-#   kind = "file"    → 本地整包档案，必填 `path`；
-#   kind = "shard"   → 本地多分片索引，必填 `path`（读索引 → 逐分片归并对账）；
-#   kind = "remote"  → 远程 URL（Range 惰性），必填 `url`。
-# 远程分片表归后续装配轮接入。
+#   kind = "file"           → 本地整包档案，必填 `path`；
+#   kind = "shard"         → 本地多分片索引，必填 `path`（读索引 → 逐分片归并对账）；
+#   kind = "remote"        → 远程 URL（Range 惰性），必填 `url`；
+#   kind = "remote_shards" → 远程多分片表，必填非空 `[[source.shards]]`（url + [start, end)）。
 # [source]
 # kind = "file"
 # path = "checkpoint.l2m"

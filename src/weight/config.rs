@@ -5,6 +5,7 @@
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
+use crate::std::remote::RemoteShardSource;
 use crate::std::toml::{
     self, extract, extract_array, reject_unknown, required_str, table_array, Table,
 };
@@ -19,7 +20,8 @@ const ROOT_KEYS: &[&str] = &[
     "meta", "shard", "adapter", "naming", "runtime", "lazy", "remote", "source",
 ];
 const SHARD_KEYS: &[&str] = &["max_shard_bytes"];
-const SOURCE_KEYS: &[&str] = &["kind", "path", "url"];
+const SOURCE_KEYS: &[&str] = &["kind", "path", "url", "shards"];
+const SHARD_SOURCE_KEYS: &[&str] = &["url", "start", "end"];
 const ADAPTER_KEYS: &[&str] = &["rules"];
 const NAMING_KEYS: &[&str] = &["allow", "deny", "remap"];
 const FILTER_KEYS: &[&str] = &["prefix"];
@@ -114,8 +116,6 @@ impl LazyConfig {
 }
 
 /// 权重档案来源：装配期据此选 [`crate::format`] 装载门面；未配置时走全 1.0 参考占位袋。
-///
-/// 本地整包 / 分片索引与远程 URL 为装配期直连来源；远程分片表归后续装配轮接入。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightSource {
     /// 本地整包权重档案路径（整包 / 惰性由档案 lazy 策略定）。
@@ -124,6 +124,8 @@ pub enum WeightSource {
     Shard(std::path::PathBuf),
     /// 远程权重档案 URL（Range 惰性装载）。
     Remote(String),
+    /// 远程多分片表：逐片 URL + 全局 `[start, end)` 区间，跨片路由拼接。
+    RemoteShards(Vec<RemoteShardSource>),
 }
 
 /// 装配好的权重策略档案。
@@ -451,7 +453,8 @@ fn parse_naming(base: &Table, over: &Table) -> Result<NamingConfig> {
 
 /// 解析权重来源段；段缺省或无 `kind` 即 `None`（装配回退参考占位袋）。
 ///
-/// `file` / `shard` 必填 `path`，`remote` 必填 `url`；未知 kind 或缺字段在装载期拒绝。
+/// `file` / `shard` 必填 `path`，`remote` 必填 `url`，`remote_shards` 必填非空 `shards` 表数组；
+/// 未知 kind 或缺字段在装载期拒绝。
 fn parse_source(base: &Table, over: &Table) -> Result<Option<WeightSource>> {
     reject_unknown(over, SOURCE_KEYS, "weight source")?;
     let table = if over.is_empty() { base } else { over };
@@ -461,20 +464,48 @@ fn parse_source(base: &Table, over: &Table) -> Result<Option<WeightSource>> {
     match kind.as_str() {
         "file" | "shard" => {
             let path = required_str(table, "path", "weight source")?;
-            let source = match kind.as_str() {
-                "shard" => WeightSource::Shard(std::path::PathBuf::from(path)),
-                _ => WeightSource::File(std::path::PathBuf::from(path)),
-            };
-            Ok(Some(source))
+            let path = std::path::PathBuf::from(path);
+            Ok(Some(match kind.as_str() {
+                "shard" => WeightSource::Shard(path),
+                _ => WeightSource::File(path),
+            }))
         }
         "remote" => {
             let url = required_str(table, "url", "weight source")?;
             Ok(Some(WeightSource::Remote(url)))
         }
+        "remote_shards" => {
+            let shards = table_array(table, "shards")
+                .iter()
+                .map(|shard| parse_remote_shard(shard))
+                .collect::<Result<Vec<_>>>()?;
+            if shards.is_empty() {
+                return Err(FrameError::Format(
+                    "weight source: `remote_shards` requires non-empty `shards`".into(),
+                ));
+            }
+            Ok(Some(WeightSource::RemoteShards(shards)))
+        }
         other => Err(FrameError::Format(format!(
             "weight source: unknown kind '{other}'"
         ))),
     }
+}
+
+/// 解析单片远程分片：必填 `url` 与 `[start, end)` 区间；未知键 / 缺字段 / 越界在装载期拒绝。
+fn parse_remote_shard(table: &Table) -> Result<RemoteShardSource> {
+    reject_unknown(table, SHARD_SOURCE_KEYS, "weight remote shard")?;
+    let url = required_str(table, "url", "weight remote shard")?;
+    let start = extract::<usize>(table, "start")
+        .ok_or_else(|| FrameError::Format("weight remote shard missing `start`".into()))?;
+    let end = extract::<usize>(table, "end")
+        .ok_or_else(|| FrameError::Format("weight remote shard missing `end`".into()))?;
+    if end <= start {
+        return Err(FrameError::Format(format!(
+            "weight remote shard: span {start}..{end} must be non-empty"
+        )));
+    }
+    Ok(RemoteShardSource { start, end, url })
 }
 
 fn archive() -> &'static WeightConfig {
@@ -603,6 +634,48 @@ mod tests {
             source,
             WeightSource::Remote(url) if url == "https://example/c.bin"
         ));
+    });
+
+    crate::rstest!(weight_archive_source_remote_shards_table, [] {
+        let text = r#"
+[source]
+kind = "remote_shards"
+
+[[source.shards]]
+url = "http://127.0.0.1/a.l2mf"
+start = 0
+end = 4096
+
+[[source.shards]]
+url = "http://127.0.0.1/b.l2mf"
+start = 4096
+end = 8192
+"#;
+        let cfg = assemble(text).expect("远程分片表装配");
+        let WeightSource::RemoteShards(shards) = cfg.source.expect("source") else {
+            panic!("应为 remote_shards 来源");
+        };
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].url, "http://127.0.0.1/a.l2mf");
+        assert_eq!((shards[0].start, shards[0].end), (0, 4096));
+        assert_eq!((shards[1].start, shards[1].end), (4096, 8192));
+    });
+
+    crate::rstest!(weight_archive_source_remote_shards_rejects_empty, [] {
+        let text = "[source]\nkind = \"remote_shards\"\n";
+        assert!(assemble(text).is_err());
+    });
+
+    crate::rstest!(weight_archive_source_remote_shard_rejects_bad_span, [] {
+        let text = r#"
+[source]
+kind = "remote_shards"
+[[source.shards]]
+url = "http://127.0.0.1/a.l2mf"
+start = 8
+end = 3
+"#;
+        assert!(assemble(text).is_err());
     });
 
     crate::rstest!(weight_archive_source_rejects_unknown_kind, [] {

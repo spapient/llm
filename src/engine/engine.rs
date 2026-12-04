@@ -143,6 +143,9 @@ impl Engine {
             Some(config::WeightSource::Remote(url)) => {
                 Self::decorate(crate::format::read_lazy_remote(&url)?)
             }
+            Some(config::WeightSource::RemoteShards(shards)) => {
+                Self::decorate(crate::format::read_lazy_remote_shards(&shards)?)
+            }
             None => reference_bag(archive),
         }
     }
