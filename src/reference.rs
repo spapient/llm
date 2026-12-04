@@ -2851,72 +2851,6 @@ mod kernels {
         Ok((a, b))
     }
 
-    /// 二元逐元素算子骨架：解包两输入 → 读视图 → `binary` 逐元素 → 写回；`op` 为无捕获
-    /// 二元函数，`adjoint` 可选。算子只给族名 / 策略函数，执行样板只在本宏臂写一次。
-    macro_rules! ref_binary {
-        ($struct:ident, $kind:expr, $name:expr, $op:expr $(, adjoint = $adj:ident)?) => {
-            pub(crate) struct $struct;
-
-            impl ReferenceKernel for $struct {
-                fn kind(&self) -> OpKind {
-                    $kind
-                }
-
-                fn run_typed<E: HostScalar>(
-                    &self,
-                    inputs: &[TensorView],
-                    ctx: &dyn ExecutionContext,
-                ) -> Result<Vec<TensorView>> {
-                    let [x, y] = inputs else {
-                        return Err(arity($name, 2, inputs.len()));
-                    };
-                    let a = read_view::<E>(x)?;
-                    let b = read_view::<E>(y)?;
-                    let out = binary(&a, &b, $op)?;
-                    Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
-                }
-
-                $(
-                    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-                        Some(Box::new($adj))
-                    }
-                )?
-            }
-        };
-    }
-
-    /// 一元逐元素算子骨架：解包单输入 → 读视图 → `unary` 逐元素（形状不变）→ 写回。
-    macro_rules! ref_unary {
-        ($struct:ident, $kind:expr, $name:expr, $op:expr $(, adjoint = $adj:ident)?) => {
-            pub(crate) struct $struct;
-
-            impl ReferenceKernel for $struct {
-                fn kind(&self) -> OpKind {
-                    $kind
-                }
-
-                fn run_typed<E: HostScalar>(
-                    &self,
-                    inputs: &[TensorView],
-                    ctx: &dyn ExecutionContext,
-                ) -> Result<Vec<TensorView>> {
-                    let [x] = inputs else {
-                        return Err(arity($name, 1, inputs.len()));
-                    };
-                    let a = read_view::<E>(x)?;
-                    let out = unary(&a, $op);
-                    Ok(vec![write_view(&a.dims, &out.elems, ctx.device())?])
-                }
-
-                $(
-                    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-                        Some(Box::new($adj))
-                    }
-                )?
-            }
-        };
-    }
-
     /// 精度分派壳：按上游视图 dtype 下钻到 f32/f64 单态；其余精度报 UnsupportedDtype。
     /// 只做类型解包，不触碰内核公式；替代逐处重复的 F32/F64 match 臂。`$f` 取自由函数名
     /// 或 `类型::关联函数` 两段路径。
@@ -2965,6 +2899,17 @@ mod kernels {
             .iter()
             .zip(elems)
             .map(|(shape, elems)| (shape.dims.clone(), elems))
+            .collect()
+    }
+
+    /// 输出槽表按设备写回擦除态视图：前向内核的统一产出边界。
+    fn write_outputs<E: HostScalar>(
+        outputs: Outputs<E>,
+        device: &DeviceId,
+    ) -> Result<Vec<TensorView>> {
+        outputs
+            .into_iter()
+            .map(|(dims, elems)| write_view(&dims, &elems, device.clone()))
             .collect()
     }
 
@@ -3057,6 +3002,52 @@ mod kernels {
         };
     }
 
+    /// 前向元模板：`名 + 族 + 输入表；typed 前向体 (+ adjoint, doc)` 即一个参考内核。
+    /// 解包、arity 报错、读视图、按执行设备写回四段样板只在本宏写一次；`$body` 以 typed 视图
+    /// 调用主机公式，产出输出槽列表。dtype 特化的内核（量化 / FP8 矩阵乘）不入本模板。
+    macro_rules! ref_kernel {
+        (
+            $struct:ident, $kind:expr, $name:expr,
+            [$($in:ident $(: $mode:ident)?),* $(,)?]; $body:expr
+            $(, adjoint = $adj:expr)? $(, doc = $($doc:literal)+)? $(,)?
+        ) => {
+            $(#[doc = concat!($($doc),+)])?
+            pub(crate) struct $struct;
+
+            impl ReferenceKernel for $struct {
+                fn kind(&self) -> OpKind {
+                    $kind
+                }
+
+                fn run_typed<E: HostScalar>(
+                    &self,
+                    inputs: &[TensorView],
+                    ctx: &dyn ExecutionContext,
+                ) -> Result<Vec<TensorView>> {
+                    let [$(ref_input!(@pat $in $(: $mode)?)),*] = inputs else {
+                        return Err(arity(
+                            $name,
+                            [$(stringify!($in)),*].len(),
+                            inputs.len(),
+                        ));
+                    };
+                    $(ref_input!(@read E, $in $(: $mode)?);)*
+                    let outputs = match $body {
+                        Ok(outputs) => outputs,
+                        Err(err) => return Err(err),
+                    };
+                    write_outputs(outputs, &ctx.device())
+                }
+
+                $(
+                    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
+                        Some(Box::new($adj))
+                    }
+                )?
+            }
+        };
+    }
+
     /// `g ⊙ other` 后归约到 `target`：Mul / Gate 族反传的广播乘子梯度。
     fn mul_grad<E: HostScalar>(
         g: &Slice<E>,
@@ -3095,58 +3086,13 @@ mod kernels {
         mul_grad(g, &binary(l, r, mask)?, target)
     }
 
-    pub(crate) struct RefMatmul;
+    ref_kernel!(RefMatmul, OpKind::Matmul, "matmul", [a, b]; {
+        Ok(vec![(vec![a.dims[0], b.dims[1]], matmul(&a, &b)?)])
+    }, adjoint = MatmulAdjoint);
 
-    impl ReferenceKernel for RefMatmul {
-        fn kind(&self) -> OpKind {
-            OpKind::Matmul
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [a, b] = inputs else {
-                return Err(arity("matmul", 2, inputs.len()));
-            };
-            let a = read_view::<E>(a)?;
-            let b = read_view::<E>(b)?;
-            let out = matmul(&a, &b)?;
-            let dims = vec![a.dims[0], b.dims[1]];
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(MatmulAdjoint))
-        }
-    }
-
-    pub(crate) struct RefGemv;
-
-    impl ReferenceKernel for RefGemv {
-        fn kind(&self) -> OpKind {
-            OpKind::Gemv
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [a, x] = inputs else {
-                return Err(arity("gemv", 2, inputs.len()));
-            };
-            let a = read_view::<E>(a)?;
-            let x = read_view::<E>(x)?;
-            let (dims, out) = gemv(&a, &x)?;
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(GemvAdjoint))
-        }
-    }
+    ref_kernel!(RefGemv, OpKind::Gemv, "gemv", [a, x]; {
+        Ok(vec![gemv(&a, &x)?])
+    }, adjoint = GemvAdjoint);
 
     /// 量化融合矩阵乘参考档：f32 激活 `[M, K]` × 量化块权重 `[K, N]`；权重先经 codec 解码到
     /// f32，再走主机矩阵乘。解码是纯主机闭环，不绑后端指令集；后端 mmq/mmvq 融合内核留 P2。
@@ -3259,62 +3205,30 @@ mod kernels {
         Ok(vec![(da, ga), (dx, gx)])
     }, doc = "矩阵向量乘反向：`out = A·x`，`grad_A = gout·xᵀ`（外积），`grad_x = Aᵀ·gout`。");
 
-    ref_binary!(
-        RefAdd,
-        OpKind::Add,
-        "add",
-        |l, r| l + r,
-        adjoint = AddAdjoint
-    );
-    ref_binary!(
-        RefMul,
-        OpKind::Mul,
-        "mul",
-        |l, r| l * r,
-        adjoint = MulAdjoint
-    );
-    ref_binary!(
-        RefSub,
-        OpKind::Sub,
-        "sub",
-        |l, r| l - r,
-        adjoint = SubAdjoint
-    );
-    ref_binary!(
-        RefScale,
-        OpKind::Scale,
-        "scale",
-        |l, r| l * r,
-        adjoint = MulAdjoint
-    );
-    ref_unary!(
-        RefSqrt,
-        OpKind::Sqrt,
-        "sqrt",
-        |v| v.sqrt(),
-        adjoint = SqrtAdjoint
-    );
-    ref_binary!(
-        RefMaximum,
-        OpKind::Maximum,
-        "maximum",
-        |l, r| if l > r { l } else { r },
-        adjoint = MaximumAdjoint
-    );
-    ref_binary!(
-        RefClampMax,
-        OpKind::ClampMax,
-        "clamp_max",
-        |l, r| if l > r { r } else { l },
-        adjoint = ClampMaxAdjoint
-    );
-    ref_unary!(
-        RefRecip,
-        OpKind::Recip,
-        "recip",
-        |v| E::one() / v,
-        adjoint = RecipAdjoint
-    );
+    ref_kernel!(RefAdd, OpKind::Add, "add", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l + r)?)])
+    }, adjoint = AddAdjoint);
+    ref_kernel!(RefMul, OpKind::Mul, "mul", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l * r)?)])
+    }, adjoint = MulAdjoint);
+    ref_kernel!(RefSub, OpKind::Sub, "sub", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l - r)?)])
+    }, adjoint = SubAdjoint);
+    ref_kernel!(RefScale, OpKind::Scale, "scale", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l * r)?)])
+    }, adjoint = MulAdjoint);
+    ref_kernel!(RefSqrt, OpKind::Sqrt, "sqrt", [x]; {
+        Ok(vec![into_output(unary(&x, |v| v.sqrt()))])
+    }, adjoint = SqrtAdjoint);
+    ref_kernel!(RefMaximum, OpKind::Maximum, "maximum", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| if l > r { l } else { r })?)])
+    }, adjoint = MaximumAdjoint);
+    ref_kernel!(RefClampMax, OpKind::ClampMax, "clamp_max", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| if l > r { r } else { l })?)])
+    }, adjoint = ClampMaxAdjoint);
+    ref_kernel!(RefRecip, OpKind::Recip, "recip", [x]; {
+        Ok(vec![into_output(unary(&x, |v| E::one() / v))])
+    }, adjoint = RecipAdjoint);
 
     ref_grad!(AddAdjoint, "add", [g]; [a, b], {
         Ok(vec![
@@ -3372,30 +3286,9 @@ mod kernels {
         ])
     }, doc = "ClampMax 反向：`grad_l = gout·[l<cap]`，`grad_cap = gout·[cap<l]`。");
 
-    pub(crate) struct RefSilu;
-
-    impl ReferenceKernel for RefSilu {
-        fn kind(&self) -> OpKind {
-            OpKind::Silu
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x] = inputs else {
-                return Err(arity("silu", 1, inputs.len()));
-            };
-            let a = read_view::<E>(x)?;
-            let out = silu(&a);
-            Ok(vec![write_view(&a.dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(SiluAdjoint))
-        }
-    }
+    ref_kernel!(RefSilu, OpKind::Silu, "silu", [x]; {
+        Ok(vec![output_like(&x, silu(&x))])
+    }, adjoint = SiluAdjoint);
 
     ref_grad!(SiluAdjoint, "silu", [g]; [x], {
         Ok(vec![output_like(&x, silu_grad(&x, &g))])
@@ -3437,63 +3330,16 @@ mod kernels {
     doc = "Split 反向：段梯度回填到原张量 `[lo, hi)` 区间，轴外其余位置填零；"
         "`bounds` 是常量配置边，不回流梯度，返回槽只对应可微输入 `x`。");
 
-    /// SwiGLU 门控：`out = silu(gate) · up`，两路按广播逐元素相乘；参考档固定 silu 门控。
-    pub(crate) struct RefGate;
+    ref_kernel!(RefGate, OpKind::Gate, "gate", [gate, up]; {
+        let gated = slice_like(&gate, silu(&gate));
+        Ok(vec![into_output(binary(&gated, &up, |l, r| l * r)?)])
+    }, adjoint = GateAdjoint,
+    doc = "SwiGLU 门控：`out = silu(gate) · up`，两路按广播逐元素相乘；参考档固定 silu 门控。");
 
-    impl ReferenceKernel for RefGate {
-        fn kind(&self) -> OpKind {
-            OpKind::Gate
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [gate, up] = inputs else {
-                return Err(arity("gate", 2, inputs.len()));
-            };
-            let gate = read_view::<E>(gate)?;
-            let up = read_view::<E>(up)?;
-            let gated = Slice {
-                dims: gate.dims.clone(),
-                elems: silu(&gate),
-            };
-            let out = binary(&gated, &up, |l, r| l * r)?;
-            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(GateAdjoint))
-        }
-    }
-
-    pub(crate) struct RefRmsNorm;
-
-    impl ReferenceKernel for RefRmsNorm {
-        fn kind(&self) -> OpKind {
-            OpKind::RmsNorm
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x, weight] = inputs else {
-                return Err(arity("rms_norm", 2, inputs.len()));
-            };
-            let a = read_view::<E>(x)?;
-            let w = read_view::<E>(weight)?;
-            let eps = E::from_f64(DEFAULT_NORM_EPS);
-            let out = rms_norm(&a, &w, eps)?;
-            Ok(vec![write_view(&a.dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(RmsNormAdjoint))
-        }
-    }
+    ref_kernel!(RefRmsNorm, OpKind::RmsNorm, "rms_norm", [x, weight]; {
+        let eps = E::from_f64(DEFAULT_NORM_EPS);
+        Ok(vec![output_like(&x, rms_norm(&x, &weight, eps)?)])
+    }, adjoint = RmsNormAdjoint);
 
     ref_grad!(RmsNormAdjoint, "rms_norm", [g]; [x, w], {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
@@ -3501,31 +3347,9 @@ mod kernels {
         Ok(grads_like(&[&x, &w], vec![gx, gw]))
     }, doc = "RMSNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
 
-    pub(crate) struct RefEmbedding;
-
-    impl ReferenceKernel for RefEmbedding {
-        fn kind(&self) -> OpKind {
-            OpKind::Embedding
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [ids, weight] = inputs else {
-                return Err(arity("embedding", 2, inputs.len()));
-            };
-            let index = read_ids(ids)?;
-            let w = read_view::<E>(weight)?;
-            let (dims, out) = embedding(&index, &w)?;
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(EmbeddingAdjoint))
-        }
-    }
+    ref_kernel!(RefEmbedding, OpKind::Embedding, "embedding", [ids: raw, weight]; {
+        Ok(vec![embedding(&read_ids(ids)?, &weight)?])
+    }, adjoint = EmbeddingAdjoint);
 
     /// Embedding 反向：权重行按引用累加梯度；索引不可微，占位零梯度保持槽位对齐。
     pub(crate) struct EmbeddingAdjoint;
@@ -3567,32 +3391,10 @@ mod kernels {
         TensorView::contiguous(storage, view.shape().clone())
     }
 
-    pub(crate) struct RefLayerNorm;
-
-    impl ReferenceKernel for RefLayerNorm {
-        fn kind(&self) -> OpKind {
-            OpKind::LayerNorm
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x, weight] = inputs else {
-                return Err(arity("layer_norm", 2, inputs.len()));
-            };
-            let a = read_view::<E>(x)?;
-            let w = read_view::<E>(weight)?;
-            let eps = E::from_f64(DEFAULT_NORM_EPS);
-            let out = layer_norm(&a, &w, eps)?;
-            Ok(vec![write_view(&a.dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(LayerNormAdjoint))
-        }
-    }
+    ref_kernel!(RefLayerNorm, OpKind::LayerNorm, "layer_norm", [x, weight]; {
+        let eps = E::from_f64(DEFAULT_NORM_EPS);
+        Ok(vec![output_like(&x, layer_norm(&x, &weight, eps)?)])
+    }, adjoint = LayerNormAdjoint);
 
     ref_grad!(LayerNormAdjoint, "layer_norm", [g]; [x, w], {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
@@ -3600,95 +3402,30 @@ mod kernels {
         Ok(grads_like(&[&x, &w], vec![gx, gw]))
     }, doc = "LayerNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
 
-    pub(crate) struct RefSoftmax;
-
-    impl ReferenceKernel for RefSoftmax {
-        fn kind(&self) -> OpKind {
-            OpKind::Softmax
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x] = inputs else {
-                return Err(arity("softmax", 1, inputs.len()));
-            };
-            let a = read_view::<E>(x)?;
-            let out = softmax(&a)?;
-            Ok(vec![write_view(&a.dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(SoftmaxAdjoint))
-        }
-    }
+    ref_kernel!(RefSoftmax, OpKind::Softmax, "softmax", [x]; {
+        Ok(vec![(x.dims.clone(), softmax(&x)?)])
+    }, adjoint = SoftmaxAdjoint);
 
     ref_grad!(SoftmaxAdjoint, "softmax", [g]; [y], {
         Ok(vec![(y.dims.clone(), softmax_grad(&y, &g)?)])
     }, doc = "Softmax 反向：`grad_x = y ⊙ (gout − Σ(y⊙gout))`，saved 为前向输出 `y`。");
 
-    pub(crate) struct RefAttention;
-
-    impl ReferenceKernel for RefAttention {
-        fn kind(&self) -> OpKind {
-            OpKind::Attention
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [q, k, v] = inputs else {
-                return Err(arity("attention", 3, inputs.len()));
-            };
-            let qs = read_view::<E>(q)?;
-            let ks = read_view::<E>(k)?;
-            let vs = read_view::<E>(v)?;
-            let (dims, out) = attention(&qs, &ks, &vs)?;
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(AttentionAdjoint))
-        }
-    }
+    ref_kernel!(RefAttention, OpKind::Attention, "attention", [q, k, v]; {
+        Ok(vec![attention(&q, &k, &v)?])
+    }, adjoint = AttentionAdjoint);
 
     ref_grad!(AttentionAdjoint, "attention", [g]; [q, k, v], {
         let grads = attention_grad(&q, &k, &v, &g)?;
         Ok(grads_like(&[&q, &k, &v], vec![grads.0, grads.1, grads.2]))
     }, doc = "注意力反向：saved 为前向 `[q, k, v]`；返回同序 `[dq, dk, dv]`。");
 
-    pub(crate) struct RefRouteTopK;
-
-    impl ReferenceKernel for RefRouteTopK {
-        fn kind(&self) -> OpKind {
-            OpKind::RouteTopK
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [logits, k_view] = inputs else {
-                return Err(arity("route_topk", 2, inputs.len()));
-            };
-            let k = read_ids(k_view)?
-                .first()
-                .copied()
-                .ok_or_else(|| arity("route_topk k", 1, 0))?;
-            let lg = read_view::<E>(logits)?;
-            let (dims, out) = route_topk(&lg, k)?;
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(RouteTopKAdjoint))
-        }
-    }
+    ref_kernel!(RefRouteTopK, OpKind::RouteTopK, "route_topk", [logits, k: raw]; {
+        let k = read_ids(k)?
+            .first()
+            .copied()
+            .ok_or_else(|| arity("route_topk k", 1, 0))?;
+        Ok(vec![route_topk(&logits, k)?])
+    }, adjoint = RouteTopKAdjoint);
 
     ref_grad!(RouteTopKAdjoint, "route_topk", [g]; [logits, k: raw], {
         let k = read_ids(k)?
@@ -3698,116 +3435,30 @@ mod kernels {
         Ok(vec![(logits.dims.clone(), route_topk_grad(&logits, k, &g)?)])
     }, doc = "路由反向：saved `[logits, k]`；`k` 不可微，仅回 `dlogits` 一槽。");
 
-    pub(crate) struct RefGelu;
+    ref_kernel!(RefGelu, OpKind::Gelu, "gelu", [x]; {
+        Ok(vec![output_like(&x, gelu(&x))])
+    }, adjoint = GeluAdjoint);
 
-    impl ReferenceKernel for RefGelu {
-        fn kind(&self) -> OpKind {
-            OpKind::Gelu
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x] = inputs else {
-                return Err(arity("gelu", 1, inputs.len()));
-            };
-            let a = read_view::<E>(x)?;
-            let out = gelu(&a);
-            Ok(vec![write_view(&a.dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(GeluAdjoint))
-        }
-    }
-
-    macro_rules! unary_activation {
-        ($struct:ident, $kind:expr, $name:expr, $helper:ident $(, adjoint = $adj:ident)?) => {
-            pub(crate) struct $struct;
-
-            impl ReferenceKernel for $struct {
-                fn kind(&self) -> OpKind {
-                    $kind
-                }
-
-                fn run_typed<E: HostScalar>(
-                    &self,
-                    inputs: &[TensorView],
-                    ctx: &dyn ExecutionContext,
-                ) -> Result<Vec<TensorView>> {
-                    let [x] = inputs else {
-                        return Err(arity($name, 1, inputs.len()));
-                    };
-                    let a = read_view::<E>(x)?;
-                    let out = $helper(&a);
-                    Ok(vec![write_view(&a.dims, &out, ctx.device())?])
-                }
-
-                $(
-                    fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-                        Some(Box::new($adj))
-                    }
-                )?
-            }
-        };
-    }
-
-    unary_activation!(
-        RefSoftplus,
-        OpKind::Softplus,
-        "softplus",
-        softplus,
-        adjoint = SoftplusAdjoint
-    );
-    unary_activation!(
-        RefSigmoid,
-        OpKind::Sigmoid,
-        "sigmoid",
-        sigmoid,
-        adjoint = SigmoidAdjoint
-    );
-    unary_activation!(
-        RefHeavyTail,
-        OpKind::HeavyTail,
-        "heavy_tail",
-        heavy_tail,
-        adjoint = HeavyTailAdjoint
-    );
+    ref_kernel!(RefSoftplus, OpKind::Softplus, "softplus", [x]; {
+        Ok(vec![output_like(&x, softplus(&x))])
+    }, adjoint = SoftplusAdjoint);
+    ref_kernel!(RefSigmoid, OpKind::Sigmoid, "sigmoid", [x]; {
+        Ok(vec![output_like(&x, sigmoid(&x))])
+    }, adjoint = SigmoidAdjoint);
+    ref_kernel!(RefHeavyTail, OpKind::HeavyTail, "heavy_tail", [x]; {
+        Ok(vec![output_like(&x, heavy_tail(&x))])
+    }, adjoint = HeavyTailAdjoint);
 
     ref_grad!(GeluAdjoint, "gelu", [g]; [x], {
         Ok(vec![output_like(&x, gelu_grad(&x, &g))])
     },
     doc = "GELU 反向：`grad_x = gout·(0.5(1+erf(x/√2)) + x·e^{−x²/2}/√(2π))`，saved 为输入 `x`。");
 
-    /// 因果一维卷积参考内核：`x [L, Cin]`、`w [Cout, Cin, K]`、可选 `bias [Cout]`。
-    pub(crate) struct RefConv1dCausal;
-
-    impl ReferenceKernel for RefConv1dCausal {
-        fn kind(&self) -> OpKind {
-            OpKind::Conv1dCausal
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x, w, bias @ ..] = inputs else {
-                return Err(arity("conv1d_causal", 3, inputs.len()));
-            };
-            let x = read_view::<E>(x)?;
-            let w = read_view::<E>(w)?;
-            let bias = bias.first().map(read_view::<E>).transpose()?;
-            let (dims, out) = conv1d_causal(&x, &w, bias.as_ref())?;
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(Conv1dCausalAdjoint))
-        }
-    }
+    ref_kernel!(RefConv1dCausal, OpKind::Conv1dCausal, "conv1d_causal", [x, w, bias: rest]; {
+        let bias = bias.first().map(read_view::<E>).transpose()?;
+        Ok(vec![conv1d_causal(&x, &w, bias.as_ref())?])
+    }, adjoint = Conv1dCausalAdjoint,
+    doc = "因果一维卷积参考内核：`x [L, Cin]`、`w [Cout, Cin, K]`、可选 `bias [Cout]`。");
 
     ref_grad!(Conv1dCausalAdjoint, "conv1d_causal", [g]; [x, w, bias: rest], {
         let bias = bias.first().map(read_view::<E>).transpose()?;
@@ -3821,36 +3472,10 @@ mod kernels {
     doc = "Conv1dCausal 反向：saved `[x, w, bias?]`；梯度 `[gout]`；"
         "返回同序 `[dx, dw, db?]`，bias 槽随前向可选。");
 
-    /// 选择性状态空间扫描参考内核：六槽 `[x, delta, a, b, c, d]`，形状见 [`ssm_scan`]。
-    pub(crate) struct RefSsmScan;
-
-    impl ReferenceKernel for RefSsmScan {
-        fn kind(&self) -> OpKind {
-            OpKind::SsmScan
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x, delta, a, b, c, d] = inputs else {
-                return Err(arity("ssm_scan", 6, inputs.len()));
-            };
-            let x = read_view::<E>(x)?;
-            let delta = read_view::<E>(delta)?;
-            let a = read_view::<E>(a)?;
-            let b = read_view::<E>(b)?;
-            let c = read_view::<E>(c)?;
-            let d = read_view::<E>(d)?;
-            let (dims, out) = ssm_scan(&x, &delta, &a, &b, &c, &d)?;
-            Ok(vec![write_view(&dims, &out, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(SsmScanAdjoint))
-        }
-    }
+    ref_kernel!(RefSsmScan, OpKind::SsmScan, "ssm_scan", [x, delta, a, b, c, d]; {
+        Ok(vec![ssm_scan(&x, &delta, &a, &b, &c, &d)?])
+    }, adjoint = SsmScanAdjoint,
+    doc = "选择性状态空间扫描参考内核：六槽 `[x, delta, a, b, c, d]`，形状见 [`ssm_scan`]。");
 
     ref_grad!(SsmScanAdjoint, "ssm_scan", [g]; [x, delta, a, b, c, d], {
         let grads = ssm_scan_grad(&x, &delta, &a, &b, &c, &d, &g)?;
@@ -3862,46 +3487,15 @@ mod kernels {
     doc = "SsmScan 反向：saved 六槽 `[x, delta, a, b, c, d]`；梯度 `[gout]`；"
         "返回同序 `[dx, ddelta, da, db, dc, dd]`。");
 
-    /// Mamba-3 MIMO 梯形三项扫描参考内核：十一槽 `[state, x, xproj, b, b_prev, x_prev,
-    /// c, a, dt, trap, d]`，输出 `[new_state, out_r]`；形状见 [`mimo_scan`]。
-    pub(crate) struct RefMimoScan;
-
-    impl ReferenceKernel for RefMimoScan {
-        fn kind(&self) -> OpKind {
-            OpKind::MimoScan
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d] = inputs else {
-                return Err(arity("mimo_scan", 11, inputs.len()));
-            };
-            let state = read_view::<E>(state)?;
-            let x = read_view::<E>(x)?;
-            let xproj = read_view::<E>(xproj)?;
-            let b = read_view::<E>(b)?;
-            let b_prev = read_view::<E>(b_prev)?;
-            let x_prev = read_view::<E>(x_prev)?;
-            let c = read_view::<E>(c)?;
-            let a = read_view::<E>(a)?;
-            let dt = read_view::<E>(dt)?;
-            let trap = read_view::<E>(trap)?;
-            let d = read_view::<E>(d)?;
-            let ((st_dims, st), (out_dims, out)) = mimo_scan(
-                &state, &x, &xproj, &b, &b_prev, &x_prev, &c, &a, &dt, &trap, &d,
-            )?;
-            let st_view = write_view(&st_dims, &st, ctx.device())?;
-            let out_view = write_view(&out_dims, &out, ctx.device())?;
-            Ok(vec![st_view, out_view])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(MimoScanAdjoint))
-        }
-    }
+    ref_kernel!(RefMimoScan, OpKind::MimoScan, "mimo_scan",
+        [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d]; {
+        let (st, out) = mimo_scan(
+            &state, &x, &xproj, &b, &b_prev, &x_prev, &c, &a, &dt, &trap, &d,
+        )?;
+        Ok(vec![st, out])
+    }, adjoint = MimoScanAdjoint,
+    doc = "Mamba-3 MIMO 梯形三项扫描参考内核：十一槽 `[state, x, xproj, b, b_prev, x_prev, "
+        "c, a, dt, trap, d]`，输出 `[new_state, out_r]`；形状见 [`mimo_scan`]。");
 
     ref_grad!(MimoScanAdjoint, "mimo_scan", [gs, go];
         [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d], {
@@ -3919,74 +3513,23 @@ mod kernels {
     doc = "MimoScan 反向：saved 十一槽 `[state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d]`；"
         "梯度双槽 `[g_state, g_out]`；返回同序十一槽梯度。");
 
-    /// RoPE 成对旋转参考内核（交错 pairwise，SISO 口径）：五槽
-    /// `[q, k, angle_state, angle_proj, dt]`，输出 `[q_out, k_out, angle_new]`；形状见 [`rope`]。
-    pub(crate) struct RefRopePairwise;
+    ref_kernel!(RefRopePairwise, OpKind::RoPE, "rope",
+        [q, k, angle_state, angle_proj, dt]; {
+        let (q_out, k_out, angle_new) =
+            rope(&q, &k, &angle_state, &angle_proj, &dt, true, false)?;
+        Ok(vec![into_output(q_out), into_output(k_out), into_output(angle_new)])
+    }, adjoint = RopeAdjoint { pairwise: true },
+    doc = "RoPE 成对旋转参考内核（交错 pairwise，SISO 口径）：五槽 `[q, k, angle_state, "
+        "angle_proj, dt]`，输出 `[q_out, k_out, angle_new]`；形状见 [`rope`]。");
 
-    impl ReferenceKernel for RefRopePairwise {
-        fn kind(&self) -> OpKind {
-            OpKind::RoPE
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [q, k, angle_state, angle_proj, dt] = inputs else {
-                return Err(arity("rope", 5, inputs.len()));
-            };
-            let q = read_view::<E>(q)?;
-            let k = read_view::<E>(k)?;
-            let angle_state = read_view::<E>(angle_state)?;
-            let angle_proj = read_view::<E>(angle_proj)?;
-            let dt = read_view::<E>(dt)?;
-            let (q_out, k_out, angle_new) =
-                rope(&q, &k, &angle_state, &angle_proj, &dt, true, false)?;
-            let qv = write_view(&q_out.dims, &q_out.elems, ctx.device())?;
-            let kv = write_view(&k_out.dims, &k_out.elems, ctx.device())?;
-            let av = write_view(&angle_new.dims, &angle_new.elems, ctx.device())?;
-            Ok(vec![qv, kv, av])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(RopeAdjoint { pairwise: true }))
-        }
-    }
-
-    /// RoPE 成对旋转参考内核（halved 半段配对，MIMO 口径）：槽序与输出同 [`RefRopePairwise`]。
-    pub(crate) struct RefRopeHalved;
-
-    impl ReferenceKernel for RefRopeHalved {
-        fn kind(&self) -> OpKind {
-            OpKind::RoPE
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [q, k, angle_state, angle_proj, dt] = inputs else {
-                return Err(arity("rope", 5, inputs.len()));
-            };
-            let q = read_view::<E>(q)?;
-            let k = read_view::<E>(k)?;
-            let angle_state = read_view::<E>(angle_state)?;
-            let angle_proj = read_view::<E>(angle_proj)?;
-            let dt = read_view::<E>(dt)?;
-            let (q_out, k_out, angle_new) =
-                rope(&q, &k, &angle_state, &angle_proj, &dt, false, false)?;
-            let qv = write_view(&q_out.dims, &q_out.elems, ctx.device())?;
-            let kv = write_view(&k_out.dims, &k_out.elems, ctx.device())?;
-            let av = write_view(&angle_new.dims, &angle_new.elems, ctx.device())?;
-            Ok(vec![qv, kv, av])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(RopeAdjoint { pairwise: false }))
-        }
-    }
+    ref_kernel!(RefRopeHalved, OpKind::RoPE, "rope",
+        [q, k, angle_state, angle_proj, dt]; {
+        let (q_out, k_out, angle_new) =
+            rope(&q, &k, &angle_state, &angle_proj, &dt, false, false)?;
+        Ok(vec![into_output(q_out), into_output(k_out), into_output(angle_new)])
+    }, adjoint = RopeAdjoint { pairwise: false },
+    doc = "RoPE 成对旋转参考内核（halved 半段配对，MIMO 口径）：槽序与输出同 "
+        "[`RefRopePairwise`]。");
 
     /// RoPE 反向：saved `[q, k, angle_state, angle_proj, dt]`；梯度 `[gq, gk, gang]`；
     /// 返回同序 `[dq, dk, dstate, dproj, ddt]`。`pairwise` 对齐前向布局。
@@ -4053,99 +3596,32 @@ mod kernels {
         Ok(vec![dqv, dkv, dsv, dpv, dtv])
     }
 
-    /// 段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 `[lo, hi)` 连续副本。
-    pub(crate) struct RefSplit;
+    ref_kernel!(RefSplit, OpKind::Split, "split", [x, bounds: raw]; {
+        let [axis, lo, hi] = read_ids(bounds)?[..] else {
+            return Err(FrameError::InvalidState(
+                "split bounds must be [axis, lo, hi]".into(),
+            ));
+        };
+        Ok(vec![into_output(split_slice(&x, axis, lo, hi)?)])
+    }, adjoint = SplitAdjoint,
+    doc = "段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 "
+        "`[lo, hi)` 连续副本。");
 
-    impl ReferenceKernel for RefSplit {
-        fn kind(&self) -> OpKind {
-            OpKind::Split
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x, bounds] = inputs else {
-                return Err(arity("split", 2, inputs.len()));
-            };
-            let ids = read_ids(bounds)?;
-            let [axis, lo, hi] = ids[..] else {
-                return Err(FrameError::InvalidState(
-                    "split bounds must be [axis, lo, hi]".into(),
-                ));
-            };
-            let src = read_view::<E>(x)?;
-            let out = split_slice(&src, axis, lo, hi)?;
-            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(SplitAdjoint))
-        }
-    }
-
-    /// MIMO 秩投影参考内核：`[x, weight]`，方向由 `x` 秩决定（展开 3D→4D / 压缩 4D→3D）。
-    pub(crate) struct RefMimoRankProj;
-
-    impl ReferenceKernel for RefMimoRankProj {
-        fn kind(&self) -> OpKind {
-            OpKind::MimoRankProj
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [x, weight] = inputs else {
-                return Err(arity("mimo_rank_proj", 2, inputs.len()));
-            };
-            let x = read_view::<E>(x)?;
-            let w = read_view::<E>(weight)?;
-            let out = mimo_rank_proj(&x, &w)?;
-            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(MimoRankProjAdjoint))
-        }
-    }
+    ref_kernel!(RefMimoRankProj, OpKind::MimoRankProj, "mimo_rank_proj", [x, weight]; {
+        Ok(vec![into_output(mimo_rank_proj(&x, &weight)?)])
+    }, adjoint = MimoRankProjAdjoint,
+    doc = "MIMO 秩投影参考内核：`[x, weight]`，方向由 `x` 秩决定（展开 3D→4D / 压缩 4D→3D）。");
 
     ref_grad!(MimoRankProjAdjoint, "mimo_rank_proj", [g]; [x, w], {
         let (gx, gw) = mimo_rank_proj_grad(&g, &x, &w)?;
         Ok(vec![into_output(gx), into_output(gw)])
     }, doc = "MIMO 秩投影反向：按 `x` 秩分派两态梯度（展开 3D / 压缩 4D）。");
 
-    /// MIMO 门控压缩参考内核：四槽 `[out_r, z, zproj, oproj]`，输出 `[out]`；形状见
-    /// [`mimo_gate`]。z 秩展开 → SiLU 门控 → `mimo_o` 沿秩压缩。
-    pub(crate) struct RefMimoGate;
-
-    impl ReferenceKernel for RefMimoGate {
-        fn kind(&self) -> OpKind {
-            OpKind::MimoGate
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [out_r, z, zproj, oproj] = inputs else {
-                return Err(arity("mimo_gate", 4, inputs.len()));
-            };
-            let out_r = read_view::<E>(out_r)?;
-            let z = read_view::<E>(z)?;
-            let zproj = read_view::<E>(zproj)?;
-            let oproj = read_view::<E>(oproj)?;
-            let out = mimo_gate(&out_r, &z, &zproj, &oproj)?;
-            Ok(vec![write_view(&out.dims, &out.elems, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(MimoGateAdjoint))
-        }
-    }
+    ref_kernel!(RefMimoGate, OpKind::MimoGate, "mimo_gate", [out_r, z, zproj, oproj]; {
+        Ok(vec![into_output(mimo_gate(&out_r, &z, &zproj, &oproj)?)])
+    }, adjoint = MimoGateAdjoint,
+    doc = "MIMO 门控压缩参考内核：四槽 `[out_r, z, zproj, oproj]`，输出 `[out]`；形状见 "
+        "[`mimo_gate`]。z 秩展开 → SiLU 门控 → `mimo_o` 沿秩压缩。");
 
     ref_grad!(MimoGateAdjoint, "mimo_gate", [g]; [out_r, z, zproj, oproj], {
         let grads = mimo_gate_grad(&g, &out_r, &z, &zproj, &oproj)?;
@@ -4157,33 +3633,10 @@ mod kernels {
     doc = "MimoGate 反向：saved 四槽 `[out_r, z, zproj, oproj]`；梯度 `[gout]`；"
         "返回同序 `[dout_r, dz, dzproj, doproj]`。");
 
-    /// 两端点线性混合参考内核：`[trap, cur, prev] → trap·cur + (1−trap)·prev`。
-    pub(crate) struct RefTrapMix;
-
-    impl ReferenceKernel for RefTrapMix {
-        fn kind(&self) -> OpKind {
-            OpKind::TrapMix
-        }
-
-        fn run_typed<E: HostScalar>(
-            &self,
-            inputs: &[TensorView],
-            ctx: &dyn ExecutionContext,
-        ) -> Result<Vec<TensorView>> {
-            let [trap, cur, prev] = inputs else {
-                return Err(arity("trap_mix", 3, inputs.len()));
-            };
-            let trap = read_view::<E>(trap)?;
-            let cur = read_view::<E>(cur)?;
-            let prev = read_view::<E>(prev)?;
-            let out = trap_mix(&trap, &cur, &prev)?;
-            Ok(vec![write_view(&out.0, &out.1, ctx.device())?])
-        }
-
-        fn adjoint(&self) -> Option<Box<dyn Adjoint>> {
-            Some(Box::new(TrapMixAdjoint))
-        }
-    }
+    ref_kernel!(RefTrapMix, OpKind::TrapMix, "trap_mix", [trap, cur, prev]; {
+        Ok(vec![trap_mix(&trap, &cur, &prev)?])
+    }, adjoint = TrapMixAdjoint,
+    doc = "两端点线性混合参考内核：`[trap, cur, prev] → trap·cur + (1−trap)·prev`。");
 }
 
 mod bridge {
