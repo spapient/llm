@@ -487,8 +487,9 @@ impl ShardWorker {
 
 impl Drop for BoundShardedKernel {
     fn drop(&mut self) {
-        let workers = std::mem::take(&mut self.workers); // 先丢 job 通道通知退出
+        let workers = std::mem::take(&mut self.workers);
         for worker in workers {
+            drop(worker.job); // 先丢 job 通道通知退出（worker 阻塞在 recv，须先于 join）
             let _ = worker.handle.join();
         }
     }

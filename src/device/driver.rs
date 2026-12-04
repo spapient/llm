@@ -1598,14 +1598,15 @@ mod native {
                 }
             }
 
-            /// 取一块 ≥`bytes` 的空闲槽；池空则现场分配（调用方保证已选卡）。
+            /// 取一块字节数精确相等的空闲槽；池空则现场分配（调用方保证已选卡）。
+            /// 不按 `≥` 出借：`DevBuf::upload/download` 要求长度与分配严格一致。
             /// 返回 `Ok(None)` 表示桥缺 alloc 符号（与 [`DevBuf::alloc`] 同语义）。
             fn acquire(&self, bridge: &Bridge, bytes: usize) -> Result<Option<DevBuf>> {
                 let mut free = self
                     .free
                     .lock()
                     .map_err(|_| FrameError::InvalidState("native buf pool poisoned".into()))?;
-                if let Some(pos) = free.iter().position(|buf| buf.bytes >= bytes) {
+                if let Some(pos) = free.iter().position(|buf| buf.bytes == bytes) {
                     return Ok(Some(free.remove(pos)));
                 }
                 drop(free);
