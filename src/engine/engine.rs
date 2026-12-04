@@ -134,10 +134,24 @@ impl Engine {
     /// 不回退占位袋掩盖缺件 / 格式错。
     fn load_bag(archive: &NnArchive) -> Result<WeightBag> {
         match config::weight_source() {
-            Some(config::WeightSource::File(path)) => crate::format::read_file(&path),
-            Some(config::WeightSource::Remote(url)) => crate::format::read_lazy_remote(&url),
+            Some(config::WeightSource::File(path)) => {
+                Self::decorate(crate::format::read_file(&path)?)
+            }
+            Some(config::WeightSource::Shard(index)) => {
+                Self::decorate(crate::format::read_shard_pack(&index)?)
+            }
+            Some(config::WeightSource::Remote(url)) => {
+                Self::decorate(crate::format::read_lazy_remote(&url)?)
+            }
             None => reference_bag(archive),
         }
+    }
+
+    /// 真实装载袋先套命名过滤 / 改名，再套适配链（转置 / 列切片），落到仓内蓝图路径与形状口径。
+    /// 参考占位袋已是蓝图口径，不经此映射；映射后的缺条目 / 形状不符仍由装配器对账上抛。
+    fn decorate(bag: WeightBag) -> Result<WeightBag> {
+        let named = config::naming_config().apply(&bag)?;
+        config::adapter_config().apply(&named)
     }
 
     /// 主机占位总显存：档案未回填 `memory_bytes` 探测值时使用；实测探测留 P2。

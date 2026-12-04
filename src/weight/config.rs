@@ -115,11 +115,13 @@ impl LazyConfig {
 
 /// 权重档案来源：装配期据此选 [`crate::format`] 装载门面；未配置时走全 1.0 参考占位袋。
 ///
-/// 本地整包与远程 URL 为装配期直连来源；多分片索引与远程分片表归后续装配轮接入。
+/// 本地整包 / 分片索引与远程 URL 为装配期直连来源；远程分片表归后续装配轮接入。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightSource {
     /// 本地整包权重档案路径（整包 / 惰性由档案 lazy 策略定）。
     File(std::path::PathBuf),
+    /// 本地多分片索引路径：读索引 → 逐分片整包读入 → 按清单归并对账。
+    Shard(std::path::PathBuf),
     /// 远程权重档案 URL（Range 惰性装载）。
     Remote(String),
 }
@@ -449,7 +451,7 @@ fn parse_naming(base: &Table, over: &Table) -> Result<NamingConfig> {
 
 /// 解析权重来源段；段缺省或无 `kind` 即 `None`（装配回退参考占位袋）。
 ///
-/// `file` 必填 `path`，`remote` 必填 `url`；未知 kind 或缺字段在装载期拒绝。
+/// `file` / `shard` 必填 `path`，`remote` 必填 `url`；未知 kind 或缺字段在装载期拒绝。
 fn parse_source(base: &Table, over: &Table) -> Result<Option<WeightSource>> {
     reject_unknown(over, SOURCE_KEYS, "weight source")?;
     let table = if over.is_empty() { base } else { over };
@@ -457,9 +459,13 @@ fn parse_source(base: &Table, over: &Table) -> Result<Option<WeightSource>> {
         return Ok(None);
     };
     match kind.as_str() {
-        "file" => {
+        "file" | "shard" => {
             let path = required_str(table, "path", "weight source")?;
-            Ok(Some(WeightSource::File(std::path::PathBuf::from(path))))
+            let source = match kind.as_str() {
+                "shard" => WeightSource::Shard(std::path::PathBuf::from(path)),
+                _ => WeightSource::File(std::path::PathBuf::from(path)),
+            };
+            Ok(Some(source))
         }
         "remote" => {
             let url = required_str(table, "url", "weight source")?;
@@ -579,6 +585,16 @@ mod tests {
         ));
     });
 
+    crate::rstest!(weight_archive_source_shard_index, [] {
+        let cfg = assemble("[source]\nkind = \"shard\"\npath = \"index.json\"\n")
+            .expect("分片索引来源装配");
+        let source = cfg.source.expect("source");
+        assert!(matches!(
+            &source,
+            WeightSource::Shard(p) if p.as_os_str() == "index.json"
+        ));
+    });
+
     crate::rstest!(weight_archive_source_remote_url, [] {
         let cfg = assemble("[source]\nkind = \"remote\"\nurl = \"https://example/c.bin\"\n")
             .expect("远程来源装配");
@@ -595,6 +611,7 @@ mod tests {
 
     crate::rstest!(weight_archive_source_rejects_missing_field, [] {
         assert!(assemble("[source]\nkind = \"file\"\n").is_err());
+        assert!(assemble("[source]\nkind = \"shard\"\n").is_err());
         assert!(assemble("[source]\nkind = \"remote\"\n").is_err());
     });
 
