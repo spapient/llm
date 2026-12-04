@@ -4,12 +4,15 @@
 //! 登记，非法转移回 [`FrameError::InvalidState`]。每条 peer 槽独立 [`Mutex`]：同 peer 收发
 //! 串行，不同 peer 槽互不阻塞。本层只装配流与收发信封；通信器后端见 [`super::protocol`]。
 //! 跨进程集合协商握手为后续适配点，不编伪聚合数值。无第三方 RPC / FFI 依赖。
+//!
+//! 前置件豁免：服务端 TCP 端 / 鉴权 / 限流件已由传输层 loopback 对拍覆盖，命令轴
+//! `serve` 已登记，推理 service 的模型 / 分词器档案装配与集合通信握手链接线后移除本豁免。
 
-// 连接矩阵与服务端传输件先行对拍覆盖；CLI 生产入口装配接线后移除本豁免。
 #![allow(dead_code)]
 
 use super::wire::{
-    chunked_terminator, encode_chunk, read_http_request, Envelope, HttpResponse, MessageKind,
+    chunked_terminator, encode_chunk, read_http_request, Envelope, HttpRequest, HttpResponse,
+    MessageKind,
 };
 use llm::api::contract::Result;
 use llm::engine::sampler::SamplingConfig;
@@ -19,11 +22,11 @@ use llm::std::coord::{lock_mutex, validate_peer, validate_rank_world};
 use llm::std::error::FrameError;
 use llm::std::json::{self, Json};
 use llm::std::stream::{read_prefixed, write_all, write_prefixed};
-use llm::std::toml::{Table, Value};
+use llm::std::toml::{load_table, Table, Value};
 use llm::std::wire::{Cursor, Writer};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 // ── 连接状态机与矩阵 ─────────────────────────────────────────────────────────
 
@@ -539,6 +542,10 @@ pub struct ServeConfig {
     pub port: u16,
     pub max_tokens: usize,
     pub stream: bool,
+    /// 鉴权令牌；`None` 或空串表示不校验 bearer。
+    pub api_key: Option<String>,
+    /// 并发连接上限；`0` 表示不限流。
+    pub max_connections: usize,
 }
 
 impl Default for ServeConfig {
@@ -548,6 +555,8 @@ impl Default for ServeConfig {
             port: 8080,
             max_tokens: 512,
             stream: true,
+            api_key: None,
+            max_connections: 0,
         }
     }
 }
@@ -568,7 +577,14 @@ impl Config for ServeConfig {
     }
 }
 
-const SERVE_KEYS: &[&str] = &["host", "port", "max_tokens", "stream"];
+const SERVE_KEYS: &[&str] = &[
+    "host",
+    "port",
+    "max_tokens",
+    "stream",
+    "api_key",
+    "max_connections",
+];
 
 impl ServeConfig {
     /// 从档案表装配；白名单外键在解析期拒绝，装配后过不变量校验。
@@ -599,19 +615,122 @@ impl ServeConfig {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(default.stream);
+        let api_key = table
+            .get("api_key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|value| !value.is_empty());
+        let max_connections = table
+            .get("max_connections")
+            .and_then(Value::as_integer)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(default.max_connections);
         let config = Self {
             host,
             port,
             max_tokens,
             stream,
+            api_key,
+            max_connections,
         };
         config.validate()?;
         Ok(config)
     }
 
+    /// 随仓档案装配：`serve.toml` 基线 → `llm.toml` `[serve]` 段覆写，叠加后过不变量校验。
+    pub fn load_shipped() -> Result<Self> {
+        let paths = llm::meta::archive_paths();
+        let serve_path = paths
+            .serve
+            .to_str()
+            .ok_or_else(|| FrameError::Format("serve archive path is not utf-8".into()))?;
+        let llm_path = paths
+            .llm
+            .to_str()
+            .ok_or_else(|| FrameError::Format("llm archive path is not utf-8".into()))?;
+        let mut table = load_table(serve_path)?;
+        if let Some(overlay) = load_table(llm_path)?.get("serve").and_then(Value::as_table) {
+            for (key, value) in overlay {
+                table.insert(key.clone(), value.clone());
+            }
+        }
+        Self::from_table(&table)
+    }
+
     /// `host:port` 监听地址串。
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// 鉴权闸门：静态配置令牌；未配置时放行全部连接。
+struct AuthGate {
+    required: Option<String>,
+}
+
+impl AuthGate {
+    fn from_config(config: &ServeConfig) -> Self {
+        Self {
+            required: config.api_key.clone(),
+        }
+    }
+
+    /// 校验 HTTP `Authorization` 头；接受 `Bearer <token>` 前缀，裸令牌直通比对。
+    fn check(&self, header: Option<&str>) -> Result<()> {
+        match (&self.required, header) {
+            (Some(required), Some(header)) => {
+                let provided = header.strip_prefix("Bearer ").unwrap_or(header);
+                if provided == required {
+                    Ok(())
+                } else {
+                    Err(FrameError::InvalidState(
+                        "unauthorized: token mismatch".into(),
+                    ))
+                }
+            }
+            (Some(_), None) => Err(FrameError::InvalidState(
+                "unauthorized: missing bearer token".into(),
+            )),
+            (None, _) => Ok(()),
+        }
+    }
+}
+
+/// 并发连接计数闸门；`0` 上限表示不限流。许可证 drop 时自动归还计数。
+struct ConnLimiter {
+    max: usize,
+    active: Mutex<usize>,
+}
+
+impl ConnLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            active: Mutex::new(0),
+        }
+    }
+
+    /// 取一条连接许可证；超上限返回限流错误。
+    fn acquire(&self) -> Result<ConnPermit<'_>> {
+        let mut active = lock_mutex(self.active.lock())?;
+        if self.max > 0 && *active >= self.max {
+            return Err(FrameError::InvalidState("connection limit reached".into()));
+        }
+        *active += 1;
+        Ok(ConnPermit { limiter: self })
+    }
+}
+
+/// 连接许可证：生命周期内占用一个并发槽，drop 归还计数。
+struct ConnPermit<'a> {
+    limiter: &'a ConnLimiter,
+}
+
+impl Drop for ConnPermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.limiter.active.lock() {
+            *active = active.saturating_sub(1);
+        }
     }
 }
 
@@ -702,11 +821,13 @@ impl InferenceService for EngineService {
 
 // ── 推理服务 TCP 端 ───────────────────────────────────────────────────────────
 
-/// 推理服务 TCP 端：绑定监听地址，持有服务端口实例，按连接处理请求。
+/// 推理服务 TCP 端：绑定监听地址，经互斥锁共享服务端口，按连接派发处理。
 pub struct TcpServer<S: InferenceService> {
     config: ServeConfig,
     listener: TcpListener,
-    service: S,
+    service: Arc<Mutex<S>>,
+    gate: AuthGate,
+    limiter: ConnLimiter,
 }
 
 impl<S: InferenceService> TcpServer<S> {
@@ -715,9 +836,11 @@ impl<S: InferenceService> TcpServer<S> {
         let listener = TcpListener::bind(config.bind_addr())
             .map_err(|e| FrameError::Internal(format!("serve bind: {e}")))?;
         Ok(Self {
+            gate: AuthGate::from_config(&config),
+            limiter: ConnLimiter::new(config.max_connections),
             config,
             listener,
-            service,
+            service: Arc::new(Mutex::new(service)),
         })
     }
 
@@ -728,8 +851,42 @@ impl<S: InferenceService> TcpServer<S> {
             .map_err(|e| FrameError::Internal(format!("serve addr: {e}")))
     }
 
+    /// 接受下一条连接（阻塞）。
+    pub fn accept(&self) -> Result<TcpStream> {
+        self.listener
+            .accept()
+            .map(|(stream, _)| stream)
+            .map_err(|e| FrameError::Internal(format!("serve accept: {e}")))
+    }
+
+    /// accept 循环：取限流许可证 → 协议探测 → 作用域线程派发；连接级错误不中断主循环。
+    pub fn serve(&self) -> Result<()> {
+        std::thread::scope(|scope| loop {
+            let stream = self.accept()?;
+            let permit = match self.limiter.acquire() {
+                Ok(permit) => permit,
+                Err(_) => continue,
+            };
+            scope.spawn(move || {
+                let _permit = permit;
+                if let Err(err) = self.handle(stream) {
+                    let _ = err;
+                }
+            });
+        })
+    }
+
+    /// 单连接入口：peek 首行判别 HTTP/1.1 与前缀帧两通道。
+    fn handle(&self, mut stream: TcpStream) -> Result<()> {
+        if looks_http(&stream) {
+            self.handle_http(&mut stream)
+        } else {
+            self.handle_stream(&mut stream)
+        }
+    }
+
     /// 处理一条已建连流：读请求帧 → 服务端口 → 按配置下发同步响应帧或逐片段帧。
-    pub fn handle_stream(&mut self, stream: &mut TcpStream) -> Result<()> {
+    pub fn handle_stream(&self, stream: &mut TcpStream) -> Result<()> {
         let payload = read_prefixed(stream)?;
         let (mut req, consumed) = GenerateRequest::decode(&payload)?;
         if consumed != payload.len() {
@@ -740,27 +897,39 @@ impl<S: InferenceService> TcpServer<S> {
         // 服务端上限兜底：单请求生成长度不超过部署档 max_tokens，避免失控回路。
         req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
 
+        let mut service = lock_mutex(self.service.lock())?;
         if self.config.stream {
             let mut chunks: Vec<StreamChunk> = Vec::new();
-            self.service.stream(&req, &mut |chunk| chunks.push(chunk))?;
+            service.stream(&req, &mut |chunk| chunks.push(chunk))?;
             for chunk in &chunks {
                 write_prefixed(stream, &chunk.encode())?;
             }
         } else {
-            let resp = self.service.generate(&req)?;
+            let resp = service.generate(&req)?;
             write_prefixed(stream, &resp.encode())?;
         }
         Ok(())
     }
 
-    /// 处理一条 HTTP/1.1 连接：读请求 → JSON 映射 → 服务端口 → SSE 流帧或 JSON 同步响应。
-    /// 与前缀帧入口 [`handle_stream`](Self::handle_stream) 并列，协议选型由上层入口决定，不做帧型自动探测。
-    pub fn handle_http(&mut self, stream: &mut TcpStream) -> Result<()> {
+    /// 处理一条 HTTP/1.1 连接：鉴权 → JSON 映射 → 服务端口 → SSE 流帧或 JSON 同步响应。
+    pub fn handle_http(&self, stream: &mut TcpStream) -> Result<()> {
         let request = read_http_request(stream)?;
+        if self.gate.check(authorization(&request)).is_err() {
+            let head = HttpResponse {
+                status: 401,
+                reason: "UNAUTHORIZED".into(),
+                headers: vec![("www-authenticate".into(), "Bearer".into())],
+                body: Vec::new(),
+            };
+            write_all(stream, &head.encode())?;
+            return Ok(());
+        }
+
         let mut req = GenerateRequest::from_json(&request.body)?;
         // 服务端上限兜底：单请求生成长度不超过部署档 max_tokens，避免失控回路。
         req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
 
+        let mut service = lock_mutex(self.service.lock())?;
         if self.config.stream {
             let head = HttpResponse {
                 status: 200,
@@ -773,14 +942,14 @@ impl<S: InferenceService> TcpServer<S> {
             };
             write_all(stream, &head.encode())?;
             let mut chunks: Vec<StreamChunk> = Vec::new();
-            self.service.stream(&req, &mut |chunk| chunks.push(chunk))?;
+            service.stream(&req, &mut |chunk| chunks.push(chunk))?;
             for chunk in &chunks {
                 let frame = chunk.encode_sse();
                 write_all(stream, &encode_chunk(frame.as_bytes()))?;
             }
             write_all(stream, chunked_terminator())?;
         } else {
-            let resp = self.service.generate(&req)?;
+            let resp = service.generate(&req)?;
             let head = HttpResponse {
                 status: 200,
                 reason: "OK".into(),
@@ -791,13 +960,28 @@ impl<S: InferenceService> TcpServer<S> {
         }
         Ok(())
     }
+}
 
-    /// 接受下一条连接（阻塞）；accept 循环与并发派发留 P2 适配点。
-    pub fn accept(&self) -> Result<TcpStream> {
-        self.listener
-            .accept()
-            .map(|(stream, _)| stream)
-            .map_err(|e| FrameError::Internal(format!("serve accept: {e}")))
+/// 取 HTTP `Authorization` 头值（大小写不敏感）。
+fn authorization(request: &HttpRequest) -> Option<&str> {
+    request
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.as_str())
+}
+
+/// peek 首行判别 HTTP/1.1：首段为 HTTP 方法词即走 HTTP 通道；前缀帧首段为大端长度，不匹配。
+fn looks_http(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 8];
+    match stream.peek(&mut buf) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => {
+            let head = String::from_utf8_lossy(&buf);
+            ["GET", "POST", "PUT", "DELETE"]
+                .iter()
+                .any(|method| head.starts_with(method))
+        }
     }
 }
 
@@ -1171,6 +1355,61 @@ mod tests {
         assert_eq!(tokens, vec![1, 1]);
     });
 
+    llm::rstest!(tcp_http_rejects_missing_bearer_with_401, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
+        let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body.as_bytes());
+
+        let handle = std::thread::spawn(move || -> Result<HttpResponse> {
+            write_all(&mut client, &request)?;
+            read_http_response(&mut client)
+        });
+        server.handle_http(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.status, 401);
+    });
+
+    llm::rstest!(tcp_http_accepts_valid_bearer_token, [] {
+        let _guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let config = ServeConfig {
+            stream: false,
+            port: 0,
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let mut server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (mut client, mut server_stream) = loopback_pair();
+
+        let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
+        let head = format!(
+            "POST /generate HTTP/1.1\r\nauthorization: Bearer secret\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body.as_bytes());
+
+        let handle = std::thread::spawn(move || -> Result<HttpResponse> {
+            write_all(&mut client, &request)?;
+            read_http_response(&mut client)
+        });
+        server.handle_http(&mut server_stream).expect("handle");
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.status, 200);
+    });
+
     llm::rstest!(tcp_http_stream_emits_chunked_sse_frames, [] {
         let _guard = NET_LOCK.lock().unwrap();
         let engine = test_engine();
@@ -1419,6 +1658,8 @@ mod tests {
             port = 9090
             max_tokens = 256
             stream = false
+            api_key = "secret"
+            max_connections = 4
             "#,
         )
         .expect("toml");
@@ -1427,6 +1668,8 @@ mod tests {
         assert_eq!(config.port, 9090);
         assert_eq!(config.max_tokens, 256);
         assert!(!config.stream);
+        assert_eq!(config.api_key.as_deref(), Some("secret"));
+        assert_eq!(config.max_connections, 4);
         assert_eq!(config.bind_addr(), "127.0.0.1:9090");
     });
 
@@ -1457,6 +1700,48 @@ mod tests {
     llm::rstest!(serve_config_rejects_port_out_of_range, [] {
         let table = parse(r#"port = 70000"#).expect("toml");
         assert!(ServeConfig::from_table(&table).is_err());
+    });
+
+    llm::rstest!(auth_open_when_no_key_configured, [] {
+        let gate = AuthGate::from_config(&ServeConfig::default());
+        assert!(gate.check(None).is_ok());
+        assert!(gate.check(Some("Bearer x")).is_ok());
+    });
+
+    llm::rstest!(auth_accepts_bearer_and_raw_token, [] {
+        let config = ServeConfig {
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let gate = AuthGate::from_config(&config);
+        assert!(gate.check(Some("Bearer secret")).is_ok());
+        assert!(gate.check(Some("secret")).is_ok());
+    });
+
+    llm::rstest!(auth_rejects_missing_and_wrong_token, [] {
+        let config = ServeConfig {
+            api_key: Some("secret".into()),
+            ..Default::default()
+        };
+        let gate = AuthGate::from_config(&config);
+        assert!(gate.check(None).is_err());
+        let err = gate.check(Some("Bearer wrong")).expect_err("mismatch");
+        assert!(matches!(err, FrameError::InvalidState(_)));
+    });
+
+    llm::rstest!(limiter_rejects_when_full_and_releases_on_drop, [] {
+        let limiter = ConnLimiter::new(1);
+        let permit = limiter.acquire().expect("first slot");
+        assert!(limiter.acquire().is_err());
+        drop(permit);
+        assert!(limiter.acquire().is_ok());
+    });
+
+    llm::rstest!(limiter_zero_is_unlimited, [] {
+        let limiter = ConnLimiter::new(0);
+        let a = limiter.acquire().expect("one");
+        let _b = limiter.acquire().expect("two");
+        drop(a);
     });
 
     // ── 引擎服务适配 ────────────────────────────────────────────────────────

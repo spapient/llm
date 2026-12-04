@@ -58,6 +58,8 @@ const DEFAULT_LLM: &str = ".cargo/llm.toml";
 const DEFAULT_NN: &str = ".cargo/nn/nn.toml";
 /// 层族登记与模块树元数据档案（族名 ↔ 注册表键、enabled、默认 attrs）。
 const DEFAULT_MODULE: &str = ".cargo/nn/module.toml";
+/// 推理服务部署档档案（监听地址 / 生成长度上限 / 流式 / 鉴权 / 连接上限）。
+const DEFAULT_SERVE: &str = ".cargo/serve.toml";
 
 /// 仓根目录：主 crate 清单目录即仓根；外部成员经本层入口取绝对路径，不各自回溯 manifest。
 fn workspace_root() -> &'static Path {
@@ -94,6 +96,8 @@ pub struct ArchivePaths {
     pub nn: PathBuf,
     /// 层族登记与模块树元数据档案绝对路径。
     pub module: PathBuf,
+    /// 推理服务部署档档案绝对路径。
+    pub serve: PathBuf,
 }
 
 /// 从 `[package.metadata.paths]` 段取键；缺失或非字符串回退约定相对路径。
@@ -124,6 +128,7 @@ impl ArchivePaths {
             llm: root.join(pick_path(paths, "llm_archive", DEFAULT_LLM)),
             nn: root.join(pick_path(paths, "nn_archive", DEFAULT_NN)),
             module: root.join(pick_path(paths, "module_archive", DEFAULT_MODULE)),
+            serve: root.join(pick_path(paths, "serve_archive", DEFAULT_SERVE)),
         }
     }
 

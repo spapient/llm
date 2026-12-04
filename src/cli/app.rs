@@ -8,6 +8,8 @@ use llm::profile::{ProfileConfig, TensorSpec};
 use llm::{FrameError, Result};
 use std::collections::HashMap;
 
+use super::transport::ServeConfig;
+
 /// 处理器上下文：入口按命令需要装载画像后下发；处理器经 [`Ctx::profile`] 取只读引用。
 pub struct Ctx<'a> {
     /// 已装载画像；声明需要画像的命令才会填 `Some`。
@@ -202,6 +204,25 @@ pub fn list_compress(ctx: &Ctx) -> Result<()> {
         workers(parallel.max_workers())
     );
     Ok(())
+}
+
+/// 启动推理服务：装载并校验部署档。模型 / 分词器档案装配链接通后，在此绑定服务端口并起
+/// accept 循环；本轮服务协议面（HTTP / 前缀帧 / 鉴权 / 限流）由传输层 loopback 对拍闭环。
+pub fn serve(_ctx: &Ctx) -> Result<()> {
+    let config = ServeConfig::load_shipped()?;
+    let connections = match config.max_connections {
+        0 => "unlimited".to_owned(),
+        limit => limit.to_string(),
+    };
+    println!(
+        "serve: bind {} stream={} max_tokens={} connections={connections}",
+        config.bind_addr(),
+        yes_no(config.stream),
+        config.max_tokens
+    );
+    Err(FrameError::NotImplemented(
+        "serve: model/tokenizer archive assembly pending wiring",
+    ))
 }
 
 /// 字符串条目渲染为逗号分隔串；空清单落空串，供设备 / 精度 / 指令集集合并列复用。

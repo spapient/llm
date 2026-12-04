@@ -38,6 +38,8 @@ pub enum Handler {
     Kernels,
     /// 打印帧校验与块级并行编解码预算。
     Compress,
+    /// 装配部署档并启动推理服务（HTTP / 前缀帧）。
+    Serve,
 }
 
 /// 子命令目录；顺序即 help/list 输出顺序。
@@ -95,6 +97,12 @@ pub const COMMANDS: &[Command] = &[
         summary: "print frame checksum and block-level parallel codec budget",
         handler: Handler::Compress,
         needs_profile: true,
+    },
+    Command {
+        id: "serve",
+        summary: "start inference service over HTTP and framed channels",
+        handler: Handler::Serve,
+        needs_profile: false,
     },
 ];
 
@@ -205,6 +213,12 @@ mod tests {
     rstest!(parse_named_command_hits_table, [] {
         let selection = parse(vec!["devices".to_owned()]).expect("command known");
         assert_eq!(selection.command.expect("hit").handler, Handler::Devices);
+    });
+
+    rstest!(parse_serve_command_hits_table, [] {
+        let selection = parse(vec!["serve".to_owned()]).expect("command known");
+        assert_eq!(selection.command.expect("hit").handler, Handler::Serve);
+        assert!(!selection.command.expect("hit").needs_profile);
     });
 
     rstest!(parse_global_flags_alongside_command, [] {

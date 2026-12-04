@@ -104,6 +104,7 @@ fn handler_for(handler: Handler) -> Action {
         Handler::Firmwares => app::list_firmwares,
         Handler::Kernels => app::list_kernels,
         Handler::Compress => app::list_compress,
+        Handler::Serve => app::serve,
     }
 }
 
