@@ -27,7 +27,8 @@ fn run(args: Vec<String>) -> i32 {
     // 与阶段表内 `audit`（`cargo audit` 安全审计）区分：仅带 `--json` 时进入度量采集器。
     if args.first().map(String::as_str) == Some("audit") && args.iter().any(|a| a == "--json") {
         let write = args.iter().any(|a| a == "--write");
-        return audit::run(write);
+        let cov = args.iter().any(|a| a == "--cov");
+        return audit::run(write, cov);
     }
     if let Err(reason) = Runner::registry_health() {
         eprintln!("internal registry inconsistency: {reason}");

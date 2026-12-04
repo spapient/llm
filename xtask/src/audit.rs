@@ -723,6 +723,423 @@ fn duplication(reports: &[FileReport]) -> (usize, usize) {
     (clusters, duplicated)
 }
 
+/// scan_structural 的 split_prod_test 口径：`#[cfg(test)]` 后首个含 `mod`/`fn` 词且带 `{` 的行
+/// 开启测试段，深度回落到开启行深度即闭合。与 scan_gaps 的 test_flags 口径不同（结构同构对齐此版）。
+fn split_prod_test(lines: &[String]) -> Vec<bool> {
+    let mut is_test = vec![false; lines.len()];
+    let mut depth = 0i32;
+    let mut pending = false;
+    let mut test_depth: Option<i32> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("#[cfg(test)]") {
+            pending = true;
+        }
+        let depth_before = depth;
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if pending
+            && (find_boundary(line, "mod").is_some() || find_boundary(line, "fn").is_some())
+            && line.contains('{')
+        {
+            test_depth = Some(depth_before);
+            pending = false;
+        }
+        if let Some(td) = test_depth {
+            if depth > td || (depth == td && !line.contains('{')) {
+                is_test[idx] = true;
+            }
+            if depth <= td && idx > 0 {
+                is_test[idx] = true;
+                test_depth = None;
+            }
+        }
+    }
+    is_test
+}
+
+/// 去注释/字符串（scan_structural strip_comments_strings 口径）：注释删除（行注释保留 `\n`、
+/// 块注释含换行全删），字符串/raw/char 字面量替换为等长空格；fn 体提取与行号锚点与此口径一致。
+fn strip_keep_len(src: &str) -> String {
+    let mut out = Vec::with_capacity(src.len());
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < b.len() {
+                i += 2;
+            }
+        } else if c == b'r' && i + 1 < b.len() && (b[i + 1] == b'#' || b[i + 1] == b'"') {
+            // raw string r"..." / r#"..."#：等长空格
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                j += 1;
+                let mut k = j;
+                while k < b.len() {
+                    if b[k] == b'"' {
+                        let mut h = 0;
+                        let mut t = k + 1;
+                        while t < b.len() && b[t] == b'#' {
+                            h += 1;
+                            t += 1;
+                        }
+                        if h == hashes {
+                            k = t;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                out.extend(std::iter::repeat_n(b' ', k - i));
+                i = k;
+                continue;
+            }
+            out.push(b' ');
+            i += 1;
+        } else if c == b'"' {
+            out.push(b' ');
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    out.push(b' ');
+                    i += 1;
+                    if i < b.len() {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push(b' ');
+                i += 1;
+            }
+            if i < b.len() {
+                out.push(b' ');
+                i += 1;
+            }
+        } else if c == b'\'' {
+            // char 字面量 `'x'` / `'\n'` / `'\\'`：等长空格（含前后引号，长度守恒）。
+            let mut i2 = i + 1;
+            if i2 < b.len() && b[i2] == b'\\' {
+                i2 += 1;
+            }
+            if i2 < b.len() {
+                i2 += 1;
+            }
+            if i2 < b.len() && b[i2] == b'\'' {
+                i2 += 1;
+                out.extend(std::iter::repeat_n(b' ', i2 - i));
+                i = i2;
+                continue;
+            }
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 结构 token 归一化白名单（scan_structural KEYWORDS 同表）。
+const STRUCT_KEYWORDS: &[&str] = &[
+    "fn", "let", "mut", "if", "else", "match", "for", "while", "loop", "return", "impl", "self",
+    "Self", "struct", "enum", "trait", "where", "pub", "use", "mod", "crate", "super", "as", "in",
+    "ref", "const", "static", "unsafe", "move", "dyn", "async", "await", "Some", "None", "Ok",
+    "Err", "true", "false", "break", "continue", "type", "extern", "cfg", "feature", "test",
+];
+
+/// 结构 token 归一化（scan_structural norm_tokens 口径）：标识符→关键字保留/其他→`I`，数字→`N`，
+/// `::`/`->`/`=>` 与单符号保留，空白跳过。
+fn norm_tokens(code: &str) -> Vec<String> {
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let is_ident_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let j = i;
+            while i < b.len() && is_ident_byte(b[i]) {
+                i += 1;
+            }
+            let w = &code[j..i];
+            out.push(if STRUCT_KEYWORDS.contains(&w) {
+                w.to_owned()
+            } else {
+                "I".to_owned()
+            });
+        } else if c.is_ascii_digit() {
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            out.push("N".to_owned());
+        } else if b[i..].starts_with(b"::") {
+            out.push("::".to_owned());
+            i += 2;
+        } else if b[i..].starts_with(b"->") {
+            out.push("->".to_owned());
+            i += 2;
+        } else if b[i..].starts_with(b"=>") {
+            out.push("=>".to_owned());
+            i += 2;
+        } else if b"[-+*/%<>=!&|^.,;:(){}[]]".contains(&c) {
+            out.push((c as char).to_string());
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 5-gram shingle 集合（FNV-1a；hash 仅作桶索引，Jaccard 用精确集合运算，与 Python hash 种子无关）。
+fn shingles(toks: &[String], k: usize) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    if toks.len() >= k {
+        for w in toks.windows(k) {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for t in w {
+                for byte in t.bytes() {
+                    h ^= byte as u64;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+                h ^= 0xff;
+            }
+            out.insert(h);
+        }
+    }
+    out
+}
+
+/// 提取 fn 签名名（scan_structural extract_fns 正则口径：pub/pub(x)/const/async/unsafe/extern "abi" 前缀）。
+fn fn_sig_name(line: &str) -> Option<String> {
+    let mut t = line.trim_start();
+    if let Some(rest) = t.strip_prefix("pub") {
+        t = rest.trim_start();
+        if t.starts_with('(') {
+            t = t[t.find(')')? + 1..].trim_start();
+        }
+    }
+    for kw in ["const ", "async ", "unsafe "] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            t = rest.trim_start();
+        }
+    }
+    if let Some(rest) = t.strip_prefix("extern ") {
+        let rest = rest.trim_start();
+        t = if rest.starts_with('"') {
+            rest[rest.find('"')? + 1..].trim_start()
+        } else {
+            rest
+        };
+    }
+    let rest = t.strip_prefix("fn ")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// 提取 fn 体行号区间（1-based 含头尾；与 Python extract_fns 同口径，fn 行无 `{` 时吞到文件尾）。
+fn extract_fns(lines: &[String]) -> Vec<(String, usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(name) = fn_sig_name(&lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut depth = 0i32;
+        let mut started = false;
+        let mut j = i;
+        let mut body = String::new();
+        while j < lines.len() {
+            depth += lines[j].matches('{').count() as i32 - lines[j].matches('}').count() as i32;
+            if lines[j].contains('{') {
+                started = true;
+            }
+            body.push_str(&lines[j]);
+            body.push('\n');
+            if started && depth <= 0 {
+                break;
+            }
+            j += 1;
+        }
+        out.push((name, i + 1, j + 1, body));
+        i = j + 1;
+    }
+    out
+}
+
+/// M2 结构同构簇（scan_structural §2 口径）：归一化 5-gram Jaccard≥0.80、体长≥10 行、tok≥40、
+/// tok 比≥0.6、同文件相邻 <3 行过滤。返回 (簇数, 预计可消行, 簇锚点)。
+fn structural_clusters(reports: &[FileReport]) -> (usize, usize, Vec<String>) {
+    struct Fn {
+        file: String,
+        name: String,
+        start: usize,
+        end: usize,
+        lines: usize,
+        toks: usize,
+        sh: HashSet<u64>,
+    }
+    let mut fns: Vec<Fn> = Vec::new();
+    for report in reports {
+        let rel = &report.path;
+        let scannable = rel.starts_with("src/")
+            || rel.starts_with("testkit/")
+            || rel.starts_with("xtask/")
+            || rel.starts_with("agent/");
+        if !scannable {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(rel) else {
+            continue;
+        };
+        let stripped = strip_keep_len(&text);
+        let mut lines: Vec<String> = stripped.lines().map(str::to_owned).collect();
+        let flags = split_prod_test(&lines);
+        for (no, is_test) in flags.iter().enumerate() {
+            if *is_test {
+                lines[no] = String::new();
+            }
+        }
+        for (name, start, end, body) in extract_fns(&lines) {
+            let toks = norm_tokens(&body);
+            if toks.len() < 40 {
+                continue;
+            }
+            let sh = shingles(&toks, 5);
+            fns.push(Fn {
+                file: rel.clone(),
+                name,
+                start,
+                end,
+                lines: end - start + 1,
+                toks: toks.len(),
+                sh,
+            });
+        }
+    }
+    let mut idx: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (k, f) in fns.iter().enumerate() {
+        for h in &f.sh {
+            idx.entry(*h).or_default().push(k);
+        }
+    }
+    let mut pairs: HashSet<(usize, usize)> = HashSet::new();
+    for ks in idx.values() {
+        if ks.len() > 40 {
+            continue;
+        }
+        for a in 0..ks.len() {
+            for b in a + 1..ks.len() {
+                pairs.insert((ks[a], ks[b]));
+            }
+        }
+    }
+    let mut edges: Vec<(f64, usize, usize)> = Vec::new();
+    for &(a, b) in &pairs {
+        let (fa, fb) = (&fns[a], &fns[b]);
+        let (min_t, max_t) = (fa.toks.min(fb.toks), fa.toks.max(fb.toks));
+        if (min_t as f64 / max_t as f64) < 0.6 {
+            continue;
+        }
+        if fa.file == fb.file && (fa.start as isize - fb.start as isize).abs() < 3 {
+            continue;
+        }
+        let inter = fa.sh.intersection(&fb.sh).count();
+        let union = fa.sh.len() + fb.sh.len() - inter;
+        let sim = inter as f64 / union as f64;
+        if sim >= 0.80 {
+            edges.push((sim, a, b));
+        }
+    }
+    let mut parent: Vec<usize> = (0..fns.len()).collect();
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut x = x;
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for &(_, a, b) in &edges {
+        let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    let mut roots: HashSet<usize> = HashSet::new();
+    for &(_, a, _) in &edges {
+        roots.insert(find(&mut parent, a));
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (k, _) in fns.iter().enumerate() {
+        let r = find(&mut parent, k);
+        if roots.contains(&r) {
+            groups.entry(r).or_default().push(k);
+        }
+    }
+    let mut ranked: Vec<Vec<usize>> = groups.into_values().collect();
+    ranked.sort_by_key(|g| {
+        let min_lines = g.iter().map(|&k| fns[k].lines).min().unwrap_or(0);
+        std::cmp::Reverse((g.len() - 1) * min_lines)
+    });
+    let mut savable = 0usize;
+    let mut sites = Vec::new();
+    for g in &ranked {
+        let min_lines = g.iter().map(|&k| fns[k].lines).min().unwrap_or(0);
+        let gain = (g.len() - 1) * min_lines.saturating_sub(6);
+        savable += gain;
+        let members = g
+            .iter()
+            .map(|&k| {
+                format!(
+                    "{}:{}-{} {}",
+                    fns[k].file, fns[k].start, fns[k].end, fns[k].name
+                )
+            })
+            .collect::<Vec<_>>();
+        sites.push(format!(
+            "{{\"size\": {}, \"min_lines\": {}, \"savable\": {}, \"members\": [{}]}}",
+            g.len(),
+            min_lines,
+            gain,
+            members
+                .iter()
+                .map(|m| format!("\"{m}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    (ranked.len(), savable, sites)
+}
+
 /// M3：pub 名被 ≥2 个非定义文件以标识符词边界引用，计入 shared；比率为 shared/total。
 /// 词边界判定（前后非字母数字/下划线），不做子串包含，避免同族拼接寄生命中。
 fn reuse(reports: &[FileReport]) -> (usize, usize) {
@@ -752,6 +1169,202 @@ fn reuse(reports: &[FileReport]) -> (usize, usize) {
         }
     }
     (shared, defined.len())
+}
+
+/// pub 项定义体行数：fn 用括号配平（以 `;` 结尾的 fn 声明计 1 行），struct/enum/trait/const 同括号配平。
+fn item_span_lines(lines: &[String], start: usize) -> usize {
+    let line = &lines[start];
+    if fn_sig_name(line).is_some() && !line.contains('{') && line.trim_end().ends_with(';') {
+        return 1;
+    }
+    let mut depth = 0i32;
+    let mut started = false;
+    for (j, l) in lines.iter().enumerate().skip(start) {
+        depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+        if l.contains('{') {
+            started = true;
+        }
+        if started && depth <= 0 {
+            return j - start + 1;
+        }
+    }
+    1
+}
+
+/// M3 R_q：被 ≥2 个独立消费点共享的 pub 项体行数。
+/// 独立消费点 = 除定义文件外、生产段词边界引用该名的文件所属模块（首段目录）去重后 ≥2。
+/// "从不同公开入口/后端可达"的语义可达性留 P2 调用图分析，建尺阶段以模块级引用近似（诚实口径）。
+/// 返回 (r_q 行数, 锚点列表)。
+fn rq_analysis(reports: &[FileReport]) -> (usize, Vec<String>) {
+    struct PubItem {
+        file: String,
+        line: usize,
+        name: String,
+        lines: usize,
+    }
+    let mut items: Vec<PubItem> = Vec::new();
+    let mut name_set: HashSet<String> = HashSet::new();
+    for report in reports {
+        let Ok(text) = std::fs::read_to_string(&report.path) else {
+            continue;
+        };
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let flags = test_flags(&lines);
+        for (i, line) in lines.iter().enumerate() {
+            if flags[i] {
+                continue;
+            }
+            let Some(name) = pub_item_name(line) else {
+                continue;
+            };
+            let span = item_span_lines(&lines, i);
+            name_set.insert(name.clone());
+            items.push(PubItem {
+                file: report.path.clone(),
+                line: i + 1,
+                name,
+                lines: span,
+            });
+        }
+    }
+    // 消费点：全仓生产段 stripped 行 idents → 名字 → 文件集合（一次遍历，仅 pub 名入表）。
+    let mut consumers: HashMap<String, HashSet<String>> = HashMap::new();
+    for report in reports {
+        let Ok(text) = std::fs::read_to_string(&report.path) else {
+            continue;
+        };
+        let flags = test_flags(&text.lines().map(str::to_owned).collect::<Vec<_>>());
+        let stripped = strip_comments_strings(&text);
+        for (i, line) in stripped.lines().enumerate() {
+            if flags.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            for tok in idents(line) {
+                if name_set.contains(tok) {
+                    consumers
+                        .entry(tok.to_owned())
+                        .or_default()
+                        .insert(report.path.clone());
+                }
+            }
+        }
+    }
+    let mut rq_lines = 0usize;
+    let mut anchors = Vec::new();
+    for item in &items {
+        let mut mods: HashSet<String> = HashSet::new();
+        if let Some(files) = consumers.get(&item.name) {
+            for f in files {
+                if f == &item.file {
+                    continue;
+                }
+                mods.insert(module_of(Path::new(f)));
+            }
+        }
+        if mods.len() >= 2 {
+            rq_lines += item.lines;
+            let mut ml: Vec<String> = mods.into_iter().collect();
+            ml.sort();
+            anchors.push(format!(
+                "{}:{}:{} (lines={}, consumers=[{}])",
+                item.file,
+                item.line,
+                item.name,
+                item.lines,
+                ml.join(",")
+            ));
+        }
+    }
+    (rq_lines, anchors)
+}
+
+/// 采集 coverage（llvm-cov 独立慢路径）：`cargo llvm-cov --json --summary-only`，
+/// 结果按 HEAD 短哈希缓存到 `target/audit/coverage-<head>.json`；失败返回 None，
+/// 不阻塞默认审计路径（采集器不 spawn 门禁的既有约定不变，`--cov` 显式开启才跑）。
+fn coverage_lines_branches() -> Option<(f64, f64)> {
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let cache = format!("target/audit/coverage-{head}.json");
+    let text = if let Ok(t) = std::fs::read_to_string(&cache) {
+        t
+    } else {
+        let out = std::process::Command::new("cargo")
+            .args(["llvm-cov", "--json", "--summary-only"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let t = String::from_utf8_lossy(&out.stdout).into_owned();
+        let _ = std::fs::create_dir_all("target/audit");
+        let _ = std::fs::write(&cache, &t);
+        t
+    };
+    parse_codecov_totals(&text)
+}
+
+/// 解析 codecov.json：`files[].summary.lines/branches` 的 covered/count 加权聚合百分比。
+fn parse_codecov_totals(text: &str) -> Option<(f64, f64)> {
+    let mut lines_cov = 0usize;
+    let mut lines_tot = 0usize;
+    let mut br_cov = 0usize;
+    let mut br_tot = 0usize;
+    // 简易 JSON 提取：定位每个 `"summary"` 对象内的 lines/branches 的 covered/count。
+    let mut rest = text;
+    while let Some(pos) = rest.find("\"lines\"") {
+        rest = &rest[pos..];
+        if let Some((cov, tot)) = covered_count(rest) {
+            lines_cov += cov;
+            lines_tot += tot;
+        }
+        rest = &rest[6..];
+    }
+    rest = text;
+    while let Some(pos) = rest.find("\"branches\"") {
+        rest = &rest[pos..];
+        if let Some((cov, tot)) = covered_count(rest) {
+            br_cov += cov;
+            br_tot += tot;
+        }
+        rest = &rest[9..];
+    }
+    if lines_tot == 0 && br_tot == 0 {
+        return None;
+    }
+    let l = if lines_tot > 0 {
+        lines_cov as f64 * 100.0 / lines_tot as f64
+    } else {
+        0.0
+    };
+    let b = if br_tot > 0 {
+        br_cov as f64 * 100.0 / br_tot as f64
+    } else {
+        0.0
+    };
+    Some((l, b))
+}
+
+/// 在 `"lines"/"branches"` 键后的小对象里找 `covered`/`count` 数值（限 256 字符窗口）。
+fn covered_count(s: &str) -> Option<(usize, usize)> {
+    let window = &s[..s.len().min(256)];
+    let end = window.find('}')?;
+    let obj = &window[..end];
+    let val = |key: &str| -> Option<usize> {
+        let pos = obj.find(key)?;
+        let tail = &obj[pos + key.len()..];
+        let tail = tail.trim_start();
+        let tail = tail.strip_prefix(':')?.trim_start();
+        tail.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    Some((val("\"covered\"")?, val("\"count\"")?))
 }
 
 /// M4：跨层反向引用边与依赖环数；返回计数、环数与反向边清单（from 模块 → to 模块）。
@@ -810,7 +1423,8 @@ fn dfs_cycle<'a>(
 }
 
 /// 汇总一次扫描，返回序列化为 JSON 的字符串与各维度计数。
-pub fn run(write: bool) -> i32 {
+/// `with_cov`：显式开启 llvm-cov coverage 采集（慢路径，带 HEAD 缓存；默认关闭不阻塞审计）。
+pub fn run(write: bool, with_cov: bool) -> i32 {
     let mut files = Vec::new();
     for root in ROOTS {
         collect_rs(Path::new(root), &mut files);
@@ -821,6 +1435,37 @@ pub fn run(write: bool) -> i32 {
     let blanks = reports.iter().map(|r| r.blanks).sum::<usize>();
     let comments = reports.iter().map(|r| r.comments).sum::<usize>();
     let (clusters, duplicated) = duplication(&reports);
+    let (structural_n, structural_savable, structural_sites) = structural_clusters(&reports);
+    let (rq_lines, rq_items) = rq_analysis(&reports);
+    let rq_ratio = if code == 0 {
+        0.0
+    } else {
+        rq_lines as f64 / code as f64
+    };
+    let cov = if with_cov {
+        coverage_lines_branches()
+    } else {
+        None
+    };
+    let by_layer: Vec<(i32, usize)> = {
+        let mut acc: HashMap<i32, usize> = HashMap::new();
+        for r in &reports {
+            *acc.entry(r.layer).or_insert(0) += r.code;
+        }
+        let mut v: Vec<(i32, usize)> = acc.into_iter().collect();
+        v.sort_by_key(|(l, _)| *l);
+        v
+    };
+    let pub_per_crate: Vec<(String, usize)> = {
+        let mut acc: HashMap<String, usize> = HashMap::new();
+        for r in &reports {
+            let k = r.path.split('/').next().unwrap_or("?").to_owned();
+            *acc.entry(k).or_insert(0) += r.pub_items.len();
+        }
+        let mut v: Vec<(String, usize)> = acc.into_iter().collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
+        v
+    };
     let (shared, total_pub) = reuse(&reports);
     let (cross, cycles, cross_edges) = architecture(&reports);
     let prod_unwrap_expect = reports.iter().map(|r| r.prod_unwrap_expect).sum::<usize>();
@@ -913,6 +1558,16 @@ pub fn run(write: bool) -> i32 {
         undocumented_pub,
         untested_pub,
         dead_pub,
+        structural_n,
+        structural_savable,
+        structural_sites,
+        rq_lines,
+        rq_ratio,
+        rq_items,
+        cov.map(|(l, _)| l),
+        cov.map(|(_, b)| b),
+        by_layer,
+        pub_per_crate,
     );
 
     if write {
@@ -986,6 +1641,16 @@ fn serde_json(
     undocumented_pub: usize,
     untested_pub: Vec<String>,
     dead_pub: Vec<String>,
+    structural_n: usize,
+    structural_savable: usize,
+    structural_sites: Vec<String>,
+    rq_lines: usize,
+    rq_ratio: f64,
+    rq_items: Vec<String>,
+    cov_lines: Option<f64>,
+    cov_branches: Option<f64>,
+    by_layer: Vec<(i32, usize)>,
+    pub_per_crate: Vec<(String, usize)>,
 ) -> String {
     let dispatch_n = string_dispatch.len();
     let dispatch_sites = string_dispatch
@@ -1003,6 +1668,29 @@ fn serde_json(
     let dead_sites = dead_pub
         .iter()
         .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let structural_sites_json = structural_sites.join(", ");
+    let rq_n = rq_items.len();
+    let rq_sites = rq_items
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fmt_cov = |v: Option<f64>| match v {
+        Some(x) => format!("{x:.2}"),
+        None => "null".to_owned(),
+    };
+    let cov_lines_json = fmt_cov(cov_lines);
+    let cov_branches_json = fmt_cov(cov_branches);
+    let layer_json = by_layer
+        .iter()
+        .map(|(l, n)| format!("{{\"layer\": {l}, \"lines\": {n}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let crate_json = pub_per_crate
+        .iter()
+        .map(|(k, n)| format!("{{\"crate\": \"{k}\", \"pub_items\": {n}}}"))
         .collect::<Vec<_>>()
         .join(", ");
     let concerns = multi_concern
@@ -1034,7 +1722,7 @@ fn serde_json(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"test\": {test_code}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"string_dispatch\": {dispatch_n}, \"string_dispatch_sites\": [{dispatch_sites}], \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count}, \"undocumented_pub\": {undocumented_pub}, \"untested_pub\": {untested_n}, \"untested_pub_sites\": [{untested_sites}], \"dead_pub\": {dead_n}, \"dead_pub_sites\": [{dead_sites}] }}\n}}",
+        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"test\": {test_code}, \"by_layer\": [{layer_json}], \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4}, \"structural_clusters\": {structural_n}, \"structural_savable_lines\": {structural_savable}, \"structural_sites\": [{structural_sites_json}] }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4}, \"r_q_lines\": {rq_lines}, \"r_q_ratio\": {rq_ratio:.4}, \"r_q_items\": {rq_n}, \"r_q_sites\": [{rq_sites}] }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"pub_per_crate\": [{crate_json}], \"string_dispatch\": {dispatch_n}, \"string_dispatch_sites\": [{dispatch_sites}], \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"coverage_lines\": {cov_lines_json}, \"coverage_branches\": {cov_branches_json}, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count}, \"undocumented_pub\": {undocumented_pub}, \"untested_pub\": {untested_n}, \"untested_pub_sites\": [{untested_sites}], \"dead_pub\": {dead_n}, \"dead_pub_sites\": [{dead_sites}] }}\n}}",
         day = chrono_day(),
     )
 }
@@ -1239,5 +1927,104 @@ mod tests {
         assert_eq!(concern_mask("unsafe fn alloc(&self) -> *mut u8 {"), 4);
         assert_eq!(concern_mask("pub struct Bridge { unsafe extern \"C\" fn go(); }"), 1 | 4);
         assert_eq!(concern_mask("fn plain() {}"), 0);
+    });
+
+    rstest!(norm_tokens_keyword_ident_number_symbol, [] {
+        let toks = norm_tokens("fn add(a: f32, n: usize) -> f32 { a + n as f32 }");
+        assert_eq!(
+            toks,
+            vec!["fn", "I", "(", "I", ":", "I", ",", "I", ":", "I", ")",
+                 "->", "I", "{", "I", "+", "I", "as", "I", "}"]
+        );
+        assert_eq!(norm_tokens("let x = 1.5; let y = 0x2;"), {
+            // 数字字面量（含小数点）归一为 N；0x 十六进制前缀按 N+ident 拆（与 Python TOK 同近似）。
+            vec!["let", "I", "=", "N", ";", "let", "I", "=", "N", "I", ";"]
+        });
+        assert_eq!(norm_tokens("a::b -> c"), vec!["I", "::", "I", "->", "I"]);
+    });
+
+    rstest!(strip_keep_len_deletes_comments_keeps_string_len, [] {
+        // 口径对齐 Python：行注释删内容保留换行，块注释含换行全删，字符串/char 等长空格。
+        let src = "let a = \"x\"; // c\nlet b = 'y';\n/* block\ncomment */\nlet z = 1;";
+        let out = strip_keep_len(src);
+        // 行注释自 `/` 起删，注释前的空格保留（与 Python 同口径）。
+        assert_eq!(out, "let a =    ; \nlet b =    ;\n\nlet z = 1;");
+        assert!(!out.contains("\"x\"") && !out.contains("block"));
+    });
+
+    rstest!(split_prod_test_marks_and_recovers, [] {
+        let lines: Vec<String> = vec![
+            "pub fn a() {}".into(),
+            "#[cfg(test)]".into(),
+            "mod tests {".into(),
+            "    #[test]".into(),
+            "    fn t() { assert!(true); }".into(),
+            "}".into(),
+            "pub fn b() {}".into(),
+        ];
+        let flags = split_prod_test(&lines);
+        assert!(!flags[0] && !flags[6]);
+        assert!(flags[2] && flags[4]);
+    });
+
+    rstest!(extract_fns_nested_and_decl, [] {
+        let lines: Vec<String> = vec![
+            "pub fn outer(x: i32) -> i32 {".into(),
+            "    fn inner(y: i32) -> i32 { y + 1 }".into(),
+            "    inner(x)".into(),
+            "}".into(),
+            "fn decl(y: i32);".into(),
+            "pub fn after() {}".into(),
+        ];
+        let fns = extract_fns(&lines);
+        assert_eq!(fns[0].0, "outer");
+        assert_eq!(fns[0], ("outer".to_string(), 1, 4, "pub fn outer(x: i32) -> i32 {\n    fn inner(y: i32) -> i32 { y + 1 }\n    inner(x)\n}\n".to_string()));
+        // fn 声明无 `{`：与 Python 同口径吞到文件尾（第 2 个 fn 不再单独提取）。
+        assert_eq!(fns.len(), 2);
+        assert_eq!(fns[1].0, "decl");
+    });
+
+    rstest!(item_span_lines_fn_decl_and_struct, [] {
+        let lines: Vec<String> = vec![
+            "pub fn foo(".into(),
+            "    a: i32,".into(),
+            ") -> i32 {".into(),
+            "    a".into(),
+            "}".into(),
+        ];
+        assert_eq!(item_span_lines(&lines, 0), 5);
+        assert_eq!(item_span_lines(&["fn decl(a: i32);".to_string()], 0), 1);
+        let s: Vec<String> = vec![
+            "pub struct A {".into(),
+            "    x: i32,".into(),
+            "}".into(),
+        ];
+        assert_eq!(item_span_lines(&s, 0), 3);
+    });
+
+    rstest!(shingles_similar_bodies_intersect, [] {
+        // 同构体（仅标识符不同）：归一化后 shingle 交集应为全集。
+        let a = norm_tokens("fn f(x: f32) -> f32 { let y = x * x; y }");
+        let b = norm_tokens("fn g(p: f32) -> f32 { let q = p * p; q }");
+        let (sa, sb) = (shingles(&a, 5), shingles(&b, 5));
+        assert_eq!(sa, sb);
+    });
+
+    rstest!(covered_count_parses_codecov_summary, [] {
+        assert_eq!(
+            covered_count(r#"{"lines":{"count":10,"covered":8,"percent":80.0}}"#),
+            Some((8, 10))
+        );
+        assert_eq!(
+            covered_count(r#"{"branches":{"covered":3,"count":12,"percent":25.0}}"#),
+            Some((3, 12))
+        );
+        // 合成 codecov.json 全量解析：加权聚合 lines 与 branches。
+        let text = r#"{"coverage":{"report_type":"codecov"},"files":[
+            {"filename":"a.rs","summary":{"lines":{"count":10,"covered":8,"percent":80.0},"branches":{"count":4,"covered":1,"percent":25.0}}},
+            {"filename":"b.rs","summary":{"lines":{"count":20,"covered":5,"percent":25.0},"branches":{"count":6,"covered":3,"percent":50.0}}}]}"#;
+        let (l, b) = parse_codecov_totals(text).unwrap();
+        assert!((l - 13.0 / 30.0 * 100.0).abs() < 1e-9, "lines={l}");
+        assert!((b - 4.0 / 10.0 * 100.0).abs() < 1e-9, "branches={b}");
     });
 }
