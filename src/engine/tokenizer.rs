@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{extract, extract_array, reject_unknown, Table};
+use crate::std::toml::{extract, extract_array, load_table, reject_unknown, Table, Value};
 
 /// 分词器端口：文本 ↔ token id。具体 BPE / 词表实现为适配点。
 pub trait Tokenizer: Send + Sync {
@@ -38,6 +38,40 @@ impl TokenizerConfig {
             eos: extract(table, "eos"),
             unk: extract(table, "unk"),
         })
+    }
+
+    /// 随仓档案装配：`tokenizer.toml` 基线 → `llm.toml` `[tokenizer]` 段覆写，叠加后过白名单校验。
+    pub fn load_shipped() -> Result<Self> {
+        let paths = crate::meta::archive_paths();
+        let tok_path = paths
+            .tokenizer
+            .to_str()
+            .ok_or_else(|| FrameError::Format("tokenizer archive path is not utf-8".into()))?;
+        let llm_path = paths
+            .llm
+            .to_str()
+            .ok_or_else(|| FrameError::Format("llm archive path is not utf-8".into()))?;
+        let mut table = load_table(tok_path)?;
+        if let Some(overlay) = load_table(llm_path)?
+            .get("tokenizer")
+            .and_then(Value::as_table)
+        {
+            for (key, value) in overlay {
+                table.insert(key.clone(), value.clone());
+            }
+        }
+        Self::from_table(&table)
+    }
+
+    /// 与模型词表对账：piece 数必须等于模型 vocab；装配期不一致拒绝，避免 id 越界前向。
+    pub fn reconcile_vocab(&self, model_vocab: usize) -> Result<()> {
+        if self.pieces.len() != model_vocab {
+            return Err(FrameError::InvalidState(format!(
+                "tokenizer: vocab {} does not match model vocab {model_vocab}",
+                self.pieces.len()
+            )));
+        }
+        Ok(())
     }
 
     /// 装配校验词表：非空、条目唯一、特殊 id 落在词表内，产出分词器。
@@ -232,5 +266,15 @@ mod tests {
     crate::rstest!(lookup_is_send_sync, [] {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<LookupTokenizer>();
+    });
+
+    crate::rstest!(shipped_tokenizer_archive_loads_reference_vocab, [] {
+        let config = TokenizerConfig::load_shipped().expect("load shipped tokenizer");
+        assert_eq!(config.pieces.len(), 16);
+        assert_eq!(config.eos, Some(1));
+        assert_eq!(config.unk, Some(0));
+        config.reconcile_vocab(16).expect("vocab matches model");
+        let err = config.reconcile_vocab(12).expect_err("mismatch rejected");
+        assert!(matches!(err, FrameError::InvalidState(_)));
     });
 }

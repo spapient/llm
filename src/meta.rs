@@ -58,6 +58,8 @@ const DEFAULT_LLM: &str = ".cargo/llm.toml";
 const DEFAULT_NN: &str = ".cargo/nn/nn.toml";
 /// 层族登记与模块树元数据档案（族名 ↔ 注册表键、enabled、默认 attrs）。
 const DEFAULT_MODULE: &str = ".cargo/nn/module.toml";
+/// 分词器词表档案（piece 条目 / eos / unk；下标即 token id）。
+const DEFAULT_TOKENIZER: &str = ".cargo/tokenizer.toml";
 /// 推理服务部署档档案（监听地址 / 生成长度上限 / 流式 / 鉴权 / 连接上限）。
 const DEFAULT_SERVE: &str = ".cargo/serve.toml";
 
@@ -96,6 +98,8 @@ pub struct ArchivePaths {
     pub nn: PathBuf,
     /// 层族登记与模块树元数据档案绝对路径。
     pub module: PathBuf,
+    /// 分词器词表档案绝对路径。
+    pub tokenizer: PathBuf,
     /// 推理服务部署档档案绝对路径。
     pub serve: PathBuf,
 }
@@ -128,6 +132,7 @@ impl ArchivePaths {
             llm: root.join(pick_path(paths, "llm_archive", DEFAULT_LLM)),
             nn: root.join(pick_path(paths, "nn_archive", DEFAULT_NN)),
             module: root.join(pick_path(paths, "module_archive", DEFAULT_MODULE)),
+            tokenizer: root.join(pick_path(paths, "tokenizer_archive", DEFAULT_TOKENIZER)),
             serve: root.join(pick_path(paths, "serve_archive", DEFAULT_SERVE)),
         }
     }
@@ -201,6 +206,7 @@ mod tests {
         assert!(paths.llm.ends_with("llm.toml"));
         assert!(paths.nn.ends_with("nn.toml"));
         assert!(paths.module.ends_with("module.toml"));
+        assert!(paths.tokenizer.ends_with("tokenizer.toml"));
     });
 
     crate::rstest!(empty_table_falls_back_to_default_paths, [] {
@@ -218,11 +224,12 @@ mod tests {
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
         assert_eq!(paths.nn, workspace_root().join(DEFAULT_NN));
         assert_eq!(paths.module, workspace_root().join(DEFAULT_MODULE));
+        assert_eq!(paths.tokenizer, workspace_root().join(DEFAULT_TOKENIZER));
     });
 
     crate::rstest!(metadata_paths_section_overrides_defaults, [] {
         let table: Table = parse(
-            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nformat_archive = \"data/custom-format.toml\"\nweight_archive = \"data/custom-weight.toml\"\nengine_archive = \"data/custom-engine.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\nnn_archive = \"data/custom-nn.toml\"\nmodule_archive = \"data/custom-module.toml\"\n",
+            "[package.metadata.paths]\ndevice_archive = \"data/custom-device.toml\"\nframework_archive = \"data/custom-framework.toml\"\noperators_archive = \"data/custom-ops.toml\"\nregistry_archive = \"data/custom-registry.toml\"\ndriver_archive = \"data/custom-driver.toml\"\nfirmware_archive = \"data/custom-firmware.toml\"\nformat_archive = \"data/custom-format.toml\"\nweight_archive = \"data/custom-weight.toml\"\nengine_archive = \"data/custom-engine.toml\"\nprofile_archive = \"data/custom-profile.toml\"\nllm_archive = \"data/custom-llm.toml\"\nnn_archive = \"data/custom-nn.toml\"\nmodule_archive = \"data/custom-module.toml\"\ntokenizer_archive = \"data/custom-tokenizer.toml\"\n",
         )
         .expect("toml parses");
         let paths = ArchivePaths::from_table(&table);
@@ -239,6 +246,7 @@ mod tests {
         assert_eq!(paths.llm, workspace_root().join("data/custom-llm.toml"));
         assert_eq!(paths.nn, workspace_root().join("data/custom-nn.toml"));
         assert_eq!(paths.module, workspace_root().join("data/custom-module.toml"));
+        assert_eq!(paths.tokenizer, workspace_root().join("data/custom-tokenizer.toml"));
     });
 
     crate::rstest!(absolute_path_is_preserved, [] {
@@ -264,5 +272,6 @@ mod tests {
         assert_eq!(paths.llm, workspace_root().join(DEFAULT_LLM));
         assert_eq!(paths.nn, workspace_root().join(DEFAULT_NN));
         assert_eq!(paths.module, workspace_root().join(DEFAULT_MODULE));
+        assert_eq!(paths.tokenizer, workspace_root().join(DEFAULT_TOKENIZER));
     });
 }
