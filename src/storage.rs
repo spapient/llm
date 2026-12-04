@@ -734,30 +734,31 @@ impl Storage {
                 checksum,
                 cached,
             } => {
-                if let Some(bytes) = read_guard(cached)?.bytes.clone() {
+                let peek = read_guard(cached)?;
+                if let Some(bytes) = peek.bytes.clone() {
                     return Ok(bytes);
                 }
-                if let Some(err) = read_guard(cached)?.error.clone() {
+                if let Some(err) = peek.error.clone() {
                     return Err(FrameError::Format(format!(
                         "storage lazy materialize: {err}"
                     )));
                 }
+                drop(peek);
+                // 读入 / 对账失败：错误留档到缓存槽并回传同一 Format 错误，evict 后可重载。
+                let fail = |msg: String| -> Result<Arc<[u8]>> {
+                    write_guard(cached)?.error = Some(msg.clone());
+                    Err(FrameError::Format(format!(
+                        "storage lazy materialize: {msg}"
+                    )))
+                };
                 let mut buf = vec![0u8; *len];
                 if let Err(err) = source.read_into(*offset, *len, &mut buf) {
-                    let msg = err.to_string();
-                    write_guard(cached)?.error = Some(msg.clone());
-                    return Err(FrameError::Format(format!(
-                        "storage lazy materialize: {msg}"
-                    )));
+                    return fail(err.to_string());
                 }
                 // 块级校验和在装配期不读 chunk，推迟到物化取出字节后对账；不符与读失败同槽留档，evict 后可重载。
                 if let Some(expected) = checksum {
                     if crate::std::wire::fnv1a32(&buf) != *expected {
-                        let msg = "lazy checksum mismatch".to_string();
-                        write_guard(cached)?.error = Some(msg.clone());
-                        return Err(FrameError::Format(format!(
-                            "storage lazy materialize: {msg}"
-                        )));
+                        return fail("lazy checksum mismatch".to_string());
                     }
                 }
                 let mut guard = write_guard(cached)?;

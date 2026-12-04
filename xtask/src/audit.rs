@@ -36,9 +36,11 @@ struct FileReport {
     prod_panic: usize,
     prod_unsafe: usize,
     pub_items: Vec<String>,
-    type_count: usize,
     uses: Vec<String>,
     error_enums: usize,
+    trait_defs: Vec<String>,
+    trait_impls: Vec<String>,
+    concern_mask: u8,
 }
 
 /// 递归收集 `.rs` 文件，排除 `target` 与 `*.gen.rs`。
@@ -103,14 +105,6 @@ fn classify(line: &str) -> &'static str {
     }
 }
 
-/// 判断是否类型定义行（struct/enum/trait/type），职责混杂计数不含函数。
-fn is_type_def(line: &str) -> bool {
-    let t = line.trim_start();
-    ["pub struct ", "pub enum ", "pub trait ", "pub type "]
-        .iter()
-        .any(|prefix| t.starts_with(prefix))
-}
-
 /// 提取 pub 定义名：`pub fn/struct/enum/trait/type <Name>`。
 fn pub_names(line: &str, out: &mut Vec<String>) {
     let t = line.trim();
@@ -156,6 +150,79 @@ fn is_error_enum(line: &str) -> bool {
         .is_some_and(|name| name.ends_with("Error"))
 }
 
+/// 提取 trait 定义名（pub / pub(crate) / 私有都收；固有 type/struct 不收）。
+fn trait_def(line: &str, out: &mut Vec<String>) {
+    let t = line.trim_start();
+    let t = match t.strip_prefix("pub(crate) ") {
+        Some(rest) => rest,
+        None => match t.strip_prefix("pub ") {
+            Some(rest) => rest,
+            None => t,
+        },
+    };
+    let Some(rest) = t.strip_prefix("trait ") else {
+        return;
+    };
+    let name = rest
+        .split(|c: char| c.is_whitespace() || c == '<' || c == ':' || c == '{')
+        .next()
+        .unwrap_or_default();
+    if !name.is_empty() {
+        out.push(name.to_owned());
+    }
+}
+
+/// 提取 impl 所实现的 trait 名。两种形态都认：
+/// `impl Trait<Args> for X`（泛型参数挂 trait 名后）与 `impl<G> Trait for X`（泛型段在 impl 后）；
+/// 固有实现 `impl Foo {` 没有 `for` 关键字，排除。
+fn impl_trait(line: &str, out: &mut Vec<String>) {
+    let t = line.trim_start();
+    let Some(rest) = t.strip_prefix("impl") else {
+        return;
+    };
+    let mut rest = rest.trim_start();
+    if rest.starts_with('<') {
+        let Some(close) = rest.find('>') else {
+            return;
+        };
+        rest = rest[close + 1..].trim_start();
+    }
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if !tokens.contains(&"for") {
+        return;
+    }
+    let head = tokens.first().copied().unwrap_or_default();
+    let name = head.split('<').next().unwrap_or_default();
+    let name = name.rsplit("::").next().unwrap_or_default();
+    if !name.is_empty() {
+        out.push(name.to_owned());
+    }
+}
+
+/// 职责分类位掩码：1=数据结构(struct/enum)，2=契约(trait)，4=FFI(unsafe/extern)。
+/// 旧口径“type_count>1”几乎命中所有文件，不构成负债依据；新口径只在 ≥2 类共存时记混杂。
+fn concern_mask(line: &str) -> u8 {
+    let t = line.trim_start();
+    let mut mask = 0u8;
+    let stripped = match t.strip_prefix("pub(crate) ") {
+        Some(r) => r,
+        None => match t.strip_prefix("pub ") {
+            Some(r) => r,
+            None => t,
+        },
+    };
+    if stripped.starts_with("struct ") || stripped.starts_with("enum ") {
+        mask |= 1;
+    }
+    if stripped.starts_with("trait ") {
+        mask |= 2;
+    }
+    if keyword_count(line, "unsafe") > 0 || stripped.starts_with("extern ") {
+        mask |= 4;
+    }
+    mask
+}
+
 fn analyze(path: &Path) -> Option<FileReport> {
     let text = std::fs::read_to_string(path).ok()?;
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -166,7 +233,9 @@ fn analyze(path: &Path) -> Option<FileReport> {
     let mut pub_items = Vec::new();
     let mut uses = Vec::new();
     let mut error_enums = 0;
-    let mut type_count = 0;
+    let mut trait_defs = Vec::new();
+    let mut trait_impls = Vec::new();
+    let mut mask = 0u8;
     let mut prod_unwrap_expect = 0;
     let mut prod_panic = 0;
     let mut prod_unsafe = 0;
@@ -186,9 +255,9 @@ fn analyze(path: &Path) -> Option<FileReport> {
         }
         pub_names(line, &mut pub_items);
         use_modules(line, &mut uses);
-        if is_type_def(line) {
-            type_count += 1;
-        }
+        trait_def(line, &mut trait_defs);
+        impl_trait(line, &mut trait_impls);
+        mask |= concern_mask(line);
         if is_error_enum(line) {
             error_enums += 1;
         }
@@ -204,9 +273,11 @@ fn analyze(path: &Path) -> Option<FileReport> {
         prod_panic,
         prod_unsafe,
         pub_items,
-        type_count,
         uses,
         error_enums,
+        trait_defs,
+        trait_impls,
+        concern_mask: mask,
         module,
     })
 }
@@ -439,9 +510,33 @@ pub fn run(write: bool) -> i32 {
     let error_enum_count = reports.iter().map(|r| r.error_enums).sum::<usize>();
     let multi_concern: Vec<String> = reports
         .iter()
-        .filter(|r| r.type_count > 1)
+        .filter(|r| r.concern_mask.count_ones() >= 2)
         .map(|r| r.path.clone())
         .collect();
+
+    let defined_traits: HashSet<&str> = reports
+        .iter()
+        .flat_map(|r| r.trait_defs.iter())
+        .map(String::as_str)
+        .collect();
+    let mut impl_count: HashMap<&str, u32> = HashMap::new();
+    for report in &reports {
+        for name in &report.trait_impls {
+            *impl_count.entry(name.as_str()).or_insert(0) += 1;
+        }
+    }
+    let impl_of = |name: &str| impl_count.get(name).copied().unwrap_or(0);
+    let zero_impl: Vec<&str> = defined_traits
+        .iter()
+        .copied()
+        .filter(|d| impl_of(d) == 0)
+        .collect();
+    let single_impl: Vec<&str> = defined_traits
+        .iter()
+        .copied()
+        .filter(|d| impl_of(d) == 1)
+        .collect();
+    let traits_total = defined_traits.len();
 
     let duplication_pct = if code == 0 {
         0.0
@@ -454,6 +549,8 @@ pub fn run(write: bool) -> i32 {
         shared as f64 / total_pub as f64
     };
 
+    let zero_names: Vec<String> = zero_impl.iter().map(|s| s.to_string()).collect();
+    let single_names: Vec<String> = single_impl.iter().map(|s| s.to_string()).collect();
     let json = serde_json(
         &reports.len(),
         code,
@@ -470,6 +567,9 @@ pub fn run(write: bool) -> i32 {
         cross_edges,
         total_pub,
         multi_concern,
+        traits_total,
+        zero_names,
+        single_names,
         prod_unwrap_expect,
         prod_panic,
         prod_unsafe,
@@ -534,6 +634,9 @@ fn serde_json(
     cross_edges: Vec<(String, String)>,
     pub_items: usize,
     multi_concern: Vec<String>,
+    traits_total: usize,
+    zero_names: Vec<String>,
+    single_names: Vec<String>,
     prod_unwrap_expect: usize,
     prod_panic: usize,
     prod_unsafe: usize,
@@ -544,13 +647,25 @@ fn serde_json(
         .map(|p| format!("\"{p}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let zero_n = zero_names.len();
+    let single_n = single_names.len();
+    let zero_list = zero_names
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let single_list = single_names
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let edges = cross_edges
         .iter()
         .map(|(from, to)| format!("{{\"from\": \"{from}\", \"to\": \"{to}\"}}"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"multi_concern_files\": [{concerns}] }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count} }}\n}}",
+        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count} }}\n}}",
         day = chrono_day(),
     )
 }
@@ -622,5 +737,30 @@ mod tests {
         assert_eq!(keyword_count(&stripped, "unsafe"), 0);
         let real = "let v = x.unwrap();";
         assert_eq!(count_matches(&strip_strings(real), "unwrap("), 1);
+    });
+
+    rstest!(trait_def_collects_pub_and_private, [] {
+        let mut out = Vec::new();
+        trait_def("pub trait Forward<CpuBackend, f32> {", &mut out);
+        trait_def("trait KernelOp {", &mut out);
+        trait_def("pub struct NotTrait {", &mut out);
+        assert_eq!(out, vec!["Forward", "KernelOp"]);
+    });
+
+    rstest!(impl_trait_recognizes_both_generic_forms, [] {
+        let mut out = Vec::new();
+        impl_trait("impl Forward<CpuBackend, f32> for StubModule {", &mut out);
+        impl_trait("impl<G: Scalar> Numeric for Foo<G> {", &mut out);
+        impl_trait("impl crate::prof::Module for Bar {", &mut out);
+        impl_trait("impl Foo {", &mut out);
+        assert_eq!(out, vec!["Forward", "Numeric", "Module"]);
+    });
+
+    rstest!(concern_mask_separates_data_contract_ffi, [] {
+        assert_eq!(concern_mask("pub struct Frame {"), 1);
+        assert_eq!(concern_mask("pub trait Port {"), 2);
+        assert_eq!(concern_mask("unsafe fn alloc(&self) -> *mut u8 {"), 4);
+        assert_eq!(concern_mask("pub struct Bridge { unsafe extern \"C\" fn go(); }"), 1 | 4);
+        assert_eq!(concern_mask("fn plain() {}"), 0);
     });
 }

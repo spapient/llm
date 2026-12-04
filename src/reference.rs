@@ -2935,6 +2935,18 @@ mod kernels {
         };
     }
 
+    /// 精度分派壳：按上游视图 dtype 下钻到 f32/f64 单态；其余精度报 UnsupportedDtype。
+    /// 只做类型解包，不触碰内核公式；替代逐处重复的 F32/F64 match 臂。
+    macro_rules! dispatch_typed {
+        ($src:expr, $f:ident, $($arg:expr),* $(,)?) => {
+            match $src.dtype() {
+                DType::F32 => $f::<f32>($($arg),*),
+                DType::F64 => $f::<f64>($($arg),*),
+                other => Err(FrameError::UnsupportedDtype(other.as_str())),
+            }
+        };
+    }
+
     pub(crate) struct RefMatmul;
 
     impl ReferenceKernel for RefMatmul {
@@ -3098,11 +3110,7 @@ mod kernels {
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
             let gout = first_grad("matmul adjoint", grad_out)?;
             let (a, b) = saved_two("matmul adjoint saved", saved)?;
-            let (grad_a, grad_b) = match gout.dtype() {
-                DType::F32 => matmul_grad_typed::<f32>(gout, a, b)?,
-                DType::F64 => matmul_grad_typed::<f64>(gout, a, b)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let (grad_a, grad_b) = dispatch_typed!(gout, matmul_grad_typed, gout, a, b)?;
             Ok(vec![grad_a, grad_b])
         }
     }
@@ -3134,11 +3142,7 @@ mod kernels {
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
             let gout = first_grad("gemv adjoint", grad_out)?;
             let (a, x) = saved_two("gemv adjoint saved", saved)?;
-            let (grad_a, grad_x) = match gout.dtype() {
-                DType::F32 => gemv_grad_typed::<f32>(gout, a, x)?,
-                DType::F64 => gemv_grad_typed::<f64>(gout, a, x)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let (grad_a, grad_x) = dispatch_typed!(gout, gemv_grad_typed, gout, a, x)?;
             Ok(vec![grad_a, grad_x])
         }
     }
@@ -3235,11 +3239,7 @@ mod kernels {
 
     /// 把上游梯度归约到目标输入形状；精度边界与前向参考内核一致。
     fn reduce_grad(gout: &TensorView, target: &TensorView) -> Result<TensorView> {
-        match gout.dtype() {
-            DType::F32 => reduce_grad_typed::<f32>(gout, target),
-            DType::F64 => reduce_grad_typed::<f64>(gout, target),
-            _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
-        }
+        dispatch_typed!(gout, reduce_grad_typed, gout, target)
     }
 
     fn reduce_grad_typed<E: HostScalar>(
@@ -3275,11 +3275,7 @@ mod kernels {
         other: &TensorView,
         target: &TensorView,
     ) -> Result<TensorView> {
-        match gout.dtype() {
-            DType::F32 => mul_grad_broadcast_typed::<f32>(gout, other, target),
-            DType::F64 => mul_grad_broadcast_typed::<f64>(gout, other, target),
-            _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
-        }
+        dispatch_typed!(gout, mul_grad_broadcast_typed, gout, other, target)
     }
 
     fn mul_grad_broadcast_typed<E: HostScalar>(
@@ -3429,11 +3425,7 @@ mod kernels {
 
     /// 上游梯度取负后归约到目标形状（Sub 右输入反传）。
     fn reduce_grad_neg(gout: &TensorView, target: &TensorView) -> Result<TensorView> {
-        match gout.dtype() {
-            DType::F32 => reduce_grad_neg_typed::<f32>(gout, target),
-            DType::F64 => reduce_grad_neg_typed::<f64>(gout, target),
-            other => Err(FrameError::UnsupportedDtype(other.as_str())),
-        }
+        dispatch_typed!(gout, reduce_grad_neg_typed, gout, target)
     }
 
     fn reduce_grad_neg_typed<E: HostScalar>(
@@ -3495,11 +3487,7 @@ mod kernels {
         target: &TensorView,
         left: bool,
     ) -> Result<TensorView> {
-        match gout.dtype() {
-            DType::F32 => binary_mask_grad_typed::<f32>(gout, l, r, target, left),
-            DType::F64 => binary_mask_grad_typed::<f64>(gout, l, r, target, left),
-            other => Err(FrameError::UnsupportedDtype(other.as_str())),
-        }
+        dispatch_typed!(gout, binary_mask_grad_typed, gout, l, r, target, left)
     }
 
     fn binary_mask_grad_typed<E: HostScalar>(
@@ -3566,11 +3554,7 @@ mod kernels {
 
     /// 重算 `silu(x)` 为同形视图；Gate 反传需要门控前向值作乘子。
     fn silu_view(x: &TensorView) -> Result<TensorView> {
-        match x.dtype() {
-            DType::F32 => silu_view_typed::<f32>(x),
-            DType::F64 => silu_view_typed::<f64>(x),
-            other => Err(FrameError::UnsupportedDtype(other.as_str())),
-        }
+        dispatch_typed!(x, silu_view_typed, x)
     }
 
     fn silu_view_typed<E: HostScalar>(x: &TensorView) -> Result<TensorView> {
@@ -3584,11 +3568,7 @@ mod kernels {
 
     /// `1 − x` 同形视图；TrapMix 反传 prev 路乘子。
     fn one_minus_view(x: &TensorView) -> Result<TensorView> {
-        match x.dtype() {
-            DType::F32 => one_minus_view_typed::<f32>(x),
-            DType::F64 => one_minus_view_typed::<f64>(x),
-            other => Err(FrameError::UnsupportedDtype(other.as_str())),
-        }
+        dispatch_typed!(x, one_minus_view_typed, x)
     }
 
     fn one_minus_view_typed<E: HostScalar>(x: &TensorView) -> Result<TensorView> {
@@ -3604,11 +3584,7 @@ mod kernels {
 
     /// `a − b` 广播视图；TrapMix 反传 trap 路差值乘子。
     fn sub_view(a: &TensorView, b: &TensorView) -> Result<TensorView> {
-        match a.dtype() {
-            DType::F32 => sub_view_typed::<f32>(a, b),
-            DType::F64 => sub_view_typed::<f64>(a, b),
-            other => Err(FrameError::UnsupportedDtype(other.as_str())),
-        }
+        dispatch_typed!(a, sub_view_typed, a, b)
     }
 
     fn sub_view_typed<E: HostScalar>(a: &TensorView, b: &TensorView) -> Result<TensorView> {
@@ -3677,11 +3653,7 @@ mod kernels {
                     "split bounds must be [axis, lo, hi]".into(),
                 ));
             };
-            let grad_x = match gout.dtype() {
-                DType::F32 => split_grad_typed::<f32>(gout, x, axis, lo, hi)?,
-                DType::F64 => split_grad_typed::<f64>(gout, x, axis, lo, hi)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grad_x = dispatch_typed!(gout, split_grad_typed, gout, x, axis, lo, hi)?;
             Ok(vec![grad_x])
         }
     }
@@ -3732,11 +3704,7 @@ mod kernels {
 
     /// `gout · silu'(x)` 元素级梯度；精度边界与前向参考内核一致。
     fn silu_backward_grad(gout: &TensorView, x: &TensorView) -> Result<TensorView> {
-        match gout.dtype() {
-            DType::F32 => silu_backward_grad_typed::<f32>(gout, x),
-            DType::F64 => silu_backward_grad_typed::<f64>(gout, x),
-            _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
-        }
+        dispatch_typed!(gout, silu_backward_grad_typed, gout, x)
     }
 
     fn silu_backward_grad_typed<E: HostScalar>(
@@ -3854,11 +3822,7 @@ mod kernels {
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
             let gout = first_grad("embedding adjoint", grad_out)?;
             let (ids, weight) = saved_two("embedding adjoint saved", saved)?;
-            let grad_w = match gout.dtype() {
-                DType::F32 => embed_grad_typed::<f32>(gout, ids, weight)?,
-                DType::F64 => embed_grad_typed::<f64>(gout, ids, weight)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grad_w = dispatch_typed!(gout, embed_grad_typed, gout, ids, weight)?;
             let ids_grad = zero_like(ids)?;
             Ok(vec![ids_grad, grad_w])
         }
@@ -3970,11 +3934,7 @@ mod kernels {
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
             let gout = first_grad("softmax adjoint", grad_out)?;
             let y = saved_one("softmax adjoint saved", saved)?;
-            let grad_x = match gout.dtype() {
-                DType::F32 => softmax_grad_typed::<f32>(gout, y)?,
-                DType::F64 => softmax_grad_typed::<f64>(gout, y)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grad_x = dispatch_typed!(gout, softmax_grad_typed, gout, y)?;
             Ok(vec![grad_x])
         }
     }
@@ -4024,11 +3984,7 @@ mod kernels {
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
             let gout = first_grad("attention adjoint", grad_out)?;
             let (q, k, v) = saved_three("attention adjoint saved", saved)?;
-            let grads = match gout.dtype() {
-                DType::F32 => attention_grad_typed::<f32>(gout, q, k, v)?,
-                DType::F64 => attention_grad_typed::<f64>(gout, q, k, v)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grads = dispatch_typed!(gout, attention_grad_typed, gout, q, k, v)?;
             Ok(grads)
         }
     }
@@ -4094,11 +4050,7 @@ mod kernels {
                 .first()
                 .copied()
                 .ok_or_else(|| arity("route_topk k", 1, 0))?;
-            let grad = match gout.dtype() {
-                DType::F32 => route_topk_grad_typed::<f32>(gout, logits, k)?,
-                DType::F64 => route_topk_grad_typed::<f64>(gout, logits, k)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grad = dispatch_typed!(gout, route_topk_grad_typed, gout, logits, k)?;
             Ok(vec![grad])
         }
     }
@@ -4210,11 +4162,7 @@ mod kernels {
 
     /// `gout · gelu'(x)` 元素级梯度；精度边界与前向参考内核一致。
     fn gelu_backward_grad(gout: &TensorView, x: &TensorView) -> Result<TensorView> {
-        match gout.dtype() {
-            DType::F32 => gelu_backward_grad_typed::<f32>(gout, x),
-            DType::F64 => gelu_backward_grad_typed::<f64>(gout, x),
-            _ => Err(FrameError::UnsupportedDtype(gout.dtype().as_str())),
-        }
+        dispatch_typed!(gout, gelu_backward_grad_typed, gout, x)
     }
 
     fn gelu_backward_grad_typed<E: HostScalar>(
@@ -4272,11 +4220,7 @@ mod kernels {
                 return Err(arity("conv1d_causal adjoint saved", 2, saved.len()));
             };
             let bias = bias.first();
-            let grads = match gout.dtype() {
-                DType::F32 => conv1d_causal_grad_typed::<f32>(x, w, bias, gout)?,
-                DType::F64 => conv1d_causal_grad_typed::<f64>(x, w, bias, gout)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grads = dispatch_typed!(gout, conv1d_causal_grad_typed, x, w, bias, gout)?;
             Ok(grads)
         }
     }
@@ -4350,11 +4294,7 @@ mod kernels {
             let [x, delta, a, b, c, d] = saved else {
                 return Err(arity("ssm_scan adjoint saved", 6, saved.len()));
             };
-            let grads = match gout.dtype() {
-                DType::F32 => ssm_scan_grad_typed::<f32>(x, delta, a, b, c, d, gout)?,
-                DType::F64 => ssm_scan_grad_typed::<f64>(x, delta, a, b, c, d, gout)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grads = dispatch_typed!(gout, ssm_scan_grad_typed, x, delta, a, b, c, d, gout)?;
             Ok(grads)
         }
     }
@@ -4442,15 +4382,23 @@ mod kernels {
             let [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d] = saved else {
                 return Err(arity("mimo_scan adjoint saved", 11, saved.len()));
             };
-            let grads = match g_state.dtype() {
-                DType::F32 => mimo_scan_grad_typed::<f32>(
-                    state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d, g_state, g_out,
-                )?,
-                DType::F64 => mimo_scan_grad_typed::<f64>(
-                    state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d, g_state, g_out,
-                )?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grads = dispatch_typed!(
+                g_state,
+                mimo_scan_grad_typed,
+                state,
+                x,
+                xproj,
+                b,
+                b_prev,
+                x_prev,
+                c,
+                a,
+                dt,
+                trap,
+                d,
+                g_state,
+                g_out
+            )?;
             Ok(grads)
         }
     }
@@ -4590,15 +4538,19 @@ mod kernels {
             let [q, k, state, proj, dt] = saved else {
                 return Err(arity("rope adjoint saved", 5, saved.len()));
             };
-            let grads = match gq.dtype() {
-                DType::F32 => {
-                    rope_grad_typed::<f32>(q, k, state, proj, dt, gq, gk, gang, self.pairwise)?
-                }
-                DType::F64 => {
-                    rope_grad_typed::<f64>(q, k, state, proj, dt, gq, gk, gang, self.pairwise)?
-                }
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grads = dispatch_typed!(
+                gq,
+                rope_grad_typed,
+                q,
+                k,
+                state,
+                proj,
+                dt,
+                gq,
+                gk,
+                gang,
+                self.pairwise
+            )?;
             Ok(grads)
         }
     }
@@ -4703,11 +4655,7 @@ mod kernels {
         fn apply(&self, grad_out: &[TensorView], saved: &[TensorView]) -> Result<Vec<TensorView>> {
             let gout = first_grad("mimo_rank_proj adjoint", grad_out)?;
             let (x, w) = saved_two("mimo_rank_proj adjoint saved", saved)?;
-            let (grad_x, grad_w) = match gout.dtype() {
-                DType::F32 => rank_proj_grad_typed::<f32>(gout, x, w)?,
-                DType::F64 => rank_proj_grad_typed::<f64>(gout, x, w)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let (grad_x, grad_w) = dispatch_typed!(gout, rank_proj_grad_typed, gout, x, w)?;
             Ok(vec![grad_x, grad_w])
         }
     }
@@ -4773,11 +4721,7 @@ mod kernels {
             let [out_r, z, zproj, oproj] = saved else {
                 return Err(arity("mimo_gate adjoint saved", 4, saved.len()));
             };
-            let grads = match gout.dtype() {
-                DType::F32 => mimo_gate_grad_typed::<f32>(out_r, z, zproj, oproj, gout)?,
-                DType::F64 => mimo_gate_grad_typed::<f64>(out_r, z, zproj, oproj, gout)?,
-                other => return Err(FrameError::UnsupportedDtype(other.as_str())),
-            };
+            let grads = dispatch_typed!(gout, mimo_gate_grad_typed, out_r, z, zproj, oproj, gout)?;
             Ok(grads)
         }
     }

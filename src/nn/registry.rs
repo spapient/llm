@@ -62,6 +62,13 @@ fn boxed<L: Layer + 'static>(layer: L) -> Box<dyn Layer> {
     Box::new(layer)
 }
 
+/// 登记一条层族工厂：收敛 `register(factory(kind, Box::new(closure)))` 三层壳，闭包本体照写。
+macro_rules! layer_entry {
+    ($registry:expr, $kind:expr, $closure:expr) => {
+        $registry.register(factory($kind, Box::new($closure)))
+    };
+}
+
 /// 弹出容器子层；`label` 为族:槽位名，缺失按原文案报错。
 fn take_child(children: &mut Vec<Box<dyn Layer>>, label: &str) -> Result<Box<dyn Layer>> {
     children
@@ -90,130 +97,114 @@ fn seg_interval(attrs: &AttrMap, key: &str, owner: &str) -> Result<(usize, usize
 pub fn builtin_registry() -> LayerRegistry {
     let mut registry = LayerRegistry::new();
 
-    registry.register(factory(
-        LayerKind::Linear,
-        Box::new(|spec, params, _| {
-            let weight = require_param(params, "weight")?;
-            let bias = params.get("bias").cloned();
-            Linear::new(&spec.name, weight, bias).map(boxed)
-        }),
-    ));
-    registry.register(factory(
-        LayerKind::Embedding,
-        Box::new(|spec, params, _| {
-            let weight = require_param(params, "weight")?;
-            Embedding::new(&spec.name, weight).map(boxed)
-        }),
-    ));
-    registry.register(factory(
-        LayerKind::RmsNorm,
-        Box::new(|spec, params, _| {
-            let weight = require_param(params, "weight")?;
-            let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
-            Ok(boxed(RmsNorm::new(&spec.name, weight, eps)))
-        }),
-    ));
-    registry.register(factory(
-        LayerKind::LayerNorm,
-        Box::new(|spec, params, _| {
-            let weight = require_param(params, "weight")?;
-            let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
-            Ok(boxed(LayerNorm::new(&spec.name, weight, eps)))
-        }),
-    ));
-    registry.register(factory(
-        LayerKind::Softmax,
-        Box::new(|spec, _params, _| Ok(boxed(Softmax::new(&spec.name)))),
-    ));
-    registry.register(factory(
-        LayerKind::Gelu,
-        Box::new(|spec, _params, _| Ok(boxed(Gelu::new(&spec.name)))),
-    ));
-    registry.register(factory(
+    layer_entry!(registry, LayerKind::Linear, |spec, params, _| {
+        let weight = require_param(params, "weight")?;
+        let bias = params.get("bias").cloned();
+        Linear::new(&spec.name, weight, bias).map(boxed)
+    });
+    layer_entry!(registry, LayerKind::Embedding, |spec, params, _| {
+        let weight = require_param(params, "weight")?;
+        Embedding::new(&spec.name, weight).map(boxed)
+    });
+    layer_entry!(registry, LayerKind::RmsNorm, |spec, params, _| {
+        let weight = require_param(params, "weight")?;
+        let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
+        Ok(boxed(RmsNorm::new(&spec.name, weight, eps)))
+    });
+    layer_entry!(registry, LayerKind::LayerNorm, |spec, params, _| {
+        let weight = require_param(params, "weight")?;
+        let eps = spec.attrs.f32("eps").unwrap_or(1e-5);
+        Ok(boxed(LayerNorm::new(&spec.name, weight, eps)))
+    });
+    layer_entry!(registry, LayerKind::Softmax, |spec, _params, _| Ok(boxed(
+        Softmax::new(&spec.name)
+    )));
+    layer_entry!(registry, LayerKind::Gelu, |spec, _params, _| Ok(boxed(
+        Gelu::new(&spec.name)
+    )));
+    layer_entry!(
+        registry,
         LayerKind::GatedMlp,
-        Box::new(|spec, _params, mut children| {
+        |spec, _params, mut children| {
             let down = take_child(&mut children, "gated_mlp: down")?;
             let up = take_child(&mut children, "gated_mlp: up")?;
             let gate = take_child(&mut children, "gated_mlp: gate")?;
             Ok(boxed(GatedMlp::new(&spec.name, gate, up, down)))
-        }),
-    ));
-    registry.register(factory(
+        }
+    );
+    layer_entry!(
+        registry,
         LayerKind::Sequential,
-        Box::new(|spec, _params, children| {
+        |spec, _params, children| {
             let mut seq = Sequential::new(&spec.name);
             for child in children {
                 seq.push(child);
             }
             Ok(boxed(seq))
-        }),
-    ));
-    registry.register(factory(
+        }
+    );
+    layer_entry!(
+        registry,
         LayerKind::Residual,
-        Box::new(|spec, _params, mut children| {
+        |spec, _params, mut children| {
             let inner = take_child(&mut children, "residual: inner")?;
             Ok(boxed(Residual::new(&spec.name, inner)))
-        }),
-    ));
-    registry.register(factory(
-        LayerKind::MambaMixer,
-        Box::new(|spec, params, _| {
-            let conv_w = require_param(params, "conv_w")?;
-            let conv_b = params.get("conv_b").cloned();
-            let a = require_param(params, "a")?;
-            let d = require_param(params, "d")?;
-            let dt_bias = require_param(params, "dt_bias")?;
-            let head = attr_usize(spec, "head", 1);
-            let dim = attr_usize(spec, "dim", 1);
-            let state = attr_usize(spec, "state", 1);
-            let kernel = attr_usize(spec, "kernel", 2);
-            let rank = attr_usize(spec, "rank", 1);
-            MambaMixer::new(
-                &spec.name, conv_w, conv_b, a, d, dt_bias, head, dim, state, kernel, rank,
-            )
-            .map(boxed)
-        }),
-    ));
-    registry.register(factory(
-        LayerKind::MimoMixer,
-        Box::new(|spec, params, _| {
-            let dt_bias = require_param(params, "dt_bias")?;
-            let d = require_param(params, "D")?;
-            let b_bias = require_param(params, "B_bias")?;
-            let c_bias = require_param(params, "C_bias")?;
-            let mimo_x = require_param(params, "mimo_x")?;
-            let mimo_z = require_param(params, "mimo_z")?;
-            let mimo_o = require_param(params, "mimo_o")?;
-            let b_norm = require_param(params, "B_norm.weight")?;
-            let c_norm = require_param(params, "C_norm.weight")?;
-            let head = attr_usize(spec, "head", 1);
-            let rank = attr_usize(spec, "rank", 1);
-            let state = attr_usize(spec, "state", 1);
-            let headdim = attr_usize(spec, "headdim", 1);
-            let rope_angles = attr_usize(spec, "rope_angles", 0);
-            MimoMixer::new(
-                &spec.name,
-                dt_bias,
-                d,
-                b_bias,
-                c_bias,
-                mimo_x,
-                mimo_z,
-                mimo_o,
-                b_norm,
-                c_norm,
-                head,
-                rank,
-                state,
-                headdim,
-                rope_angles,
-            )
-            .map(boxed)
-        }),
-    ));
-    registry.register(factory(
+        }
+    );
+    layer_entry!(registry, LayerKind::MambaMixer, |spec, params, _| {
+        let conv_w = require_param(params, "conv_w")?;
+        let conv_b = params.get("conv_b").cloned();
+        let a = require_param(params, "a")?;
+        let d = require_param(params, "d")?;
+        let dt_bias = require_param(params, "dt_bias")?;
+        let head = attr_usize(spec, "head", 1);
+        let dim = attr_usize(spec, "dim", 1);
+        let state = attr_usize(spec, "state", 1);
+        let kernel = attr_usize(spec, "kernel", 2);
+        let rank = attr_usize(spec, "rank", 1);
+        MambaMixer::new(
+            &spec.name, conv_w, conv_b, a, d, dt_bias, head, dim, state, kernel, rank,
+        )
+        .map(boxed)
+    });
+    layer_entry!(registry, LayerKind::MimoMixer, |spec, params, _| {
+        let dt_bias = require_param(params, "dt_bias")?;
+        let d = require_param(params, "D")?;
+        let b_bias = require_param(params, "B_bias")?;
+        let c_bias = require_param(params, "C_bias")?;
+        let mimo_x = require_param(params, "mimo_x")?;
+        let mimo_z = require_param(params, "mimo_z")?;
+        let mimo_o = require_param(params, "mimo_o")?;
+        let b_norm = require_param(params, "B_norm.weight")?;
+        let c_norm = require_param(params, "C_norm.weight")?;
+        let head = attr_usize(spec, "head", 1);
+        let rank = attr_usize(spec, "rank", 1);
+        let state = attr_usize(spec, "state", 1);
+        let headdim = attr_usize(spec, "headdim", 1);
+        let rope_angles = attr_usize(spec, "rope_angles", 0);
+        MimoMixer::new(
+            &spec.name,
+            dt_bias,
+            d,
+            b_bias,
+            c_bias,
+            mimo_x,
+            mimo_z,
+            mimo_o,
+            b_norm,
+            c_norm,
+            head,
+            rank,
+            state,
+            headdim,
+            rope_angles,
+        )
+        .map(boxed)
+    });
+    layer_entry!(
+        registry,
         LayerKind::MambaBlock,
-        Box::new(|spec, _params, mut children| {
+        |spec, _params, mut children| {
             let out_proj = take_child(&mut children, "mamba_block: out_proj")?;
             let mixer = take_child(&mut children, "mamba_block: mixer")?;
             let in_proj = take_child(&mut children, "mamba_block: in_proj")?;
@@ -231,11 +222,12 @@ pub fn builtin_registry() -> LayerRegistry {
                 residual,
             };
             MambaBlock::new(&spec.name, in_proj, mixer, out_proj, config).map(boxed)
-        }),
-    ));
-    registry.register(factory(
+        }
+    );
+    layer_entry!(
+        registry,
         LayerKind::MimoBlock,
-        Box::new(|spec, _params, mut children| {
+        |spec, _params, mut children| {
             let out_proj = take_child(&mut children, "mimo_block: out_proj")?;
             let mixer = take_child(&mut children, "mimo_block: mixer")?;
             let in_proj = take_child(&mut children, "mimo_block: in_proj")?;
@@ -258,18 +250,19 @@ pub fn builtin_registry() -> LayerRegistry {
                 spec.attrs.clone(),
             )
             .map(boxed)
-        }),
-    ));
-    registry.register(factory(
+        }
+    );
+    layer_entry!(
+        registry,
         LayerKind::MambaLayer,
-        Box::new(|spec, _params, mut children| {
+        |spec, _params, mut children| {
             let mlp = take_child(&mut children, "mamba_layer: mlp")?;
             let norm2 = take_child(&mut children, "mamba_layer: norm2")?;
             let block = take_child(&mut children, "mamba_layer: block")?;
             let norm1 = take_child(&mut children, "mamba_layer: norm1")?;
             Ok(boxed(MambaLayer::new(&spec.name, norm1, block, norm2, mlp)))
-        }),
-    ));
+        }
+    );
 
     registry
 }

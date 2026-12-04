@@ -1,0 +1,45 @@
+# 仓库级 cargo 配置：只放"与机器无关、与本仓强绑定"的项。
+#
+# 分层原则（优先级由高到低）：
+#   `--config` 命令行 > 环境变量 > 本文件（就近的 .cargo/config.toml 先行）> $CARGO_HOME/config.toml
+# 机器相关的东西（sccache、国内镜像 replace-with、build.jobs）一律留在用户全局配置，
+# 不进仓：一旦进仓就会覆盖所有开发者与 CI 的同名设置，且会把个人环境差异伪装成"仓库行为"。
+
+[alias]
+# 门禁唯一入口。仓内文档、CI、台账里的 `cargo xtask <stage>` 全部依赖这一行；
+# 没有它，`cargo` 只会去 PATH 找 `cargo-xtask` 可执行文件，找不到就报
+# "no such command: xtask" —— 命令看起来"时好时坏"，实际取决于谁在哪个 shell 里配过别名。
+xtask = "run -q -p xtask --"
+
+# 两字符简写。cargo 的 alias 不做链式展开（写 "xtask" 不会二次解析），所以这里写全量命令。
+xt = "run -q -p xtask --"
+
+# M1–M5 静态度量基线：`cargo metrics` 出 JSON，`cargo metrics --write` 落 docs/audit/<date>.json。
+# 与 `cargo audit`（安全审计，xtask 的 sec 阶段）是两件事，故不复用 audit 这个名字。
+metrics = "run -q -p xtask -- audit --json"
+
+[net]
+# 七栈 optional 依赖体积大（cudarc / objc2 系），弱网下一次 fetch 中断就要从头再来；
+# retry 只影响失败重试次数，不改变解析结果与锁文件，对可复现性无副作用。
+retry = 5
+
+# ── 刻意不写在这里的四类配置（写了就是负债）─────────────────────────────
+#
+# 1) [build] rustflags / target-cpu
+#    任何 -C 选项都会变更 fingerprint，导致全量重编；更严重的是会改变内联与向量化，
+#    进而扰动浮点累加顺序。本仓的立身之本是"七栈对拍 + reference oracle 数值一致"，
+#    让每个开发者的 rustflags 各写一套，等于让对拍基线失去意义。此类开关只能由
+#    xtask 阶段在单次调用内显式注入，且必须记入该轮快照。
+#
+# 2) [build] target-dir
+#    改目录 = 现有 target/ 全部失效；且本仓 native 桥缓存键是源码 fnv1a（$TMPDIR/llm-native/<name>/），
+#    与 target-dir 无关却常被误清。收益为零，代价是首次全量重编 + 误判"缓存坏了"。
+#
+# 3) [profile.*] opt-level
+#    测试提速的常见做法是把 test 提到 opt-level=1，但同样会全量重编，且会让"dev 下能过、
+#    release 下行为不同"的时序型用例更难复现。当前处于基线冻结与减量迭代期，profile 变更
+#    应作为独立决策并重冻基线，不作为随手配置。
+#
+# 4) [source.crates-io] replace-with
+#    镜像源是网络环境属性，不是仓库属性。写进仓会覆盖未配置镜像的 CI，也会让
+#    "本地能拉、CI 拉不到"变成仓库级问题。全局 ~/.cargo/config.toml 已按环境处理。

@@ -308,10 +308,7 @@ impl Graph {
 
     /// 校验单条边：源节点存在，槽位落在源节点输出槽位范围内。
     fn check_edge(&self, edge: &Edge) -> Result<()> {
-        let source = self
-            .nodes
-            .get(edge.node.index())
-            .ok_or_else(|| FrameError::InvalidState("graph edge references missing node".into()))?;
+        let source = node_at(self, edge.node)?;
         if edge.slot >= source.outputs.len() {
             return Err(FrameError::InvalidState(format!(
                 "graph edge slot {} out of bounds (node {} has {} outputs)",

@@ -61,7 +61,7 @@ grep -rn "fn from_table" src/ | wc -l         # 6
 
 **D2 契约层被同名切成两半。**
 `src/contract.rs`（213 行，10 个 trait：`ExecutionContext`:27 / `ExecutableKernel`:41 / `CollectiveCommunicator`:58 / `P2PCommunicator`:76 / `Communicator`:87 / `Operator`:97 / `Kernel`:132 / `KernelSelector`:163 / `KernelRunner`:189 / `KernelRegistry`:211）与 `src/nn/contract.rs`（107 行，3 个：`Layer`:24 / `LayerCore`:63 / `LayerFactory`:69）。
-注意：`ExecutableKernel` **已有** blanket impl（`contract.rs:147-149`，`impl<K: Operator + ?Sized> ExecutableKernel for K`）——**不要再造一个桥**，这是已完成项。真正的缺口是 `LayerCore` 零实现、零引用（全仓仅出现在 `nn/contract.rs:63` 与 `src/nn/nn-design.md`）。
+注意：`ExecutableKernel` **已有** blanket impl（`contract.rs:147-149`，`impl<K: Operator + ?Sized> ExecutableKernel for K`）——**不要再造一个桥**，这是已完成项。真正的缺口是 `LayerCore` 零实现、零引用（全仓仅出现在 `nn/contract.rs:63` 与 `../src/nn/README.md`）。
 
 **D3 抽象密度高于实现密度。**
 54 个 trait 中，`CollectiveCommunicator` / `P2PCommunicator` / `Communicator`、`KernelSelector` / `KernelRunner` / `KernelRegistry`、`Layer` / `LayerCore` / `LayerFactory` 三组"三件套"各自只有 1 个实现或 0 个实现（`Communicator`/`KernelRegistry` 是空组合 trait）。
