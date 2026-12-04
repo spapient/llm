@@ -277,7 +277,7 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 | testkit | **172 passed / 0 failed / 22 ignored** | `shipped_archive_assembly_loop` 1 passed；`passed()` 要求全 stage ok，非早退；④b gpu matmul 无厂商精确键记 skip（reason=None），真机命中取证钩子仍待加固 |
 
 - 已知非回归告警：`storage.rs:629` `path` unused（`not(unix)` 跨平台 cfg 既有项）。
-- 残留不变：region41 待开机补原生 CUDA 复测；vulkan A3000 侧设备选用未专项核验；MUSA hgemm 真机对拍待 sha1 复测；e2e gpu 命中取证钩子已加固（R83）。
+- 残留不变：region41 待开机补原生 CUDA 复测；vulkan A3000 侧设备选用未专项核验；MUSA hgemm 真机对拍已通过（R81，见 §8.13）；e2e gpu 命中取证钩子已加固（R83）。
 
 ### 8.11 R82 softmax 兜底口径核验 + R84 oracle 对拍接口定档（2026-12-04）
 
@@ -301,6 +301,13 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 - 远端 `vulkaninfo --summary`：GPU0 `vendorID=0x8086 / deviceID=0x4c8a / INTEGRATED_GPU / Intel UHD Graphics 750`；GPU1 `vendorID=0x10de / deviceID=0x24bb / DISCRETE_GPU / NVIDIA RTX A3000 12GB Laptop GPU`。
 - 仓内现状：`vulkan::bridge_gpu()` 取 `enumerate(...).first()`（`driver.rs:3433`），枚举层只读 vendorID / deviceName，未提取 `device_type`；按枚举序首台 = GPU0 集显 UHD750，A3000 独显未被选用。
 - 裁决：本轮仅 P0 取证定级，不改选核策略。设备画像补 `device_type` + 独显优先排序属能力轮候选；当前真实消费点仅 vulkan win 双设备一例（C4 非测试消费点 ≥2 才抽共享），不预埋通用优选基座（F8）。集显对拍 R79 vulkan 29/0 已通过；独显优先待第二栈双设备场景或生产画像需求触发。
+
+### 8.13 R81 sha1 MUSA hgemm 真机对拍闭环（2026-12-04）
+
+- 测绘澄清：桥侧 `llm_hgemm` 为**指针版**（走 mublasHgemm 真机，`musa.toml:244`），无 hgemm 索引版；Rust `VendorKernel.hgemm` 同为指针版 `&[u16]` 契约。真实缺口是 musa mod 缺 hgemm 对拍用例，非索引入参未接。
+- 本轮落地：`musa_archive` 登记精度 F32+F16；新增 `musa_hgemm_matches_reference`（形状 3×4×2，fp16，相对容差 5e-2，对齐 cuda/vulkan hgemm 模板）。
+- 真机复测（副本 `/root/llm-sync-20261204`，HEAD c36ed15，rust 1.100.0，MUSA S4000）：`cargo test --features musa --lib device::driver::musa` **9 passed / 0 failed / 0 ignored**（0.12s）：map / firmware / real_handle / probe / production assembly / buffer_roundtrip / sgemm_idx / **hgemm** / matmul 全真机执行，hgemm fp16 对拍容差内通过。
+- 边界：桥 alloc/free/upload/download 槽仍为 None；无 `Backend::Tensor` 对象；softmax 走 reference 兜底；`Foreign opaque:0` 未退出。
 
 ### 8.5 边界与红线
 
