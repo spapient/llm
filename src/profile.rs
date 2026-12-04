@@ -17,6 +17,8 @@
 //! 最后统一 [`ProfileConfig::resolve`] 校验。
 //! 权重 Manifest 走 [`crate::std::json`] 最小子集，档案 JSON 大对象反序列化仍为适配点。
 
+use std::path::Path;
+
 use crate::compress::{CodecConfig, CompressParallelConfig, FrameConfig};
 use crate::device::{
     DeviceArchive, DeviceConfig, DriverArchive, DriverBinding, FirmwareArchive, FrameworkArchive,
@@ -656,6 +658,9 @@ fn parse_compress(table: &Table) -> Result<CodecConfig> {
 
 /// 画像档案顶层允许的段；其余段拒绝，避免拼写漂移被静默吞掉。
 const PROFILE_ROOT_KEYS: &[&str] = &["engine", "precision", "parallel", "quant", "train"];
+/// `llm.toml` 分属画像以外档案的段：`serve` / `tokenizer` 由各自装配入口经
+/// [`crate::meta::overlay_table`] 消费；画像层叠加前剔除，不进根键白名单校验。
+const LLM_FOREIGN_SECTIONS: &[&str] = &["serve", "tokenizer"];
 /// 引擎预算段允许的键。
 const ENGINE_KEYS: &[&str] = &[
     "max_batch_size",
@@ -759,6 +764,14 @@ fn parse_train(table: &Table) -> Result<TrainConfig> {
         optimizer,
         scheduler,
     })
+}
+/// 取画像自有段视图：剔除他属段后的表快照，其余键仍交根键白名单校验（拼写漂移照旧拒绝）。
+fn profile_sections(table: &Table) -> Table {
+    table
+        .iter()
+        .filter(|(key, _)| !LLM_FOREIGN_SECTIONS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// 把一层画像档案叠到基线：段存在才覆盖对应子配置，段缺失保留上一层值；
@@ -931,57 +944,16 @@ impl ProfileConfig {
     /// 档案路径由 [`ArchivePaths`] 显式声明（`Cargo.toml` 的 `[package.metadata.paths]`），不按同目录推导；
     /// 算子档案、画像档案与覆写档案缺失时退空表（档案可选），解析错误带路径上报。
     pub fn load_device_file(paths: &ArchivePaths) -> Result<Self> {
-        let device_path = paths
-            .device
-            .to_str()
-            .ok_or_else(|| FrameError::Format("device archive path is not utf-8".into()))?;
-        let device_table = crate::std::toml::load_table(device_path)?;
+        let device_table = toml::load_table(&paths.device)?;
         let archive = DeviceArchive::from_table(&device_table)?;
-
-        let operators_path = paths
-            .operators
-            .to_str()
-            .ok_or_else(|| FrameError::Format("operators archive path is not utf-8".into()))?;
-        let operators = load_operators_file(operators_path)?;
-
-        let framework_path = paths
-            .framework
-            .to_str()
-            .ok_or_else(|| FrameError::Format("framework archive path is not utf-8".into()))?;
-        let framework_table = crate::std::toml::load_table(framework_path)?;
-        let frameworks = FrameworkArchive::from_table(&framework_table)?;
-
+        let operators = load_operators_file(&paths.operators)?;
+        let frameworks = FrameworkArchive::from_table(&toml::load_table(&paths.framework)?)?;
         let drivers = DriverArchive::load(paths)?;
-
-        let firmware_path = paths
-            .firmware
-            .to_str()
-            .ok_or_else(|| FrameError::Format("firmware archive path is not utf-8".into()))?;
-        let firmwares = FirmwareArchive::from_table(&crate::std::toml::load_table(firmware_path)?)?;
-
-        let registry_path = paths
-            .registry
-            .to_str()
-            .ok_or_else(|| FrameError::Format("registry archive path is not utf-8".into()))?;
-        let kernels = KernelArchive::from_table(&crate::std::toml::load_table(registry_path)?)?;
-
-        let engine_path = paths
-            .engine
-            .to_str()
-            .ok_or_else(|| FrameError::Format("engine archive path is not utf-8".into()))?;
-        let engine_table = crate::std::toml::load_table(engine_path)?;
-
-        let profile_path = paths
-            .profile
-            .to_str()
-            .ok_or_else(|| FrameError::Format("profile archive path is not utf-8".into()))?;
-        let profile_table = crate::std::toml::load_table(profile_path)?;
-
-        let llm_path = paths
-            .llm
-            .to_str()
-            .ok_or_else(|| FrameError::Format("llm archive path is not utf-8".into()))?;
-        let llm_table = crate::std::toml::load_table(llm_path)?;
+        let firmwares = FirmwareArchive::from_table(&toml::load_table(&paths.firmware)?)?;
+        let kernels = KernelArchive::from_table(&toml::load_table(&paths.registry)?)?;
+        let engine_table = toml::load_table(&paths.engine)?;
+        let profile_table = toml::load_table(&paths.profile)?;
+        let llm_table = toml::load_table(&paths.llm)?;
 
         let mut profile = Self {
             device: archive.active.clone(),
@@ -1001,7 +973,7 @@ impl ProfileConfig {
         // 引擎预算基线归独立 `engine.toml`（顶层直写，不包段）；画像基线与顶层覆写再叠加。
         profile.engine = parse_engine(&engine_table)?;
         apply_profile_layer(&mut profile, &profile_table, "profile archive")?;
-        apply_profile_layer(&mut profile, &llm_table, "llm archive")?;
+        apply_profile_layer(&mut profile, &profile_sections(&llm_table), "llm archive")?;
         profile.resolve()
     }
 
@@ -1072,13 +1044,15 @@ pub fn parse_operators(text: &str) -> Result<OperatorSetConfig> {
     Ok(OperatorSetConfig { ops })
 }
 
-/// 读入算子档案文件；文件缺失返回空清单（档案可选），解析错误带路径上报。
-pub fn load_operators_file(path: &str) -> Result<OperatorSetConfig> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+/// 读入算子档案文件；路径契约同 [`crate::std::toml::load_table`]，文件缺失返回空清单
+/// （档案可选），解析错误带路径上报。
+pub fn load_operators_file(path: impl AsRef<Path>) -> Result<OperatorSetConfig> {
+    let Ok(contents) = std::fs::read_to_string(&path) else {
         return Ok(OperatorSetConfig::default());
     };
-    parse_operators(&contents)
-        .map_err(|cause| FrameError::Format(format!("operators {path}: {cause}")))
+    parse_operators(&contents).map_err(|cause| {
+        FrameError::Format(format!("operators {}: {cause}", path.as_ref().display()))
+    })
 }
 
 fn parse_operator(table: &Table) -> Result<OperatorConfig> {
@@ -2106,6 +2080,27 @@ kind = "constant"
         let table: Table = parse("[engine]\nslots = 8\n").expect("toml valid");
         let mut base = ProfileConfig::default();
         assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(llm_archive_foreign_sections_kept_out_of_profile, [] {
+        let table: Table = parse("[serve]\nport = 8081\n\n[tokenizer]\neos = 3\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &profile_sections(&table), "llm archive")
+            .expect("foreign sections tolerated");
+        let typo: Table = parse("[serv]\nport = 8081\n").expect("toml valid");
+        assert!(apply_profile_layer(&mut base, &profile_sections(&typo), "llm archive").is_err());
+    });
+
+    crate::rstest!(llm_archive_foreign_sections_do_not_break_assembly, [] {
+        let mut paths = archive_paths().clone();
+        let dir = std::env::temp_dir().join(format!("llm-profile-foreign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        paths.llm = dir.join("llm.toml");
+        std::fs::write(&paths.llm, "[serve]\nport = 8081\n\n[tokenizer]\neos = 3\n")
+            .expect("user archive");
+        let profile = ProfileConfig::load_device_file(&paths);
+        let _ = std::fs::remove_dir_all(&dir);
+        profile.expect("foreign sections do not break profile assembly");
     });
 
     crate::rstest!(profile_layer_rejects_unknown_quant_scheme, [] {

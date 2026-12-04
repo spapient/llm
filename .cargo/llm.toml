@@ -2,7 +2,8 @@
 #
 # 装载顺序：代码默认 → `engine.toml` / `profile.toml` 基线 → 本档案覆写。只写需要改动的段即可，
 # 未列出的段与字段继承基线；段内未列出的字段继承该段基线。
-# 可用段：engine（覆盖 `engine.toml` 预算）/ precision / parallel / quant / train，键白名单同基线档案。
+# 可用段：engine（覆盖 `engine.toml` 预算）/ precision / parallel / quant / train，键白名单同基线档案；
+# 另有 serve（覆盖 `serve.toml`）/ tokenizer（覆盖 `tokenizer.toml`），由服务档 / 分词器的装配入口消费。
 #
 # 示例（按需取消注释并改值；校验不过会在装配期报错，不静默降级）：
 #
@@ -44,3 +45,10 @@
 # [train.scheduler]
 # kind = "warmup"
 # steps = 500
+#
+# [serve]
+# port = 8080
+# max_tokens = 512
+#
+# [tokenizer]
+# eos = 1

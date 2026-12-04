@@ -4,10 +4,11 @@
 //! 文案目录与占位符插值归 [`crate::std::i18n`]，不混进装载原语。
 //!
 //! 档案缺失回退空表，非法 TOML 统一归到 [`FrameError::Format`]。底层原语只接收路径
-//! 字符串，不反向依赖上层配置；档案布局锚点（相对路径声明、仓根解析、只读缓存）归
-//! `config` 配置层职责。
+//! （`AsRef<Path>`，不要求 UTF-8，不反向依赖上层配置）；档案布局锚点（相对路径声明、
+//! 仓根解析、只读缓存）归 `meta` 层职责。
 
 use crate::std::error::{FrameError, Result};
+use std::path::Path;
 
 /// 档案表 / 值节点类型：由本边界模块对外再导出，上层只依赖 `std::toml`，不直连外部解析 crate。
 /// 工作区工具（`xtask` / `agent`）与库内上层共用同一份类型与解析入口，不各带一套 TOML 依赖。
@@ -37,13 +38,16 @@ pub fn parse(text: &str) -> Result<Table> {
     toml::from_str::<Table>(text).map_err(|cause| FrameError::Format(format!("toml: {cause}")))
 }
 
-/// 读入并解析 TOML 文件；文件缺失返回空表（档案可选），非法 TOML 报 [`FrameError::Format`]。
-pub fn load_table(path: &str) -> Result<Table> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+/// 读入并解析 TOML 文件；路径接受任意 `AsRef<Path>`（`&str` / `Path` / `PathBuf`），不要求 UTF-8。
+/// 文件缺失返回空表（档案可选），非法 TOML 报 [`FrameError::Format`]（文案带路径）。
+pub fn load_table(path: impl AsRef<Path>) -> Result<Table> {
+    let Ok(contents) = std::fs::read_to_string(&path) else {
         return Ok(Table::new());
     };
     parse(&contents).map_err(|cause| match cause {
-        FrameError::Format(msg) => FrameError::Format(format!("toml {path}: {msg}")),
+        FrameError::Format(msg) => {
+            FrameError::Format(format!("toml {}: {msg}", path.as_ref().display()))
+        }
         other => other,
     })
 }

@@ -349,11 +349,7 @@ pub fn arch_from_table(table: &Table) -> Result<Option<MambaArch>> {
 ///
 /// 有段时整树由 [`stack_spec`] 按超参生成（档案轨）；无段时回退手写 `[[layer]]` 蓝图条目轨。
 pub fn load_shipped_model_arch() -> Result<Option<MambaArch>> {
-    let path = crate::meta::archive_paths()
-        .nn
-        .to_string_lossy()
-        .into_owned();
-    let table = load_table(&path)?;
+    let table = load_table(&crate::meta::archive_paths().nn)?;
     arch_from_table(&table)
 }
 

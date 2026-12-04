@@ -4,7 +4,7 @@
 //! 静默加载；与“拒绝未知键”一致，meta 段未登记的拼写漂移也在解析期暴露。
 
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{extract, load_table, Table};
+use crate::std::toml::{extract, load_table, Table, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -140,7 +140,7 @@ impl ArchivePaths {
     /// 读清单装配；清单缺失时按空表处理，回退约定路径。
     fn load() -> Self {
         let manifest = workspace_root().join("Cargo.toml");
-        let table = load_table(manifest.to_str().unwrap_or_default()).unwrap_or_default();
+        let table = load_table(&manifest).unwrap_or_default();
         Self::from_table(&table)
     }
 }
@@ -150,6 +150,21 @@ static PATHS: OnceLock<ArchivePaths> = OnceLock::new();
 /// 取只读缓存的档案布局锚点；首次调用时装配。
 pub fn archive_paths() -> &'static ArchivePaths {
     PATHS.get_or_init(ArchivePaths::load)
+}
+
+/// 随仓档案“基线 + 覆写”口径：读基线档案，再以用户覆写档案（`llm.toml`）的 `[section]` 段
+/// 逐键覆写；任一档案缺失退空表，覆写档案无该段则保留基线。专属档案（顶层直写）的
+/// 装配入口共用本口径，不在各处手写两段读取与合并。
+pub fn overlay_table(base: &Path, overlay: &Path, section: &str) -> Result<Table> {
+    let mut table = load_table(base)?;
+    if let Some(layer) = load_table(overlay)?.get(section).and_then(Value::as_table) {
+        table.extend(
+            layer
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -273,5 +288,35 @@ mod tests {
         assert_eq!(paths.nn, workspace_root().join(DEFAULT_NN));
         assert_eq!(paths.module, workspace_root().join(DEFAULT_MODULE));
         assert_eq!(paths.tokenizer, workspace_root().join(DEFAULT_TOKENIZER));
+    });
+
+    crate::rstest!(overlay_table_applies_section_keys, [] {
+        let dir = std::env::temp_dir().join(format!("llm-meta-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let base = dir.join("base.toml");
+        let user = dir.join("llm.toml");
+        std::fs::write(&base, "host = \"base\"\nport = 1\n").expect("base archive");
+        std::fs::write(&user, "[serve]\nport = 2\nmax_tokens = 8\n").expect("user archive");
+        let merged = overlay_table(&base, &user, "serve").expect("overlay loads");
+        assert_eq!(extract::<&str>(&merged, "host"), Some("base"));
+        assert_eq!(extract::<i64>(&merged, "port"), Some(2));
+        assert_eq!(extract::<i64>(&merged, "max_tokens"), Some(8));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+
+    crate::rstest!(overlay_table_keeps_base_without_section, [] {
+        let dir = std::env::temp_dir().join(format!("llm-meta-overlay-absent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let base = dir.join("base.toml");
+        let user = dir.join("llm.toml");
+        std::fs::write(&base, "port = 1\n").expect("base archive");
+        let no_overlay = overlay_table(&base, &user, "serve").expect("missing user archive");
+        assert_eq!(no_overlay.len(), 1);
+        assert_eq!(extract::<i64>(&no_overlay, "port"), Some(1));
+        std::fs::write(&user, "[tokenizer]\npieces = [\"<unk>\"]\n").expect("user archive");
+        let other_section = overlay_table(&base, &user, "serve").expect("section absent");
+        assert_eq!(other_section.len(), 1);
+        assert_eq!(extract::<i64>(&other_section, "port"), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

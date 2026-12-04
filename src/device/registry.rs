@@ -769,11 +769,7 @@ impl DriverArchive {
     /// `<name>.toml` 的 `[driver]` 表（按文件名排序，确定性合并，同名重复由 `validate` 拦截）。
     /// 六端各自 owns 驱动档案；`driver.toml` 仅余元信息。自定义目录无后端文件时降级为 base。
     pub fn load(paths: &crate::meta::ArchivePaths) -> Result<Self> {
-        let driver_path = paths
-            .driver
-            .to_str()
-            .ok_or_else(|| FrameError::Format("driver archive path is not utf-8".into()))?;
-        let base = Self::from_table(&crate::std::toml::load_table(driver_path)?)?;
+        let base = Self::from_table(&crate::std::toml::load_table(&paths.driver)?)?;
         let mut drivers = base.drivers;
         let dir = paths
             .driver
@@ -797,9 +793,8 @@ impl DriverArchive {
             if path == paths.driver {
                 continue;
             }
-            let Some(text) = path.to_str() else { continue };
             // 不可解析的文件视为非后端档案跳过；含 [driver] 的合法文件做 schema 校验并上抛错误。
-            let Ok(table) = crate::std::toml::load_table(text) else {
+            let Ok(table) = crate::std::toml::load_table(&path) else {
                 continue;
             };
             if let Some(spec) = extract::<&Table>(&table, "driver") {

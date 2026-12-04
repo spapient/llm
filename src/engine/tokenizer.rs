@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::meta::{archive_paths, overlay_table};
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{extract, extract_array, load_table, reject_unknown, Table, Value};
+use crate::std::toml::{extract, extract_array, reject_unknown, Table};
 
 /// 分词器端口：文本 ↔ token id。具体 BPE / 词表实现为适配点。
 pub trait Tokenizer: Send + Sync {
@@ -42,25 +43,8 @@ impl TokenizerConfig {
 
     /// 随仓档案装配：`tokenizer.toml` 基线 → `llm.toml` `[tokenizer]` 段覆写，叠加后过白名单校验。
     pub fn load_shipped() -> Result<Self> {
-        let paths = crate::meta::archive_paths();
-        let tok_path = paths
-            .tokenizer
-            .to_str()
-            .ok_or_else(|| FrameError::Format("tokenizer archive path is not utf-8".into()))?;
-        let llm_path = paths
-            .llm
-            .to_str()
-            .ok_or_else(|| FrameError::Format("llm archive path is not utf-8".into()))?;
-        let mut table = load_table(tok_path)?;
-        if let Some(overlay) = load_table(llm_path)?
-            .get("tokenizer")
-            .and_then(Value::as_table)
-        {
-            for (key, value) in overlay {
-                table.insert(key.clone(), value.clone());
-            }
-        }
-        Self::from_table(&table)
+        let paths = archive_paths();
+        Self::from_table(&overlay_table(&paths.tokenizer, &paths.llm, "tokenizer")?)
     }
 
     /// 与模型词表对账：piece 数必须等于模型 vocab；装配期不一致拒绝，避免 id 越界前向。
@@ -276,5 +260,18 @@ mod tests {
         config.reconcile_vocab(16).expect("vocab matches model");
         let err = config.reconcile_vocab(12).expect_err("mismatch rejected");
         assert!(matches!(err, FrameError::InvalidState(_)));
+    });
+
+    crate::rstest!(shipped_tokenizer_honors_llm_overlay, [] {
+        let paths = archive_paths();
+        let dir = std::env::temp_dir().join(format!("llm-tokenizer-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let user = dir.join("llm.toml");
+        std::fs::write(&user, "[tokenizer]\neos = 7\n").expect("user archive");
+        let table = overlay_table(&paths.tokenizer, &user, "tokenizer").expect("overlay loads");
+        let config = TokenizerConfig::from_table(&table).expect("tokenizer config");
+        assert_eq!(config.pieces.len(), 16);
+        assert_eq!(config.eos, Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

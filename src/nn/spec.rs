@@ -2,6 +2,8 @@
 //! 不绑后端设备。装配期 [`LayerSpec::validate`] 对账不变量；TOML 装载留配置层补
 //! （对标 [`OperatorConfig`](crate::profile::OperatorConfig) 与 [`DeviceEntry`](crate::device::registry::DeviceEntry)）。
 
+use std::path::Path;
+
 use crate::dtype::DType;
 use crate::nn::kind::LayerKind;
 use crate::prof::operator::{AttrMap, OpKind};
@@ -209,18 +211,14 @@ pub fn specs_from_table(table: &Table) -> Result<Vec<LayerSpec>> {
 }
 
 /// 从层蓝图档案装载全部 `[[layer]]` 条目；档案缺失回退空清单（对标算子档案口径）。
-pub fn load_layer_specs(path: &str) -> Result<Vec<LayerSpec>> {
+pub fn load_layer_specs(path: impl AsRef<Path>) -> Result<Vec<LayerSpec>> {
     let table = load_table(path)?;
     specs_from_table(&table)
 }
 
 /// 经档案布局锚点装载随仓层蓝图档案；档案无条目时返回空清单。
 pub fn load_shipped_layer_specs() -> Result<Vec<LayerSpec>> {
-    let path = crate::meta::archive_paths()
-        .nn
-        .to_string_lossy()
-        .into_owned();
-    load_layer_specs(&path)
+    load_layer_specs(&crate::meta::archive_paths().nn)
 }
 
 /// 层族登记条目：族标识 / 启用开关 / 参数树前缀 / 默认属性。新增同类架构在此追加登记，
@@ -261,18 +259,14 @@ pub fn families_from_table(table: &Table) -> Result<Vec<FamilySpec>> {
 }
 
 /// 从族登记档案装载全部 `[[family]]` 条目；档案缺失回退空清单。
-pub fn load_module_families(path: &str) -> Result<Vec<FamilySpec>> {
+pub fn load_module_families(path: impl AsRef<Path>) -> Result<Vec<FamilySpec>> {
     let table = load_table(path)?;
     families_from_table(&table)
 }
 
 /// 经档案布局锚点装载随仓族登记档案；无条目时返回空清单。
 pub fn load_shipped_module_families() -> Result<Vec<FamilySpec>> {
-    let path = crate::meta::archive_paths()
-        .module
-        .to_string_lossy()
-        .into_owned();
-    load_module_families(&path)
+    load_module_families(&crate::meta::archive_paths().module)
 }
 
 /// 层蓝图 + 族登记聚合档案：一份门面承接两层 TOML，装配链经此取树与族默认表，
@@ -299,11 +293,7 @@ impl NnArchive {
 
     /// 按布局锚点分列装载两层档案；档案缺失回退空清单（不抛错）。
     pub fn from_paths(paths: &crate::meta::ArchivePaths) -> Result<Self> {
-        let nn_path = paths.nn.to_string_lossy().into_owned();
-        let module_path = paths.module.to_string_lossy().into_owned();
-        let layer_table = load_table(&nn_path)?;
-        let family_table = load_table(&module_path)?;
-        Self::from_tables(&layer_table, &family_table)
+        Self::from_tables(&load_table(&paths.nn)?, &load_table(&paths.module)?)
     }
 
     /// 装载随仓 nn 蓝图档案与族登记档案。

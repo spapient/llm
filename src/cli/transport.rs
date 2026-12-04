@@ -17,12 +17,13 @@ use super::wire::{
 use llm::api::contract::Result;
 use llm::engine::sampler::SamplingConfig;
 use llm::engine::Engine;
+use llm::meta::overlay_table;
 use llm::profile::Config;
 use llm::std::coord::{lock_mutex, validate_peer, validate_rank_world};
 use llm::std::error::FrameError;
 use llm::std::json::{self, Json};
 use llm::std::stream::{read_prefixed, write_all, write_prefixed};
-use llm::std::toml::{load_table, Table, Value};
+use llm::std::toml::{Table, Value};
 use llm::std::wire::{Cursor, Writer};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
@@ -644,21 +645,7 @@ impl ServeConfig {
     /// 随仓档案装配：`serve.toml` 基线 → `llm.toml` `[serve]` 段覆写，叠加后过不变量校验。
     pub fn load_shipped() -> Result<Self> {
         let paths = llm::meta::archive_paths();
-        let serve_path = paths
-            .serve
-            .to_str()
-            .ok_or_else(|| FrameError::Format("serve archive path is not utf-8".into()))?;
-        let llm_path = paths
-            .llm
-            .to_str()
-            .ok_or_else(|| FrameError::Format("llm archive path is not utf-8".into()))?;
-        let mut table = load_table(serve_path)?;
-        if let Some(overlay) = load_table(llm_path)?.get("serve").and_then(Value::as_table) {
-            for (key, value) in overlay {
-                table.insert(key.clone(), value.clone());
-            }
-        }
-        Self::from_table(&table)
+        Self::from_table(&overlay_table(&paths.serve, &paths.llm, "serve")?)
     }
 
     /// `host:port` 监听地址串。
@@ -1991,5 +1978,20 @@ mod tests {
         let service = EngineService::new(engine);
         assert_send::<EngineService>();
         let _ = service;
+    });
+
+    llm::rstest!(shipped_serve_honors_llm_overlay, [] {
+        let shipped = ServeConfig::load_shipped().expect("shipped serve loads");
+        let paths = llm::meta::archive_paths();
+        let dir = std::env::temp_dir().join(format!("llm-serve-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let user = dir.join("llm.toml");
+        std::fs::write(&user, "[serve]\nport = 18080\nmax_tokens = 64\n").expect("user archive");
+        let table = overlay_table(&paths.serve, &user, "serve").expect("overlay loads");
+        let config = ServeConfig::from_table(&table).expect("serve config");
+        assert_eq!(config.host, shipped.host);
+        assert_eq!(config.port, 18080);
+        assert_eq!(config.max_tokens, 64);
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }
