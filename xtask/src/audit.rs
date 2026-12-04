@@ -204,18 +204,14 @@ fn is_dispatch_scannable(path: &Path) -> bool {
     rel.starts_with("src/") && !REGISTRY_FILES.contains(&rel.as_str())
 }
 
-/// 是否 pub 项定义行（Q3 文档覆盖；含 pub/pub(..)/async/unsafe 修饰与 fn/struct/enum/trait/const/type/mod/union）。
-fn is_pub_item(line: &str) -> bool {
+/// 提取 pub 项定义名（含 pub/pub(..)/async/unsafe 修饰与 fn/struct/enum/trait/const/type/mod/union）。
+/// `pub const fn` 的名字按 scan_gaps PUB_RE 同口径取为 `fn`（已知近似，对 untested/dead 无害）。
+fn pub_item_name(line: &str) -> Option<String> {
     let mut t = line.trim_start();
-    let Some(rest) = t.strip_prefix("pub") else {
-        return false;
-    };
-    t = rest;
+    t = t.strip_prefix("pub")?;
     if t.starts_with('(') {
-        match t.find(')') {
-            Some(end) => t = &t[end + 1..],
-            None => return false,
-        }
+        let end = t.find(')')?;
+        t = &t[end + 1..];
     }
     t = t.trim_start();
     for kw in ["async ", "unsafe ", "default "] {
@@ -223,11 +219,147 @@ fn is_pub_item(line: &str) -> bool {
             t = rest.trim_start();
         }
     }
-    [
+    for kw in [
         "fn ", "struct ", "enum ", "trait ", "const ", "type ", "mod ", "union ",
-    ]
-    .iter()
-    .any(|kw| t.starts_with(kw))
+    ] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// 是否 pub 项定义行（Q3 文档覆盖判定）。
+fn is_pub_item(line: &str) -> bool {
+    pub_item_name(line).is_some()
+}
+
+/// 去行/块注释与字符串体，保留代码骨架（dead_pub 引用计数用；对齐 scan_gaps strip_comments_strings 近似口径）。
+fn strip_comments_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut it = src.chars().peekable();
+    while let Some(c) = it.next() {
+        let next = it.peek().copied();
+        match c {
+            '/' if next == Some('/') => {
+                for c in it.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if next == Some('*') => {
+                it.next();
+                let mut prev = ' ';
+                for c in it.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            '"' => {
+                while let Some(c) = it.next() {
+                    if c == '\\' {
+                        it.next();
+                        continue;
+                    }
+                    if c == '"' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 分词出 `\w+` 标识符流（与 `\b name \b` 词边界匹配等价）。
+fn idents(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|s| !s.is_empty())
+}
+
+/// M5：untested_pub（测试语料未触达）/dead_pub（全仓去注释字符串后仅定义处出现，≤1）。
+/// 返回 (untested 锚点, dead 锚点)，锚点形如 `path:line:name`。
+fn pub_quality(reports: &[FileReport]) -> (Vec<String>, Vec<String>) {
+    // 第一遍：收集生产段 pub 项与名字集合，并缓存 (lines, flags, stripped)。
+    struct Scan {
+        lines: Vec<String>,
+        flags: Vec<bool>,
+        stripped: String,
+    }
+    let mut scans = Vec::new();
+    let mut pub_items: Vec<(String, usize, String)> = Vec::new();
+    let mut pub_names: HashSet<String> = HashSet::new();
+    for report in reports {
+        let Ok(text) = std::fs::read_to_string(&report.path) else {
+            continue;
+        };
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let flags = test_flags(&lines);
+        for (i, line) in lines.iter().enumerate() {
+            if !flags[i] {
+                if let Some(name) = pub_item_name(line) {
+                    pub_names.insert(name.clone());
+                    pub_items.push((report.path.clone(), i + 1, name));
+                }
+            }
+        }
+        scans.push(Scan {
+            flags,
+            stripped: strip_comments_strings(&text),
+            lines,
+        });
+    }
+    // 第二遍：测试段 raw 分词（仅 pub 名）入 test_idents；全仓 stripped 分词计数（仅 pub 名）。
+    let mut test_idents: HashSet<String> = HashSet::new();
+    let mut code_counts: HashMap<String, usize> = HashMap::new();
+    for scan in &scans {
+        for (i, line) in scan.lines.iter().enumerate() {
+            if scan.flags[i] {
+                for tok in idents(line) {
+                    if pub_names.contains(tok) {
+                        test_idents.insert(tok.to_owned());
+                    }
+                }
+            }
+        }
+        for tok in idents(&scan.stripped) {
+            if pub_names.contains(tok) {
+                *code_counts.entry(tok.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    flag_untested_dead(&pub_items, &test_idents, &code_counts)
+}
+
+/// untested/dead 判定：untested=测试语料未触达；dead=全仓去注释字符串后仅定义处（≤1）。
+fn flag_untested_dead(
+    pub_items: &[(String, usize, String)],
+    test_idents: &HashSet<String>,
+    code_counts: &HashMap<String, usize>,
+) -> (Vec<String>, Vec<String>) {
+    let mut untested = Vec::new();
+    let mut dead = Vec::new();
+    for (path, line, name) in pub_items {
+        if !test_idents.contains(name) {
+            untested.push(format!("{path}:{line}:{name}"));
+        }
+        if code_counts.get(name).copied().unwrap_or(0) <= 1 {
+            dead.push(format!("{path}:{line}:{name}"));
+        }
+    }
+    (untested, dead)
 }
 
 /// 统计生产段无文档 pub 项：向前跳过空行与 `#[...]` 属性行，最近 `///`/`#[doc`/`//!` 即 documented。
@@ -701,6 +833,7 @@ pub fn run(write: bool) -> i32 {
         .flat_map(|r| r.string_dispatch.iter().cloned())
         .collect();
     let undocumented_pub = reports.iter().map(|r| r.undocumented_pub).sum::<usize>();
+    let (untested_pub, dead_pub) = pub_quality(&reports);
     let multi_concern: Vec<String> = reports
         .iter()
         .filter(|r| r.concern_mask.count_ones() >= 2)
@@ -778,6 +911,8 @@ pub fn run(write: bool) -> i32 {
         test_code,
         string_dispatch,
         undocumented_pub,
+        untested_pub,
+        dead_pub,
     );
 
     if write {
@@ -849,9 +984,23 @@ fn serde_json(
     test_code: usize,
     string_dispatch: Vec<String>,
     undocumented_pub: usize,
+    untested_pub: Vec<String>,
+    dead_pub: Vec<String>,
 ) -> String {
     let dispatch_n = string_dispatch.len();
     let dispatch_sites = string_dispatch
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let untested_n = untested_pub.len();
+    let untested_sites = untested_pub
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dead_n = dead_pub.len();
+    let dead_sites = dead_pub
         .iter()
         .map(|s| format!("\"{s}\""))
         .collect::<Vec<_>>()
@@ -885,7 +1034,7 @@ fn serde_json(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"test\": {test_code}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"string_dispatch\": {dispatch_n}, \"string_dispatch_sites\": [{dispatch_sites}], \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count}, \"undocumented_pub\": {undocumented_pub} }}\n}}",
+        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"test\": {test_code}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"string_dispatch\": {dispatch_n}, \"string_dispatch_sites\": [{dispatch_sites}], \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count}, \"undocumented_pub\": {undocumented_pub}, \"untested_pub\": {untested_n}, \"untested_pub_sites\": [{untested_sites}], \"dead_pub\": {dead_n}, \"dead_pub_sites\": [{dead_sites}] }}\n}}",
         day = chrono_day(),
     )
 }
@@ -956,6 +1105,33 @@ mod tests {
         ];
         let flags = vec![false; lines.len()];
         assert_eq!(undocumented_pub_count(&lines, &flags), 1);
+    });
+
+    rstest!(strip_comments_strings_drops_comment_and_string_idents, [] {
+        let src = "Run; // Run\nlet s = \"Run\"; /* Run */ Run";
+        let out = strip_comments_strings(src);
+        assert_eq!(idents(&out).filter(|t| *t == "Run").count(), 2);
+    });
+
+    rstest!(untested_dead_flagging_logic, [] {
+        let pub_items = vec![
+            ("a.rs".to_string(), 1, "Used".to_string()),
+            ("a.rs".to_string(), 2, "Cold".to_string()),
+            ("a.rs".to_string(), 3, "Tested".to_string()),
+        ];
+        let test_idents: HashSet<String> = ["Used", "Tested"].iter().map(|s| s.to_string()).collect();
+        let code_counts: HashMap<String, usize> = [
+            ("Used".to_string(), 3),
+            ("Cold".to_string(), 1),
+            ("Tested".to_string(), 1),
+        ]
+        .into_iter()
+        .collect();
+        let (untested, dead) = flag_untested_dead(&pub_items, &test_idents, &code_counts);
+        assert_eq!(untested, vec!["a.rs:2:Cold"]);
+        assert!(dead.contains(&"a.rs:2:Cold".to_string()));
+        assert!(dead.contains(&"a.rs:3:Tested".to_string()));
+        assert!(!dead.contains(&"a.rs:1:Used".to_string()));
     });
 
     rstest!(module_of_strips_root_file_suffix, [] {
