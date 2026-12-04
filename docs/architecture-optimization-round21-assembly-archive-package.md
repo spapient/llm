@@ -55,19 +55,22 @@ profile (画像) ────┘                                                
 最小可闭环形态（不依赖 T1/M2/M3）：
 1. 档案超参 → `stack_spec` 派生整树 `ParamSpec`；
 2. 沿 spec 树枚举条目清单（路径 / 形状 / dtype 导出对账表，代码派生，非手抄）；
-3. 参考轨确定性袋：按 spec 形状生成 f32 占位张量入袋（复用测试 `fill_spec_bag` `model.rs:189-209` 同构递归）；
+3. 参考轨确定性袋：生产 `reference_bag(archive)`（`assembly.rs:60`）按 spec 形状物化全 1.0 张量入袋；model 测试已复用同一入口（6075e7f 收敛）。
 4. `assemble` 回填 + `check_param_shape` 全绿，证明档案→树→袋→装配连通。
 
 留后续真实后端轮（本轮不预埋）：真实 checkpoint 数值装载、文件 / Range 远程装载入口、量化 codec 条目还原、初始化分布语义。占位袋只够装配连通性对拍，不够数值对拍。
 
-### 2.2 T2 KV 几何 / 栈型（先判栈型，不回填头数）
+### 2.2 T2 KV 几何 / 栈型（已判定：MIMO 不走 PagedKv 张量缓存）
 
 在位接缝：`Engine::with_default_kv(config, model, tokenizer, kv_dtype, num_kv_heads, head_dim, num_layers, kv_dtype)` `engine.rs:61-69`；`estimate_blocks` / `kv_config` `:70-98`；`PagedKvManager` `engine/paged_kv.rs`。
 
-缺口与前置判定：
-- `EngineConfig` 无 `num_kv_heads/head_dim/num_layers` 字段；`profile.toml [engine]` 仅 batch/seq/block/budget（residual-debt §5.3 :112）。
-- **栈型判定优先**：本栈为 Mamba-3 MIMO，SSM 状态在 mixer 内部（`d_state/rank/head`），`PagedKv` 是通用占位槽。未判定该栈是否走 Transformer 式 KV cache 前，不回填 heads/dim（F8 零消费者配置）。
-- 若判定不走 KV cache：T2 落地为"栈型标记 + 占位槽旁路"，而非凑 head 超参。
+**判定结论（H4 证实，取证锚点）**：
+- 前向回路 `step()` 仅 `model.forward(&ids, vocab)`（`engine.rs:166`），**KV 块表未传入模型/层**；无 K/V 张量读写路径。
+- `PagedKvManager` 内部字段仅 `free` 空闲块队列 / `refcount` 引用计数 / `entries` 请求块表（`paged_kv.rs:46-54`），**无 KV 张量存储字段**。
+- KV 实际职责 = 并发块配额准入：`alloc/free` 记账（`engine.rs:193/202`），调度器 `available() > 0` 准入（`scheduler.rs:142`）；`num_kv_heads/head_dim/num_layers` 仅参与 `block_bytes()` 单块字节估算（`paged_kv.rs:25-35`），为未来 Transformer 栈扩展槽。
+- SSM 状态循环在 mixer 内部（`[head,rank,state]` 几何，`ssm.rs:78-79`），不进 PagedKv。
+
+**裁决**：本 Mamba-3 MIMO 栈不回填 Transformer 式 `num_kv_heads/head_dim` 到 profile/engine 档案（F8 零消费者配置）；块表配额职责保留。后续若接 Transformer 栈，再按其超参填头几何；栈型与"不持有 KV 张量缓存"的边界注释留装配上下文成形后补（M2 轮）。
 
 ### 2.3 M2 runner/ctx 注入（依赖 M1 袋成形）
 
