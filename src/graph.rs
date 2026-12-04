@@ -589,8 +589,10 @@ fn arity_shape(kind: &OpKind, expected: usize, actual: usize) -> FrameError {
 
 /// 按算子族从输入形状推导单输出形状；不支持静态推导的族返回 `Ok(None)`，不臆造形状。
 ///
-/// 规则与参考档前向形状约定对齐：一元逐元素 / 归一化 / 激活同形；二元逐元素尾部广播；
-/// [`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；[`OpKind::Gemv`] `[M,K]×[K]→[M]`。
+/// 规则与参考档前向形状约定对齐：一元逐元素 / 归一化 / 激活 / 量化 / 归约同形；
+/// 二元逐元素尾部广播（含门控 Gate）；[`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；
+/// [`OpKind::Gemv`] `[M,K]×[K]→[M]`；[`OpKind::Conv1dCausal`]
+/// `[seq,cin]×[cout,cin,k]→[seq,cout]`；[`OpKind::Embedding`] `[I]×[V,D]→[I,D]`。
 fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>> {
     let shape = match kind {
         OpKind::Sqrt
@@ -602,7 +604,10 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
         | OpKind::Sigmoid
         | OpKind::Softmax
         | OpKind::RmsNorm
-        | OpKind::LayerNorm => {
+        | OpKind::LayerNorm
+        | OpKind::Quantize
+        | OpKind::Dequantize
+        | OpKind::AllReduce => {
             let [s] = inputs else {
                 return Err(arity_shape(kind, 1, inputs.len()));
             };
@@ -614,7 +619,8 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
         | OpKind::Maximum
         | OpKind::ClampMax
         | OpKind::Scale
-        | OpKind::TrapMix => {
+        | OpKind::TrapMix
+        | OpKind::Gate => {
             let [a, b] = inputs else {
                 return Err(arity_shape(kind, 2, inputs.len()));
             };
@@ -644,6 +650,39 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
                 return Err(FrameError::shape_mismatch(&[k], &[k2]));
             }
             Shape::new(&[m])
+        }
+        OpKind::Conv1dCausal => {
+            let [x, w, ..] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            if x.dims().len() != 2 || w.dims().len() != 3 {
+                return Err(FrameError::shape_mismatch(
+                    &[2, 3],
+                    &[x.dims().len(), w.dims().len()],
+                ));
+            }
+            let seq = x.dim_checked(0)?;
+            let cin = x.dim_checked(1)?;
+            let cout = w.dim_checked(0)?;
+            let cin_w = w.dim_checked(1)?;
+            if cin != cin_w {
+                return Err(FrameError::shape_mismatch(&[cin], &[cin_w]));
+            }
+            Shape::new(&[seq, cout])
+        }
+        OpKind::Embedding => {
+            let [ids, weight] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            if ids.dims().len() != 1 || weight.dims().len() != 2 {
+                return Err(FrameError::shape_mismatch(
+                    &[1, 2],
+                    &[ids.dims().len(), weight.dims().len()],
+                ));
+            }
+            let count = ids.dim_checked(0)?;
+            let dim = weight.dim_checked(1)?;
+            Shape::new(&[count, dim])
         }
         _ => return Ok(None),
     };
@@ -1398,6 +1437,91 @@ mod tests {
         graph.set_outputs(vec![Edge { node: mm, slot: 0 }]);
 
         assert!(infer_shapes(&graph).is_err());
+    });
+
+    crate::rstest!(shape_inference_conv1d_derives_output, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[5, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[4, 3, 2]), Vec::new(), "w");
+        let conv = graph.add_node(
+            def_shape(OpKind::Conv1dCausal, &[5, 4]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "conv",
+        );
+        graph.set_outputs(vec![Edge { node: conv, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: conv, slot: 0 }).unwrap().dims(),
+            &[5, 4]
+        );
+    });
+
+    crate::rstest!(shape_inference_conv1d_rejects_channel_mismatch, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[5, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[4, 2, 2]), Vec::new(), "w");
+        let conv = graph.add_node(
+            def_shape(OpKind::Conv1dCausal, &[5, 4]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "conv",
+        );
+        graph.set_outputs(vec![Edge { node: conv, slot: 0 }]);
+
+        assert!(infer_shapes(&graph).is_err());
+    });
+
+    crate::rstest!(shape_inference_embedding_derives_output, [] {
+        let mut graph = Graph::default();
+        let ids = graph.add_node(def_shape(OpKind::Sqrt, &[7]), Vec::new(), "ids");
+        let weight = graph.add_node(def_shape(OpKind::Sqrt, &[100, 8]), Vec::new(), "w");
+        let embed = graph.add_node(
+            def_shape(OpKind::Embedding, &[7, 8]),
+            vec![Edge { node: ids, slot: 0 }, Edge { node: weight, slot: 0 }],
+            "embed",
+        );
+        graph.set_outputs(vec![Edge { node: embed, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: embed, slot: 0 }).unwrap().dims(),
+            &[7, 8]
+        );
+    });
+
+    crate::rstest!(shape_inference_gate_broadcasts_inputs, [] {
+        let mut graph = Graph::default();
+        let gate = graph.add_node(def_shape(OpKind::Sqrt, &[2, 1]), Vec::new(), "gate");
+        let up = graph.add_node(def_shape(OpKind::Sqrt, &[1, 5]), Vec::new(), "up");
+        let out = graph.add_node(
+            def_shape(OpKind::Gate, &[2, 5]),
+            vec![Edge { node: gate, slot: 0 }, Edge { node: up, slot: 0 }],
+            "gate_out",
+        );
+        graph.set_outputs(vec![Edge { node: out, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: out, slot: 0 }).unwrap().dims(),
+            &[2, 5]
+        );
+    });
+
+    crate::rstest!(shape_inference_quantize_keeps_input_shape, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
+        let q = graph.add_node(
+            def_shape(OpKind::Quantize, &[3, 4]),
+            vec![Edge { node: x, slot: 0 }],
+            "q",
+        );
+        graph.set_outputs(vec![Edge { node: q, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: q, slot: 0 }).unwrap().dims(),
+            &[3, 4]
+        );
     });
 
     crate::rstest!(cse_merges_equivalent_repeated_nodes, [] {

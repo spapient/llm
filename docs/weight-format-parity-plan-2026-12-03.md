@@ -4403,4 +4403,38 @@ SNN 仅后置边缘后端算子槽。
   引擎覆写统一走 `llm.toml` `[engine]` 段。
 
 
+## 19.68 形状推导族规则补全（2026-12-04 round83）
+
+### 19.68.1 落地内容
+
+- 盘点 `infer_output_shape` 覆盖度：原仅一元逐元素 / 归一化 / 激活、二元尾部广播、
+  Matmul / Gemv；状态 / 注意力 / 量化 / 卷积 / 嵌入 / 门控族回退 `Ok(None)`。本轮按参考档
+  前向几何约定补齐有静态几何依据的族，不臆造形状。
+- **一元同形**（输出沿用输入形状）：`Quantize` / `Dequantize`（逐元素量化不改秩与几何）、
+  `AllReduce`（归约不改变量形状）并入既有一元臂。
+- **二元尾部广播**：`Gate`（`silu(gate)·up`）并入既有广播臂，输出 `broadcast(gate, up)`。
+- **专用几何规则**：
+  - `Conv1dCausal`：`x [seq,cin]`、`w [cout,cin,k]`（bias 第三槽可选忽略几何）→
+    `[seq, cout]`；校验 `x.dim1 == w.dim1` 与秩 2/3，不符返回形状错误。
+  - `Embedding`：`ids [I]`、`weight [V,D]` → `[I, D]`；校验 ids 1 维、weight 2 维。
+- **仍回退 `None`**：多输出 / 状态轨迹 / 离散路由 / 依赖并行坐标或目标形状的族——
+  Attention、RoPE、SsmScan、MimoScan、Split、MimoRankProj、MimoGate、RouteTopK、
+  AllGather、ReduceScatter、Broadcast、Custom；几何由静态声明承载，不在推导层猜。
+
+### 19.68.2 回归回执
+
+- lib default 1126 passed / 0 failed / 7 ignored（含本轮 5 例）；lib
+  `remote-tls,remote-hole` 1126 / 0 / 7；bin `llm` 0 failed（用例数受在途未提交件影响）；
+  testkit 172 / 0 / 22；agent 18 / 0；xtask 0 failed；`cargo test --workspace` 0 failed。
+- clippy 0 error（既有 `storage.rs` unused doc comment 与 `i18n.rs` explicit_auto_deref
+  警告非本轮引入）；`cargo fmt --all --check` clean。
+
+### 19.68.3 边界与后置
+
+- 卷积按仓内 host 扁平 2 维口径 `[seq,cin]×[cout,cin,k]→[seq,cout]`，未引入 3 维
+  `[N,C,L]` 布局；多维 ids 的 embedding 展平口径随上层装配需要再扩。
+- 多输出族（扫描 / 切分 / 秩投影 / 门控压缩）形状表仍走静态声明；控制流特化形状与
+  集合通信拼接 / 均分几何随并行坐标接入后补。
+
+
 
