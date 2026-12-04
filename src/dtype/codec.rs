@@ -1097,7 +1097,7 @@ fn q6_ls_fit(x: &[f32], iscale: f32) -> (f64, f32) {
     if suml2 <= 0.0 {
         return (0.0, 0.0);
     }
-    let energy = (sumlx as f64).powi(2) / suml2 as f64;
+    let energy = (sumlx as f64) * (sumlx as f64) / suml2 as f64;
     (energy, sumlx / suml2)
 }
 
@@ -1662,11 +1662,11 @@ mod tests {
 
     /// 量化 SQNR（dB）：`10·log10(Σx² / Σ(x−x̂)²)`。
     fn sqnr_db(x: &[f32], y: &[f32]) -> f64 {
-        let signal = x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        let signal = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>();
         let noise = x
             .iter()
             .zip(y)
-            .map(|(a, b)| ((*a - *b) as f64).powi(2))
+            .map(|(a, b)| ((*a - *b) as f64) * ((*a - *b) as f64))
             .sum::<f64>();
         10.0 * (signal / noise).log10()
     }

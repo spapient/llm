@@ -145,6 +145,13 @@ fn max_normal(spec: Spec, sign: u32) -> u8 {
     ((sign << 7) | (max_field(spec) << spec.mant) | mant) as u8
 }
 
+/// 精确的 `2^exp`（正规阶码范围内）：按位构造，不经平台数学库。
+/// `powi` 的结果取决于执行环境的数学库实现，实测在 Miri 下偏差数 ulp，会使权重解码与就近舍入失真。
+fn pow2(exp: i32) -> f32 {
+    debug_assert!((-126..=127).contains(&exp));
+    f32::from_bits(((exp + 127) as u32) << 23)
+}
+
 /// 按规格解码 u8 位模式为 f32。
 fn decode(bits: u8, spec: Spec) -> f32 {
     let raw = bits as u32;
@@ -154,7 +161,7 @@ fn decode(bits: u8, spec: Spec) -> f32 {
 
     let abs = if exp == 0 {
         // 次正规：mant / 2^mant · 2^(1-bias)
-        (mant as f32 / (1 << spec.mant) as f32) * 2f32.powi(1 - spec.bias)
+        (mant as f32 / (1 << spec.mant) as f32) * pow2(1 - spec.bias)
     } else if spec.inf && exp == exp_mask(spec) as i32 {
         // E5M2：满档阶码 = 无穷（mant 0）或 NaN（非 0）。
         if mant == 0 {
@@ -169,7 +176,7 @@ fn decode(bits: u8, spec: Spec) -> f32 {
         // E4M3：无无穷；仅满阶码 + 全 1 尾数为 NaN，其余满档尾数仍按正规数解码。
         return f32::NAN;
     } else {
-        (1.0 + mant as f32 / (1 << spec.mant) as f32) * 2f32.powi(exp - spec.bias)
+        (1.0 + mant as f32 / (1 << spec.mant) as f32) * pow2(exp - spec.bias)
     };
     if sign == 1 {
         -abs
@@ -209,7 +216,7 @@ fn encode(value: f32, spec: Spec) -> u8 {
 
     if unbiased < emin_normal {
         // 次正规：mant = |v| · 2^(bias + mant - 1)，就近取整后钳位。
-        let scaled = value.abs() * 2f32.powi(spec.bias + spec.mant as i32 - 1);
+        let scaled = value.abs() * pow2(spec.bias + spec.mant as i32 - 1);
         let mant = scaled.round().clamp(0.0, mant_mask(spec) as f32) as u32;
         return ((sign << 7) | mant) as u8;
     }
@@ -284,7 +291,7 @@ mod tests {
         // 正规值往返：解码回的 f32 与编码前差值不超过一个 bf16 尾数步进。
         for value in [1.0f32, 0.5, 2.0, -1.0, -0.25, 3.25, -7.5] {
             let back = bf16_to_f32(f32_to_bf16(value));
-            assert!((back - value).abs() <= value.abs() * 2f32.powi(-7) + 1e-7);
+            assert!((back - value).abs() <= value.abs() * pow2(-7) + 1e-7);
         }
     });
 
@@ -295,7 +302,7 @@ mod tests {
         assert_eq!(e4m3_to_f32(0x00), 0.0);
         assert_eq!(e4m3_to_f32(0x80), -0.0);
         // 最小次正规：mant=1 → 2^-9。
-        assert_eq!(e4m3_to_f32(0x01), 2f32.powi(-9));
+        assert_eq!(e4m3_to_f32(0x01), pow2(-9));
         // 正规数尾数 3 位，1/8 步进：0x39 = 1.125，0x3A = 1.25。
         assert_eq!(e4m3_to_f32(0x39), 1.125);
         assert_eq!(e4m3_to_f32(0x3A), 1.25);
@@ -307,7 +314,7 @@ mod tests {
         assert!(e5m2_to_f32(0x7C).is_infinite());
         assert!(e5m2_to_f32(0x7D).is_nan());
         // 最小次正规：mant=1 → 2^-16。
-        assert_eq!(e5m2_to_f32(0x01), 2f32.powi(-16));
+        assert_eq!(e5m2_to_f32(0x01), pow2(-16));
         // 正规数尾数 2 位，1/4 步进：0x3D = 1.25，0x3E = 1.5。
         assert_eq!(e5m2_to_f32(0x3D), 1.25);
         assert_eq!(e5m2_to_f32(0x3E), 1.5);

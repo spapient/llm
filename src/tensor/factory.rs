@@ -117,7 +117,7 @@ mod tests {
         let elems = read_f32(&v);
         let n = elems.len() as f32;
         let mean = elems.iter().sum::<f32>() / n;
-        let var = elems.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n;
+        let var = elems.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n;
         assert!(mean.abs() < 0.15, "normal mean drifted: {mean}");
         assert!((0.6..1.6).contains(&var), "normal variance drifted: {var}");
     });
