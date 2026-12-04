@@ -6,6 +6,7 @@
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
+use crate::std::reduce::{self, softmax};
 use crate::std::rng::{Rng, XorShift64};
 use crate::tensor::TensorView;
 
@@ -159,26 +160,8 @@ fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
 
 /// 取最大 logit 下标；平局取下标最小者（确定性）。空输入报内部错误。
 fn argmax(vals: &[f32]) -> Result<usize> {
-    vals.iter()
-        .enumerate()
-        .fold(None, |acc: Option<(usize, f32)>, (i, &v)| match acc {
-            Some((bi, bv)) if bv >= v => Some((bi, bv)),
-            _ => Some((i, v)),
-        })
-        .map(|(i, _)| i)
+    reduce::argmax(vals)
         .ok_or_else(|| FrameError::InvalidState("sampler received empty logits".into()))
-}
-
-/// 数值稳定 softmax：先减最大值再取指数；全 -inf / 下溢时退化为均匀分布。
-fn softmax(vals: &[f32]) -> Vec<f32> {
-    let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let ex: Vec<f32> = vals.iter().map(|v| (v - max).exp()).collect();
-    let sum: f32 = ex.iter().sum();
-    if sum <= 0.0 || !sum.is_finite() {
-        let uniform = 1.0 / ex.len() as f32;
-        return vec![uniform; ex.len()];
-    }
-    ex.iter().map(|e| e / sum).collect()
 }
 
 /// top-k 与 top-p 联合掩码。`top_k = 0` 关闭；`top_p >= 1.0` 关闭。
@@ -247,6 +230,11 @@ mod tests {
                 .expect("sample"),
             0
         );
+    });
+
+    crate::rstest!(argmax_maps_empty_logits_to_invalid_state, [] {
+        assert_eq!(argmax(&[0.1, 0.9, -0.2]).expect("argmax"), 1);
+        assert!(matches!(argmax(&[]), Err(FrameError::InvalidState(_))));
     });
 
     crate::rstest!(topp_narrow_nucleus_keeps_only_top, [] {
@@ -379,7 +367,7 @@ mod tests {
         },
     ];
 
-    /// 独立标量 softmax：与采样器内实现互不依赖，作分布 oracle。
+    /// 独立标量 softmax：与生产实现（`std::reduce::softmax`）互不依赖，作分布 oracle。
     fn softmax(vals: &[f32]) -> Vec<f32> {
         let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let ex: Vec<f32> = vals.iter().map(|v| (v - max).exp()).collect();

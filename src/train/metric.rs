@@ -4,19 +4,7 @@
 //! 不绑定设备 / 后端上下文；张量门面经 `TensorView` 读主机序列后调用此处。
 
 use crate::std::error::{FrameError, Result};
-
-/// 行内 argmax 下标；平局取下标最小者（确定性口径，对齐采样器 argmax）。
-fn argmax(row: &[f32]) -> usize {
-    row.iter()
-        .enumerate()
-        .fold(None, |acc: Option<(usize, f32)>, (i, &v)| match acc {
-            Some((bi, bv)) if bv >= v => Some((bi, bv)),
-            _ => Some((i, v)),
-        })
-        .map(|(i, _)| i)
-        // 不变量：上游 `check_layout` 已校验 `classes > 0`，每行切块长度非空，fold 必为 Some。
-        .expect("row non-empty")
-}
+use crate::std::reduce::argmax;
 
 /// 校验 `[batch, classes]` 布局与标签对齐，返回批大小。
 fn check_layout(logits: &[f32], classes: usize, targets: &[usize]) -> Result<usize> {
@@ -39,10 +27,11 @@ fn check_layout(logits: &[f32], classes: usize, targets: &[usize]) -> Result<usi
 /// 顶层准确率：argmax 预测与标签一致的样本比例，返回 `[0, 1]`。
 pub fn accuracy(logits: &[f32], classes: usize, targets: &[usize]) -> Result<f32> {
     let batch = check_layout(logits, classes, targets)?;
+    // 不变量：`check_layout` 已校验 `classes > 0`，每行切块长度非空，argmax 必为 Some。
     let correct = logits
         .chunks(classes)
         .zip(targets)
-        .filter(|(row, &target)| argmax(row) == target)
+        .filter(|(row, &target)| argmax(row).expect("row non-empty") == target)
         .count();
     Ok(correct as f32 / batch as f32)
 }

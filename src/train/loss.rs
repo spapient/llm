@@ -13,6 +13,7 @@
 //! 分量做加权聚合，不揉合不同输入签名。
 
 use crate::std::error::{FrameError, Result};
+use crate::std::reduce::softmax;
 use crate::std::toml::{self, extract_or, table_array, Table};
 
 /// 损失聚合方式。
@@ -474,17 +475,6 @@ fn log_sum_exp(values: &[f32]) -> f32 {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = values.iter().map(|v| (v - max).exp() as f64).sum();
     (max as f64 + sum.ln()) as f32
-}
-
-/// 稳定 softmax（最后一维）：先减最大值再归一；全下溢时退化为均匀分布。
-fn softmax(values: &[f32]) -> Vec<f32> {
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let ex: Vec<f32> = values.iter().map(|v| (v - max).exp()).collect();
-    let sum: f32 = ex.iter().sum();
-    if sum <= 0.0 || !sum.is_finite() {
-        return vec![1.0 / ex.len() as f32; ex.len()];
-    }
-    ex.iter().map(|e| e / sum).collect()
 }
 
 // ── 回归叶子：Lp / Huber ───────────────────────────────────────────
