@@ -28,6 +28,8 @@ pub(crate) mod host {
     use crate::std::scalar::Float;
     use crate::storage::Storage;
     use crate::tensor::TensorView;
+    use std::ops::Range;
+    use std::thread;
 
     /// 主机可逐元素持有的标量能力：在 [`Float`] 数值边界上叠加小端编解码。
     ///
@@ -941,9 +943,14 @@ pub(crate) mod host {
         FrameError::InvalidState(format!("{op}: expected {expected} inputs, got {actual}"))
     }
 
+    /// 行并行的最小工作量（`m·k·n`）：低于此值线程启动开销超过收益，就地单线程执行。
+    const PARALLEL_MATMUL_WORK: usize = 1 << 20;
+
     /// 二维矩阵乘 `[M, K] × [K, N] → [M, N]`（行主序）。
     ///
     /// 循环序 `i-p-j`：内沿 `j` 连续访问 B 行与输出行，避免 B 列跨步 gather 与下标重算。
+    /// 各输出行相互独立、逐元素求和序固定，工作量达 [`PARALLEL_MATMUL_WORK`] 时按行分片
+    /// 多线程执行，结果与单线程逐位一致（oracle 口径不变）。
     pub(crate) fn matmul<E: HostScalar>(a: &Slice<E>, b: &Slice<E>) -> Result<Vec<E>> {
         if a.dims.len() != 2 || b.dims.len() != 2 {
             return Err(mismatch(&[2, 2], &[a.dims.len(), b.dims.len()]));
@@ -953,20 +960,42 @@ pub(crate) mod host {
         if k != k2 {
             return Err(mismatch(&[k, n], &[k2, n]));
         }
-        let zero = E::zero();
-        let mut out = vec![zero; m * n];
-        for i in 0..m {
+        let mut out = vec![E::zero(); m * n];
+        let workers = if m * k * n < PARALLEL_MATMUL_WORK {
+            1
+        } else {
+            thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .min(m)
+        };
+        // 行区间与输出分片一一对应；每片各跑一组连续行，线程只借不拥有。
+        if workers > 1 {
+            let per_rows = m.div_ceil(workers);
+            thread::scope(|scope| {
+                for (start, out) in (0..m).step_by(per_rows).zip(out.chunks_mut(per_rows * n)) {
+                    let rows = start..(start + per_rows).min(m);
+                    scope.spawn(move || matmul_rows(a, b, rows, out));
+                }
+            });
+        } else {
+            matmul_rows(a, b, 0..m, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// 一组连续输出行写入 `out`（行主序）：`out[i] = Σ_p a_row[p] · b[p][i]`，内沿 `i` 连续访问
+    /// B 行与输出行；每行逐元素求和序固定，故按行分片不改变结果。
+    fn matmul_rows<E: HostScalar>(a: &Slice<E>, b: &Slice<E>, rows: Range<usize>, out: &mut [E]) {
+        let (k, n) = (a.dims[1], b.dims[1]);
+        for (i, out_row) in rows.zip(out.chunks_mut(n)) {
             let a_row = &a.elems[i * k..(i + 1) * k];
-            let out_row = &mut out[i * n..(i + 1) * n];
-            for p in 0..k {
-                let ap = a_row[p];
-                let b_row = &b.elems[p * n..(p + 1) * n];
-                for (o, &bp) in out_row.iter_mut().zip(b_row.iter()) {
+            for (p, &ap) in a_row.iter().enumerate() {
+                for (o, &bp) in out_row.iter_mut().zip(&b.elems[p * n..(p + 1) * n]) {
                     *o = *o + ap * bp;
                 }
             }
         }
-        Ok(out)
     }
 
     /// 矩阵向量乘 `[M, K] × [K] → [M]`（行主序）；向量按一维读取，不做二维 N=1 展开。
@@ -4206,6 +4235,37 @@ mod tests {
             .run_typed::<f32>(&[a, b], &ctx)
             .expect("matmul runs");
         assert_eq!(read_f32(&out[0]), &[58.0, 64.0, 139.0, 154.0]);
+    });
+
+    crate::rstest!(reference_matmul_parallel_rows_match_dot_product, [] {
+        // 128³ 达到行并行阈值（1 << 20）：分片结果须与 i-p-j 同序的逐元素点积逐位一致，行不丢不重。
+        let (m, k, n) = (128usize, 128, 128);
+        assert!(m * k * n >= 1 << 20, "case reaches the parallel threshold");
+        let a = view_f32(
+            &[m, k],
+            &(0..m * k).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect::<Vec<_>>(),
+        );
+        let b = view_f32(
+            &[k, n],
+            &(0..k * n).map(|i| (i % 5) as f32 * 0.5 - 1.0).collect::<Vec<_>>(),
+        );
+        let (a, b) = (
+            read_view::<f32>(&a).expect("host read").elems,
+            read_view::<f32>(&b).expect("host read").elems,
+        );
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = RefMatmul
+            .run_typed::<f32>(&[view_f32(&[m, k], &a), view_f32(&[k, n], &b)], &ctx)
+            .expect("matmul runs");
+        let mut expected = vec![0f32; m * n];
+        for i in 0..m {
+            for p in 0..k {
+                for j in 0..n {
+                    expected[i * n + j] += a[i * k + p] * b[p * n + j];
+                }
+            }
+        }
+        assert_eq!(read_f32(&out[0]), expected);
     });
 
     crate::rstest!(reference_gemv_numeric, [] {

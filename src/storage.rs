@@ -352,13 +352,26 @@ impl OwnedBuffer {
 ///
 /// SAFETY: 调用方保证元素无 padding 且字节长度 = 元素数 × `size_of::<T>()`；u8 对齐低于 `T`，
 /// 从高对齐分配取低对齐引用不违反引用有效性。
-fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
+pub(crate) fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
     let byte_len = std::mem::size_of_val(slice);
     if byte_len == 0 {
         return &[];
     }
     // SAFETY: 指针指向 `slice` 分配内、长度不超分配；u8 对齐要求 ≤ `T` 对齐。
     unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, byte_len) }
+}
+
+/// 可变字节视图：与 [`slice_as_bytes`] 同一契约，供桥按字节区间回写 host 缓冲。
+///
+/// SAFETY: 调用方保证元素无 padding；写方只按目标元素类型的位模式写入。
+#[allow(dead_code)] // 仅 native 族桥的回写路径消费；零后端构建未引用
+pub(crate) fn slice_as_bytes_mut<T: Copy>(slice: &mut [T]) -> &mut [u8] {
+    let byte_len = std::mem::size_of_val(slice);
+    if byte_len == 0 {
+        return &mut [];
+    }
+    // SAFETY: 指针指向 `slice` 分配内、长度不超分配；u8 对齐要求 ≤ `T` 对齐。
+    unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut u8, byte_len) }
 }
 
 /// 惰性物化缓存：成功字节以 `Arc` 句柄共享（可被上层长期持有而不悬空），失败消息留档；

@@ -1305,46 +1305,36 @@ mod native {
             );
         }
         let artifact = compile(name, &source, &cfg)?;
-        // SAFETY: 自编译的桥动态库，符号为统一 C ABI 契约；可选符号缺失按 None 降级。
+        // SAFETY: 自编译的桥动态库；符号解引用仅经 [`symbol`] 发生，可选符号缺失按 None 降级。
         unsafe {
             let lib = libloading::Library::new(&artifact).ok()?;
-            let count: FnDevCount = *lib.get(b"llm_dev_count\0").ok()?;
-            let name_fn: FnDevName = *lib.get(b"llm_dev_name\0").ok()?;
-            let handle = lib.get::<FnDevHandle>(b"llm_dev_handle\0").ok().map(|s| *s);
-            let select = lib.get::<FnDevSelect>(b"llm_dev_select\0").ok().map(|s| *s);
-            let cap_flags = lib.get::<FnCapFlags>(b"llm_cap_flags\0").ok().map(|s| *s);
-            let sgemm = lib.get::<FnSgemm>(b"llm_sgemm\0").ok().map(|s| *s);
-            let sgemm_idx = lib.get::<FnSgemmIdx>(b"llm_sgemm_idx\0").ok().map(|s| *s);
-            let hgemm = lib.get::<FnHgemm>(b"llm_hgemm\0").ok().map(|s| *s);
-            let softmax = lib.get::<FnSoftmax>(b"llm_softmax\0").ok().map(|s| *s);
-            let host_unregister = lib
-                .get::<FnHostUnregister>(b"llm_host_unregister\0")
-                .ok()
-                .map(|s| *s);
-            let destroy = lib.get::<FnDestroy>(b"llm_destroy\0").ok().map(|s| *s);
-            let alloc = lib.get::<FnAlloc>(b"llm_alloc\0").ok().map(|s| *s);
-            let free = lib.get::<FnFree>(b"llm_free\0").ok().map(|s| *s);
-            let upload = lib.get::<FnUpload>(b"llm_upload\0").ok().map(|s| *s);
-            let download = lib.get::<FnDownload>(b"llm_download\0").ok().map(|s| *s);
             Some(Bridge {
+                count: symbol(&lib, b"llm_dev_count\0")?,
+                name: symbol(&lib, b"llm_dev_name\0")?,
+                handle: symbol(&lib, b"llm_dev_handle\0"),
+                select: symbol(&lib, b"llm_dev_select\0"),
+                cap_flags: symbol(&lib, b"llm_cap_flags\0"),
+                sgemm: symbol(&lib, b"llm_sgemm\0"),
+                sgemm_idx: symbol(&lib, b"llm_sgemm_idx\0"),
+                hgemm: symbol(&lib, b"llm_hgemm\0"),
+                softmax: symbol(&lib, b"llm_softmax\0"),
+                host_unregister: symbol(&lib, b"llm_host_unregister\0"),
+                destroy: symbol(&lib, b"llm_destroy\0"),
+                alloc: symbol(&lib, b"llm_alloc\0"),
+                free: symbol(&lib, b"llm_free\0"),
+                upload: symbol(&lib, b"llm_upload\0"),
+                download: symbol(&lib, b"llm_download\0"),
                 _lib: lib,
-                count,
-                name: name_fn,
-                handle,
-                select,
-                cap_flags,
-                sgemm,
-                sgemm_idx,
-                hgemm,
-                softmax,
-                host_unregister,
-                destroy,
-                alloc,
-                free,
-                upload,
-                download,
             })
         }
+    }
+
+    /// 取桥符号并解引用为裸函数指针；符号缺失按 `None` 降级。
+    ///
+    /// # Safety
+    /// `T` 须为该符号的 C ABI 函数指针类型；`lib` 须在返回值使用期间存活（由 [`Bridge`] 持有）。
+    unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Option<T> {
+        Some(*lib.get::<T>(name).ok()?)
     }
 
     /// 桥进程级缓存：首次触发编译，后续进程命中磁盘缓存。
@@ -1392,12 +1382,10 @@ mod native {
     // ── 通用 L3 适配：native 桥五端（metal / cuda / musa / sycl / opencl）共享上下文；
     //    句柄 / 能力实测为 metal / cuda / musa 子集 ────────────────────────────────
 
-    /// 通用 native 后端上下文：持桥句柄，五端共享。
+    /// 通用 native 后端上下文：持桥句柄，五端共享；`Send + Sync` 由 `Arc<Bridge>` 自动推导。
     pub(crate) struct Ctx {
         pub bridge: Arc<Bridge>,
     }
-    unsafe impl Send for Ctx {}
-    unsafe impl Sync for Ctx {}
 
     /// 进程级后端上下文（按名缓存）：桥装载成功且有设备才接通，否则 `None` 降级。
     pub(crate) fn ctx(name: &'static str) -> Option<Arc<Ctx>> {
@@ -1454,6 +1442,7 @@ mod native {
         use crate::reference::host::{read_view, write_view};
         use crate::shape::MemoryLayout;
         use crate::std::error::{FrameError, Result};
+        use crate::storage::{slice_as_bytes, slice_as_bytes_mut};
         use crate::strategy::KernelStrategy;
         use crate::tensor::TensorView;
         use std::borrow::Cow;
@@ -1537,40 +1526,34 @@ mod native {
                 }))
             }
 
-            /// host → device；`bytes` 须与分配长度一致，否则记形状错误。
-            ///
-            /// # Safety
-            /// 调用方保证 `src` 指向 `bytes` 字节有效可读区间。
-            unsafe fn upload(&self, src: *const u8, bytes: usize) -> Result<()> {
+            /// host → device；`src` 字节数须与分配长度一致，否则记形状错误。
+            fn upload(&self, src: &[u8]) -> Result<()> {
                 let Some(upload) = self.upload else {
                     return Err(FrameError::InvalidState("native: llm_upload absent".into()));
                 };
-                if bytes != self.bytes {
-                    return Err(FrameError::shape_mismatch(&[self.bytes], &[bytes]));
+                if src.len() != self.bytes {
+                    return Err(FrameError::shape_mismatch(&[self.bytes], &[src.len()]));
                 }
-                // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；源区间由调用方保证有效。
-                let rc = unsafe { upload(self.index, src, bytes) };
+                // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；`src` 为有效切片。
+                let rc = unsafe { upload(self.index, src.as_ptr(), src.len()) };
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!("native upload rc={rc}")));
                 }
                 Ok(())
             }
 
-            /// device → host；`bytes` 须与分配长度一致，否则记形状错误。
-            ///
-            /// # Safety
-            /// 调用方保证 `dst` 指向 `bytes` 字节有效可写区间。
-            unsafe fn download(&self, dst: *mut u8, bytes: usize) -> Result<()> {
+            /// device → host；`dst` 字节数须与分配长度一致，否则记形状错误。
+            fn download(&self, dst: &mut [u8]) -> Result<()> {
                 let Some(download) = self.download else {
                     return Err(FrameError::InvalidState(
                         "native: llm_download absent".into(),
                     ));
                 };
-                if bytes != self.bytes {
-                    return Err(FrameError::shape_mismatch(&[self.bytes], &[bytes]));
+                if dst.len() != self.bytes {
+                    return Err(FrameError::shape_mismatch(&[self.bytes], &[dst.len()]));
                 }
-                // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；目标区间由调用方保证有效。
-                let rc = unsafe { download(self.index, dst, bytes) };
+                // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；`dst` 为有效切片。
+                let rc = unsafe { download(self.index, dst.as_mut_ptr(), dst.len()) };
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!("native download rc={rc}")));
                 }
@@ -1677,6 +1660,48 @@ mod native {
             strategy: KernelStrategy,
         }
 
+        impl Bridge {
+            /// 桥调用网关：设备索引 GEMM，行主序 C=A·B，三句柄取自桥登记表。
+            /// 符号缺失记 absent，非 0 返回码经 [`rc_note`] 译注后记 `InvalidState`。
+            pub fn sgemm_idx(
+                &self,
+                m: usize,
+                n: usize,
+                k: usize,
+                a: i64,
+                b: i64,
+                c: i64,
+            ) -> Result<()> {
+                let f = self.sgemm_idx.ok_or_else(|| {
+                    FrameError::InvalidState("native: llm_sgemm_idx absent".into())
+                })?;
+                // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，形状与各缓冲长度一致由调用方保证。
+                let rc = unsafe { f(m as i32, n as i32, k as i32, a, b, c) };
+                Self::checked(rc, "sgemm_idx")
+            }
+
+            /// 桥调用网关：逐行 softmax，`x` / `out` 等长且为 `rows · d`。
+            pub fn softmax(&self, x: &[f32], out: &mut [f32], rows: usize, d: usize) -> Result<()> {
+                let f = self
+                    .softmax
+                    .ok_or_else(|| FrameError::InvalidState("native: llm_softmax absent".into()))?;
+                // SAFETY: 桥 C ABI；输入 / 输出为有效 f32 切片，长度经对校等于 rows · d。
+                let rc = unsafe { f(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
+                Self::checked(rc, "softmax")
+            }
+
+            /// 返回码统一口径：0 放行，非 0 记 `InvalidState` 并附 [`rc_note`] 释义。
+            fn checked(rc: i32, what: &str) -> Result<()> {
+                if rc == 0 {
+                    return Ok(());
+                }
+                Err(FrameError::InvalidState(format!(
+                    "native {what} {}",
+                    VendorKernel::rc_note(rc)
+                )))
+            }
+        }
+
         impl VendorKernel {
             /// 行主序连续主机视图 → 零拷贝 `&[T]` + 形状；dtype/布局/连续性不符、非类型化归属缓冲
             /// 或越界返回 `None`，调用方回退 `read_view` 通用解码（f16 无通用解码则报错）。
@@ -1744,10 +1769,8 @@ mod native {
             }
 
             /// 通用 GEMM 桥调用：行主序 C=A·B，零初始化输出并校验返回码；f32/f16 单态化共用一份。
-            ///
-            /// # Safety
-            /// 调用方保证 `f` 为桥导出的同元素类型 C ABI GEMM，且 a/b 长度匹配 m·k / k·n。
-            unsafe fn gemm<T: Clone + Default>(
+            /// `f` 为桥导出的同元素类型 C ABI GEMM，`a` / `b` 长度须匹配 m·k / k·n。
+            fn gemm<T: Clone + Default>(
                 f: unsafe extern "C" fn(i32, i32, i32, *const T, *const T, *mut T) -> i32,
                 a: &[T],
                 b: &[T],
@@ -1760,14 +1783,17 @@ mod native {
                     return Ok(Vec::new());
                 }
                 let mut out = vec![T::default(); m * n];
-                let rc = f(
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    a.as_ptr(),
-                    b.as_ptr(),
-                    out.as_mut_ptr(),
-                );
+                // SAFETY: 桥 C ABI；`f` 与 `T` 同元素类型，三缓冲长度分别为 m·k / k·n / m·n。
+                let rc = unsafe {
+                    f(
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        a.as_ptr(),
+                        b.as_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                };
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!(
                         "native {what} {}",
@@ -1789,8 +1815,7 @@ mod native {
                     self.ctx.bridge.sgemm.ok_or_else(|| {
                         FrameError::InvalidState("native: llm_sgemm absent".into())
                     })?;
-                // SAFETY: 桥 C ABI，行主序 C=A·B；缓冲长度 m·k / k·n / m·n 一致。
-                unsafe { Self::gemm(f, a, b, m, k, n, "sgemm") }
+                Self::gemm(f, a, b, m, k, n, "sgemm")
             }
 
             /// 设备索引 GEMM：输入 host 向量 upload 到登记表缓冲，桥按索引计算，结果 download 回 host。
@@ -1804,9 +1829,9 @@ mod native {
                 n: usize,
             ) -> Result<Option<Vec<f32>>> {
                 let bridge = &self.ctx.bridge;
-                let Some(f) = bridge.sgemm_idx else {
+                if bridge.sgemm_idx.is_none() {
                     return Ok(None);
-                };
+                }
                 if m * n == 0 {
                     return Ok(Some(Vec::new()));
                 }
@@ -1827,36 +1852,21 @@ mod native {
                 }
                 let [mut a_buf, mut b_buf, mut c_buf] =
                     slots.map(|slot| slot.expect("presence checked"));
-                // SAFETY: a/b 指向 host f32 切片，长度匹配 m·k / k·n。
-                if let Err(e) = unsafe {
-                    a_buf
-                        .upload(a.as_ptr() as *const u8, ab)
-                        .and_then(|_| b_buf.upload(b.as_ptr() as *const u8, bb))
-                } {
+                if let Err(e) = a_buf
+                    .upload(slice_as_bytes(a))
+                    .and_then(|_| b_buf.upload(slice_as_bytes(b)))
+                {
                     DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
                     return Err(e);
                 }
-                // SAFETY: 三缓冲长度匹配 m·k / k·n / m·n，索引为桥登记表有效句柄。
-                let rc = unsafe {
-                    f(
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        a_buf.index(),
-                        b_buf.index(),
-                        c_buf.index(),
-                    )
-                };
-                if rc != 0 {
+                if let Err(e) =
+                    bridge.sgemm_idx(m, n, k, a_buf.index(), b_buf.index(), c_buf.index())
+                {
                     DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
-                    return Err(FrameError::InvalidState(format!(
-                        "native sgemm_idx {}",
-                        Self::rc_note(rc)
-                    )));
+                    return Err(e);
                 }
                 let mut out = vec![0f32; m * n];
-                // SAFETY: out 长度 m·n，字节区间 cb 有效可写。
-                if let Err(e) = unsafe { c_buf.download(out.as_mut_ptr() as *mut u8, cb) } {
+                if let Err(e) = c_buf.download(slice_as_bytes_mut(&mut out)) {
                     DevBuf::release_all(&mut [&mut a_buf, &mut b_buf, &mut c_buf]);
                     return Err(e);
                 }
@@ -1876,24 +1886,15 @@ mod native {
                     self.ctx.bridge.hgemm.ok_or_else(|| {
                         FrameError::InvalidState("native: llm_hgemm absent".into())
                     })?;
-                // SAFETY: 桥 C ABI，行主序 C=A·B（binary16 位模式）；缓冲长度 m·k / k·n / m·n 一致。
-                unsafe { Self::gemm(f, a, b, m, k, n, "hgemm") }
+                Self::gemm(f, a, b, m, k, n, "hgemm")
             }
 
             fn softmax(&self, x: &[f32], rows: usize, d: usize) -> Result<Vec<f32>> {
                 if rows == 0 {
                     return Ok(Vec::new());
                 }
-                let f =
-                    self.ctx.bridge.softmax.ok_or_else(|| {
-                        FrameError::InvalidState("native: llm_softmax absent".into())
-                    })?;
                 let mut out = vec![0f32; x.len()];
-                // SAFETY: 桥 C ABI，行 softmax；输入 / 输出长度 rows·d 一致。
-                let rc = unsafe { f(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
-                if rc != 0 {
-                    return Err(FrameError::InvalidState(format!("native softmax rc={rc}")));
-                }
+                self.ctx.bridge.softmax(x, &mut out, rows, d)?;
                 Ok(out)
             }
 
@@ -1907,11 +1908,9 @@ mod native {
                     return Ok(elems);
                 };
                 let mut result = vec![0f32; elems.len()];
-                // SAFETY: 两个 f32 向量等长；字节区间各自有效，索引经桥登记表校验。
-                let outcome = unsafe {
-                    buf.upload(elems.as_ptr() as *const u8, bytes)
-                        .and_then(|_| buf.download(result.as_mut_ptr() as *mut u8, bytes))
-                };
+                let outcome = buf
+                    .upload(slice_as_bytes(&elems))
+                    .and_then(|_| buf.download(slice_as_bytes_mut(&mut result)));
                 if let Err(e) = outcome {
                     buf.release();
                     return Err(e);
@@ -2085,8 +2084,7 @@ mod native {
                 let Some(mut b_buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
                     return Ok(None); // 缺缓冲/上下行符号：回退无状态
                 };
-                // SAFETY: elems 指向 host f32 切片，长度 k·n；索引经桥登记表校验。
-                if let Err(e) = unsafe { b_buf.upload(elems.as_ptr() as *const u8, bytes) } {
+                if let Err(e) = b_buf.upload(slice_as_bytes(&elems)) {
                     b_buf.release();
                     return Err(e);
                 }
@@ -2140,9 +2138,6 @@ mod native {
                 if m * n == 0 {
                     return Ok(Vec::new());
                 }
-                let f = self.ctx.bridge.sgemm_idx.ok_or_else(|| {
-                    FrameError::InvalidState("native: llm_sgemm_idx absent".into())
-                })?;
                 let (ab, cb) = (m * self.k * 4, m * n * 4);
                 let missing_alloc = || {
                     FrameError::InvalidState("native: llm_alloc absent for resident matmul".into())
@@ -2159,28 +2154,17 @@ mod native {
                         .ok_or_else(missing_alloc)?,
                     &self.pool,
                 );
-                // SAFETY: a 指向 host f32 切片，长度 m·k；索引经桥登记表校验。
-                unsafe { a.get().upload(elems.as_ptr() as *const u8, ab) }?;
-                // SAFETY: 三缓冲长度匹配 m·k / k·n / m·n；B 为 bind 时上传的常驻缓冲。
-                let rc = unsafe {
-                    f(
-                        m as i32,
-                        n as i32,
-                        self.k as i32,
-                        a.get().index(),
-                        self.b.index(),
-                        c.get().index(),
-                    )
-                };
-                if rc != 0 {
-                    return Err(FrameError::InvalidState(format!(
-                        "native sgemm_idx {}",
-                        VendorKernel::rc_note(rc)
-                    )));
-                }
+                a.get().upload(slice_as_bytes(&elems))?;
+                self.ctx.bridge.sgemm_idx(
+                    m,
+                    n,
+                    self.k,
+                    a.get().index(),
+                    self.b.index(),
+                    c.get().index(),
+                )?;
                 let mut out = vec![0f32; m * n];
-                // SAFETY: out 长度 m·n，字节区间 cb 有效可写。
-                unsafe { c.get().download(out.as_mut_ptr() as *mut u8, cb) }?;
+                c.get().download(slice_as_bytes_mut(&mut out))?;
                 Ok(vec![crate::tensor::TensorView::contiguous(
                     crate::storage::Storage::from_host_f32(out, ctx.device()),
                     crate::shape::Shape::new(&[m, n]),
