@@ -247,22 +247,41 @@ fn strip_strings(line: &str) -> String {
     out
 }
 
-/// 关键字词边界计数：前后字符均非字母数字/下划线，避免命中 `prod_unsafe` 等标识符子串。
-fn keyword_count(line: &str, kw: &str) -> usize {
-    let bytes = line.as_bytes();
-    let mut count = 0;
+/// 首个词边界命中位置：前后字符均非字母数字/下划线，避免命中 `prod_unsafe` 等标识符子串。
+fn find_boundary(text: &str, kw: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let needle = kw.as_bytes();
+    if needle.is_empty() {
+        return None;
+    }
     let mut start = 0;
-    while let Some(rel) = line[start..].find(kw) {
+    while let Some(rel) = text[start..].find(kw) {
         let pos = start + rel;
         let prev = pos.checked_sub(1).map(|b| bytes[b]).unwrap_or(0);
-        let next = bytes.get(pos + kw.len()).copied().unwrap_or(0);
+        let next = bytes.get(pos + needle.len()).copied().unwrap_or(0);
         let boundary = |c: u8| !(c.is_ascii_alphanumeric() || c == b'_');
         if boundary(prev) && boundary(next) {
-            count += 1;
+            return Some(pos);
         }
         start = pos + 1;
     }
+    None
+}
+
+/// 关键字词边界计数：前后字符均非字母数字/下划线。
+fn keyword_count(line: &str, kw: &str) -> usize {
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(pos) = find_boundary(&line[start..], kw) {
+        count += 1;
+        start = start + pos + 1;
+    }
     count
+}
+
+/// 词边界判定文本是否含该标识符（M3 引用判定，区别于子串包含）。
+fn has_ident(text: &str, name: &str) -> bool {
+    find_boundary(text, name).is_some()
 }
 
 /// 行规范化：去首尾空白、压空格、标识符与数字字面量归一为 `_`，符号保留，供同构重复窗口哈希。
@@ -314,7 +333,8 @@ fn duplication(reports: &[FileReport]) -> (usize, usize) {
     (clusters, duplicated)
 }
 
-/// M3：pub 名被 ≥2 个非定义文件引用，计入 shared；比率为 shared/total。
+/// M3：pub 名被 ≥2 个非定义文件以标识符词边界引用，计入 shared；比率为 shared/total。
+/// 词边界判定（前后非字母数字/下划线），不做子串包含，避免同族拼接寄生命中。
 fn reuse(reports: &[FileReport]) -> (usize, usize) {
     let mut defined: HashMap<String, String> = HashMap::new();
     for report in reports {
@@ -335,7 +355,7 @@ fn reuse(reports: &[FileReport]) -> (usize, usize) {
     for (name, def_file) in &defined {
         let refs = reports
             .iter()
-            .filter(|r| &r.path != def_file && text_by_file[r.path.as_str()].contains(name))
+            .filter(|r| &r.path != def_file && has_ident(&text_by_file[r.path.as_str()], name))
             .count();
         if refs >= 2 {
             shared += 1;
@@ -585,6 +605,13 @@ mod tests {
         assert_eq!(keyword_count("unsafe fn alloc(&self) -> *mut u8", "unsafe"), 1);
         assert_eq!(keyword_count("prod_unsafe: usize,", "unsafe"), 0);
         assert_eq!(keyword_count("unsafe_extern_fn", "unsafe"), 0);
+    });
+
+    rstest!(has_ident_respects_identifier_boundary, [] {
+        assert!(has_ident("let x = DataLoader::new();", "DataLoader"));
+        assert!(!has_ident("let x = DataLoader::new();", "Loader"));
+        assert!(!has_ident("leading_zeros()", "zeros"));
+        assert!(has_ident("crate::profile::Config", "Config"));
     });
 
     rstest!(strip_strings_removes_quoted_redline_tokens, [] {

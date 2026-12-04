@@ -397,7 +397,9 @@ H-ctx-b：`context` 层号 0→2（同 `device/engine/pipeline`），trait 与 `
   - 寄生子串：`from_config`←`loaded_from_config` 测试名、`from_archive`←`from_archives`、`zeros`←`leading_zeros()`/`and_zeros` 测试名；
   - 短名偶现：`ran`(75)、`align`、`groups`、`elements`、`nodes`、`persist`、`touch`、`zeros`、`weighted`、`disable`、`roi` 等普通词。
 - 收紧方向：引用判定改标识符词边界（前后非字母数字/下划线）；该口径贴合宪法 M3“被引用 ≥2 次”语义，挤出假复用（F10）。
-- **阻塞（F11）**：冻结基线 R 0.5604 基于子串口径；改词边界即变更 M3 定义，R 会从 0.5604 回落至约 0.517（假复用挤出，非复用率真降）。须另开口径评审轮：采纳词边界 → 重冻基线 JSON → 旧子串口径快照并列保留对照，不得在减码轮内静默替换。本轮不改 `reuse()` 判定。
+- **阻塞（F11）**：冻结基线 R 0.5604 基于子串口径；改词边界即变更 M3 定义，R 会从 0.5604 回落至约 0.517（假复用挤出，非复用率真降）。须另开口径评审轮：采纳词边界 → 重冻基线 JSON → 旧子串口径快照并列保留对照，不得在减码轮内静默替换。
+
+**#132 已采纳落地（R28，口径变更轮）**：`reuse()` 引用判定由 `contains` 改为 `has_ident`（词边界，复用抽出的 `find_boundary`，与 `keyword_count` 共享 U1）。实测新词边界口径：shared 549 / total 1061 = **0.5174**（旧子串 594/1059=0.5609，挤出 45 个同族寄生/短名假复用）。基线已重冻：`docs/audit/2026-12-04.json` 切换为词边界口径；旧子串口径归档 `docs/audit/2026-12-04-substring-baseline.json` 并列对照。xtask 49·0，clippy 0，fmt 净，lib 1119·7·0。
 
 ### 14.2 其余近似限制（口径冻结，不改）
 
