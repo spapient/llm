@@ -285,5 +285,54 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 
 **边界**：步骤 1–2 先于 3；无设备常驻需求前不增持桥句柄、不补 GPU Backend 实现（F8）。
 
+## 11. R85 残余跨层复核与停机判定（2026-12-04）
+
+### 11.1 跨层边实测（audit p2-23，生产段口径，test 引用已排除）
+
+| 边 | 生产锚点 | 耦合内容 | 可否本机小步剥离 |
+|---|---|---|---|
+| profile(L0) → device(L2) | `profile.rs:21–24` | 字段嵌套 `DeviceConfig`(`registry.rs:27`)、`DeviceArchive:102`、`FrameworkArchive:385`、`DriverArchive:745`、`FirmwareArchive:993`、`KernelArchive:1261`、`LinkMode:282`；`merge`(:820–824)、`from_table`(:938/951/953/959/965)、`DriverBinding→LinkMode` 匹配(:869–870) | 否：档案 struct 与 device 运行时同文件，parse/merge/枚举匹配深耦合 |
+| profile(L0) → train(L1) | `profile.rs:35` | 字段 `train: TrainConfig`(:807)；`parse_train`(:737) 调 `LossConfig/LossSet/OptimizerConfig/LrSchedulerConfig::from_table`；优化器/调度枚举匹配(:1974/2024) | 否：train 档案构造与训练配置族同耦，非孤立类型 |
+
+反向取证：`device/driver.rs` 7 处 `crate::profile::ProfileConfig` 全在 `#[cfg(test)]` 段（:1824/2178/2443/2884/3483/3782/4129 之后），不计生产边；`train` 无生产回指 profile。**环数 0，单向反向边 2。**
+
+**P2 收敛方案（前置：档案配置族拆分轮）**：把纯档案配置 struct 及其 `from_table`/`merge` 解析下沉到独立 L0 模块（archive/meta 族），device/train 运行时从 L0 正向引用；profile 同层聚合，消除两条反向边。单步 diff 超 400 行，须独立结构重构轮，不在本机小步范围。
+
+### 11.2 §7 停机判定（p2-23 实测）
+
+| 判定式 | 状态 | 实测 |
+|---|---|---|
+| ① 连续 2 轮 ΔL/L<2% | **满足** | R82/R83/R84/R85 四轮 ΔL=0，L 持平 36595 |
+| ② R 不再上升 | **满足** | 559/1076=0.5195 持平 |
+| ③ D 命中 0 | 未达 | 2145 簇 / 45 重复行 / 0.0012，挂 P2 同构消重 |
+| ④ A 无环无跨层 | 未达 | 环 0；跨层 2（11.1，挂 P2 档案族下沉） |
+| ⑤ Q 全绿 | **满足** | clippy 0、fmt 净、lib 1148/0/7ig、bin 108/0、testkit 172/0/22ig；prod unwrap/expect 48、panic 6、unsafe 60、Error 枚举 1 |
+| ⑥ 边际成本达标 | **满足** | 档案驱动登记：新增后端/算子走 TOML + 工厂键，遍历/门控/双轨逻辑不改 match |
+| ⑦ 无待删旧路径 | 部分 | 无功能双轨；zero/single 契约 trait 留 P2 瘦身子项（见 11.3） |
+
+### 11.3 残余负债清单（停止空转磨轮，按触发前置分派）
+
+**A. 外部前置（样本 / 真机，本机不可推进）**
+
+1. 真实 checkpoint 样本：装载袋逐元素零容差对账 + 真实模型前向 oracle（终层 logits），见 §10.1。
+2. 设备常驻权重 / 设备 KV 需求触发：缓冲族 trait 槽回填、GPU `Backend::Tensor`、退出归属内 NULL，见 §10.2。
+3. region41 开机：原生 CUDA 复测（当前 `Connection refused`）。
+4. T2 KV 栈型判定：heads/head_dim 硬编码 1 回填依赖 MIMO vs Transformer 栈型先定。
+5. vulkan 独显优选：待第二双设备栈选核需求。
+
+**B. P2 结构重构（下一轮结构轮，非本机小步）**
+
+6. 档案配置族下沉 L0 独立模块，消两条跨层边（11.1）。
+7. 残余 45 重复行同构消重（S1 笛卡尔积 / S2 同构副本，按既有泛型/表驱动范式）。
+8. 契约瘦身：zero/single_impl trait 逐个核引用计数与 test 触达，零消费者按 Q5 退具体实现；`Property`/`Shrinkable` 为 audit 名提取别名误报，先校准采集口径再判。
+
+**C. 微欠账（列质量轮，不阻塞）**
+
+9. `transport.rs:896–897` 连接错误 `let _ = err;` 待日志出口补记录；当前仓无 tracing/log 通道，不预埋日志抽象（消费点 1）。
+10. `storage.rs:629` 跨平台 cfg 下 `path` unused 既有告警；testkit 夹具 `mut server` 冗余（测试段）。
+
+**停机结论**：本机可落地的生产减负已收敛；A 类待外部触发，B/C 类留结构轮与质量轮。R82–R85 连续四轮无有效假设被推翻，按 §7 反空转停止磨轮，后续轮次须以上述前置解除或结构轮排期为起点。
+
+
 
 
