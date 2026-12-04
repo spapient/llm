@@ -2789,7 +2789,8 @@ pub(crate) mod host {
 }
 
 mod kernels {
-    //! 参考内核私有契约与各族主机 oracle 实现（matmul / add / mul / silu / rms_norm / embedding）。
+    //! 参考内核私有契约与算子目录：契约 + 两个元模板（前向 `ref_kernel!` / 反传 `ref_grad!`）+ 按算子
+    //! 成对编排的配置条目（前向紧邻反传；dtype 特化的量化 / FP8 矩阵乘手写）。
     //!
     //! 上层调度只经擦除态 [`crate::api::Kernel`] 持有本类型；本 trait 的单态方法
     //! 在装配边界由 [`super::bridge::HostKernel`] 按精度下钻调用，不暴露给 nn / engine / graph。
@@ -3089,10 +3090,20 @@ mod kernels {
     ref_kernel!(RefMatmul, OpKind::Matmul, "matmul", [a, b]; {
         Ok(vec![(vec![a.dims[0], b.dims[1]], matmul(&a, &b)?)])
     }, adjoint = MatmulAdjoint);
+    ref_grad!(MatmulAdjoint, "matmul", [g]; [a, b], {
+        let (da, ga) = matmul_grad_a(&g, &b)?;
+        let (db, gb) = matmul_grad_b(&a, &g)?;
+        Ok(vec![(da, ga), (db, gb)])
+    }, doc = "矩阵乘反向：`C=A·B`，`grad_A = gout·Bᵀ`，`grad_B = Aᵀ·gout`。");
 
     ref_kernel!(RefGemv, OpKind::Gemv, "gemv", [a, x]; {
         Ok(vec![gemv(&a, &x)?])
     }, adjoint = GemvAdjoint);
+    ref_grad!(GemvAdjoint, "gemv", [g]; [a, x], {
+        let (da, ga) = gemv_grad_a(&g, &x)?;
+        let (dx, gx) = gemv_grad_x(&a, &g)?;
+        Ok(vec![(da, ga), (dx, gx)])
+    }, doc = "矩阵向量乘反向：`out = A·x`，`grad_A = gout·xᵀ`（外积），`grad_x = Aᵀ·gout`。");
 
     /// 量化融合矩阵乘参考档：f32 激活 `[M, K]` × 量化块权重 `[K, N]`；权重先经 codec 解码到
     /// f32，再走主机矩阵乘。解码是纯主机闭环，不绑后端指令集；后端 mmq/mmvq 融合内核留 P2。
@@ -3141,22 +3152,6 @@ mod kernels {
 
     /// FP8 权重矩阵乘参考档：f32 激活 `[M,K]` × FP8（e4m3 / e5m2）权重 `[K,N]`，
     /// 权重逐元素解码到 f32 后走主机矩阵乘；非 FP8 权重 / 非 f32 激活显式拒绝。
-    /// 把 FP8 标量视图逐元素解码为 f32 切片；调用方先校验 dtype。
-    fn fp8_slice(view: &TensorView) -> Result<Slice<f32>> {
-        let dtype = view.dtype();
-        let bytes = view.storage().host_bytes().ok_or_else(|| {
-            FrameError::InvalidState("fp8 view storage is not host-readable".into())
-        })?;
-        let numel = view.numel_checked()?;
-        let elems = (0..numel)
-            .map(|i| dtype.decode_host_f64(bytes, i).map(|v| v as f32))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Slice {
-            dims: view.shape().dims().to_vec(),
-            elems,
-        })
-    }
-
     pub(crate) struct RefFp8Matmul;
 
     impl ReferenceKernel for RefFp8Matmul {
@@ -3193,43 +3188,25 @@ mod kernels {
         }
     }
 
-    ref_grad!(MatmulAdjoint, "matmul", [g]; [a, b], {
-        let (da, ga) = matmul_grad_a(&g, &b)?;
-        let (db, gb) = matmul_grad_b(&a, &g)?;
-        Ok(vec![(da, ga), (db, gb)])
-    }, doc = "矩阵乘反向：`C=A·B`，`grad_A = gout·Bᵀ`，`grad_B = Aᵀ·gout`。");
-
-    ref_grad!(GemvAdjoint, "gemv", [g]; [a, x], {
-        let (da, ga) = gemv_grad_a(&g, &x)?;
-        let (dx, gx) = gemv_grad_x(&a, &g)?;
-        Ok(vec![(da, ga), (dx, gx)])
-    }, doc = "矩阵向量乘反向：`out = A·x`，`grad_A = gout·xᵀ`（外积），`grad_x = Aᵀ·gout`。");
+    /// 把 FP8 标量视图逐元素解码为 f32 切片；调用方先校验 dtype。
+    fn fp8_slice(view: &TensorView) -> Result<Slice<f32>> {
+        let dtype = view.dtype();
+        let bytes = view.storage().host_bytes().ok_or_else(|| {
+            FrameError::InvalidState("fp8 view storage is not host-readable".into())
+        })?;
+        let numel = view.numel_checked()?;
+        let elems = (0..numel)
+            .map(|i| dtype.decode_host_f64(bytes, i).map(|v| v as f32))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Slice {
+            dims: view.shape().dims().to_vec(),
+            elems,
+        })
+    }
 
     ref_kernel!(RefAdd, OpKind::Add, "add", [x, y]; {
         Ok(vec![into_output(binary(&x, &y, |l, r| l + r)?)])
     }, adjoint = AddAdjoint);
-    ref_kernel!(RefMul, OpKind::Mul, "mul", [x, y]; {
-        Ok(vec![into_output(binary(&x, &y, |l, r| l * r)?)])
-    }, adjoint = MulAdjoint);
-    ref_kernel!(RefSub, OpKind::Sub, "sub", [x, y]; {
-        Ok(vec![into_output(binary(&x, &y, |l, r| l - r)?)])
-    }, adjoint = SubAdjoint);
-    ref_kernel!(RefScale, OpKind::Scale, "scale", [x, y]; {
-        Ok(vec![into_output(binary(&x, &y, |l, r| l * r)?)])
-    }, adjoint = MulAdjoint);
-    ref_kernel!(RefSqrt, OpKind::Sqrt, "sqrt", [x]; {
-        Ok(vec![into_output(unary(&x, |v| v.sqrt()))])
-    }, adjoint = SqrtAdjoint);
-    ref_kernel!(RefMaximum, OpKind::Maximum, "maximum", [x, y]; {
-        Ok(vec![into_output(binary(&x, &y, |l, r| if l > r { l } else { r })?)])
-    }, adjoint = MaximumAdjoint);
-    ref_kernel!(RefClampMax, OpKind::ClampMax, "clamp_max", [x, y]; {
-        Ok(vec![into_output(binary(&x, &y, |l, r| if l > r { r } else { l })?)])
-    }, adjoint = ClampMaxAdjoint);
-    ref_kernel!(RefRecip, OpKind::Recip, "recip", [x]; {
-        Ok(vec![into_output(unary(&x, |v| E::one() / v))])
-    }, adjoint = RecipAdjoint);
-
     ref_grad!(AddAdjoint, "add", [g]; [a, b], {
         Ok(vec![
             into_output(reduce_to(&g, &a.dims)?),
@@ -3237,6 +3214,9 @@ mod kernels {
         ])
     }, doc = "Add 反向：两输入梯度均为上游梯度；广播维按分量求和归约到输入形状。");
 
+    ref_kernel!(RefMul, OpKind::Mul, "mul", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l * r)?)])
+    }, adjoint = MulAdjoint);
     ref_grad!(MulAdjoint, "mul", [g]; [x, y], {
         Ok(vec![
             into_output(mul_grad(&g, &y, &x.dims)?),
@@ -3244,26 +3224,9 @@ mod kernels {
         ])
     }, doc = "Mul 反向：`z = x·y`，`∂L/∂x = ∂L/∂z·y`，`∂L/∂y = ∂L/∂z·x`；广播维归约到输入形状。");
 
-    ref_grad!(SqrtAdjoint, "sqrt", [g]; [x], {
-        Ok(vec![output_like(&x, sqrt_grad(&x, &g))])
-    }, doc = "Sqrt 反向：`grad_x = gout / (2·√x)`，saved 为前向输入 `x`。");
-
-    ref_grad!(RecipAdjoint, "recip", [g]; [x], {
-        Ok(vec![output_like(&x, recip_grad(&x, &g))])
-    }, doc = "Recip 反向：`grad_x = −gout / x²`，saved 为前向输入 `x`。");
-
-    ref_grad!(SoftplusAdjoint, "softplus", [g]; [x], {
-        Ok(vec![output_like(&x, softplus_grad(&x, &g))])
-    }, doc = "Softplus 反向：`grad_x = gout · σ(x)`，saved 为前向输入 `x`。");
-
-    ref_grad!(SigmoidAdjoint, "sigmoid", [g]; [x], {
-        Ok(vec![output_like(&x, sigmoid_grad(&x, &g))])
-    }, doc = "Sigmoid 反向：`grad_x = gout · σ(x)(1 − σ(x))`，saved 为前向输入 `x`。");
-
-    ref_grad!(HeavyTailAdjoint, "heavy_tail", [g]; [x], {
-        Ok(vec![output_like(&x, heavy_tail_grad(&x, &g))])
-    }, doc = "Heavy-tail 反向：分段导数 `x ≥ 0 → 1`；`x < 0 → 1/(1−x)²`，saved 为输入 `x`。");
-
+    ref_kernel!(RefSub, OpKind::Sub, "sub", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l - r)?)])
+    }, adjoint = SubAdjoint);
     ref_grad!(SubAdjoint, "sub", [g]; [a, b], {
         let neg = unary(&g, |v| -v);
         Ok(vec![
@@ -3272,6 +3235,48 @@ mod kernels {
         ])
     }, doc = "Sub 反向：`z = a − b`，`grad_a = gout`，`grad_b = −gout`；广播维归约到输入形状。");
 
+    ref_kernel!(RefScale, OpKind::Scale, "scale", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| l * r)?)])
+    }, adjoint = MulAdjoint);
+
+    ref_kernel!(RefSqrt, OpKind::Sqrt, "sqrt", [x]; {
+        Ok(vec![into_output(unary(&x, |v| v.sqrt()))])
+    }, adjoint = SqrtAdjoint);
+    ref_grad!(SqrtAdjoint, "sqrt", [g]; [x], {
+        Ok(vec![output_like(&x, sqrt_grad(&x, &g))])
+    }, doc = "Sqrt 反向：`grad_x = gout / (2·√x)`，saved 为前向输入 `x`。");
+
+    ref_kernel!(RefRecip, OpKind::Recip, "recip", [x]; {
+        Ok(vec![into_output(unary(&x, |v| E::one() / v))])
+    }, adjoint = RecipAdjoint);
+    ref_grad!(RecipAdjoint, "recip", [g]; [x], {
+        Ok(vec![output_like(&x, recip_grad(&x, &g))])
+    }, doc = "Recip 反向：`grad_x = −gout / x²`，saved 为前向输入 `x`。");
+
+    ref_kernel!(RefSoftplus, OpKind::Softplus, "softplus", [x]; {
+        Ok(vec![output_like(&x, softplus(&x))])
+    }, adjoint = SoftplusAdjoint);
+    ref_grad!(SoftplusAdjoint, "softplus", [g]; [x], {
+        Ok(vec![output_like(&x, softplus_grad(&x, &g))])
+    }, doc = "Softplus 反向：`grad_x = gout · σ(x)`，saved 为前向输入 `x`。");
+
+    ref_kernel!(RefSigmoid, OpKind::Sigmoid, "sigmoid", [x]; {
+        Ok(vec![output_like(&x, sigmoid(&x))])
+    }, adjoint = SigmoidAdjoint);
+    ref_grad!(SigmoidAdjoint, "sigmoid", [g]; [x], {
+        Ok(vec![output_like(&x, sigmoid_grad(&x, &g))])
+    }, doc = "Sigmoid 反向：`grad_x = gout · σ(x)(1 − σ(x))`，saved 为前向输入 `x`。");
+
+    ref_kernel!(RefHeavyTail, OpKind::HeavyTail, "heavy_tail", [x]; {
+        Ok(vec![output_like(&x, heavy_tail(&x))])
+    }, adjoint = HeavyTailAdjoint);
+    ref_grad!(HeavyTailAdjoint, "heavy_tail", [g]; [x], {
+        Ok(vec![output_like(&x, heavy_tail_grad(&x, &g))])
+    }, doc = "Heavy-tail 反向：分段导数 `x ≥ 0 → 1`；`x < 0 → 1/(1−x)²`，saved 为输入 `x`。");
+
+    ref_kernel!(RefMaximum, OpKind::Maximum, "maximum", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| if l > r { l } else { r })?)])
+    }, adjoint = MaximumAdjoint);
     ref_grad!(MaximumAdjoint, "maximum", [g]; [l, r], {
         Ok(vec![
             into_output(mask_grad(&g, &l, &r, &l.dims, gt_mask)?),
@@ -3279,6 +3284,9 @@ mod kernels {
         ])
     }, doc = "Maximum 反向：`grad_l = gout·[l>r]`，`grad_r = gout·[r>l]`，相等取 0 次梯度。");
 
+    ref_kernel!(RefClampMax, OpKind::ClampMax, "clamp_max", [x, y]; {
+        Ok(vec![into_output(binary(&x, &y, |l, r| if l > r { r } else { l })?)])
+    }, adjoint = ClampMaxAdjoint);
     ref_grad!(ClampMaxAdjoint, "clamp_max", [g]; [l, cap], {
         Ok(vec![
             into_output(mask_grad(&g, &l, &cap, &l.dims, lt_mask)?),
@@ -3289,11 +3297,15 @@ mod kernels {
     ref_kernel!(RefSilu, OpKind::Silu, "silu", [x]; {
         Ok(vec![output_like(&x, silu(&x))])
     }, adjoint = SiluAdjoint);
-
     ref_grad!(SiluAdjoint, "silu", [g]; [x], {
         Ok(vec![output_like(&x, silu_grad(&x, &g))])
     }, doc = "SiLU 反向：`grad_x = grad_out · σ(x)·(1 + x·(1 − σ(x)))`，saved 为前向输入 `x`。");
 
+    ref_kernel!(RefGate, OpKind::Gate, "gate", [gate, up]; {
+        let gated = slice_like(&gate, silu(&gate));
+        Ok(vec![into_output(binary(&gated, &up, |l, r| l * r)?)])
+    }, adjoint = GateAdjoint,
+    doc = "SwiGLU 门控：`out = silu(gate) · up`，两路按广播逐元素相乘；参考档固定 silu 门控。");
     ref_grad!(GateAdjoint, "gate", [g]; [gate, up], {
         let silu_gate = slice_like(&gate, silu(&gate));
         let dgate = slice_like(&gate, silu_grad(&gate, &g));
@@ -3306,6 +3318,10 @@ mod kernels {
         "`grad_up = silu(gate)·gout`，`grad_gate = silu'(gate)·up·gout`；"
         "广播维归约到各输入形状。");
 
+    ref_kernel!(RefTrapMix, OpKind::TrapMix, "trap_mix", [trap, cur, prev]; {
+        Ok(vec![trap_mix(&trap, &cur, &prev)?])
+    }, adjoint = TrapMixAdjoint,
+    doc = "两端点线性混合参考内核：`[trap, cur, prev] → trap·cur + (1−trap)·prev`。");
     ref_grad!(TrapMixAdjoint, "trap_mix", [g]; [trap, cur, prev], {
         let one_minus = unary(&trap, |v| E::one() - v);
         let diff = binary(&cur, &prev, |l, r| l - r)?;
@@ -3319,6 +3335,16 @@ mod kernels {
         "`grad_cur = trap·gout`，`grad_prev = (1−trap)·gout`，"
         "`grad_trap = (cur−prev)·gout`；广播维归约到各输入形状。");
 
+    ref_kernel!(RefSplit, OpKind::Split, "split", [x, bounds: raw]; {
+        let [axis, lo, hi] = read_ids(bounds)?[..] else {
+            return Err(FrameError::InvalidState(
+                "split bounds must be [axis, lo, hi]".into(),
+            ));
+        };
+        Ok(vec![into_output(split_slice(&x, axis, lo, hi)?)])
+    }, adjoint = SplitAdjoint,
+    doc = "段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 "
+        "`[lo, hi)` 连续副本。");
     ref_grad!(SplitAdjoint, "split", [g]; [x, bounds: raw], {
         let [axis, lo, hi] = read_ids(bounds)?[..] else {
             return Err(FrameError::InvalidState(
@@ -3330,22 +3356,25 @@ mod kernels {
     doc = "Split 反向：段梯度回填到原张量 `[lo, hi)` 区间，轴外其余位置填零；"
         "`bounds` 是常量配置边，不回流梯度，返回槽只对应可微输入 `x`。");
 
-    ref_kernel!(RefGate, OpKind::Gate, "gate", [gate, up]; {
-        let gated = slice_like(&gate, silu(&gate));
-        Ok(vec![into_output(binary(&gated, &up, |l, r| l * r)?)])
-    }, adjoint = GateAdjoint,
-    doc = "SwiGLU 门控：`out = silu(gate) · up`，两路按广播逐元素相乘；参考档固定 silu 门控。");
-
     ref_kernel!(RefRmsNorm, OpKind::RmsNorm, "rms_norm", [x, weight]; {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
         Ok(vec![output_like(&x, rms_norm(&x, &weight, eps)?)])
     }, adjoint = RmsNormAdjoint);
-
     ref_grad!(RmsNormAdjoint, "rms_norm", [g]; [x, w], {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
         let (gx, gw) = rms_norm_grad(&x, &w, &g, eps)?;
         Ok(grads_like(&[&x, &w], vec![gx, gw]))
     }, doc = "RMSNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
+
+    ref_kernel!(RefLayerNorm, OpKind::LayerNorm, "layer_norm", [x, weight]; {
+        let eps = E::from_f64(DEFAULT_NORM_EPS);
+        Ok(vec![output_like(&x, layer_norm(&x, &weight, eps)?)])
+    }, adjoint = LayerNormAdjoint);
+    ref_grad!(LayerNormAdjoint, "layer_norm", [g]; [x, w], {
+        let eps = E::from_f64(DEFAULT_NORM_EPS);
+        let (gx, gw) = layer_norm_grad(&x, &w, &g, eps)?;
+        Ok(grads_like(&[&x, &w], vec![gx, gw]))
+    }, doc = "LayerNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
 
     ref_kernel!(RefEmbedding, OpKind::Embedding, "embedding", [ids: raw, weight]; {
         Ok(vec![embedding(&read_ids(ids)?, &weight)?])
@@ -3391,21 +3420,9 @@ mod kernels {
         TensorView::contiguous(storage, view.shape().clone())
     }
 
-    ref_kernel!(RefLayerNorm, OpKind::LayerNorm, "layer_norm", [x, weight]; {
-        let eps = E::from_f64(DEFAULT_NORM_EPS);
-        Ok(vec![output_like(&x, layer_norm(&x, &weight, eps)?)])
-    }, adjoint = LayerNormAdjoint);
-
-    ref_grad!(LayerNormAdjoint, "layer_norm", [g]; [x, w], {
-        let eps = E::from_f64(DEFAULT_NORM_EPS);
-        let (gx, gw) = layer_norm_grad(&x, &w, &g, eps)?;
-        Ok(grads_like(&[&x, &w], vec![gx, gw]))
-    }, doc = "LayerNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
-
     ref_kernel!(RefSoftmax, OpKind::Softmax, "softmax", [x]; {
         Ok(vec![(x.dims.clone(), softmax(&x)?)])
     }, adjoint = SoftmaxAdjoint);
-
     ref_grad!(SoftmaxAdjoint, "softmax", [g]; [y], {
         Ok(vec![(y.dims.clone(), softmax_grad(&y, &g)?)])
     }, doc = "Softmax 反向：`grad_x = y ⊙ (gout − Σ(y⊙gout))`，saved 为前向输出 `y`。");
@@ -3413,7 +3430,6 @@ mod kernels {
     ref_kernel!(RefAttention, OpKind::Attention, "attention", [q, k, v]; {
         Ok(vec![attention(&q, &k, &v)?])
     }, adjoint = AttentionAdjoint);
-
     ref_grad!(AttentionAdjoint, "attention", [g]; [q, k, v], {
         let grads = attention_grad(&q, &k, &v, &g)?;
         Ok(grads_like(&[&q, &k, &v], vec![grads.0, grads.1, grads.2]))
@@ -3426,7 +3442,6 @@ mod kernels {
             .ok_or_else(|| arity("route_topk k", 1, 0))?;
         Ok(vec![route_topk(&logits, k)?])
     }, adjoint = RouteTopKAdjoint);
-
     ref_grad!(RouteTopKAdjoint, "route_topk", [g]; [logits, k: raw], {
         let k = read_ids(k)?
             .first()
@@ -3438,17 +3453,6 @@ mod kernels {
     ref_kernel!(RefGelu, OpKind::Gelu, "gelu", [x]; {
         Ok(vec![output_like(&x, gelu(&x))])
     }, adjoint = GeluAdjoint);
-
-    ref_kernel!(RefSoftplus, OpKind::Softplus, "softplus", [x]; {
-        Ok(vec![output_like(&x, softplus(&x))])
-    }, adjoint = SoftplusAdjoint);
-    ref_kernel!(RefSigmoid, OpKind::Sigmoid, "sigmoid", [x]; {
-        Ok(vec![output_like(&x, sigmoid(&x))])
-    }, adjoint = SigmoidAdjoint);
-    ref_kernel!(RefHeavyTail, OpKind::HeavyTail, "heavy_tail", [x]; {
-        Ok(vec![output_like(&x, heavy_tail(&x))])
-    }, adjoint = HeavyTailAdjoint);
-
     ref_grad!(GeluAdjoint, "gelu", [g]; [x], {
         Ok(vec![output_like(&x, gelu_grad(&x, &g))])
     },
@@ -3459,7 +3463,6 @@ mod kernels {
         Ok(vec![conv1d_causal(&x, &w, bias.as_ref())?])
     }, adjoint = Conv1dCausalAdjoint,
     doc = "因果一维卷积参考内核：`x [L, Cin]`、`w [Cout, Cin, K]`、可选 `bias [Cout]`。");
-
     ref_grad!(Conv1dCausalAdjoint, "conv1d_causal", [g]; [x, w, bias: rest], {
         let bias = bias.first().map(read_view::<E>).transpose()?;
         let (dx, dw, db) = conv1d_causal_grad(&g, &x, &w, bias.is_some())?;
@@ -3476,7 +3479,6 @@ mod kernels {
         Ok(vec![ssm_scan(&x, &delta, &a, &b, &c, &d)?])
     }, adjoint = SsmScanAdjoint,
     doc = "选择性状态空间扫描参考内核：六槽 `[x, delta, a, b, c, d]`，形状见 [`ssm_scan`]。");
-
     ref_grad!(SsmScanAdjoint, "ssm_scan", [g]; [x, delta, a, b, c, d], {
         let grads = ssm_scan_grad(&x, &delta, &a, &b, &c, &d, &g)?;
         Ok(grads_like(
@@ -3496,7 +3498,6 @@ mod kernels {
     }, adjoint = MimoScanAdjoint,
     doc = "Mamba-3 MIMO 梯形三项扫描参考内核：十一槽 `[state, x, xproj, b, b_prev, x_prev, "
         "c, a, dt, trap, d]`，输出 `[new_state, out_r]`；形状见 [`mimo_scan`]。");
-
     ref_grad!(MimoScanAdjoint, "mimo_scan", [gs, go];
         [state, x, xproj, b, b_prev, x_prev, c, a, dt, trap, d], {
         let grads = mimo_scan_grad(
@@ -3521,7 +3522,6 @@ mod kernels {
     }, adjoint = RopeAdjoint { pairwise: true },
     doc = "RoPE 成对旋转参考内核（交错 pairwise，SISO 口径）：五槽 `[q, k, angle_state, "
         "angle_proj, dt]`，输出 `[q_out, k_out, angle_new]`；形状见 [`rope`]。");
-
     ref_kernel!(RefRopeHalved, OpKind::RoPE, "rope",
         [q, k, angle_state, angle_proj, dt]; {
         let (q_out, k_out, angle_new) =
@@ -3596,22 +3596,10 @@ mod kernels {
         Ok(vec![dqv, dkv, dsv, dpv, dtv])
     }
 
-    ref_kernel!(RefSplit, OpKind::Split, "split", [x, bounds: raw]; {
-        let [axis, lo, hi] = read_ids(bounds)?[..] else {
-            return Err(FrameError::InvalidState(
-                "split bounds must be [axis, lo, hi]".into(),
-            ));
-        };
-        Ok(vec![into_output(split_slice(&x, axis, lo, hi)?)])
-    }, adjoint = SplitAdjoint,
-    doc = "段切分参考内核：`x` 任意秩，`bounds` i32 `[axis, lo, hi]`；输出该轴 "
-        "`[lo, hi)` 连续副本。");
-
     ref_kernel!(RefMimoRankProj, OpKind::MimoRankProj, "mimo_rank_proj", [x, weight]; {
         Ok(vec![into_output(mimo_rank_proj(&x, &weight)?)])
     }, adjoint = MimoRankProjAdjoint,
     doc = "MIMO 秩投影参考内核：`[x, weight]`，方向由 `x` 秩决定（展开 3D→4D / 压缩 4D→3D）。");
-
     ref_grad!(MimoRankProjAdjoint, "mimo_rank_proj", [g]; [x, w], {
         let (gx, gw) = mimo_rank_proj_grad(&g, &x, &w)?;
         Ok(vec![into_output(gx), into_output(gw)])
@@ -3622,7 +3610,6 @@ mod kernels {
     }, adjoint = MimoGateAdjoint,
     doc = "MIMO 门控压缩参考内核：四槽 `[out_r, z, zproj, oproj]`，输出 `[out]`；形状见 "
         "[`mimo_gate`]。z 秩展开 → SiLU 门控 → `mimo_o` 沿秩压缩。");
-
     ref_grad!(MimoGateAdjoint, "mimo_gate", [g]; [out_r, z, zproj, oproj], {
         let grads = mimo_gate_grad(&g, &out_r, &z, &zproj, &oproj)?;
         Ok(grads_like(
@@ -3632,11 +3619,6 @@ mod kernels {
     },
     doc = "MimoGate 反向：saved 四槽 `[out_r, z, zproj, oproj]`；梯度 `[gout]`；"
         "返回同序 `[dout_r, dz, dzproj, doproj]`。");
-
-    ref_kernel!(RefTrapMix, OpKind::TrapMix, "trap_mix", [trap, cur, prev]; {
-        Ok(vec![trap_mix(&trap, &cur, &prev)?])
-    }, adjoint = TrapMixAdjoint,
-    doc = "两端点线性混合参考内核：`[trap, cur, prev] → trap·cur + (1−trap)·prev`。");
 }
 
 mod bridge {
