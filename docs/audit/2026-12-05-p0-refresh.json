@@ -1,0 +1,213 @@
+{
+  "kind": "p0-refresh-snapshot",
+  "date": "2026-12-05",
+  "commit": "2975c6a",
+  "worktree": "clean (git archive HEAD 隔离副本)",
+  "source": "cargo xtask audit --json + scan_structural.py + scan_contract.py + scan_gaps.py + clippy -D warnings + cargo llvm-cov --lib",
+  "note": "§2 部分口径快照，非正式冻结基线。缺口字段为 null；正式 docs/audit/baseline.json 待 P0.5-b…g 补齐后冻结，避免锁死不完整口径。",
+  "M1_L": {
+    "L_prod": 37007,
+    "files": 156,
+    "L_test": 24915
+  },
+  "M2_D": {
+    "min_lines": 8,
+    "dup_hits": 2182,
+    "duplicated_lines": 45,
+    "dup_ratio": 0.0012,
+    "structural_clusters": 52,
+    "structural_eliminable_lines": 184
+  },
+  "M3_R": {
+    "ratio_legacy": 0.5234,
+    "shared_pub_lines": 570,
+    "total_impl_lines": 1089,
+    "R_q": null,
+    "R_q_note": "≥2 独立消费点口径未建，legacy ratio 非 R_q"
+  },
+  "M4_A": {
+    "cycles": 0,
+    "cross_layer": 2,
+    "cross_layer_edges": [
+      {
+        "from": "profile",
+        "to": "device"
+      },
+      {
+        "from": "profile",
+        "to": "train"
+      }
+    ],
+    "string_dispatch": 9,
+    "string_dispatch_anchors": [
+      {
+        "file": "src/device/driver.rs",
+        "line": 3296,
+        "text": "if driver.binding == DriverBinding::Cudarc && driver.name == \"cuda\" {"
+      },
+      {
+        "file": "src/device/driver.rs",
+        "line": 3300,
+        "text": "if driver.binding == DriverBinding::Libloading && driver.name == \"musa\" {"
+      },
+      {
+        "file": "src/device/driver.rs",
+        "line": 3304,
+        "text": "if driver.binding == DriverBinding::Libloading && driver.name == \"opencl\" {"
+      },
+      {
+        "file": "src/device/driver.rs",
+        "line": 3310,
+        "text": "if driver.binding == DriverBinding::Libloading && driver.name == \"rocm\" {"
+      },
+      {
+        "file": "src/device/driver.rs",
+        "line": 3314,
+        "text": "if driver.binding == DriverBinding::Libloading && driver.name == \"vulkan\" {"
+      },
+      {
+        "file": "src/device/driver.rs",
+        "line": 3318,
+        "text": "if driver.binding == DriverBinding::Libloading && driver.name == \"sycl\" {"
+      },
+      {
+        "file": "src/device/driver.rs",
+        "line": 3816,
+        "text": "matches!(stack, \"cuda\" | \"musa\"),"
+      },
+      {
+        "file": "src/identity.rs",
+        "line": 68,
+        "text": "(label.as_ref() != \"cpu\").then_some(Self(label))"
+      },
+      {
+        "file": "src/profile.rs",
+        "line": 1239,
+        "text": "let idx = profile.drivers.drivers.iter().position(|d| d.name == \"cuda\").expect(\""
+      }
+    ],
+    "layers": null,
+    "pub_items": 1089,
+    "pub_per_crate": null,
+    "multi_concern_files": 37,
+    "traits": {
+      "total": 68,
+      "zero_impl": 12,
+      "single_impl": 25,
+      "zero_impl_names": [
+        "CheckpointIo",
+        "TilePrimitiveKernel",
+        "Property",
+        "BackendTensorLike",
+        "KernelOp",
+        "TileLowering",
+        "Reader",
+        "Backend",
+        "Shrinkable",
+        "Forward",
+        "LayerCore",
+        "Loader"
+      ],
+      "single_impl_names": [
+        "BoundaryOp",
+        "Comparable",
+        "Numeric",
+        "Tokenizer",
+        "LayerFactory",
+        "InferenceService",
+        "LeafStore",
+        "Float",
+        "KernelRegistry",
+        "Arithmetic",
+        "Communicator",
+        "RangeSource",
+        "Dataset",
+        "MemoryBlock",
+        "Conn",
+        "Zero",
+        "QuantCodec",
+        "Rng",
+        "One",
+        "KernelSelector",
+        "Scalar",
+        "Port",
+        "Recorder",
+        "Model",
+        "KernelRunner"
+      ],
+      "blanket_impl": 12,
+      "blanket_impl_names": [
+        "Port",
+        "Conn",
+        "Numeric",
+        "Arithmetic",
+        "RangeSource",
+        "WeightCodec",
+        "KernelRegistry",
+        "Communicator",
+        "BoundaryOp",
+        "Comparable",
+        "ExecutableKernel",
+        "Module"
+      ]
+    }
+  },
+  "M5_Q": {
+    "clippy_errors": 0,
+    "clippy_warnings": 0,
+    "clippy_exit": 0,
+    "coverage_lines_pct": 85.6365,
+    "coverage_regions_pct": 82.9757,
+    "coverage_functions_pct": 82.971,
+    "coverage_branches": null,
+    "coverage_branches_note": "stable llvm-cov branches 恒 0，分支覆盖需 nightly 或改 region 口径，P0.5 裁定",
+    "coverage_scope": "--lib 整体含 test 段，生产行覆盖待按段拆分",
+    "panic_count": 95,
+    "prod_unwrap_expect": 89,
+    "prod_panic": 6,
+    "prod_unsafe": 74,
+    "error_exits_per_crate": 1,
+    "untested_pub": 304,
+    "undocumented_pub": 748,
+    "dead_pub": 13
+  },
+  "M6_P": {
+    "guard_bench": "12 栈级 bench_case（matmul-only F32 单均值 eprintln）",
+    "guard_five_num": null,
+    "mem_peak": null,
+    "e2e_tokens_s": null,
+    "ttft": null,
+    "b2_noise": null,
+    "bridge_errors": null,
+    "required_skipped": null,
+    "machines_latest": "target/machines/1796406826",
+    "machines_passed": true,
+    "lib_ignored": 9,
+    "testkit_ignored": 22
+  },
+  "governance": {
+    "capabilities_toml": false,
+    "ports_md": false,
+    "tolerance_table": false,
+    "baseline_json": false,
+    "gate_command": false,
+    "q6_canary": "unconfirmed"
+  },
+  "missing_for_full_M2": [
+    "R_q",
+    "coverage_branches",
+    "layers",
+    "pub_per_crate",
+    "guard 全 op×dtype 五数",
+    "mem_peak",
+    "e2e tokens/s",
+    "TTFT",
+    "B2 噪声",
+    "required_skipped",
+    "capabilities.toml",
+    "ports.md",
+    "容差表",
+    "gate",
+    "Q6 canary"
+  ]
+}
