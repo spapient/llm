@@ -894,7 +894,7 @@ impl<S: InferenceService> TcpServer<S> {
             scope.spawn(move || {
                 let _permit = permit;
                 if let Err(err) = self.handle(stream) {
-                    let _ = err;
+                    eprintln!("serve connection: {err}");
                 }
             });
         })
