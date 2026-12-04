@@ -92,10 +92,23 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 | 分词器 | `TokenizerConfig{pieces,eos,unk}.build()`（`engine/tokenizer.rs:52`） | **无词表档案段**：`profile.toml`/`nn.toml` 无 `[tokenizer]`/pieces；生产构造缺数据源 |
 | KV / Engine | `Engine::new(config, kv, model, tokenizer)`（`engine.rs:36`）；`with_default_kv(..., num_kv_heads, head_dim, num_layers, kv_dtype)`（:61） | **模型超参未回填**：`profile.toml [engine]` 仅 batch/seq/block/budget，无 `num_kv_heads/head_dim`；`nn.toml [model]` 仅 `layers=1`；`with_default_kv` 推导输入缺两项 |
 | 服务回路 | `EngineService::new(engine)` + `stream/generate`（`cli/transport.rs:511/521/559`）；`TcpServer::bind/accept`（:586/635） | 在位（测试桩闭环）；生产 CLI 无 serve 命令装配入口；accept 循环/并发派发留 P2 |
-| HTTP | `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`） | 编解码在位；TcpServer 回路未接 HTTP 解析 |
-| SSE | 无 | `text/event-stream` 帧（`event:`/`data:`/`\r\n\r\n`）零命中；`ServeConfig.stream` 仅布尔分块标记 |
+| HTTP | `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`）；`wire::read_http_request`（收头 + CL 读体）；`TcpServer::handle_http`（R33-c） | 回路已接；SSE 响应头 chunked 语义、HTTP 流式对拍列 P2 |
+| SSE | `StreamChunk::encode_sse/decode_sse`（R32）；`handle_http` 流式分支逐帧写出（R33-c） | 编解码与回路写出在位；多 `data:` 行合并、token u32 上限校验列适配点 |
 
 **阻塞定性**：生产 Engine 装配的真实阻塞是档案数据（KV 超参、词表、权重包），非代码结构；仓内为参考桩骨架。档案回填前不预埋空壳 serve 命令（F8 / `context.rs:3` 骨架立场）。无数据依赖的协议项（R32 SSE 编解码、HTTP 回路接入）可先行落地并对拍。
+
+### 5.4 档案回填可行性分级（#140 P0 只读测绘，r21 档案现状）
+
+| 级 | 项 | 在位接缝 | 缺口 | 可否本轮回填 |
+| --- | --- | --- | --- | --- |
+| T1 | 词表段 | `TokenizerConfig::from_table`/`build`（`tokenizer.rs:35/52`，pieces 唯一/范围校验在位） | 档案无 `[tokenizer]` 段；装配链（profile/context）未读该段，tokenizer 仅测试内硬编码 pieces（`engine.rs:372`、`transport.rs:1013`） | 接缝在位：补档案段 + 装配读取点即可；词表须对齐 `nn.toml vocab=16`；不依赖外部权重 |
+| T2 | KV 几何超参 | `Engine::with_default_kv(heads, dim, layers, dtype)`（`engine.rs:61`） | `EngineConfig` 无 `num_kv_heads/head_dim/num_layers`；`profile.toml [engine]` 仅 batch/seq/block/budget | **先判定栈型**：`nn.toml [model]` 为 Mamba-3 MIMO（mixer 状态几何 headdim/ngroups/d_state），PagedKv 为通用占位槽；判定该栈是否走 KV cache 前不回填 Transformer 式 heads/dim（F8） |
+| M1 | 权重二进制包 | `WeightBag::new(format)` 空袋（`weight/mod.rs:415`）；`weight.toml` 命名/适配规则表在位 | 无 checkpoint 文件 / 远程装载入口；条目装载链路未接；本机无模型权重文件 | 真实缺失，非档案段可补；待权重包与装载入口 |
+| M2 | runner/ctx 生产注入 | `Model::from_archive(archive, bag, runner, ctx)`（`model.rs:66`）可注入 | `from_shipped_archive`（:104）内部固定 `host_reference` CPU 桩 runner/ctx；生产未走注入接缝 | 依赖 M1 权重袋与 M3 serve 命令；装配接线单列轮 |
+| M3 | serve 命令族 | `TcpServer::bind/accept/handle_stream/handle_http`、`EngineService` 测试桩闭环 | CLI `cmd.rs` 仅只读列举命令族（version/devices/profile/operators/frameworks/drivers/firmwares/kernels/compress），无 serve/run/generate 分派 | 依赖 T1/M1/M2；档案回填前不预埋空壳命令（F8） |
+| 附 | `engine.toml` | 0 字节空文件；engine 段实际走 `profile.toml [engine]` | 无独立 engine 覆写档 | 非阻塞；`llm.toml` 顶层覆写轨在位 |
+
+**结论**：唯一不依赖外部权重、接缝在位、可先行回填的档案族是 T1 词表段；T2 待栈型判定；M1–M3 阻塞于真实权重包、生产装配接线与 serve 命令，归档为后续装配轮，本轮不预埋骨架。
 
 ## 6. Q 红线存量（后续质量轮）
 
