@@ -4580,4 +4580,32 @@ SNN 仅后置边缘后端算子槽。
   （常量/输入/中间分色）留后置。
 
 
+## 19.74 集合通信几何：Broadcast 同形收口与 gather/scatter 前置盘点（2026-12-04 round89）
+
+### 19.74.1 落地内容
+
+- 盘点集合通信四族 host 与上下文现状：`AllReduce` 上一轮已归一元同形；`Broadcast` 为 root
+  张量向各 rank 广播，输出与输入同形，不依赖 world_size，本轮并入一元同形臂静态推导。
+  对拍 `shape_inference_broadcast_keeps_input_shape` 断言 3D 同形。
+- `AllGather`（沿轴拼接 world_size 份）、`ReduceScatter`（沿轴均分 world_size 份）几何依赖
+  通信组规模 world_size 与拼接/均分轴；盘点确认三项底座当前均缺，未编伪规则，继续回退
+  `Ok(None)`：
+  1. 形状推导通道未携带并行上下文——`Graph`/`infer_shapes` 不持有 `ParallelConfig`，
+     world_size 无源可取（`ParallelConfig.data_world/tensor_world` 仅在 profile 档案层）；
+  2. 两族 host 前向 oracle 未实现（在 reference 未实现清单内），无可对拍几何基准；
+  3. 拼接/均分轴尚无 attrs 约定口径。
+
+### 19.74.2 回归回执
+
+- lib default 1134 passed / 0 failed / 7 ignored；lib `remote-tls,remote-hole` 1134 / 0 / 7；
+  bin `llm` 90 / 0；testkit 172 / 0 / 22；agent 18 / 0；xtask 53 / 0；`cargo test --workspace` 0 failed。
+- clippy 本轮 `graph.rs` 0 error / 0 warning；`cargo fmt --all --check` clean。
+
+### 19.74.3 边界与后置
+
+- gather/scatter 落地前置：装配链把 `ParallelConfig` 注入 `Graph`（或形状推导入参）→
+  `infer_output_shape` 透传 world_size 与轴 → 补 host 前向 oracle 对拍。轴约定先于推导定稿。
+- 集合通信族当前均为未实现内核，形状推导只做静态几何预检，不替代运行期通信组校验。
+
+
 

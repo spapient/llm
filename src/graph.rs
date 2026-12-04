@@ -1929,6 +1929,23 @@ mod tests {
         );
     });
 
+    crate::rstest!(shape_inference_broadcast_keeps_input_shape, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[2, 5, 3]), Vec::new(), "x");
+        let b = graph.add_node(
+            def_shape(OpKind::Broadcast, &[2, 5, 3]),
+            vec![Edge { node: x, slot: 0 }],
+            "b",
+        );
+        graph.set_outputs(vec![Edge { node: b, slot: 0 }]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        assert_eq!(
+            table.output(&Edge { node: b, slot: 0 }).unwrap().dims(),
+            &[2, 5, 3]
+        );
+    });
+
     crate::rstest!(cse_merges_equivalent_repeated_nodes, [] {
         let mut graph = Graph::default();
         let x = graph.add_node(def_shape(OpKind::Sqrt, &[3, 4]), Vec::new(), "x");
