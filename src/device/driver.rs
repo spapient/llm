@@ -554,6 +554,347 @@ macro_rules! native_l4 {
     };
 }
 
+/// 驱动阶梯电池：枚举 / 句柄 / 固件三项在 metal / cuda / musa / sycl 四栈同体，差异只有标签、
+/// 厂商与外厂商标签、上下文获取、固件版本串与实测能力档；各栈 `mod tests` 只传钩子。
+/// `$ctx` 为 `Option<Arc<native::Ctx>>`（`None` 即无本栈设备跳过；传 `Some(ctx_or_skip())`
+/// 则断言设备在位），`$caps` 列出固件实测须支持的能力位，`names` 显式保留原测试名。
+#[cfg(all(
+    test,
+    any(
+        feature = "cuda",
+        feature = "musa",
+        feature = "sycl",
+        all(feature = "metal", target_vendor = "apple")
+    )
+))]
+macro_rules! native_ladder {
+    (
+        label = $label:literal,
+        vendor = $vendor:literal,
+        foreign = $foreign:literal,
+        ctx = $ctx:expr,
+        device = $device:expr,
+        version = $version:literal,
+        caps = [$($cap:path),*],
+        names = ($n_probe:ident, $n_handle:ident, $n_firmware:ident)
+    ) => {
+        // 枚举层：壳上下文在位时枚举物理设备，首块设备须为本栈厂商且带型号。
+        crate::rstest!($n_probe, [] {
+            if $ctx.is_none() {
+                return; // 无本栈设备跳过
+            }
+            let devices = crate::device::driver::VendorProbe { context, enumerate }
+                .probe()
+                .expect("probe");
+            assert!(!devices.is_empty(), concat!("本机应枚举到 ", $label, " 设备"));
+            assert_eq!(devices[0].id.vendor.as_str(), $vendor);
+            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
+        });
+
+        // 句柄层：自有厂商设备取真实非零句柄；外厂商设备既不归属也取不到句柄。
+        crate::rstest!($n_handle, [] {
+            let Some(ctx) = $ctx else { return };
+            let driver = crate::device::driver::VendorDriver {
+                ownership: crate::device::driver::vendor_test::gpu_ownership($vendor),
+                ctx: Some(ctx),
+                handle,
+                destroy: None,
+            };
+            let device = $device;
+            assert!(driver.supports(&device));
+            let raw = driver.handle(&device).expect("handle").raw;
+            assert_ne!(raw, 0, concat!($label, " 真实句柄非零"));
+            let foreign = crate::identity::DeviceId::gpu(crate::identity::Vendor::new($foreign), 0);
+            assert!(!driver.supports(&foreign));
+            assert!(driver.handle(&foreign).is_err());
+        });
+
+        // 固件层：版本串回读栈标签，健康度 Healthy，实测能力档逐位断言。
+        crate::rstest!($n_firmware, [] {
+            let Some(ctx) = $ctx else { return };
+            let fw = crate::device::driver::VendorFirmware {
+                ownership: crate::device::driver::vendor_test::gpu_ownership($vendor),
+                ctx: Some(ctx),
+                version: $version.to_string(),
+                measure,
+            };
+            let info = fw.info(&$device).expect("info");
+            assert_eq!(info.driver_version.as_deref(), Some($version));
+            assert_eq!(fw.health(&$device).expect("health"), crate::device::Health::Healthy);
+            $(
+                let cap = fw.measure_capability(&$device, &crate::capability::Capability::default());
+                assert!(cap.supports($cap));
+            )*
+        });
+    };
+}
+
+/// 原生桥真机电池：缓冲回环 / 索引 GEMM / 配置事实源 / f32 矩阵乘 / fp16 矩阵乘 / 生产装配
+/// 六项在 cuda / musa / opencl / vulkan / sycl / metal 六栈同体，差异只有栈名、设备获取、容差、
+/// 形状档与预置符号；各栈 `mod tests` 只传钩子，不复制测试体。`$ctx` 为
+/// `Option<Arc<native::Ctx>>`、`$device` 为 `Option<DeviceId>`（无设备即跳过），`$dispatcher`
+/// 为按设备装配的 `Dispatcher` 构造器，`$gate` 为生产精确键的厂商门（`None` 不门控），
+/// `names` 显式保留各栈原测试名（真机对拍命令与台账证据按名过滤）。
+#[cfg(all(
+    test,
+    any(
+        feature = "cuda",
+        feature = "musa",
+        feature = "opencl",
+        feature = "vulkan",
+        feature = "sycl",
+        feature = "metal-mps"
+    )
+))]
+macro_rules! native_battery {
+    (
+        label = $label:literal,
+        ctx = $ctx:expr,
+        device = $device:expr,
+        dispatcher = $dispatcher:path,
+        tol = $tol:expr,
+        shapes = $shapes:expr,
+        gen = ($gen_a:expr, $gen_b:expr),
+        hgemm = [$(($m:expr, $k:expr, $n:expr)),+],
+        map = $map:path,
+        symbol = $symbol:literal,
+        absent = $absent:literal,
+        extra = [$(($xkey:literal, $xsym:literal)),*],
+        gate = $gate:expr,
+        names = ($n_map:ident, $n_buffer:ident, $n_idx:ident, $n_matmul:ident, $n_hgemm:ident, $n_assembly:ident)
+    ) => {
+        // 配置事实源：预置符号映射取自 registry.toml。
+        crate::rstest!($n_map, [] {
+            let map = $map();
+            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some($symbol));
+            assert!(!map.contains_key($absent));
+            $(
+                assert_eq!(map.get($xkey).map(|(f, _)| f.as_str()), Some($xsym));
+            )*
+        });
+
+        // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
+        crate::rstest!($n_buffer, [] {
+            let Some(ctx) = $ctx else { return };
+            let b = &ctx.bridge;
+            let alloc = b.alloc.expect("llm_alloc");
+            let free = b.free.expect("llm_free");
+            let upload = b.upload.expect("llm_upload");
+            let download = b.download.expect("llm_download");
+            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+            let bytes = src.len() * 4;
+            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
+            let idx = unsafe { alloc(bytes, 0) };
+            assert!(idx >= 0, "device alloc failed");
+            let mut back = vec![0f32; src.len()];
+            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
+            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
+            assert_eq!(rc1, 0);
+            assert_eq!(rc2, 0);
+            assert_eq!(back, src);
+            let _ = unsafe { free(idx) };
+        });
+
+        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
+        crate::rstest!($n_idx, [] {
+            use crate::device::driver::vendor_test as vt;
+            let Some(ctx) = $ctx else { return };
+            let Some(device) = $device else { return };
+            let b = &ctx.bridge;
+            let alloc = b.alloc.expect("llm_alloc");
+            let free = b.free.expect("llm_free");
+            let upload = b.upload.expect("llm_upload");
+            let download = b.download.expect("llm_download");
+            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
+            let (m, k, n) = (3usize, 4, 2);
+            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
+            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
+            let a_bytes = m * k * 4;
+            let b_bytes = k * n * 4;
+            let c_bytes = m * n * 4;
+            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
+            let ai = unsafe { alloc(a_bytes, 0) };
+            let bi = unsafe { alloc(b_bytes, 0) };
+            let ci = unsafe { alloc(c_bytes, 0) };
+            assert!(ai >= 0 && bi >= 0 && ci >= 0);
+            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
+            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
+            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
+            assert_eq!(rc, 0, "indexed GEMM failed");
+            let mut out = vec![0f32; m * n];
+            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
+            for i in [ai, bi, ci] {
+                let _ = unsafe { free(i) };
+            }
+            let av = vt::view(device.clone(), &[m, k], &a);
+            let bv = vt::view(device, &[k, n], &bb);
+            let expected = crate::reference::host::matmul(
+                &crate::reference::host::read_view::<f32>(&av).unwrap(),
+                &crate::reference::host::read_view::<f32>(&bv).unwrap(),
+            )
+            .unwrap();
+            vt::close(&out, &expected, $tol, $label);
+        });
+
+        // 矩阵乘：真机厂商内核 vs 主机 oracle，按形状档逐形对拍。
+        crate::rstest!($n_matmul, [] {
+            use crate::device::driver::vendor_test as vt;
+            use crate::prof::operator::OpKind;
+            use crate::shape::MemoryLayout;
+            use crate::strategy::KernelStrategy;
+            use crate::dtype::DType;
+            let Some(device) = $device else { return };
+            let d = $dispatcher(device.clone());
+            for &(m, k, n) in $shapes {
+                let a = vt::view(device.clone(), &[m, k], &(0..m * k).map($gen_a).collect::<Vec<_>>());
+                let b = vt::view(device.clone(), &[k, n], &(0..k * n).map($gen_b).collect::<Vec<_>>());
+                let expected = crate::reference::host::matmul(
+                    &crate::reference::host::read_view::<f32>(&a).unwrap(),
+                    &crate::reference::host::read_view::<f32>(&b).unwrap(),
+                )
+                .unwrap();
+                let kernel = d
+                    .select(
+                        OpKind::Matmul,
+                        device.clone(),
+                        DType::F32,
+                        MemoryLayout::RowMajor,
+                        &[a.clone(), b.clone()],
+                    )
+                    .expect(concat!("select ", $label, " kernel"));
+                assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+                let outs = kernel
+                    .forward(&crate::test::GpuCtx(device.clone()), &[a, b])
+                    .expect("forward");
+                let actual = crate::reference::host::read_view::<f32>(&outs[0])
+                    .expect("read output")
+                    .elems;
+                vt::close(&actual, &expected, $tol, $label);
+            }
+        });
+
+        // fp16 矩阵乘：桥 llm_hgemm vs 主机 f32 oracle（fp16 精度容差），按栈形状档逐形对拍。
+        crate::rstest!($n_hgemm, [] {
+            use crate::device::driver::vendor_test as vt;
+            use crate::dtype::DType;
+            use crate::dtype::float::{f16_to_f32, f32_to_f16};
+            use crate::prof::operator::OpKind;
+            use crate::shape::MemoryLayout;
+            use crate::strategy::KernelStrategy;
+            let Some(device) = $device else { return };
+            let d = $dispatcher(device.clone());
+            $(
+            {
+                let (m, k, n) = ($m, $k, $n);
+                let a32: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.371).sin() * 0.8).collect();
+                let b32: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.523).cos() * 0.7).collect();
+                let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+                let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+                let a = crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(ah, device.clone()),
+                    crate::shape::Shape::new(&[m, k]),
+                )
+                .expect("a view");
+                let b = crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(bh, device.clone()),
+                    crate::shape::Shape::new(&[k, n]),
+                )
+                .expect("b view");
+                let af = vt::view(device.clone(), &[m, k], &a32);
+                let bf = vt::view(device.clone(), &[k, n], &b32);
+                let expected = crate::reference::host::matmul(
+                    &crate::reference::host::read_view::<f32>(&af).unwrap(),
+                    &crate::reference::host::read_view::<f32>(&bf).unwrap(),
+                )
+                .unwrap();
+                let kernel = d
+                    .select(
+                        OpKind::Matmul,
+                        device.clone(),
+                        DType::F16,
+                        MemoryLayout::RowMajor,
+                        &[a.clone(), b.clone()],
+                    )
+                    .expect(concat!("select ", $label, " f16 kernel"));
+                assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
+                let outs = kernel
+                    .forward(&crate::test::GpuCtx(device.clone()), &[a, b])
+                    .expect("forward");
+                let bytes = outs[0].storage().host_bytes().expect("host output");
+                let actual: Vec<f32> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                        concat!("index {}: ", $label, " f16 {} vs reference {}"),
+                        i,
+                        x,
+                        e
+                    );
+                }
+            }
+            )+
+        });
+
+        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑，GPU 输出对账 oracle。
+        crate::rstest!($n_assembly, [] {
+            use crate::device::driver::vendor_test as vt;
+            use crate::dtype::DType;
+            use crate::identity::DeviceId;
+            use crate::prof::operator::OpKind;
+            use crate::shape::MemoryLayout;
+            use crate::strategy::KernelStrategy;
+            let Some(device) = $device else { return };
+            let gate: Option<&str> = $gate;
+            if gate.is_some_and(|vendor| device.vendor.as_str() != vendor) {
+                return; // 生产精确键仅挂目标厂商，其余设备不校验
+            }
+            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
+            let d = crate::pipeline::assemble_dispatcher(&profile);
+            let a = vt::view(device.clone(), &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+            let b = vt::view(device.clone(), &[2, 2], &[5.0, 6.0, 7.0, 8.0]);
+            let gpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    device.clone(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("gpu select");
+            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
+            let cpu_kernel = d
+                .select(
+                    OpKind::Matmul,
+                    DeviceId::cpu(),
+                    DType::F32,
+                    MemoryLayout::RowMajor,
+                    &[a.clone(), b.clone()],
+                )
+                .expect("cpu select");
+            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
+            let expected = crate::reference::host::matmul(
+                &crate::reference::host::read_view::<f32>(&a).unwrap(),
+                &crate::reference::host::read_view::<f32>(&b).unwrap(),
+            )
+            .unwrap();
+            let actual = crate::reference::host::read_view::<f32>(
+                &gpu_kernel
+                    .forward(&crate::test::GpuCtx(device), &[a.clone(), b.clone()])
+                    .expect("gpu forward")[0],
+            )
+            .expect("read gpu out")
+            .elems;
+            vt::close(&actual, &expected, $tol, $label);
+        });
+    };
+}
+
 /// libloading 族进程级上下文 holder：给 Ctx 类型与一次性装载表达式，展开 `Send/Sync` 凭据 +
 /// `OnceLock` 静态 + `context()` 取值；四壳只写差异（如何 `load`），样板只此一份。
 #[cfg(any(
@@ -1833,7 +2174,6 @@ mod metal {
             use crate::prof::operator::OpKind;
             use crate::reference::host::{self, read_view};
             use crate::registry::Dispatcher;
-            use crate::shape::MemoryLayout;
             use crate::tensor::TensorView;
             use std::sync::Arc;
 
@@ -1886,8 +2226,8 @@ mod metal {
                 }
             }
 
-            fn mps_dispatcher() -> Dispatcher {
-                vt::dispatcher(&mps_archive(), gpu(), metal_factory)
+            fn mps_dispatcher(device: DeviceId) -> Dispatcher {
+                vt::dispatcher(&mps_archive(), device, metal_factory)
             }
 
             fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
@@ -1916,63 +2256,6 @@ mod metal {
                 assert!(b.sgemm_idx.is_some(), "桥应导出 llm_sgemm_idx");
             });
 
-            // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
-            crate::rstest!(metal_mps_buffer_roundtrip, [] {
-                let _ = ctx_or_skip();
-                let b = native::bridge("metal").expect("native bridge");
-                let alloc = b.alloc.expect("llm_alloc");
-                let free = b.free.expect("llm_free");
-                let upload = b.upload.expect("llm_upload");
-                let download = b.download.expect("llm_download");
-                let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
-                let bytes = src.len() * 4;
-                // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-                let idx = unsafe { alloc(bytes, 0) };
-                assert!(idx >= 0, "device alloc failed");
-                let mut back = vec![0f32; src.len()];
-                let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-                let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
-                assert_eq!(rc1, 0);
-                assert_eq!(rc2, 0);
-                assert_eq!(back, src);
-                let _ = unsafe { free(idx) };
-            });
-
-            // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
-            crate::rstest!(metal_mps_sgemm_idx_matches_reference, [] {
-                let _ = ctx_or_skip();
-                let b = native::bridge("metal").expect("native bridge");
-                let alloc = b.alloc.expect("llm_alloc");
-                let free = b.free.expect("llm_free");
-                let upload = b.upload.expect("llm_upload");
-                let download = b.download.expect("llm_download");
-                let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
-                let (m, k, n) = (3usize, 4, 2);
-                let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
-                let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
-                let a_bytes = m * k * 4;
-                let b_bytes = k * n * 4;
-                let c_bytes = m * n * 4;
-                // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-                let ai = unsafe { alloc(a_bytes, 0) };
-                let bi = unsafe { alloc(b_bytes, 0) };
-                let ci = unsafe { alloc(c_bytes, 0) };
-                assert!(ai >= 0 && bi >= 0 && ci >= 0);
-                assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-                assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-                let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
-                assert_eq!(rc, 0, "indexed GEMM failed");
-                let mut out = vec![0f32; m * n];
-                assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
-                for i in [ai, bi, ci] {
-                    let _ = unsafe { free(i) };
-                }
-                let av = f32_view(&[m, k], &a);
-                let bv = f32_view(&[k, n], &bb);
-                let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
-                assert_close(&out, &expected);
-            });
-
             // 护栏：未知 / 越界索引 free、upload、download 返非零，不解引用登记表外项。
             crate::rstest!(metal_mps_buffer_guard_rails, [] {
                 let _ = ctx_or_skip();
@@ -1987,75 +2270,10 @@ mod metal {
                 assert_ne!(unsafe { download(9999, scratch.as_mut_ptr(), 4) }, 0);
             });
 
-            // 矩阵乘：配置驱动厂商内核 vs 主机 oracle。
-            crate::rstest!(metal_mps_matmul_matches_reference, [] {
-                let _ = ctx_or_skip();
-                let d = mps_dispatcher();
-                for &(m, k, n) in vt::GEMM_SMALL {
-                    let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                    let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                    let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
-                    let actual = run_mps(&d, OpKind::Matmul, &[a, b]);
-                    assert_close(&actual, &expected);
-                }
-            });
-
-            // fp16 矩阵乘：桥 llm_hgemm（MPS fp16 内核）vs 主机 f32 oracle（fp16 精度容差）。
-            crate::rstest!(metal_mps_hgemm_matches_reference, [] {
-                use crate::dtype::float::{f16_to_f32, f32_to_f16};
-                let _ = ctx_or_skip();
-                let d = mps_dispatcher();
-                let (m, k, n) = (64usize, 64, 64);
-                // 确定性伪随机输入（幅值 ≤1，避免 fp16 溢出；不依赖 rand crate）。
-                let a32: Vec<f32> = (0..m * k)
-                    .map(|i| (i as f32 * 0.371).sin() * 0.8)
-                    .collect();
-                let b32: Vec<f32> = (0..k * n)
-                    .map(|i| (i as f32 * 0.523).cos() * 0.7)
-                    .collect();
-                let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-                let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-                let a = crate::tensor::TensorView::contiguous(
-                    crate::storage::Storage::from_host_u16(ah, gpu()),
-                    crate::shape::Shape::new(&[m, k]),
-                )
-                .expect("a view");
-                let b = crate::tensor::TensorView::contiguous(
-                    crate::storage::Storage::from_host_u16(bh, gpu()),
-                    crate::shape::Shape::new(&[k, n]),
-                )
-                .expect("b view");
-                let af = f32_view(&[m, k], &a32);
-                let bf = f32_view(&[k, n], &b32);
-                let expected =
-                    host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
-                        .unwrap();
-                let kernel = d
-                    .select(OpKind::Matmul, gpu(), DType::F16, MemoryLayout::RowMajor, &[a.clone(), b.clone()])
-                    .expect("select metal f16 kernel");
-                let outs = kernel
-                    .forward(&crate::test::GpuCtx(gpu()), &[a, b])
-                    .expect("forward");
-                let bytes = outs[0].storage().host_bytes().expect("host output");
-                let actual: Vec<f32> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect();
-                assert_eq!(actual.len(), expected.len());
-                for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
-                    assert!(
-                        (a - e).abs() <= 5e-2 * e.abs().max(1.0),
-                        "index {i}: metal f16 {a} vs reference {e}"
-                    );
-                }
-            });
-
             // 行 softmax：配置驱动厂商内核 vs 主机 oracle。
             crate::rstest!(metal_mps_softmax_matches_reference, [] {
                 let _ = ctx_or_skip();
-                let d = mps_dispatcher();
+                let d = mps_dispatcher(gpu());
                 let x = f32_view(&[2, 4], &[1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, 1.0]);
                 let xv = read_view::<f32>(&x).unwrap();
                 let expected = host::softmax(&xv).unwrap();
@@ -2063,30 +2281,20 @@ mod metal {
                 assert_close(&actual, &expected);
             });
 
-            // 生产装配：MPS 精确键挂 gpu:apple:0，cpu 查询走参考兜底。
-            crate::rstest!(metal_mps_production_assembly_wires_gpu_and_cpu, [] {
-                let _ = ctx_or_skip();
-                let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-                let d = crate::pipeline::assemble_dispatcher(&profile);
-                let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-                let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-                let gpu_kernel = d
-                    .select(OpKind::Matmul, gpu(), DType::F32, MemoryLayout::RowMajor, &[a.clone(), b.clone()])
-                    .expect("gpu select");
-                assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-                let cpu_kernel = d
-                    .select(OpKind::Matmul, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[a, b])
-                    .expect("cpu select");
-                assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-            });
-
-            // 配置事实源：mps 映射取自 registry.toml。
-            crate::rstest!(metal_mps_map_is_config_driven, [] {
-                let map = mps_map();
-                assert_eq!(map.get("matmul").map(|(c, _)| c.as_str()), Some("MPSMatrixMultiplication"));
-                assert_eq!(map.get("softmax").map(|(c, _)| c.as_str()), Some("MPSMatrixSoftMax"));
-                assert!(!map.contains_key("add"));
-            });
+            // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配；
+            // 栈名 metal、容差 1e-4、absent=add，softmax 预置符号随 extra 断言）。
+            native_battery! {
+                label = "metal",
+                ctx = Some(ctx_or_skip()), device = Some(gpu()),
+                dispatcher = mps_dispatcher, tol = 1e-4, shapes = vt::GEMM_SMALL,
+                gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
+                hgemm = [(64, 64, 64)],
+                map = mps_map, symbol = "MPSMatrixMultiplication", absent = "add",
+                extra = [("softmax", "MPSMatrixSoftMax")],
+                gate = None::<&str>,
+                names = (metal_mps_map_is_config_driven, metal_mps_buffer_roundtrip, metal_mps_sgemm_idx_matches_reference,
+                         metal_mps_matmul_matches_reference, metal_mps_hgemm_matches_reference, metal_mps_production_assembly_wires_gpu_and_cpu)
+            }
         }
     }
 
@@ -2096,9 +2304,7 @@ mod metal {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::capability::{Capability, CapabilityFlag};
-        use crate::device::Health;
-        use crate::identity::{DeviceKind, Vendor};
+        use crate::identity::Vendor;
 
         fn ctx_or_skip() -> Arc<Ctx> {
             context().expect("Apple Silicon 真机应有 Metal 设备")
@@ -2108,50 +2314,13 @@ mod metal {
             DeviceId::gpu(Vendor::new("apple"), 0)
         }
 
-        fn apple_ownership() -> Ownership {
-            let mut ownership = Ownership::default();
-            ownership
-                .entry(DeviceKind::Gpu)
-                .or_default()
-                .insert(Box::from("apple"), Capability::default());
-            ownership
+        // 驱动阶梯电池（枚举 / 句柄 / 固件）：Apple Silicon 真机断言设备在位，Fp16 入实测能力档。
+        native_ladder! {
+            label = "Metal", vendor = "apple", foreign = "nvidia",
+            ctx = Some(ctx_or_skip()), device = gpu(), version = "Metal",
+            caps = [crate::capability::CapabilityFlag::Fp16],
+            names = (metal_probe_enumerates_real_device, metal_driver_real_handle, metal_firmware_reports_real)
         }
-
-        crate::rstest!(metal_probe_enumerates_real_device, [] {
-            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
-            assert!(!devices.is_empty(), "本机应枚举到 Metal 设备");
-            assert_eq!(devices[0].id.vendor.as_str(), "apple");
-            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
-        });
-
-        crate::rstest!(metal_driver_real_handle, [] {
-            let driver = VendorDriver {
-                ownership: apple_ownership(),
-                ctx: Some(ctx_or_skip()),
-                handle,
-                destroy: None,
-            };
-            assert!(driver.supports(&gpu()));
-            let handle = driver.handle(&gpu()).expect("handle");
-            assert_ne!(handle.raw, 0, "真实 registryID 非零");
-            let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
-            assert!(!driver.supports(&nvidia));
-            assert!(driver.handle(&nvidia).is_err());
-        });
-
-        crate::rstest!(metal_firmware_reports_real, [] {
-            let fw = VendorFirmware {
-                ownership: apple_ownership(),
-                ctx: Some(ctx_or_skip()),
-                version: "Metal".to_string(),
-                measure,
-            };
-            let info = fw.info(&gpu()).expect("info");
-            assert_eq!(info.driver_version.as_deref(), Some("Metal"));
-            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
-            let cap = fw.measure_capability(&gpu(), &Capability::default());
-            assert!(cap.supports(CapabilityFlag::Fp16));
-        });
     }
 }
 
@@ -2178,12 +2347,8 @@ mod cuda {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::capability::CapabilityFlag;
         use crate::device::KernelArchive;
-        use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
-        use crate::tensor::TensorView;
 
         use super::super::vendor_test as vt;
 
@@ -2197,226 +2362,31 @@ mod cuda {
             })
         }
 
-        fn cuda_dispatcher() -> Dispatcher {
-            vt::dispatcher(&cuda_archive(), gpu(), cuda_factory)
+        fn cuda_dispatcher(device: DeviceId) -> Dispatcher {
+            vt::dispatcher(&cuda_archive(), device, cuda_factory)
         }
 
-        fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            vt::view(gpu(), dims, elems)
+        // 驱动阶梯电池（枚举 / 句柄 / 固件）：无 NVIDIA 设备跳过，Fp16 入实测能力档。
+        native_ladder! {
+            label = "CUDA", vendor = "nvidia", foreign = "apple",
+            ctx = context(), device = gpu(), version = "CUDA",
+            caps = [crate::capability::CapabilityFlag::Fp16],
+            names = (cuda_probe_enumerates_real_device, cuda_driver_real_handle, cuda_firmware_reports_real)
         }
 
-        fn run_cuda(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
-            vt::run(dispatcher, gpu(), kind, inputs)
+        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
+        native_battery! {
+            label = "cuda",
+            ctx = context(), device = context().map(|_| gpu()),
+            dispatcher = cuda_dispatcher, tol = 1e-3, shapes = vt::GEMM_SMALL,
+            gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
+            hgemm = [(64, 64, 64)],
+            map = cublas_map, symbol = "cublasSgemm", absent = "softmax",
+            extra = [],
+            gate = None::<&str>,
+            names = (cuda_map_is_config_driven, cuda_buffer_roundtrip, cuda_sgemm_idx_matches_reference,
+                     cuda_matmul_matches_reference, cuda_hgemm_matches_reference, cuda_production_assembly_wires_gpu_and_cpu)
         }
-
-        fn assert_close(actual: &[f32], expected: &[f32]) {
-            vt::close(actual, expected, 1e-3, "cuda")
-        }
-
-        crate::rstest!(cuda_probe_enumerates_real_device, [] {
-            if context().is_none() {
-                return; // 无 NVIDIA 设备跳过
-            }
-            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
-            assert!(!devices.is_empty(), "本机应枚举到 CUDA 设备");
-            assert_eq!(devices[0].id.vendor.as_str(), "nvidia");
-            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
-        });
-
-        crate::rstest!(cuda_driver_real_handle, [] {
-            let Some(ctx) = context() else { return };
-            let mut ownership = Ownership::default();
-            ownership
-                .entry(crate::identity::DeviceKind::Gpu)
-                .or_default()
-                .insert(Box::from("nvidia"), Capability::default());
-            let driver = VendorDriver {
-                ownership,
-                ctx: Some(ctx),
-                handle,
-                destroy: None,
-            };
-            assert!(driver.supports(&gpu()));
-            assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
-            let apple = vt::gpu("apple");
-            assert!(!driver.supports(&apple));
-        });
-
-        crate::rstest!(cuda_firmware_reports_real, [] {
-            let Some(ctx) = context() else { return };
-            let mut ownership = Ownership::default();
-            ownership
-                .entry(crate::identity::DeviceKind::Gpu)
-                .or_default()
-                .insert(Box::from("nvidia"), Capability::default());
-            let fw = VendorFirmware {
-                ownership,
-                ctx: Some(ctx),
-                version: "CUDA".to_string(),
-                measure,
-            };
-            assert_eq!(fw.info(&gpu()).expect("info").driver_version.as_deref(), Some("CUDA"));
-            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
-            assert!(fw.measure_capability(&gpu(), &Capability::default()).supports(CapabilityFlag::Fp16));
-        });
-
-        // 矩阵乘：配置驱动 cuBLAS 厂商内核 vs 主机 oracle。
-        crate::rstest!(cuda_matmul_matches_reference, [] {
-            if context().is_none() {
-                return;
-            }
-            let d = cuda_dispatcher();
-            for &(m, k, n) in vt::GEMM_SMALL {
-                let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
-                let actual = run_cuda(&d, OpKind::Matmul, &[a, b]);
-                assert_close(&actual, &expected);
-            }
-        });
-
-        // fp16 矩阵乘：桥 llm_hgemm（cuBLAS Hgemm 张量核）vs 主机 f32 oracle（fp16 精度容差）。
-        crate::rstest!(cuda_hgemm_matches_reference, [] {
-            use crate::dtype::float::{f16_to_f32, f32_to_f16};
-            if context().is_none() {
-                return;
-            }
-            let d = cuda_dispatcher();
-            let (m, k, n) = (64usize, 64, 64);
-            let a32: Vec<f32> = (0..m * k)
-                .map(|i| (i as f32 * 0.371).sin() * 0.8)
-                .collect();
-            let b32: Vec<f32> = (0..k * n)
-                .map(|i| (i as f32 * 0.523).cos() * 0.7)
-                .collect();
-            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-            let a = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(ah, gpu()),
-                crate::shape::Shape::new(&[m, k]),
-            )
-            .expect("a view");
-            let b = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(bh, gpu()),
-                crate::shape::Shape::new(&[k, n]),
-            )
-            .expect("b view");
-            let af = f32_view(&[m, k], &a32);
-            let bf = f32_view(&[k, n], &b32);
-            let expected =
-                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
-                    .unwrap();
-            let kernel = d
-                .select(
-                    OpKind::Matmul,
-                    gpu(),
-                    DType::F16,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("select cuda f16 kernel");
-            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-            let outs = kernel
-                .forward(&crate::test::GpuCtx(gpu()), &[a, b])
-                .expect("forward");
-            let bytes = outs[0].storage().host_bytes().expect("host output");
-            let actual: Vec<f32> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect();
-            assert_eq!(actual.len(), expected.len());
-            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
-                assert!(
-                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                    "index {i}: cuda f16 {x} vs reference {e}"
-                );
-            }
-        });
-
-        // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
-        crate::rstest!(cuda_buffer_roundtrip, [] {
-            let _ = context();
-            let b = native::bridge("cuda").expect("native bridge");
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
-            let bytes = src.len() * 4;
-            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-            let idx = unsafe { alloc(bytes, 0) };
-            assert!(idx >= 0, "device alloc failed");
-            let mut back = vec![0f32; src.len()];
-            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
-            assert_eq!(rc1, 0);
-            assert_eq!(rc2, 0);
-            assert_eq!(back, src);
-            let _ = unsafe { free(idx) };
-        });
-
-        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
-        crate::rstest!(cuda_sgemm_idx_matches_reference, [] {
-            let _ = context();
-            let b = native::bridge("cuda").expect("native bridge");
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
-            let (m, k, n) = (3usize, 4, 2);
-            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
-            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
-            let a_bytes = m * k * 4;
-            let b_bytes = k * n * 4;
-            let c_bytes = m * n * 4;
-            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-            let ai = unsafe { alloc(a_bytes, 0) };
-            let bi = unsafe { alloc(b_bytes, 0) };
-            let ci = unsafe { alloc(c_bytes, 0) };
-            assert!(ai >= 0 && bi >= 0 && ci >= 0);
-            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
-            assert_eq!(rc, 0, "indexed GEMM failed");
-            let mut out = vec![0f32; m * n];
-            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
-            for i in [ai, bi, ci] {
-                let _ = unsafe { free(i) };
-            }
-            let av = f32_view(&[m, k], &a);
-            let bv = f32_view(&[k, n], &bb);
-            let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
-            assert_close(&out, &expected);
-        });
-
-        // 生产装配：cuBLAS 精确键挂 gpu:nvidia:0，cpu 查询走参考兜底。
-        crate::rstest!(cuda_production_assembly_wires_gpu_and_cpu, [] {
-            if context().is_none() {
-                return;
-            }
-            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-            let d = crate::pipeline::assemble_dispatcher(&profile);
-            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-            let gpu_kernel = d
-                .select(OpKind::Matmul, gpu(), DType::F32, MemoryLayout::RowMajor, &[a.clone(), b.clone()])
-                .expect("gpu select");
-            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-            let cpu_kernel = d
-                .select(OpKind::Matmul, DeviceId::cpu(), DType::F32, MemoryLayout::RowMajor, &[a, b])
-                .expect("cpu select");
-            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-        });
-
-        // 配置事实源：cublas 映射取自 registry.toml。
-        crate::rstest!(cuda_map_is_config_driven, [] {
-            let map = cublas_map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("cublasSgemm"));
-            assert!(!map.contains_key("softmax"));
-        });
     }
 }
 
@@ -2445,10 +2415,7 @@ mod musa {
         use super::super::vendor_test as vt;
         use super::*;
         use crate::device::KernelArchive;
-        use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
-        use crate::tensor::TensorView;
 
         fn gpu() -> DeviceId {
             vt::gpu("mthreads")
@@ -2460,241 +2427,31 @@ mod musa {
             })
         }
 
-        fn musa_dispatcher() -> Dispatcher {
-            vt::dispatcher(&musa_archive(), gpu(), musa_factory)
+        fn musa_dispatcher(device: DeviceId) -> Dispatcher {
+            vt::dispatcher(&musa_archive(), device, musa_factory)
         }
 
-        fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            vt::view(gpu(), dims, elems)
+        // 驱动阶梯电池（枚举 / 句柄 / 固件）：无摩尔线程设备跳过。
+        native_ladder! {
+            label = "MUSA", vendor = "mthreads", foreign = "nvidia",
+            ctx = context(), device = gpu(), version = "MUSA",
+            caps = [],
+            names = (musa_probe_enumerates_real_device, musa_driver_real_handle, musa_firmware_reports_real)
         }
 
-        fn run_musa(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
-            vt::run(dispatcher, gpu(), kind, inputs)
+        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
+        native_battery! {
+            label = "musa",
+            ctx = context(), device = context().map(|_| gpu()),
+            dispatcher = musa_dispatcher, tol = 1e-3, shapes = vt::GEMM_SMALL,
+            gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
+            hgemm = [(3, 4, 2)],
+            map = musa_map, symbol = "mublasSgemm", absent = "softmax",
+            extra = [],
+            gate = None::<&str>,
+            names = (musa_map_is_config_driven, musa_buffer_roundtrip, musa_sgemm_idx_matches_reference,
+                     musa_matmul_matches_reference, musa_hgemm_matches_reference, musa_production_assembly_wires_gpu_and_cpu)
         }
-
-        fn assert_close(actual: &[f32], expected: &[f32]) {
-            vt::close(actual, expected, 1e-3, "musa")
-        }
-
-        // 配置事实源：mublas 映射取自 registry.toml（真机 MUSA SDK 5.2 为 mublas 前缀）。
-        crate::rstest!(musa_map_is_config_driven, [] {
-            let map = musa_map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("mublasSgemm"));
-            assert!(!map.contains_key("softmax"));
-        });
-
-        fn musa_ownership() -> Ownership {
-            let mut ownership = Ownership::default();
-            ownership
-                .entry(crate::identity::DeviceKind::Gpu)
-                .or_default()
-                .insert(Box::from("mthreads"), Capability::default());
-            ownership
-        }
-
-        crate::rstest!(musa_probe_enumerates_real_device, [] {
-            if context().is_none() {
-                return; // 无摩尔线程设备跳过
-            }
-            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
-            assert!(!devices.is_empty(), "本机应枚举到 MUSA 设备");
-            assert_eq!(devices[0].id.vendor.as_str(), "mthreads");
-            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
-        });
-
-        crate::rstest!(musa_driver_real_handle, [] {
-            let Some(ctx) = context() else { return };
-            let driver = VendorDriver {
-                ownership: musa_ownership(),
-                ctx: Some(ctx),
-                handle,
-                destroy: None,
-            };
-            assert!(driver.supports(&gpu()));
-            assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
-            let nvidia = vt::gpu("nvidia");
-            assert!(!driver.supports(&nvidia));
-        });
-
-        crate::rstest!(musa_firmware_reports_real, [] {
-            let Some(ctx) = context() else { return };
-            let fw = VendorFirmware {
-                ownership: musa_ownership(),
-                ctx: Some(ctx),
-                version: "MUSA".to_string(),
-                measure,
-            };
-            assert_eq!(
-                fw.info(&gpu()).expect("info").driver_version.as_deref(),
-                Some("MUSA")
-            );
-            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
-        });
-
-        // 矩阵乘：真机 muBLAS 厂商内核 vs 主机 oracle（摩尔线程 GPU 真机对拍）。
-        crate::rstest!(musa_matmul_matches_reference, [] {
-            if context().is_none() {
-                return; // 无摩尔线程设备跳过
-            }
-            let d = musa_dispatcher();
-            for &(m, k, n) in vt::GEMM_SMALL {
-                let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let expected =
-                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                        .unwrap();
-                let actual = run_musa(&d, OpKind::Matmul, &[a, b]);
-                assert_close(&actual, &expected);
-            }
-        });
-
-        // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
-        crate::rstest!(musa_buffer_roundtrip, [] {
-            let _ = context();
-            let b = native::bridge("musa").expect("native bridge");
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
-            let bytes = src.len() * 4;
-            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-            let idx = unsafe { alloc(bytes, 0) };
-            assert!(idx >= 0, "device alloc failed");
-            let mut back = vec![0f32; src.len()];
-            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
-            assert_eq!(rc1, 0);
-            assert_eq!(rc2, 0);
-            assert_eq!(back, src);
-            let _ = unsafe { free(idx) };
-        });
-
-        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
-        crate::rstest!(musa_sgemm_idx_matches_reference, [] {
-            let _ = context();
-            let b = native::bridge("musa").expect("native bridge");
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
-            let (m, k, n) = (3usize, 4, 2);
-            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
-            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
-            let a_bytes = m * k * 4;
-            let b_bytes = k * n * 4;
-            let c_bytes = m * n * 4;
-            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-            let ai = unsafe { alloc(a_bytes, 0) };
-            let bi = unsafe { alloc(b_bytes, 0) };
-            let ci = unsafe { alloc(c_bytes, 0) };
-            assert!(ai >= 0 && bi >= 0 && ci >= 0);
-            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
-            assert_eq!(rc, 0, "indexed GEMM failed");
-            let mut out = vec![0f32; m * n];
-            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
-            for i in [ai, bi, ci] {
-                let _ = unsafe { free(i) };
-            }
-            let av = f32_view(&[m, k], &a);
-            let bv = f32_view(&[k, n], &bb);
-            let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
-            assert_close(&out, &expected);
-        });
-
-        // fp16 矩阵乘：桥 llm_hgemm（mublasHgemm 张量核）vs 主机 f32 oracle（fp16 精度容差）。
-        crate::rstest!(musa_hgemm_matches_reference, [] {
-            use crate::dtype::float::{f16_to_f32, f32_to_f16};
-            if context().is_none() {
-                return; // 无摩尔线程设备跳过
-            }
-            let d = musa_dispatcher();
-            let (m, k, n) = (3usize, 4, 2);
-            let a32: Vec<f32> = (0..m * k)
-                .map(|i| (i as f32 * 0.3).sin() * 0.8)
-                .collect();
-            let b32: Vec<f32> = (0..k * n)
-                .map(|i| (i as f32 * 0.5).cos() * 0.7)
-                .collect();
-            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-            let a = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(ah, gpu()),
-                crate::shape::Shape::new(&[m, k]),
-            )
-            .expect("a view");
-            let b = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(bh, gpu()),
-                crate::shape::Shape::new(&[k, n]),
-            )
-            .expect("b view");
-            let af = f32_view(&[m, k], &a32);
-            let bf = f32_view(&[k, n], &b32);
-            let expected =
-                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
-                    .unwrap();
-            let kernel = d
-                .select(
-                    OpKind::Matmul,
-                    gpu(),
-                    DType::F16,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("select musa f16 kernel");
-            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-            let outs = kernel
-                .forward(&crate::test::GpuCtx(gpu()), &[a, b])
-                .expect("forward");
-            let bytes = outs[0].storage().host_bytes().expect("host output");
-            let actual: Vec<f32> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect();
-            assert_eq!(actual.len(), expected.len());
-            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
-                assert!(
-                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                    "index {i}: musa f16 {x} vs reference {e}"
-                );
-            }
-        });
-
-        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
-        crate::rstest!(musa_production_assembly_wires_gpu_and_cpu, [] {
-            if context().is_none() {
-                return;
-            }
-            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-            let d = crate::pipeline::assemble_dispatcher(&profile);
-            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-            let gpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    gpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("gpu select");
-            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-            let cpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    DeviceId::cpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a, b],
-                )
-                .expect("cpu select");
-            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-        });
     }
 }
 
@@ -2884,16 +2641,6 @@ mod opencl {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::identity::DeviceKind;
-
-        fn intel_ownership() -> Ownership {
-            let mut ownership = Ownership::default();
-            ownership
-                .entry(DeviceKind::Gpu)
-                .or_default()
-                .insert(Box::from("intel"), Capability::default());
-            ownership
-        }
 
         fn intel_gpu() -> DeviceId {
             DeviceId::gpu(Vendor::new("intel"), 0)
@@ -2927,7 +2674,7 @@ mod opencl {
             if !ctx.devices.iter().any(|(_, _, v)| vendor_name(v) == "intel") {
                 return;
             }
-            let driver = VendorDriver { ownership: intel_ownership(), ctx: Some(ctx), handle, destroy: None };
+            let driver = VendorDriver { ownership: vt::gpu_ownership("intel"), ctx: Some(ctx), handle, destroy: None };
             assert!(driver.supports(&intel_gpu()));
             assert_ne!(driver.handle(&intel_gpu()).expect("handle").raw, 0);
             let nvidia = DeviceId::gpu(Vendor::new("nvidia"), 0);
@@ -2940,7 +2687,7 @@ mod opencl {
                 return;
             }
             let fw = VendorFirmware {
-                ownership: intel_ownership(),
+                ownership: vt::gpu_ownership("intel"),
                 ctx: Some(ctx),
                 version: "OpenCL".to_string(),
                 measure: passthrough_measure,
@@ -2952,10 +2699,7 @@ mod opencl {
         // ── L4：opencl.toml 内嵌桥真机对拍（无设备 / 无编译器时跳过）──────────
 
         use crate::device::KernelArchive;
-        use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
-        use crate::tensor::TensorView;
 
         /// 桥内首块 GPU；无 OpenCL 设备或本机无 C++ 编译器时为 None（测试跳过）。
         fn bridge_gpu() -> Option<DeviceId> {
@@ -2982,228 +2726,21 @@ mod opencl {
             vt::dispatcher(&opencl_archive(), device, opencl_factory)
         }
 
-        fn f32_view(dims: &[usize], elems: &[f32], device: DeviceId) -> TensorView {
-            vt::view(device, dims, elems)
+        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
+        // f32 档覆盖 baseline 小矩阵 / sgemm_xe fast 路径（128×64×64 整块 tile）/ 边界路径（127×129×33 非对齐）；
+        // f16 档 (128,16,32) 对齐命中 sgemm_xe_f16、(3,7,5) 走桥内转 fp32 回退；生产精确键仅挂 gpu:intel:0（gate）。
+        native_battery! {
+            label = "opencl",
+            ctx = native::ctx("opencl"), device = bridge_gpu(),
+            dispatcher = opencl_dispatcher, tol = 1e-3, shapes = vt::GEMM_SHAPES,
+            gen = (|i: usize| ((i * 7 % 13) as f32 - 6.0) / 8.0, |i: usize| ((i * 5 % 11) as f32 - 5.0) / 6.0),
+            hgemm = [(128, 16, 32), (3, 7, 5)],
+            map = opencl_map, symbol = "sgemmXe", absent = "softmax",
+            extra = [],
+            gate = Some("intel"),
+            names = (opencl_map_is_config_driven, opencl_buffer_roundtrip, opencl_sgemm_idx_matches_reference,
+                     opencl_matmul_matches_reference, opencl_hgemm_matches_reference, opencl_production_assembly_wires_gpu_and_cpu)
         }
-
-        fn run_opencl(
-            dispatcher: &Dispatcher,
-            device: DeviceId,
-            inputs: &[TensorView],
-        ) -> Vec<f32> {
-            let kernel = dispatcher
-                .select(
-                    OpKind::Matmul,
-                    device.clone(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    inputs,
-                )
-                .expect("select opencl kernel");
-            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-            let outs = kernel
-                .forward(&crate::test::GpuCtx(device), inputs)
-                .expect("forward");
-            read_view::<f32>(&outs[0]).expect("read output").elems
-        }
-
-        fn assert_close(actual: &[f32], expected: &[f32]) {
-            vt::close(actual, expected, 1e-3, "opencl")
-        }
-
-        // 配置事实源：opencl 标签取自 registry.toml（内嵌桥 sgemm_xe 内核族）。
-        crate::rstest!(opencl_map_is_config_driven, [] {
-            let map = opencl_map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("sgemmXe"));
-            assert!(!map.contains_key("softmax"));
-        });
-
-        // 矩阵乘：真机 OpenCL 内核 vs 主机 oracle。覆盖 baseline（小矩阵）、
-        // sgemm_xe fast 路径（128×64×64 整块 tile）与边界路径（127×129×33 非对齐）。
-        crate::rstest!(opencl_matmul_matches_reference, [] {
-            let Some(device) = bridge_gpu() else { return };
-            let d = opencl_dispatcher(device.clone());
-            for &(m, k, n) in vt::GEMM_SHAPES {
-                let a_elems: Vec<f32> = (0..m * k)
-                    .map(|i| ((i * 7 % 13) as f32 - 6.0) / 8.0)
-                    .collect();
-                let b_elems: Vec<f32> = (0..k * n)
-                    .map(|i| ((i * 5 % 11) as f32 - 5.0) / 6.0)
-                    .collect();
-                let a = f32_view(&[m, k], &a_elems, device.clone());
-                let b = f32_view(&[k, n], &b_elems, device.clone());
-                let expected =
-                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                        .unwrap();
-                let actual = run_opencl(&d, device.clone(), &[a, b]);
-                assert_close(&actual, &expected);
-            }
-        });
-
-        // FP16 GEMM：整块对齐形状走 sgemm_xe_f16，非对齐形状桥内转 fp32 路径回退。
-        crate::rstest!(opencl_hgemm_matches_reference, [] {
-            use crate::dtype::float::{f16_to_f32, f32_to_f16};
-            let Some(device) = bridge_gpu() else { return };
-            let d = opencl_dispatcher(device.clone());
-            // 对齐：m%128=0、n%32=0、k%16=0 命中 xe_f16；3×5×7 走主机转 fp32 回退。
-            for (m, n, k) in [(128usize, 32usize, 16usize), (3, 5, 7)] {
-                let a32: Vec<f32> = (0..m * k)
-                    .map(|i| (i as f32 * 0.371).sin() * 0.8)
-                    .collect();
-                let b32: Vec<f32> = (0..k * n)
-                    .map(|i| (i as f32 * 0.523).cos() * 0.7)
-                    .collect();
-                let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-                let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-                let a = TensorView::contiguous(
-                    crate::storage::Storage::from_host_u16(ah, device.clone()),
-                    crate::shape::Shape::new(&[m, k]),
-                )
-                .expect("a view");
-                let b = TensorView::contiguous(
-                    crate::storage::Storage::from_host_u16(bh, device.clone()),
-                    crate::shape::Shape::new(&[k, n]),
-                )
-                .expect("b view");
-                let af = f32_view(&[m, k], &a32, device.clone());
-                let bf = f32_view(&[k, n], &b32, device.clone());
-                let expected = host::matmul(
-                    &read_view::<f32>(&af).unwrap(),
-                    &read_view::<f32>(&bf).unwrap(),
-                )
-                .unwrap();
-                let kernel = d
-                    .select(
-                        OpKind::Matmul,
-                        device.clone(),
-                        DType::F16,
-                        MemoryLayout::RowMajor,
-                        &[a.clone(), b.clone()],
-                    )
-                    .expect("select opencl f16 kernel");
-                assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-                let outs = kernel
-                    .forward(&crate::test::GpuCtx(device.clone()), &[a, b])
-                    .expect("forward");
-                let bytes = outs[0].storage().host_bytes().expect("host output");
-                let actual: Vec<f32> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect();
-                assert_eq!(actual.len(), expected.len());
-                for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
-                    assert!(
-                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                        "index {i}: opencl f16 {x} vs reference {e}"
-                    );
-                }
-            }
-        });
-
-        // 缓冲族回环：alloc → upload → download → free，主机往返一致。无设备 / 编译器时跳过。
-        crate::rstest!(opencl_buffer_roundtrip, [] {
-            let Some(ctx) = native::ctx("opencl") else { return };
-            let b = &ctx.bridge;
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
-            let bytes = src.len() * 4;
-            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-            let idx = unsafe { alloc(bytes, 0) };
-            assert!(idx >= 0, "device alloc failed");
-            let mut back = vec![0f32; src.len()];
-            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
-            assert_eq!(rc1, 0);
-            assert_eq!(rc2, 0);
-            assert_eq!(back, src);
-            let _ = unsafe { free(idx) };
-        });
-
-        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
-        crate::rstest!(opencl_sgemm_idx_matches_reference, [] {
-            let Some(ctx) = native::ctx("opencl") else { return };
-            let Some(device) = bridge_gpu() else { return };
-            let b = &ctx.bridge;
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
-            let (m, k, n) = (3usize, 4, 2);
-            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
-            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
-            let a_bytes = m * k * 4;
-            let b_bytes = k * n * 4;
-            let c_bytes = m * n * 4;
-            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-            let ai = unsafe { alloc(a_bytes, 0) };
-            let bi = unsafe { alloc(b_bytes, 0) };
-            let ci = unsafe { alloc(c_bytes, 0) };
-            assert!(ai >= 0 && bi >= 0 && ci >= 0);
-            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
-            assert_eq!(rc, 0, "indexed GEMM failed");
-            let mut out = vec![0f32; m * n];
-            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
-            for i in [ai, bi, ci] {
-                let _ = unsafe { free(i) };
-            }
-            let av = f32_view(&[m, k], &a, device.clone());
-            let bv = f32_view(&[k, n], &bb, device);
-            let expected =
-                host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap())
-                    .unwrap();
-            assert_close(&out, &expected);
-        });
-
-        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
-        crate::rstest!(opencl_production_assembly_wires_gpu_and_cpu, [] {
-            let Some(device) = bridge_gpu() else { return };
-            if device.vendor.as_str() != "intel" {
-                return; // 生产精确键挂 gpu:intel:0，仅 Intel 设备校验
-            }
-            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-            let d = crate::pipeline::assemble_dispatcher(&profile);
-            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0], device.clone());
-            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0], device.clone());
-            let gpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    device.clone(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("gpu select");
-            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-            let cpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    DeviceId::cpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("cpu select");
-            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
-            let actual = read_view::<f32>(
-                &gpu_kernel
-                    .forward(&crate::test::GpuCtx(device), &[a.clone(), b.clone()])
-                    .expect("gpu forward")[0],
-            )
-            .expect("read gpu out")
-            .elems;
-            assert_close(&actual, &expected);
-        });
     }
 }
 
@@ -3485,10 +3022,7 @@ mod vulkan {
         use super::libload::vendor_name;
         use super::*;
         use crate::device::KernelArchive;
-        use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
-        use crate::tensor::TensorView;
 
         /// 桥内首块 GPU；无 Vulkan 设备或本机无 C++ 编译器时为 None（测试跳过）。
         fn bridge_gpu() -> Option<DeviceId> {
@@ -3522,202 +3056,24 @@ mod vulkan {
             )
         }
 
-        fn vk_dispatcher(device: &DeviceId) -> Dispatcher {
-            vt::dispatcher(&vk_archive(), device.clone(), vulkan_factory)
+        fn vk_dispatcher(device: DeviceId) -> Dispatcher {
+            vt::dispatcher(&vk_archive(), device, vulkan_factory)
         }
 
-        fn f32_view(device: &DeviceId, dims: &[usize], elems: &[f32]) -> TensorView {
-            vt::view(device.clone(), dims, elems)
+        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
+        // f32 档按 GEMM_SHAPES 对拍枚举首块设备（双厂商 GPU 同口径）；f16 档经桥内 fp32 复用 compute shader 再转回 half。
+        native_battery! {
+            label = "vulkan",
+            ctx = native::ctx("vulkan"), device = bridge_gpu(),
+            dispatcher = vk_dispatcher, tol = 1e-3, shapes = vt::GEMM_SHAPES,
+            gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
+            hgemm = [(64, 64, 64)],
+            map = vulkan_map, symbol = "vkSgemm", absent = "softmax",
+            extra = [],
+            gate = None::<&str>,
+            names = (vulkan_map_is_config_driven, vulkan_buffer_roundtrip, vulkan_sgemm_idx_matches_reference,
+                     vulkan_matmul_matches_reference, vulkan_hgemm_matches_reference, vulkan_production_assembly_wires_gpu_and_cpu)
         }
-
-        fn run_vk(
-            dispatcher: &Dispatcher,
-            device: &DeviceId,
-            kind: OpKind,
-            inputs: &[TensorView],
-        ) -> Vec<f32> {
-            vt::run(dispatcher, device.clone(), kind, inputs)
-        }
-
-        fn assert_close(actual: &[f32], expected: &[f32]) {
-            vt::close(actual, expected, 1e-3, "vulkan")
-        }
-
-        // 配置事实源：vkSgemm 映射取自 registry.toml（compute shader GEMM 预置内核）。
-        crate::rstest!(vulkan_map_is_config_driven, [] {
-            let map = vulkan_map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("vkSgemm"));
-            assert!(!map.contains_key("softmax"));
-        });
-
-        // 矩阵乘：真机 Vulkan compute shader GEMM vs 主机 oracle（双厂商 GPU 对拍）。
-        crate::rstest!(vulkan_matmul_matches_reference, [] {
-            let Some(device) = bridge_gpu() else { return };
-            let d = vk_dispatcher(&device);
-            for &(m, k, n) in vt::GEMM_SHAPES {
-                let a = f32_view(&device, &[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let b = f32_view(&device, &[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let expected = host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap()).unwrap();
-                let actual = run_vk(&d, &device, OpKind::Matmul, &[a, b]);
-                assert_close(&actual, &expected);
-            }
-        });
-
-        // fp16 矩阵乘：桥 llm_hgemm（主机转 fp32 复用 compute shader 再转回 half）vs 主机 oracle。
-        crate::rstest!(vulkan_hgemm_matches_reference, [] {
-            use crate::dtype::float::{f16_to_f32, f32_to_f16};
-            let Some(device) = bridge_gpu() else { return };
-            let d = vk_dispatcher(&device);
-            let (m, k, n) = (64usize, 64, 64);
-            let a32: Vec<f32> = (0..m * k)
-                .map(|i| (i as f32 * 0.371).sin() * 0.8)
-                .collect();
-            let b32: Vec<f32> = (0..k * n)
-                .map(|i| (i as f32 * 0.523).cos() * 0.7)
-                .collect();
-            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-            let a = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(ah, device.clone()),
-                crate::shape::Shape::new(&[m, k]),
-            )
-            .expect("a view");
-            let b = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(bh, device.clone()),
-                crate::shape::Shape::new(&[k, n]),
-            )
-            .expect("b view");
-            let af = f32_view(&device, &[m, k], &a32);
-            let bf = f32_view(&device, &[k, n], &b32);
-            let expected =
-                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
-                    .unwrap();
-            let kernel = d
-                .select(
-                    OpKind::Matmul,
-                    device.clone(),
-                    DType::F16,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("select vulkan f16 kernel");
-            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-            let outs = kernel
-                .forward(&crate::test::GpuCtx(device.clone()), &[a, b])
-                .expect("forward");
-            let bytes = outs[0].storage().host_bytes().expect("host output");
-            let actual: Vec<f32> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect();
-            assert_eq!(actual.len(), expected.len());
-            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
-                assert!(
-                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                    "index {i}: vulkan f16 {x} vs reference {e}"
-                );
-            }
-        });
-
-        // 缓冲回环：桥登记表 alloc → upload → download → free，f32 逐元素一致。
-        crate::rstest!(vulkan_buffer_roundtrip, [] {
-            let Some(ctx) = native::ctx("vulkan") else { return };
-            let b = &ctx.bridge;
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
-            let bytes = src.len() * 4;
-            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-            let idx = unsafe { alloc(bytes, 0) };
-            assert!(idx >= 0, "device alloc failed");
-            let mut back = vec![0f32; src.len()];
-            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
-            assert_eq!(rc1, 0);
-            assert_eq!(rc2, 0);
-            assert_eq!(back, src);
-            let _ = unsafe { free(idx) };
-        });
-
-        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
-        crate::rstest!(vulkan_sgemm_idx_matches_reference, [] {
-            let Some(ctx) = native::ctx("vulkan") else { return };
-            let Some(device) = bridge_gpu() else { return };
-            let b = &ctx.bridge;
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
-            let (m, k, n) = (3usize, 4, 2);
-            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
-            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
-            let a_bytes = m * k * 4;
-            let b_bytes = k * n * 4;
-            let c_bytes = m * n * 4;
-            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-            let ai = unsafe { alloc(a_bytes, 0) };
-            let bi = unsafe { alloc(b_bytes, 0) };
-            let ci = unsafe { alloc(c_bytes, 0) };
-            assert!(ai >= 0 && bi >= 0 && ci >= 0);
-            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
-            assert_eq!(rc, 0, "indexed GEMM failed");
-            let mut out = vec![0f32; m * n];
-            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
-            for i in [ai, bi, ci] {
-                let _ = unsafe { free(i) };
-            }
-            let av = f32_view(&device, &[m, k], &a);
-            let bv = f32_view(&device, &[k, n], &bb);
-            let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
-            assert_close(&out, &expected);
-        });
-
-        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
-        crate::rstest!(vulkan_production_assembly_wires_gpu_and_cpu, [] {
-            let Some(device) = bridge_gpu() else { return };
-            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-            let d = crate::pipeline::assemble_dispatcher(&profile);
-            let a = f32_view(&device, &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-            let b = f32_view(&device, &[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-            let gpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    device.clone(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("gpu select");
-            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-            let cpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    DeviceId::cpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("cpu select");
-            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
-            let actual = read_view::<f32>(
-                &gpu_kernel
-                    .forward(&crate::test::GpuCtx(device.clone()), &[a.clone(), b.clone()])
-                    .expect("gpu forward")[0],
-            )
-            .expect("read gpu out")
-            .elems;
-            assert_close(&actual, &expected);
-        });
     }
 }
 
@@ -3784,10 +3140,7 @@ mod sycl {
         use super::super::vendor_test as vt;
         use super::*;
         use crate::device::KernelArchive;
-        use crate::prof::operator::OpKind;
-        use crate::reference::host::{self, read_view};
         use crate::registry::Dispatcher;
-        use crate::tensor::TensorView;
 
         fn gpu() -> DeviceId {
             vt::gpu("intel")
@@ -3799,252 +3152,31 @@ mod sycl {
             })
         }
 
-        fn sycl_dispatcher() -> Dispatcher {
-            vt::dispatcher(&sycl_archive(), gpu(), sycl_factory)
+        fn sycl_dispatcher(device: DeviceId) -> Dispatcher {
+            vt::dispatcher(&sycl_archive(), device, sycl_factory)
         }
 
-        fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
-            vt::view(gpu(), dims, elems)
+        // 驱动阶梯电池（枚举 / 句柄 / 固件）：无 SYCL GPU 设备跳过。
+        native_ladder! {
+            label = "SYCL", vendor = "intel", foreign = "nvidia",
+            ctx = context(), device = gpu(), version = "SYCL",
+            caps = [],
+            names = (sycl_probe_enumerates_real_device, sycl_driver_real_handle, sycl_firmware_reports_real)
         }
 
-        fn run_sycl(dispatcher: &Dispatcher, kind: OpKind, inputs: &[TensorView]) -> Vec<f32> {
-            vt::run(dispatcher, gpu(), kind, inputs)
+        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
+        native_battery! {
+            label = "sycl",
+            ctx = context(), device = context().map(|_| gpu()),
+            dispatcher = sycl_dispatcher, tol = 1e-3, shapes = vt::GEMM_SMALL,
+            gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
+            hgemm = [(64, 64, 64)],
+            map = sycl_map, symbol = "mklSgemm", absent = "softmax",
+            extra = [],
+            gate = None::<&str>,
+            names = (sycl_map_is_config_driven, sycl_buffer_roundtrip, sycl_sgemm_idx_matches_reference,
+                     sycl_matmul_matches_reference, sycl_hgemm_matches_reference, sycl_production_assembly_wires_gpu_and_cpu)
         }
-
-        fn assert_close(actual: &[f32], expected: &[f32]) {
-            vt::close(actual, expected, 1e-3, "sycl")
-        }
-
-        fn sycl_ownership() -> Ownership {
-            let mut ownership = Ownership::default();
-            ownership
-                .entry(crate::identity::DeviceKind::Gpu)
-                .or_default()
-                .insert(Box::from("intel"), Capability::default());
-            ownership
-        }
-
-        crate::rstest!(sycl_probe_enumerates_real_device, [] {
-            if context().is_none() {
-                return; // 无 SYCL GPU 设备跳过
-            }
-            let devices = VendorProbe { context, enumerate }.probe().expect("probe");
-            assert!(!devices.is_empty(), "本机应枚举到 SYCL 设备");
-            assert_eq!(devices[0].id.vendor.as_str(), "intel");
-            assert!(devices[0].model.as_deref().is_some_and(|m| !m.is_empty()));
-        });
-
-        crate::rstest!(sycl_driver_real_handle, [] {
-            let Some(ctx) = context() else { return };
-            let driver = VendorDriver {
-                ownership: sycl_ownership(),
-                ctx: Some(ctx),
-                handle,
-                destroy: None,
-            };
-            assert!(driver.supports(&gpu()));
-            assert_ne!(driver.handle(&gpu()).expect("handle").raw, 0);
-            let nvidia = vt::gpu("nvidia");
-            assert!(!driver.supports(&nvidia));
-        });
-
-        crate::rstest!(sycl_firmware_reports_real, [] {
-            let Some(ctx) = context() else { return };
-            let fw = VendorFirmware {
-                ownership: sycl_ownership(),
-                ctx: Some(ctx),
-                version: "SYCL".to_string(),
-                measure,
-            };
-            assert_eq!(
-                fw.info(&gpu()).expect("info").driver_version.as_deref(),
-                Some("SYCL")
-            );
-            assert_eq!(fw.health(&gpu()).expect("health"), Health::Healthy);
-        });
-
-        // 配置事实源：mkl 映射取自 registry.toml（oneMKL SYCL GEMM 预置内核）。
-        crate::rstest!(sycl_map_is_config_driven, [] {
-            let map = sycl_map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some("mklSgemm"));
-            assert!(!map.contains_key("softmax"));
-        });
-
-        // 矩阵乘：真机 oneMKL GEMM 厂商内核 vs 主机 oracle（Intel GPU 真机对拍）。
-        crate::rstest!(sycl_matmul_matches_reference, [] {
-            if context().is_none() {
-                return; // 无 SYCL GPU 设备跳过
-            }
-            let d = sycl_dispatcher();
-            for &(m, k, n) in vt::GEMM_SMALL {
-                let a = f32_view(&[m, k], &(0..m * k).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let b = f32_view(&[k, n], &(0..k * n).map(|i| i as f32 + 1.0).collect::<Vec<_>>());
-                let expected =
-                    host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                        .unwrap();
-                let actual = run_sycl(&d, OpKind::Matmul, &[a, b]);
-                assert_close(&actual, &expected);
-            }
-        });
-
-        // fp16 矩阵乘：桥 llm_hgemm（oneMKL SYCL half GEMM）vs 主机 f32 oracle（fp16 容差）。
-        crate::rstest!(sycl_hgemm_matches_reference, [] {
-            use crate::dtype::float::{f16_to_f32, f32_to_f16};
-            if context().is_none() {
-                return;
-            }
-            let d = sycl_dispatcher();
-            let (m, k, n) = (64usize, 64, 64);
-            let a32: Vec<f32> = (0..m * k)
-                .map(|i| (i as f32 * 0.371).sin() * 0.8)
-                .collect();
-            let b32: Vec<f32> = (0..k * n)
-                .map(|i| (i as f32 * 0.523).cos() * 0.7)
-                .collect();
-            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-            let a = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(ah, gpu()),
-                crate::shape::Shape::new(&[m, k]),
-            )
-            .expect("a view");
-            let b = TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(bh, gpu()),
-                crate::shape::Shape::new(&[k, n]),
-            )
-            .expect("b view");
-            let af = f32_view(&[m, k], &a32);
-            let bf = f32_view(&[k, n], &b32);
-            let expected =
-                host::matmul(&read_view::<f32>(&af).unwrap(), &read_view::<f32>(&bf).unwrap())
-                    .unwrap();
-            let kernel = d
-                .select(
-                    OpKind::Matmul,
-                    gpu(),
-                    DType::F16,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("select sycl f16 kernel");
-            assert_eq!(kernel.strategy(), KernelStrategy::Vendor);
-            let outs = kernel
-                .forward(&crate::test::GpuCtx(gpu()), &[a, b])
-                .expect("forward");
-            let bytes = outs[0].storage().host_bytes().expect("host output");
-            let actual: Vec<f32> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect();
-            assert_eq!(actual.len(), expected.len());
-            for (i, (x, e)) in actual.iter().zip(&expected).enumerate() {
-                assert!(
-                    (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                    "index {i}: sycl f16 {x} vs reference {e}"
-                );
-            }
-        });
-
-        // 设备缓冲回环：alloc → upload(host) → download(host) 逐元素一致，末了 free。
-        crate::rstest!(sycl_buffer_roundtrip, [] {
-            let Some(ctx) = context() else { return };
-            let b = &ctx.bridge;
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
-            let bytes = src.len() * 4;
-            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-            let idx = unsafe { alloc(bytes, 0) };
-            assert!(idx >= 0, "device alloc failed");
-            let mut back = vec![0f32; src.len()];
-            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
-            assert_eq!(rc1, 0);
-            assert_eq!(rc2, 0);
-            assert_eq!(back, src);
-            let _ = unsafe { free(idx) };
-        });
-
-        // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
-        crate::rstest!(sycl_sgemm_idx_matches_reference, [] {
-            let Some(ctx) = context() else { return };
-            let b = &ctx.bridge;
-            let alloc = b.alloc.expect("llm_alloc");
-            let free = b.free.expect("llm_free");
-            let upload = b.upload.expect("llm_upload");
-            let download = b.download.expect("llm_download");
-            let gemm_idx = b.sgemm_idx.expect("llm_sgemm_idx");
-            let (m, k, n) = (3usize, 4, 2);
-            let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.3).sin()).collect();
-            let bb: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.5).cos()).collect();
-            let a_bytes = m * k * 4;
-            let b_bytes = k * n * 4;
-            let c_bytes = m * n * 4;
-            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-            let ai = unsafe { alloc(a_bytes, 0) };
-            let bi = unsafe { alloc(b_bytes, 0) };
-            let ci = unsafe { alloc(c_bytes, 0) };
-            assert!(ai >= 0 && bi >= 0 && ci >= 0);
-            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
-            assert_eq!(rc, 0, "indexed GEMM failed");
-            let mut out = vec![0f32; m * n];
-            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
-            for i in [ai, bi, ci] {
-                let _ = unsafe { free(i) };
-            }
-            let av = f32_view(&[m, k], &a);
-            let bv = f32_view(&[k, n], &bb);
-            let expected = host::matmul(&read_view::<f32>(&av).unwrap(), &read_view::<f32>(&bv).unwrap()).unwrap();
-            assert_close(&out, &expected);
-        });
-
-        // 生产装配：真机 GPU 内核（vendor）与 CPU 回退（reference）同盘双跑各自命中。
-        crate::rstest!(sycl_production_assembly_wires_gpu_and_cpu, [] {
-            if context().is_none() {
-                return;
-            }
-            let profile = crate::profile::ProfileConfig::load_shipped().expect("profile loads");
-            let d = crate::pipeline::assemble_dispatcher(&profile);
-            let a = f32_view(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-            let b = f32_view(&[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-            let gpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    gpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("gpu select");
-            assert_eq!(gpu_kernel.strategy(), KernelStrategy::Vendor);
-            let cpu_kernel = d
-                .select(
-                    OpKind::Matmul,
-                    DeviceId::cpu(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    &[a.clone(), b.clone()],
-                )
-                .expect("cpu select");
-            assert_eq!(cpu_kernel.strategy(), KernelStrategy::Reference);
-            let expected =
-                host::matmul(&read_view::<f32>(&a).unwrap(), &read_view::<f32>(&b).unwrap())
-                    .unwrap();
-            let actual = read_view::<f32>(
-                &gpu_kernel
-                    .forward(&crate::test::GpuCtx(gpu()), &[a.clone(), b.clone()])
-                    .expect("gpu forward")[0],
-            )
-            .expect("read gpu out")
-            .elems;
-            assert_close(&actual, &expected);
-        });
     }
 }
 
@@ -4131,9 +3263,11 @@ mod vendor_test {
     // 夹具仅被各后端 feature 的测试壳引用；零后端默认构建无栈可引用，属跨 feature 条件编译常态，不视为生产死代码。
     #![allow(dead_code)]
 
+    use crate::capability::Capability;
+    use crate::device::framework::Ownership;
     use crate::device::registry::{KernelArchive, KernelEntry};
     use crate::dtype::DType;
-    use crate::identity::{DeviceId, Vendor};
+    use crate::identity::{DeviceId, DeviceKind, Vendor};
     use crate::pipeline::register_kernels;
     use crate::prof::operator::OpKind;
     use crate::reference::host::read_view;
@@ -4153,6 +3287,16 @@ mod vendor_test {
 
     pub(crate) fn gpu(label: &str) -> DeviceId {
         DeviceId::gpu(Vendor::new(label), 0)
+    }
+
+    /// 单厂商 GPU 归属表：驱动阶梯电池的句柄 / 固件断言共用（外厂商设备即不归属）。
+    pub(crate) fn gpu_ownership(vendor: &str) -> Ownership {
+        let mut ownership = Ownership::default();
+        ownership
+            .entry(DeviceKind::Gpu)
+            .or_default()
+            .insert(Box::from(vendor), Capability::default());
+        ownership
     }
 
     /// 单条 Matmul 厂商内核档案；`fill` 勾选对应后端预置内核槽位（其余默认 `None`）。
