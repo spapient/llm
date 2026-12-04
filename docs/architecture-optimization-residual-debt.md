@@ -79,7 +79,7 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - R30 结构减码：解 cross 边 #1（已闭环，见 §1）。
 - R31 装配接线：补 CLI serve 命令，串 profile→Context/Dispatcher→Model→Engine→EngineService；**阻塞于档案回填**（见 §5.3），先 TCP 前缀帧闭环，HTTP/SSE 适配点列后。
 - R32 协议补齐：SSE 帧编解码（`StreamChunk::encode_sse/decode_sse`，**已闭环 R32**）；HTTP 解析接入 TcpServer 回路、SSE 帧接入响应输出列 R33。
-- R33 协议回路拆片：**b 已闭环**——`from_json` 请求映射（4 对拍，r19）；**d 已闭环**——`encode_json` 响应编码（1 对拍，r20）；**c 已闭环**——`read_http_request` 流读 + `handle_http` 回路（1 对拍，r21），`read_head` 上移 `std::stream` 基座（remote 客户端 + serve 服务端两消费点，C4 成立）；**chunked 已闭环 R51**——`Transfer-Encoding: chunked` 分块封装/解码 + 终止块，HTTP SSE 流端到端对拍（3 wire + 1 端到端）。残余适配点：accept 循环并发派发、多 `data:` 行合并。
+- R33 协议回路拆片：**b 已闭环**——`from_json` 请求映射（4 对拍，r19）；**d 已闭环**——`encode_json` 响应编码（1 对拍，r20）；**c 已闭环**——`read_http_request` 流读 + `handle_http` 回路（1 对拍，r21），`read_head` 上移 `std::stream` 基座（remote 客户端 + serve 服务端两消费点，C4 成立）；**chunked 已闭环 R51**——`Transfer-Encoding: chunked` 分块封装/解码 + 终止块，HTTP SSE 流端到端对拍（3 wire + 1 端到端）；**多 `data:` 行已闭环 R52**——解码收集连续 data 行按 LF 拼接、兼容无空格前缀（2 对拍）。残余适配点：accept 循环并发派发（R53 测绘，见 §5.5）。
 - 真机发射：远端对拍轮，本机不做。
 
 ### 5.3 装配入口取证（#135 函数级，阻塞按数据依赖分类）
@@ -109,6 +109,30 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 | 附 | `engine.toml` | 0 字节空文件；engine 段实际走 `profile.toml [engine]` | 无独立 engine 覆写档 | 非阻塞；`llm.toml` 顶层覆写轨在位 |
 
 **结论（R39-P0 修订）**：T1 词表段原判"唯一可先行回填族"被证伪——仅契约层（from_table/build + 校验）独立在位，装配读取接缝与 Engine 生产装配入口同属缺失件，现写档案段或预埋配置字段均违反 §4-C / F8。当前不依赖外部权重且可独立落地的档案族**为零**；T2 待栈型判定；M1 权重包、M2 runner/ctx 注入、M3 serve/装配入口、T1 词表读取点构成同一条级联阻塞链，归档后续装配轮，本轮不预埋骨架。协议无数据依赖项（R32 SSE 编解码、R33 HTTP 回路）已先行落地对拍。
+
+### 5.5 accept 并发派发测绘（R53，待 M3 serve 接线同批落地）
+
+**取证事实**（`cli/transport.rs`）：
+
+- `InferenceService: Send`（:620），`generate/stream` 为 `&mut self`（:622/:625）；Engine 持唯一可变 KV/请求状态、非 Sync；trait doc:619 注明跨线程共享由上层互斥锁串行化。
+- `TcpServer<S>{config, listener, service: S}`（:706）；`accept()`（:796）仅阻塞取一条连接返回，无循环无派发；`handle_stream`（:732）/`handle_http`（:758）为 `&mut self`。
+- `ServeConfig{host,port,max_tokens,stream}`（:537），无并发档位；依赖无 tokio/rayon，同步阻塞 `std::net`。
+- `cmd.rs` 无 serve/run/generate；`accept` 唯一调用方为测试对拍，生产消费点计数 0。
+
+**裁决**：
+
+1. 推理不可多实例分片：Engine 状态唯一、无 Clone；跨线程只能 `Arc<Mutex<dyn InferenceService>>` 串行化，线程并发仅覆盖 IO/连接等待，不提升推理吞吐。
+2. 派发形态选 thread-per-connection（`std::thread::spawn`，零新依赖）；不自研线程池（新抽象消费点 1，C4 不达标），不引入 tokio（运行时依赖增量）。未来连接数升高且出现第二消费点，再按 U1 泛型抽池。
+3. DoS 上限：accept 循环内连接计数/有界等待约束并发数，档位进 `ServeConfig`。
+
+**落地改造点（环 5 serve 就位后同批，本轮不预埋）**：
+
+- `service: Arc<Mutex<S>>`；`bind` 内包锁；`handle_stream/handle_http` 改 `&self`，方法内 `lock()`（Poison → `InvalidState`）取 guard 再调 `&mut self` 方法（MutexGuard DerefMut 满足）。
+- accept 循环：`loop { accept → Arc::clone → thread::Builder::spawn(连接处理)；单连接错误记日志不中断循环 }`；句柄集合支持优雅 drain。
+- `ServeConfig` 增 `max_connections: usize`（默认并行度或 32），白名单 `SERVE_KEYS` + `from_table` + `validate >0`；唯一消费点 serve。
+- 对拍：loopback 两条并发连接各自请求、响应无串话（锁串行化）；accept 错误不拖垮循环。
+
+**为何本轮不写代码**：生产 serve 入口 = 0 消费点（F8 / §4-C）；锁包装与派发循环无第二消费点；依赖 M3 装配链环 5。预埋骨架属 F8 零消费者抽象。
 
 ## 6. Q 红线存量（后续质量轮）
 
