@@ -72,13 +72,13 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 | A Engine 装配 | `Engine::new`(`engine/engine.rs:36`)、`Model::from_archive`(`engine/model.rs:66`)、`Dispatcher`、`Context::from_profile`(`context.rs:40`)、`EngineService`(`cli/transport.rs:511`) | 生产 CLI 命令族仅只读列举（version/devices/profile/operators/frameworks/drivers/firmwares/kernels/compress，`cmd.rs:44`），**无 serve/run/generate 命令**；`EngineService`/`TcpServer` 仅测试构造；profile→Dispatcher+Context+Model+Engine 装配主链路未在生产命令接线 | P1 |
 | B 后端设备选中 | `Context::from_profile` 经 `active_adapter` 解析活动适配；`FrameworkRegistry::from_archives` 按 feature/平台过滤 | `active_adapter` 错挂 L0 profile（边 #1，见 §1）；生产 list 命令只读档案，未走选中→绑定链路 | P1（随边 #1 下沉） |
 | C 真机内核发射 | `Engine.submit/step` → `Model.runner: Dispatcher` → `KernelRegistry` → `FrameworkAdapter`；七栈 FFI 桥 `device/driver.rs`（ADR-19-3 隔离） | 本机无 CUDA/ROCm/Vulkan/OpenCL SDK，仓内仅参考桩闭环；真机发射对拍须远端 win/region41/sha1 | P2（远端轮） |
-| D HTTP/SSE 闭环 | HTTP `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`）；TCP 前缀帧 `Envelope/GenerateRequest/Response/StreamChunk`；`TcpServer::bind/accept`(`transport.rs:586/635`) | accept 循环与并发派发留 P2（`transport.rs:634` 注释）；服务回路未接 HTTP 解析；**SSE `text/event-stream` 帧（`event:`/`data:`）零命中**；`ServeConfig.stream` 布尔仅分块标记，未映射 SSE 帧 | P2 |
+| D HTTP/SSE 闭环 | HTTP `HttpMethod/HttpRequest/HttpResponse` 编解码（`cli/wire.rs:277–450`）；TCP 前缀帧 `Envelope/GenerateRequest/Response/StreamChunk`；`TcpServer::bind/accept`(`transport.rs:586/635`)；**SSE 编解码已落地 R32**：`StreamChunk::encode_sse/decode_sse`（`transport.rs`，JSON 片段 data 行，3 条对拍） | accept 循环与并发派发留 P2（`transport.rs:634` 注释）；服务回路未接 HTTP 解析；SSE 帧已可编解码，尚未接入 `TcpServer` 响应回路；多 `data:` 行合并、token u32 上限校验列适配点 | P2 |
 
 ### 5.2 建议轮次（能力轮，新增 ≤50 行/项，不改 match 扩展后端）
 
 - R30 结构减码：解 cross 边 #1（已闭环，见 §1）。
 - R31 装配接线：补 CLI serve 命令，串 profile→Context/Dispatcher→Model→Engine→EngineService；**阻塞于档案回填**（见 §5.3），先 TCP 前缀帧闭环，HTTP/SSE 适配点列后。
-- R32 协议补齐：SSE 帧编解码（`StreamChunk`→`event:`/`data:`），HTTP 解析接入 TcpServer 回路。
+- R32 协议补齐：SSE 帧编解码（`StreamChunk::encode_sse/decode_sse`，**已闭环 R32**）；HTTP 解析接入 TcpServer 回路、SSE 帧接入响应输出列 R33。
 - 真机发射：远端对拍轮，本机不做。
 
 ### 5.3 装配入口取证（#135 函数级，阻塞按数据依赖分类）

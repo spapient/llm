@@ -15,9 +15,11 @@ use llm::engine::Engine;
 use llm::profile::Config;
 use llm::std::coord::{lock_mutex, validate_peer, validate_rank_world};
 use llm::std::error::FrameError;
+use llm::std::json::{self, Json};
 use llm::std::stream::{read_prefixed, write_prefixed};
 use llm::std::toml::{Table, Value};
 use llm::std::wire::{Cursor, Writer};
+use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, MutexGuard};
 
@@ -408,6 +410,59 @@ impl StreamChunk {
             cur.pos(),
         ))
     }
+
+    /// 编码为一条 SSE（`text/event-stream`）事件帧：`event/id/data` 三行 + 空行分隔；
+    /// data 负载为 JSON 片段，文本换行由 JSON 转义闭合，保持单行 data 行。
+    pub fn encode_sse(&self) -> String {
+        let data = Json::Obj(HashMap::from([
+            ("request_id".into(), Json::Num(self.request_id as f64)),
+            ("token".into(), Json::Num(self.token as f64)),
+            ("text".into(), Json::Str(self.text.clone())),
+            ("finished".into(), Json::Bool(self.finished)),
+        ]));
+        format!(
+            "event: chunk\r\nid: {}\r\ndata: {}\r\n\r\n",
+            self.request_id,
+            json::encode(&data)
+        )
+    }
+
+    /// 解码一条 SSE 事件帧；按行取 `data`，经 JSON 片段回解片段字段。
+    pub fn decode_sse(frame: &str) -> Result<Self> {
+        let mut data: Option<&str> = None;
+        for line in frame.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("data: ") {
+                data = Some(rest);
+            }
+        }
+        let data = data.ok_or_else(|| FrameError::Format("sse: missing data line".into()))?;
+        let Json::Obj(map) = json::parse(data)? else {
+            return Err(FrameError::Format("sse: data is not an object".into()));
+        };
+        let number = |key: &str| -> Result<usize> {
+            map.get(key)
+                .and_then(Json::as_usize)
+                .ok_or_else(|| FrameError::Format(format!("sse: missing {key}")))
+        };
+        let request_id = number("request_id")? as u64;
+        let token = number("token")? as u32;
+        let text = map
+            .get("text")
+            .and_then(Json::as_str)
+            .ok_or_else(|| FrameError::Format("sse: missing text".into()))?
+            .to_string();
+        let finished = match map.get("finished") {
+            Some(Json::Bool(b)) => *b,
+            _ => return Err(FrameError::Format("sse: missing finished".into())),
+        };
+        Ok(Self {
+            request_id,
+            token,
+            text,
+            finished,
+        })
+    }
 }
 
 /// 服务部署档：监听主机 / 端口 / 单请求 token 上限 / 默认是否流式下发。
@@ -663,6 +718,34 @@ mod tests {
         let (server, _) = listener.accept().expect("accept");
         (client, server)
     }
+
+    fn sample_chunk(request_id: u64, token: u32, text: &str, finished: bool) -> StreamChunk {
+        StreamChunk {
+            request_id,
+            token,
+            text: text.to_string(),
+            finished,
+        }
+    }
+
+    llm::rstest!(sse_roundtrip_preserves_chunk_fields, [] {
+        let chunk = sample_chunk(7, 42, "the dog", false);
+        let frame = chunk.encode_sse();
+        let decoded = StreamChunk::decode_sse(&frame).expect("sse decodes");
+        assert_eq!(decoded, chunk);
+    });
+
+    llm::rstest!(sse_roundtrip_keeps_escaped_newline_in_text, [] {
+        let chunk = sample_chunk(3, 9, "line one\nline two", true);
+        let decoded = StreamChunk::decode_sse(&chunk.encode_sse()).expect("sse decodes");
+        assert_eq!(decoded.text, "line one\nline two");
+        assert!(decoded.finished);
+    });
+
+    llm::rstest!(sse_rejects_frame_without_data_line, [] {
+        let err = StreamChunk::decode_sse("event: chunk\r\nid: 1\r\n\r\n");
+        assert!(err.is_err());
+    });
 
     llm::rstest!(state_transition_allows_declared_path_only, [] {
         let mut conn = PeerConnection::new(0);
