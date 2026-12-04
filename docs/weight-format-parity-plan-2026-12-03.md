@@ -4437,4 +4437,30 @@ SNN 仅后置边缘后端算子槽。
   集合通信拼接 / 均分几何随并行坐标接入后补。
 
 
+## 19.69 图节点查找去下标耦合正确性补丁（2026-12-04 round84）
+
+### 19.69.1 落地内容
+
+- 排查 `NodeId` 与节点表的耦合：`topo_order_checked` 上一轮已改为按 `NodeId` 哈希映射，
+  但 `check_edge` 仍用 `self.nodes.get(edge.node.index())` 按下标取源节点。`retain_nodes`
+  回收中间节点留下下标空洞后，该下标会错认到存活节点，边校验静默放行错误弧。
+- `check_edge` 改走既有 `node_at`（按 `NodeId` 字段在节点表查找，缺失即返回缺节点错误），
+  与 `lower` / Pass 链路同一查找口径；`.index()` 仅保留在错误信息展示与常量命名，不再用于
+  数组索引。
+- 对拍 `validate_survives_retained_hole_reindex`：构造 `a→b→c`，回收中间 `b` 并把 `c`
+  入边回指 `a`（存活 `a=0`、`c=2`，下标 1 成空洞），`validate` 按 id 正确命中存活节点。
+
+### 19.69.2 回归回执
+
+- lib default 1127 passed / 0 failed / 7 ignored；lib `remote-tls,remote-hole` 1127 / 0 / 7；
+  bin `llm` 0 failed；testkit 172 / 0 / 22；agent 18 / 0；xtask 0 failed；
+  `cargo test --workspace` 0 failed。
+- clippy 0 error（既有两条非本轮警告未动）；`cargo fmt --all --check` clean。
+
+### 19.69.3 边界与后置
+
+- 本轮只收口边校验查找口径；寄存器生命周期复用（内存规划）、算子融合仍为图轨预留项，
+  随 lower 分配器改造与复合内核接入后推进。
+
+
 

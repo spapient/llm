@@ -1157,6 +1157,34 @@ mod tests {
         assert_eq!(graph.topo_order_checked().expect("topo"), vec![a, b]);
     });
 
+    crate::rstest!(validate_survives_retained_hole_reindex, [] {
+        let mut graph = Graph::default();
+        let a = graph.add_node(def_with_outputs(OpKind::Add), Vec::new(), "a");
+        let b = graph.add_node(
+            def_with_outputs(OpKind::Mul),
+            vec![Edge { node: a, slot: 0 }],
+            "b",
+        );
+        let c = graph.add_node(
+            def_with_outputs(OpKind::Mul),
+            vec![Edge { node: b, slot: 0 }],
+            "c",
+        );
+        // 回收中间 b：先把 c 入边回指 a，再 retain 留下下标空洞（存活 a=0、c=2）。
+        for node in &mut graph.nodes {
+            for edge in node.inputs.iter_mut() {
+                if edge.node == b {
+                    edge.node = a;
+                }
+            }
+        }
+        graph.set_outputs(vec![Edge { node: c, slot: 0 }]);
+        graph.retain_nodes(|id| *id != b);
+        // 按 NodeId 查找命中存活节点；按下标会把空洞位错认成 c。
+        graph.validate().expect("validate after retained hole");
+        assert_eq!(graph.nodes().len(), 2);
+    });
+
     crate::rstest!(validate_rejects_edge_to_missing_node, [] {
         let mut graph = Graph::default();
         graph.add_node(def_with_outputs(OpKind::Add), Vec::new(), "a");
