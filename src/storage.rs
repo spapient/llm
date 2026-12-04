@@ -527,46 +527,36 @@ impl Storage {
         }))
     }
 
-    /// 由主机字节块装配已就绪存储（参考内核产出 / 测试夹具用）；对齐按 1 处理。
-    pub fn from_host(bytes: Vec<u8>, dtype: DType, device: DeviceId) -> Arc<Self> {
-        let byte_len = bytes.len();
+    /// 类型化主机缓冲统一装配：字节长度与对齐由 `T` 派生，缓冲变体经构造器注入。
+    fn from_host_typed<T: Copy + 'static>(
+        elems: Vec<T>,
+        buf: fn(Vec<T>) -> OwnedBuffer,
+        dtype: DType,
+        device: DeviceId,
+    ) -> Arc<Self> {
+        let byte_len = elems.len() * std::mem::size_of::<T>();
         Arc::new(Self {
-            kind: StorageKind::Owned {
-                buf: OwnedBuffer::Bytes(bytes),
-            },
+            kind: StorageKind::Owned { buf: buf(elems) },
             dtype,
             device,
-            align: 1,
+            align: std::mem::align_of::<T>(),
             byte_len,
         })
+    }
+
+    /// 由主机字节块装配已就绪存储（参考内核产出 / 测试夹具用）；对齐按 1 处理。
+    pub fn from_host(bytes: Vec<u8>, dtype: DType, device: DeviceId) -> Arc<Self> {
+        Self::from_host_typed(bytes, OwnedBuffer::Bytes, dtype, device)
     }
 
     /// 由 f32 元素向量装配（保留类型化缓冲，按 4 字节对齐派生引用；元素数 ×4 恰为字节长度）。
     pub fn from_host_f32(elems: Vec<f32>, device: DeviceId) -> Arc<Self> {
-        let byte_len = elems.len() * std::mem::size_of::<f32>();
-        Arc::new(Self {
-            kind: StorageKind::Owned {
-                buf: OwnedBuffer::F32(elems),
-            },
-            dtype: DType::F32,
-            device,
-            align: std::mem::align_of::<f32>(),
-            byte_len,
-        })
+        Self::from_host_typed(elems, OwnedBuffer::F32, DType::F32, device)
     }
 
     /// 由 f16 位模式（u16 元素）向量装配（保留类型化缓冲，按 2 字节对齐派生引用）。
     pub fn from_host_u16(elems: Vec<u16>, device: DeviceId) -> Arc<Self> {
-        let byte_len = elems.len() * std::mem::size_of::<u16>();
-        Arc::new(Self {
-            kind: StorageKind::Owned {
-                buf: OwnedBuffer::U16(elems),
-            },
-            dtype: DType::F16,
-            device,
-            align: std::mem::align_of::<u16>(),
-            byte_len,
-        })
+        Self::from_host_typed(elems, OwnedBuffer::U16, DType::F16, device)
     }
 
     pub fn from_block(

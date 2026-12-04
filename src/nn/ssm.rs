@@ -26,6 +26,20 @@ use crate::storage::Storage;
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
+/// 未接线前向桩：多输入 / 递归状态流水线未接时统一报 `InvalidState`（见 §28.6）。
+macro_rules! stub_forward_one {
+    ($msg:literal) => {
+        fn forward_one(
+            &self,
+            _ctx: &dyn ExecutionContext,
+            _registry: &dyn KernelRunner,
+            _x: &TensorView,
+        ) -> Result<TensorView> {
+            Err(FrameError::InvalidState($msg.into()))
+        }
+    };
+}
+
 // ── Mamba 选择状态空间 mixer ──────────────────────────────────────────────
 
 /// Mamba mixer 内部计算段：因果卷积 → 步长加偏 → 选择性状态扫描。
@@ -232,16 +246,7 @@ impl Layer for MambaMixer {
         Ok(vec![y])
     }
 
-    fn forward_one(
-        &self,
-        _ctx: &dyn ExecutionContext,
-        _registry: &dyn KernelRunner,
-        _x: &TensorView,
-    ) -> Result<TensorView> {
-        Err(FrameError::InvalidState(
-            "mamba_mixer: multi-input layer, use forward with [x, dt, b, c]".into(),
-        ))
-    }
+    stub_forward_one!("mamba_mixer: multi-input layer, use forward with [x, dt, b, c]");
 }
 
 leaf_store!(MambaMixer);
@@ -358,16 +363,7 @@ impl Layer for MimoMixer {
         ))
     }
 
-    fn forward_one(
-        &self,
-        _ctx: &dyn ExecutionContext,
-        _registry: &dyn KernelRunner,
-        _x: &TensorView,
-    ) -> Result<TensorView> {
-        Err(FrameError::InvalidState(
-            "mimo_mixer: recurrent state pipeline not wired (see §28.6)".into(),
-        ))
-    }
+    stub_forward_one!("mimo_mixer: recurrent state pipeline not wired (see §28.6)");
 }
 
 leaf_store!(MimoMixer);
@@ -783,18 +779,9 @@ impl Layer for MimoBlock {
         Ok(vec![out])
     }
 
-    fn forward_one(
-        &self,
-        _ctx: &dyn ExecutionContext,
-        _registry: &dyn KernelRunner,
-        _x: &TensorView,
-    ) -> Result<TensorView> {
-        // 增量单 token 跨调用缓存入出参仍属 P2（`Layer` trait 无状态通道）；整段序列前向
-        // 经 [`Layer::forward`] 栈上流转，本入口保留未接状态。
-        Err(FrameError::InvalidState(
-            "mimo_block: incremental recurrent cache not wired (see §28.6)".into(),
-        ))
-    }
+    // 增量单 token 跨调用缓存入出参仍属 P2（`Layer` trait 无状态通道）；整段序列前向
+    // 经 [`Layer::forward`] 栈上流转，本入口保留未接状态。
+    stub_forward_one!("mimo_block: incremental recurrent cache not wired (see §28.6)");
 }
 
 container_store!(MimoBlock, [in_proj, mixer, out_proj]);
