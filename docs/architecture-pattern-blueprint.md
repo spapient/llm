@@ -142,6 +142,7 @@ reference 之后按候选表逐模块推进（模式见 §4）：
 | R97 P4-2 | `prof/module.rs` | 契约对齐：`collect_parameters` 梯度槽置空、`import_grads` 跳过冻结参数、形状对账助手；骨架折叠经证伪否决 | 354→391（生产代码行 151→147，测试 +31） | `b327519` |
 | R98 P4-3 | `train/optimizer.rs` | 配置面收敛：`require(ok, owner, field, rule)` 顺序断言、快照共用捕获 `capture(kind, state, into)`、键并集由两族白名单派生；NaN 超参改拒绝 | 925→932（生产代码行 523→481，测试 +44） | `75ae73c` |
 | R99 P4-4 | `nn/spec.rs` `profile.rs` | 否定式数值校验放行 NaN 的全仓巡检收口（3 处改正向判定，非 NaN 行为逐位不变） | 判定各一行（+2 行注释） | `5a1d2aa` |
+| R100 P4-5 | `meta.rs` `std/toml.rs` `profile.rs` 等 8 文件 | 路径契约归一（四个装载入口 `impl AsRef<Path>`，20 处调用方变通清零）+ 基线覆写口径上提 `meta::overlay_table`；修 `llm.toml` 他属段打断画像装配 | 8 文件生产代码行 4111→4053（Δ−58，测试 +6 例） | `1c1a1d4` |
 
 `train/loss.rs`：近重复质量 252→153（同文件近重复对 9→6）。教训：首版按“规则表 + 分类解析帧”落地只减 8 行——规则表被 rustfmt 展开成 5 行一块，解析帧的结构体 + impl + 签名开销抵消了它去掉的重复；按分段实测重写后才 −40。对拍 4,249 条里 150 条差异全部是 NaN 口径修复，对应基线三处真缺陷：NaN 超参静默通过校验、NaN 温度下 `js_div` 返回 0.0 / `kl_div` 返回 NaN、`huber_grad` 对 NaN delta panic。剩余 6 对是门面 fwd / grad 骨架与“前向求和 vs 反传逐元素写入”的叶子（返回类型不同，帧化无净收益），计为保留项。
 
@@ -149,15 +150,17 @@ reference 之后按候选表逐模块推进（模式见 §4）：
 
 `train/optimizer.rs`：近重复质量 100→23。又一处同类缺陷：`validate` 用否定式比较（`<= 0` / `< 0`），`lr` / `eps` / `weight_decay` 为 NaN 时静默通过——与 R96 的 loss 同根，改成正向谓词后 NaN 自然被拒。该模式随后全仓巡检收口（R99）：生产段正则扫出 52 条否定式数值比较候选，逐条定性后仅 `nn/spec.rs` 的 eps 与 `profile.rs` 的两处浮点超参属此类，均已改正向判定；`scheduler.rs` 的区间 `contains` 本就拒 NaN。此后新增配置校验的约定：浮点超参一律写正向谓词（`x > 0.0` / 区间 `contains` / `is_nan() || …`），不写 `!(x > 0.0)` 与裸否定式 `x <= 0.0`——前者触发 clippy `neg_cmp_op_on_partial_ord`，后者放行 NaN。三项“不是问题”的定性同样入档：`step` 内 `run_one` 的多行调用是 rustfmt `call_width` 的排版结果，为格式造壳助手无净收益；全仓 20 个 `from_table` 仅 4 处严格同质，声明宏收益不抵宏体量；SGD 动量首步 / AMSGrad 的 vmax 取最大时机与 PyTorch 的细微差异属公式本体（N1），不在重构范围，列 P2 欠账。rustfmt 教训（第二次）：规则表数组里超过 `call_width`（60 列）的元组会被拆成 5 行，顺序断言 + 短局部名才落得住。
 
+`meta.rs` / `std/toml.rs` 等 8 文件（R100）：跨文件 `load_shipped` 只是表症，根因在装载原语的入参类型——`load_table(path: &str)` 逼出 20 处调用方变通（`to_str` 非 UTF-8 守卫 13、`to_string_lossy` 5、`unwrap_or_default` 1、同目录跳过 1），三种写法各抄一遍。四个装载入口统一为 `impl AsRef<Path>` 后变通清零，对 `&str` 调用方源码兼容；`meta::overlay_table(base, overlay, section)` 成为“基线 + `llm.toml` 同名段覆写”的唯一口径。预期外的收获：随仓 `llm.toml` 没有任何段，两处覆写分支是死分支；而一旦按 `serve.toml` / `tokenizer.toml` 头注释的说明写入 `[serve]` / `[tokenizer]`，`ProfileConfig::load_shipped` 即报 `llm archive: unknown key`——画像层对整张 `llm.toml` 根表做白名单，与文档承诺的覆写功能互斥。修法是画像层叠加前剔除他属段（`profile.toml` 仍严格，拼写漂移照旧拒绝）。两条新约定：①装载入口的路径入参一律 `AsRef<Path>`，调用方不得为“路径转字符串”写守卫；②`llm.toml` 是多档案共用根表，新增他属段时在 `profile.rs` 的 `LLM_FOREIGN_SECTIONS` 登记（漏登记会在装配期大声报错，不会静默）。否决：给 `apply_profile_layer` 加白名单参数（16 个调用点 14 个在测试里）；给 `ArchivePaths` 挂 section 选择器 trait（2 个使用者，F8）。方法教训：隔离副本必须按当前 HEAD 重建——旧副本残留 2 个已消失的文件，其上采集的快照多出约 1,200 行；变异检查的锚点没跟上 rustfmt 重排时断言会拦住，此时其后跑出的“通过”是未变异结果，作废重做。
+
 ### 下一批候选（蓝图后取证：近重复扫描 + 按模块生产码）
 
 | 候选 | 近重复分 | 形态 | 状态 |
 |---|---:|---|---|
-| `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54 | 跨文件 `load_shipped`（0.94） | **下一批** |
-| `train/loss.rs` | 252→153 | fwd / grad 成对同形 18 组（cross_entropy_weighted~grad 0.88 等） | 已闭环 R96（−40 行，剩 6 对为保留项） |
-| `prof/module.rs` | 122→27 | `import_grads` ~ `import_tensors` ~ `load` | 已闭环 R97（契约对齐；骨架折叠否决，计为保留项） |
-| `train/optimizer.rs` | 100→23 | 2×validate、2×from_table、capture_adamw~sgd | 已闭环 R98（生产码 −42；剩两份 from_table，声明宏不成立） |
-| `device/registry.rs` / `device/driver.rs` / `profile.rs` | 198 / 70 / — | 同构度高 | 并发会话活跃区，暂避 |
+| `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54→36 | 跨文件 `load_shipped`（0.94） | 已闭环 R100（跨文件对消失，根因修在 `load_table` 签名；`transport.rs` 余 36 为 `decode` 对） |
+| `cli/wire.rs` | 52 | `decode(26)` ×2（0.74）；连带 `transport.rs` `decode(20) ~ decode(16)`（0.79） | **下一批** |
+| `nn/basic.rs` / `nn/assembly.rs` / `train/autodiff.rs` | 20 / 24 / 20 | `forward_one_tracked` ×2（0.92）、`rmsnorm_spec ~ embedding_spec`（0.88）、`record ~ record_leaf`（0.76） | 排队 |
+| 跨文件 `argmax` ×2 | 11 | `train/metric.rs` ↔ `engine/sampler.rs`（0.81） | 排队（先判依赖方向） |
+| `device/registry.rs` / `device/driver.rs` / `profile.rs` / `dtype/codec.rs` | 198 / 70 / — / 78 | 同构度高 | 并发会话活跃区，暂避 |
 | `format/container.rs` / `storage.rs` | 105 / 67 | — | 并发会话活跃区，暂避 |
 
 候选排序只反映“同形证据强度”；落每批前须先按 §1 判定是不是问题（公式本体、测试桩、marker trait、FFI 不动）。
