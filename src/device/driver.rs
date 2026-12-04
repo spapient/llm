@@ -530,7 +530,17 @@ macro_rules! native_l3 {
 #[allow(unused_macros)] // 仅 metal/cuda/musa/sycl/opencl 展开；零后端构建时未引用
 macro_rules! native_l4 {
     (backend = $backend:literal, field = $field:ident,
-     factory = $factory:ident, map = $map:ident, cache = $CACHE:ident) => {
+     factory = $factory:ident, map = $map:ident, cache = $CACHE:ident,
+     devices = $devices:ident, list = $list:ident) => {
+        /// 本栈全部显卡（桥枚举）：逐卡登记与跨卡分片的事实源；无本栈设备为空。
+        pub fn $devices() -> Vec<DeviceId> {
+            context()
+                .map(|ctx| $list(&ctx))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|device| device.id)
+                .collect()
+        }
         /// 标签映射缓存：registry.toml 的 `<field>` 字段 → 算子名 → (厂商标签, 策略)。
         static $CACHE: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
 
@@ -1019,6 +1029,7 @@ mod native {
     //   int                  llm_dev_count();
     //   int                  llm_dev_name(int idx, char* out, int cap);
     //   unsigned long long   llm_dev_handle(int idx);            // 可选，0=无
+    //   int                  llm_dev_select(int idx);             // 可选，线程绑卡（进程内多卡），0=成功
     //   int                  llm_cap_flags(int idx);             // 可选，bit0=fp16 bit1=bf16
     //   int                  llm_sgemm(int m,int n,int k,        // 可选，C=A·B 行主序
     //                                  const float* a,const float* b,float* c);
@@ -1043,6 +1054,8 @@ mod native {
     pub(crate) type FnDevCount = unsafe extern "C" fn() -> i32;
     pub(crate) type FnDevName = unsafe extern "C" fn(i32, *mut c_char, i32) -> i32;
     pub(crate) type FnDevHandle = unsafe extern "C" fn(i32) -> u64;
+    /// 线程绑卡：此后的句柄取用 / 缓冲分配 / 拷贝均落在该卡；越界 -1、切换失败 -2。
+    pub(crate) type FnDevSelect = unsafe extern "C" fn(i32) -> i32;
     pub(crate) type FnCapFlags = unsafe extern "C" fn(i32) -> i32;
     pub(crate) type FnSgemm =
         unsafe extern "C" fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> i32;
@@ -1079,6 +1092,8 @@ mod native {
         pub name: FnDevName,
         #[allow(dead_code)]
         pub handle: Option<FnDevHandle>,
+        #[allow(dead_code)] // 仅 cuda / musa 桥导出；其余栈 None，保持设备 0 语义
+        pub select: Option<FnDevSelect>,
         #[allow(dead_code)]
         pub cap_flags: Option<FnCapFlags>,
         #[allow(dead_code)] // L4 契约入口：metal/cuda 等算子工厂使用，sycl 仅用 L3
@@ -1122,6 +1137,14 @@ mod native {
         pub fn handle_of(&self, idx: i32) -> u64 {
             // SAFETY: 可选桥符号，缺失回退 0。
             self.handle.map(|h| unsafe { h(idx) }).unwrap_or(0)
+        }
+
+        /// 线程绑卡：无选卡符号的桥保持设备 0（单卡栈语义不变）。
+        pub fn bind(&self, index: u32) {
+            // SAFETY: 可选桥符号，C ABI；卡号越界由桥内校验。
+            if let Some(select) = self.select {
+                unsafe { select(index as i32) };
+            }
         }
 
         pub fn caps_of(&self, idx: i32) -> i32 {
@@ -1288,6 +1311,7 @@ mod native {
             let count: FnDevCount = *lib.get(b"llm_dev_count\0").ok()?;
             let name_fn: FnDevName = *lib.get(b"llm_dev_name\0").ok()?;
             let handle = lib.get::<FnDevHandle>(b"llm_dev_handle\0").ok().map(|s| *s);
+            let select = lib.get::<FnDevSelect>(b"llm_dev_select\0").ok().map(|s| *s);
             let cap_flags = lib.get::<FnCapFlags>(b"llm_cap_flags\0").ok().map(|s| *s);
             let sgemm = lib.get::<FnSgemm>(b"llm_sgemm\0").ok().map(|s| *s);
             let sgemm_idx = lib.get::<FnSgemmIdx>(b"llm_sgemm_idx\0").ok().map(|s| *s);
@@ -1307,6 +1331,7 @@ mod native {
                 count,
                 name: name_fn,
                 handle,
+                select,
                 cap_flags,
                 sgemm,
                 sgemm_idx,
@@ -1829,6 +1854,8 @@ mod native {
                 inputs: &[TensorView],
             ) -> Result<Vec<TensorView>> {
                 let dev = ctx.device();
+                // 进程内多卡：本次调用绑定执行上下文所在显卡（分片 / 阶段线程各落各卡）。
+                self.ctx.bridge.bind(dev.index);
                 let dt = inputs.first().map(TensorView::dtype).unwrap_or(DType::F32);
                 if dt != DType::F32 && dt != DType::F16 {
                     return Err(FrameError::UnsupportedDtype(dt.as_str()));
@@ -2177,6 +2204,7 @@ mod metal {
     #[cfg(feature = "metal-mps")]
     mod mps {
         use super::super::native;
+        use super::{context, enumerate};
         use crate::api::Kernel;
         use crate::device::registry::KernelEntry;
         use crate::dtype::DType;
@@ -2186,7 +2214,7 @@ mod metal {
         use std::collections::HashMap;
         use std::sync::{Arc, OnceLock};
 
-        native_l4! { backend = "metal", field = mps, factory = metal_factory, map = mps_map, cache = MPS_MAP }
+        native_l4! { backend = "metal", field = mps, factory = metal_factory, map = mps_map, cache = MPS_MAP, devices = metal_devices, list = enumerate }
 
         #[cfg(test)]
         mod tests {
@@ -2325,7 +2353,7 @@ mod metal {
     }
 
     #[cfg(feature = "metal-mps")]
-    pub use mps::metal_factory;
+    pub use mps::{metal_devices, metal_factory};
 
     #[cfg(test)]
     mod tests {
@@ -2368,7 +2396,7 @@ mod cuda {
 
     // ── L4 厂商预置内核：cuBLAS 经 native 通用工厂（registry.cublas → 统一契约）─────
 
-    native_l4! { backend = "cuda", field = cublas, factory = cuda_factory, map = cublas_map, cache = CUBLAS_MAP }
+    native_l4! { backend = "cuda", field = cublas, factory = cuda_factory, map = cublas_map, cache = CUBLAS_MAP, devices = cuda_devices, list = enumerate }
 
     #[cfg(test)]
     mod tests {
@@ -2413,6 +2441,15 @@ mod cuda {
             names = (cuda_map_is_config_driven, cuda_buffer_roundtrip, cuda_sgemm_idx_matches_reference,
                      cuda_matmul_matches_reference, cuda_hgemm_matches_reference, cuda_production_assembly_wires_gpu_and_cpu)
         }
+
+        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）。
+        crate::rstest!(cuda_tensor_parallel_two_cards, [] {
+            vt::tensor_parallel_two_cards("nvidia", cuda_archive(), 1e-3);
+        });
+
+        crate::rstest!(cuda_pipeline_two_cards, [] {
+            vt::pipeline_two_cards("nvidia", cuda_archive(), 1e-3);
+        });
     }
 }
 
@@ -2434,7 +2471,7 @@ mod musa {
 
     // ── L4 厂商预置内核：muBLAS 经 native 通用工厂（registry.musa → 统一契约）─────
 
-    native_l4! { backend = "musa", field = musa, factory = musa_factory, map = musa_map, cache = MUSA_MAP }
+    native_l4! { backend = "musa", field = musa, factory = musa_factory, map = musa_map, cache = MUSA_MAP, devices = musa_devices, list = enumerate }
 
     #[cfg(test)]
     mod tests {
@@ -2478,6 +2515,15 @@ mod musa {
             names = (musa_map_is_config_driven, musa_buffer_roundtrip, musa_sgemm_idx_matches_reference,
                      musa_matmul_matches_reference, musa_hgemm_matches_reference, musa_production_assembly_wires_gpu_and_cpu)
         }
+
+        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）。
+        crate::rstest!(musa_tensor_parallel_two_cards, [] {
+            vt::tensor_parallel_two_cards("mthreads", musa_archive(), 1e-3);
+        });
+
+        crate::rstest!(musa_pipeline_two_cards, [] {
+            vt::pipeline_two_cards("mthreads", musa_archive(), 1e-3);
+        });
     }
 }
 
@@ -2662,7 +2708,7 @@ mod opencl {
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
 
-    native_l4! { backend = "opencl", field = opencl, factory = opencl_factory, map = opencl_map, cache = OPENCL_MAP }
+    native_l4! { backend = "opencl", field = opencl, factory = opencl_factory, map = opencl_map, cache = OPENCL_MAP, devices = opencl_devices, list = list_devices }
 
     #[cfg(test)]
     mod tests {
@@ -3041,7 +3087,7 @@ mod vulkan {
     use crate::strategy::KernelStrategy;
     use std::collections::HashMap;
 
-    native_l4! { backend = "vulkan", field = vulkan, factory = vulkan_factory, map = vulkan_map, cache = VULKAN_MAP }
+    native_l4! { backend = "vulkan", field = vulkan, factory = vulkan_factory, map = vulkan_map, cache = VULKAN_MAP, devices = vulkan_devices, list = list_devices }
 
     #[cfg(test)]
     mod tests {
@@ -3124,7 +3170,7 @@ mod sycl {
 
     // ── L4 厂商预置内核：oneMKL SYCL 经 native 通用工厂（registry.sycl → 统一契约）──
 
-    native_l4! { backend = "sycl", field = sycl, factory = sycl_factory, map = sycl_map, cache = SYCL_MAP }
+    native_l4! { backend = "sycl", field = sycl, factory = sycl_factory, map = sycl_map, cache = SYCL_MAP, devices = sycl_devices, list = enumerate }
 
     pub(crate) struct SyclCtx {
         bridge: Arc<Bridge>,
@@ -3269,17 +3315,17 @@ pub(crate) fn ports(
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda::cuda_factory;
+pub use cuda::{cuda_devices, cuda_factory};
 #[cfg(all(feature = "metal-mps", target_vendor = "apple"))]
-pub use metal::metal_factory;
+pub use metal::{metal_devices, metal_factory};
 #[cfg(feature = "musa")]
-pub use musa::musa_factory;
+pub use musa::{musa_devices, musa_factory};
 #[cfg(feature = "opencl")]
-pub use opencl::opencl_factory;
+pub use opencl::{opencl_devices, opencl_factory};
 #[cfg(feature = "sycl")]
-pub use sycl::sycl_factory;
+pub use sycl::{sycl_devices, sycl_factory};
 #[cfg(feature = "vulkan")]
-pub use vulkan::vulkan_factory;
+pub use vulkan::{vulkan_devices, vulkan_factory};
 // ROCm 暂无 L4 内核工厂：骨架期不导出 `rocm_factory`，装配侧因此不为其登记参考以外的内核。
 
 /// 厂商档测试共享夹具：各壳重复的「造设备 / 单条内核档案 / 装调度器 / f32 视图 / 前向取数 / 容差断言」
@@ -3395,6 +3441,160 @@ mod vendor_test {
 
     pub(crate) fn close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
         crate::test::assert_close(actual, expected, tol, label);
+    }
+
+    /// 第二张卡：本栈枚举到 ≥2 张卡时返回卡 1，否则 `None`（单卡机跳过并行电池）。
+    pub(crate) fn second_card(vendor: &str) -> Option<DeviceId> {
+        crate::pipeline::backend_stacks()
+            .into_iter()
+            .find(|(devices, _)| devices.first().is_some_and(|d| d.vendor.as_str() == vendor))
+            .and_then(|(devices, _)| devices.get(1).cloned())
+    }
+
+    /// 取证放大轮数：环境变量 `LLM_PARALLEL_ROUNDS`（默认 8），供外部采样两卡同进程并发。
+    fn rounds() -> usize {
+        std::env::var("LLM_PARALLEL_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    }
+
+    /// 确定性矩阵元素：`((i·7 + salt) mod 13) / 13 − 0.5`，落在 ±0.5 便于容差对拍。
+    fn signal(len: usize, salt: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7 + salt) % 13) as f32 / 13.0 - 0.5)
+            .collect()
+    }
+
+    /// 主机参考矩阵乘：`inputs` 经 ref-matmul 算出 `dims` 形状的主机 f32 视图。
+    fn reference_matmul(inputs: &[TensorView], dims: &[usize]) -> TensorView {
+        let cpu = DeviceId::cpu();
+        let kernel = crate::reference::reference_factory(
+            "ref-matmul",
+            cpu.clone(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        )
+        .expect("reference matmul");
+        let outs =
+            crate::api::Operator::forward(&*kernel, &crate::test::GpuCtx(cpu.clone()), inputs)
+                .expect("reference matmul forward");
+        view(
+            cpu,
+            dims,
+            &read_view::<f32>(&outs[0]).expect("read reference").elems,
+        )
+    }
+
+    /// 进程内双卡张量并行：画像 `tensor_world = 2` 装配后，卡 0 上下文的矩阵乘选到跨卡
+    /// 分片内核，两卡并发计算；结果对拍参考实现，并以卡 1 单卡内核复核绑卡对非 0 号卡生效。
+    pub(crate) fn tensor_parallel_two_cards(vendor: &str, archive: KernelArchive, tol: f32) {
+        let Some(card1) = second_card(vendor) else {
+            return;
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let mut profile = crate::profile::ProfileConfig::default();
+        profile.parallel.tensor_world = 2;
+        profile.kernels = archive;
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        let (m, k, n) = (257, 513, 1023);
+        let inputs = [
+            view(card0.clone(), &[m, k], &signal(m * k, 0)),
+            view(card0.clone(), &[k, n], &signal(k * n, 3)),
+        ];
+        let expected = read_view::<f32>(&reference_matmul(&inputs, &[m, n]))
+            .expect("read expected")
+            .elems;
+        let ctx = crate::test::GpuCtx(card0.clone());
+        for round in 0..rounds() {
+            let outs = dispatcher
+                .run(OpKind::Matmul, &ctx, &inputs, MemoryLayout::RowMajor)
+                .unwrap_or_else(|err| panic!("tensor parallel round {round}: {err}"));
+            close(
+                &read_view::<f32>(&outs[0]).expect("read").elems,
+                &expected,
+                tol,
+                "tensor parallel two cards",
+            );
+        }
+        let outs = dispatcher
+            .run(
+                OpKind::Matmul,
+                &crate::test::GpuCtx(card1),
+                &inputs,
+                MemoryLayout::RowMajor,
+            )
+            .expect("card 1 single kernel");
+        close(
+            &read_view::<f32>(&outs[0]).expect("read").elems,
+            &expected,
+            tol,
+            "single card 1",
+        );
+    }
+
+    /// 进程内双卡流水：两段线性层分别绑卡 0 / 卡 1，微批沿阶段接力（相邻阶段换卡搬运
+    /// 激活），结果对拍两段参考矩阵乘，激活落在末阶段所在的卡 1。单卡机跳过。
+    pub(crate) fn pipeline_two_cards(vendor: &str, archive: KernelArchive, tol: f32) {
+        let Some(card1) = second_card(vendor) else {
+            return;
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let mut profile = crate::profile::ProfileConfig::default();
+        profile.kernels = archive;
+        let parallel = crate::profile::ParallelConfig {
+            pipeline_world: 2,
+            ..Default::default()
+        };
+        let mut pipe = crate::pipeline::DevicePipeline::new(
+            crate::pipeline::assemble_dispatcher(&profile),
+            parallel,
+        );
+        let (m, k, n, o) = (129, 257, 511, 65);
+        let w0 = view(card0.clone(), &[k, n], &signal(k * n, 1));
+        let w1 = view(card1.clone(), &[n, o], &signal(n * o, 5));
+        let batch = [
+            view(card0.clone(), &[m, k], &signal(m * k, 0)),
+            view(card0.clone(), &[m, k], &signal(m * k, 4)),
+        ];
+        let native = crate::identity::Framework::native();
+        pipe.bind_on(
+            crate::pipeline::linear_stage(&batch[0], &w0, "stage0"),
+            crate::context::Context::new(card0.clone(), native.clone()),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        )
+        .expect("bind stage 0");
+        pipe.bind_on(
+            crate::pipeline::linear_stage(&batch[0], &w1, "stage1"),
+            crate::context::Context::new(card1.clone(), native),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        )
+        .expect("bind stage 1");
+        let expected: Vec<Vec<f32>> = batch
+            .iter()
+            .map(|x| {
+                let y = reference_matmul(&[x.clone(), w0.clone()], &[m, n]);
+                read_view::<f32>(&reference_matmul(&[y, w1.clone()], &[m, o]))
+                    .expect("read expected")
+                    .elems
+            })
+            .collect();
+        for round in 0..rounds() {
+            let outs = pipe
+                .forward_batch(batch.iter().map(|x| vec![x.clone()]).collect(), None)
+                .unwrap_or_else(|err| panic!("pipeline round {round}: {err}"));
+            for (out, expected) in outs.iter().zip(&expected) {
+                close(
+                    &read_view::<f32>(&out[0]).expect("read").elems,
+                    expected,
+                    tol,
+                    "pipeline two cards",
+                );
+                assert_eq!(out[0].storage().device(), card1);
+            }
+        }
     }
 }
 
