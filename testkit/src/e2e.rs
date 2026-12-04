@@ -168,7 +168,10 @@ fn run_gpu_matmul(ctx: &Context, dispatcher: &Dispatcher) -> Result<Option<Strin
     let inputs = [av, bv];
 
     let mut vendor: Option<Arc<dyn Kernel>> = None;
+    let mut factories = 0usize;
+    let mut fell_back = 0usize;
     for (device, _factory) in backend_factories() {
+        factories += 1;
         let selected = dispatcher.select(
             OpKind::Matmul,
             device.clone(),
@@ -177,15 +180,17 @@ fn run_gpu_matmul(ctx: &Context, dispatcher: &Dispatcher) -> Result<Option<Strin
             &inputs,
         )?;
         // 精确键命中的内核键设备为对应 gpu；族回退参考内核键设备为 cpu，二者区分防误记命中。
-        if !selected.key().device.is_cpu() {
-            vendor = Some(selected);
-            break;
+        if selected.key().device.is_cpu() {
+            fell_back += 1;
+            continue;
         }
+        vendor = Some(selected);
+        break;
     }
     let Some(candidate) = vendor else {
-        return Ok(Some(
-            "no gpu vendor matmul kernel registered; skipped".into(),
-        ));
+        return Ok(Some(format!(
+            "no gpu vendor matmul kernel: {factories} backend factor(ies), {fell_back} fell back to cpu reference; skipped"
+        )));
     };
 
     let actual = candidate.forward(ctx, &inputs)?;
@@ -203,7 +208,12 @@ fn run_gpu_matmul(ctx: &Context, dispatcher: &Dispatcher) -> Result<Option<Strin
             "gpu vendor matmul mismatches reference oracle".into(),
         ));
     }
-    Ok(None)
+    // 取证标注：命中设备与内核唯一名随报告带回；skip 与 hit 前缀区分，reason 不改变通过判定。
+    Ok(Some(format!(
+        "vendor matmul hit: device={} kernel={}",
+        candidate.key().device,
+        candidate.op_name()
+    )))
 }
 
 fn weight_roundtrip() -> Result<()> {

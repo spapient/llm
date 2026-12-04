@@ -277,7 +277,30 @@ A9（f32 MatMul/SoftMax `Cow` 零拷贝直通 + 六栈测试夹具上提）合�
 | testkit | **172 passed / 0 failed / 22 ignored** | `shipped_archive_assembly_loop` 1 passed；`passed()` 要求全 stage ok，非早退；④b gpu matmul 无厂商精确键记 skip（reason=None），真机命中取证钩子仍待加固 |
 
 - 已知非回归告警：`storage.rs:629` `path` unused（`not(unix)` 跨平台 cfg 既有项）。
-- 残留不变：region41 待开机补原生 CUDA 复测；vulkan A3000 侧设备选用未专项核验；MUSA hgemm 索引入参未接；softmax 全栈 reference 兜底；e2e gpu 真机命中 reason 取证钩子待加固。
+- 残留不变：region41 待开机补原生 CUDA 复测；vulkan A3000 侧设备选用未专项核验；MUSA hgemm 真机对拍待 sha1 复测；e2e gpu 命中取证钩子已加固（R83）。
+
+### 8.11 R82 softmax 兜底口径核验 + R84 oracle 对拍接口定档（2026-12-04）
+
+**softmax 全栈核验（不改码）**：
+- 厂商符号：仅 metal 桥导出 `llm_softmax`（`metal.toml:276`，MPSMatrixSoftMax）；cuda / opencl / sycl / vulkan / musa / rocm 桥均无 softmax 符号。
+- 映射表：`registry.toml` 仅登记 `metal-softmax`（mps）与 `ref-softmax`（reference / vectorized 策略）；cuda / musa / opencl / vulkan map 测试断言 `!contains_key("softmax")`，无误登记厂商槽。
+- 回退链：非 metal 栈选不到厂商 softmax → 调度回退 `RefSoftmax` 主机内核（`reference.rs:3901`，工厂槽 `ref-softmax` :4903）。无手写厂商 DNN kernel，符合红线；`VendorKernel.softmax` 桥符号缺失回 `InvalidState`，不静默读 reference。
+
+**oracle 对拍接口定档（待样本，不写空实现 F8）**：
+- **装载无损对账（P1b）**：无损格式（safeTensors / GGUF 权重段）装载袋逐元素比对原始文件张量，零容差（atol=0, rtol=0）；条目名 / dtype / shape / numel / 量化布局由既有 `ledger::verify` + `check_geometry` 覆盖，数值层为本轮新增缺口。
+- **端到端前向 oracle（P1c）**：参考实现导出 hidden / logits 落仓外 oracle 档；Rust 侧装配前向后复用 `verify::compare_outputs` + `all_matched` 逐张量对账。首版采样点仅终层 logits（固定输入 token id），逐层 hidden 留后续。
+- **容差档位**：复用 atol + rtol 双容差（`|a−n| ≤ atol + rtol·|n|`）；f32 近精确档，f16 / bf16 按 dtype epsilon 放宽（既有 hgemm 用例相对档 5e-2 为参照）。
+- **档案包**：checkpoint + tokenizer 词表（`reconcile_vocab` 对账）+ 权重清单 ledger + profile 画像；oracle 档与样本落仓外目录，不入库。
+- **阻塞前置**：无真实 checkpoint 样本前不实现对账内核；接口签名随样本形状定档。
+
+**e2e gpu 命中取证钩子（#173，代码已加固）**：
+- `run_gpu_matmul` 遍历计数 factories 与 fell_back；无厂商键时 skip 串落 `{factories} backend factor(ies), {fell_back} fell back to cpu reference`；命中对账通过后返 `Some("vendor matmul hit: device=<DeviceId> kernel=<op_name>")` 作取证标注，reason 不改变通过判定。
+
+### 8.12 R80 vulkan 双设备选用取证（win，2026-12-04）
+
+- 远端 `vulkaninfo --summary`：GPU0 `vendorID=0x8086 / deviceID=0x4c8a / INTEGRATED_GPU / Intel UHD Graphics 750`；GPU1 `vendorID=0x10de / deviceID=0x24bb / DISCRETE_GPU / NVIDIA RTX A3000 12GB Laptop GPU`。
+- 仓内现状：`vulkan::bridge_gpu()` 取 `enumerate(...).first()`（`driver.rs:3433`），枚举层只读 vendorID / deviceName，未提取 `device_type`；按枚举序首台 = GPU0 集显 UHD750，A3000 独显未被选用。
+- 裁决：本轮仅 P0 取证定级，不改选核策略。设备画像补 `device_type` + 独显优先排序属能力轮候选；当前真实消费点仅 vulkan win 双设备一例（C4 非测试消费点 ≥2 才抽共享），不预埋通用优选基座（F8）。集显对拍 R79 vulkan 29/0 已通过；独显优先待第二栈双设备场景或生产画像需求触发。
 
 ### 8.5 边界与红线
 
