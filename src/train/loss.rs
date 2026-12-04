@@ -95,24 +95,15 @@ crate::name_enum!(LossKind {
 });
 
 impl LossKind {
-    /// 回归族（对等长 pred / target 序列）。
-    fn is_regression(self) -> bool {
-        matches!(self, Self::Mse | Self::Mae | Self::Lp | Self::Huber)
-    }
-
-    /// 单样本分类族（单行 logits + 类别下标）。
-    fn is_classification(self) -> bool {
-        matches!(self, Self::CrossEntropy)
-    }
-
-    /// 序列分类族（next-token 序列）。
-    fn is_sequence(self) -> bool {
-        matches!(self, Self::SequenceCe)
-    }
-
-    /// 双样本散度蒸馏族（学生 / 教师两行同形 logits）。
-    fn is_distill(self) -> bool {
-        matches!(self, Self::KlDiv | Self::JsDiv)
+    /// 所属输入域（穷尽匹配）：回归 / 单样本分类 / 序列 / 散度。门面守卫与错误文案共用
+    /// 同一个域名；域内各族共享输入签名与梯度口径。
+    fn domain(self) -> &'static str {
+        match self {
+            Self::Mse | Self::Mae | Self::Lp | Self::Huber => "regression",
+            Self::CrossEntropy => "classification",
+            Self::SequenceCe => "sequence",
+            Self::KlDiv | Self::JsDiv => "distill",
+        }
     }
 }
 
@@ -125,7 +116,7 @@ pub struct LossConfig {
     pub reduction: Reduction,
     /// 线性组合权重；标量损失与梯度按此缩放，逐元素态透传不二次缩放。默认 1.0。
     pub weight: f32,
-    /// 标签平滑 α（分类 / 序列 CE）：目标分布 `(1−α)·onehot + α/C`；α∈[0,1]。
+    /// 标签平滑 α（分类 / 序列 CE）：目标分布 `(1−α)·onehot + α/C`；α∈\[0,1\]。
     pub smoothing: Option<f32>,
     /// 类权重向量（分类 CE）；缺省类别取权重 1.0。
     pub class_weights: Vec<f32>,
@@ -197,44 +188,29 @@ impl LossConfig {
         })
     }
 
-    /// 不变量校验：权重非负；各超参区间合法。族相关一致性在分域门面取默认值时兜底。
+    /// 不变量校验：逐项核对取值域（`None` 超参视为缺省合法；NaN 不满足任何取值域，
+    /// 一并拒绝）；族相关一致性在分域门面取默认值时兜底。
     pub fn validate(&self) -> Result<()> {
-        if self.weight < 0.0 {
-            return Err(FrameError::InvalidState("loss weight must be >= 0".into()));
-        }
-        if let Some(alpha) = self.smoothing {
-            if !(0.0..=1.0).contains(&alpha) {
-                return Err(FrameError::InvalidState(
-                    "loss smoothing must be in [0, 1]".into(),
-                ));
-            }
-        }
-        if self.class_weights.iter().any(|&w| w < 0.0) {
-            return Err(FrameError::InvalidState(
-                "loss class_weights must be >= 0".into(),
-            ));
-        }
-        if let Some(delta) = self.huber_delta {
-            if delta < 0.0 {
-                return Err(FrameError::InvalidState(
-                    "loss huber_delta must be >= 0".into(),
-                ));
-            }
-        }
-        if let Some(power) = self.lp_power {
-            if power < 1.0 {
-                return Err(FrameError::InvalidState(
-                    "loss lp_power must be >= 1".into(),
-                ));
-            }
-        }
-        if let Some(temp) = self.temperature {
-            if temp <= 0.0 {
-                return Err(FrameError::InvalidState(
-                    "loss temperature must be > 0".into(),
-                ));
-            }
-        }
+        in_domain("weight", self.weight >= 0.0, ">= 0")?;
+        in_domain(
+            "smoothing",
+            self.smoothing.is_none_or(|a| (0.0..=1.0).contains(&a)),
+            "in [0, 1]",
+        )?;
+        self.class_weights
+            .iter()
+            .try_for_each(|&w| in_domain("class_weights", w >= 0.0, ">= 0"))?;
+        in_domain(
+            "huber_delta",
+            self.huber_delta.is_none_or(|d| d >= 0.0),
+            ">= 0",
+        )?;
+        in_domain("lp_power", self.lp_power.is_none_or(|p| p >= 1.0), ">= 1")?;
+        in_domain(
+            "temperature",
+            self.temperature.is_none_or(|t| t > 0.0),
+            "> 0",
+        )?;
         Ok(())
     }
 
@@ -242,27 +218,16 @@ impl LossConfig {
 
     /// 回归损失：对等长 `pred` / `target` 序列计算；族不符报 [`FrameError::Format`]。
     pub fn regression(&self, pred: &[f32], target: &[f32]) -> Result<LossOutput> {
-        self.require_regression()?;
-        let output = match self.kind {
-            LossKind::Mse => lp_loss(pred, target, 2.0, self.reduction)?,
-            LossKind::Mae => lp_loss(pred, target, 1.0, self.reduction)?,
-            LossKind::Lp => lp_loss(pred, target, self.lp_power.unwrap_or(2.0), self.reduction)?,
-            LossKind::Huber => huber_loss(
-                pred,
-                target,
-                self.huber_delta.unwrap_or(1.0),
-                self.reduction,
-            )?,
-            LossKind::CrossEntropy | LossKind::SequenceCe | LossKind::KlDiv | LossKind::JsDiv => {
-                unreachable!("non-regression kind guarded above")
-            }
+        let output = match self.regression_leaf()? {
+            RegressionLeaf::Lp(power) => lp_loss(pred, target, power, self.reduction)?,
+            RegressionLeaf::Huber(delta) => huber_loss(pred, target, delta, self.reduction)?,
         };
         Ok(self.scale(output))
     }
 
     /// 分类损失：单样本 logits 行 + 类别下标；族不符报 [`FrameError::Format`]。
     pub fn classification(&self, logits: &[f32], class: usize) -> Result<f32> {
-        self.require_classification()?;
+        self.require("classification")?;
         let value = cross_entropy_weighted(
             logits,
             class,
@@ -275,7 +240,7 @@ impl LossConfig {
     /// 序列交叉熵：`logits` 为 `[rows, vocab]` 行优先，`tokens` 长度 `rows + 1`；
     /// 返回按有效（非 pad）位置归一的均值；族不符报 [`FrameError::Format`]。
     pub fn sequence(&self, logits: &[f32], tokens: &[u32], vocab: usize) -> Result<f32> {
-        self.require_sequence()?;
+        self.require("sequence")?;
         let value = sequence_ce(
             logits,
             tokens,
@@ -288,12 +253,11 @@ impl LossConfig {
 
     /// 散度蒸馏：学生 / 教师两行同形 logits；族不符报 [`FrameError::Format`]。
     pub fn distill(&self, student: &[f32], teacher: &[f32], vocab: usize) -> Result<f32> {
-        self.require_distill()?;
         let temp = self.temperature.unwrap_or(1.0);
         let value = match self.kind {
             LossKind::KlDiv => kl_div(student, teacher, vocab, temp)?,
             LossKind::JsDiv => js_div(student, teacher, vocab, temp)?,
-            _ => unreachable!("non-distill kind guarded above"),
+            _ => return Err(self.not_a("distill")),
         };
         Ok(self.weight * value)
     }
@@ -302,22 +266,16 @@ impl LossConfig {
 
     /// 回归损失对 pred 的梯度；族不符报 [`FrameError::Format`]。
     pub fn regression_grad(&self, pred: &[f32], target: &[f32]) -> Result<Vec<f32>> {
-        self.require_regression()?;
-        let grad = match self.kind {
-            LossKind::Mse => lp_grad(pred, target, 2.0)?,
-            LossKind::Mae => lp_grad(pred, target, 1.0)?,
-            LossKind::Lp => lp_grad(pred, target, self.lp_power.unwrap_or(2.0))?,
-            LossKind::Huber => huber_grad(pred, target, self.huber_delta.unwrap_or(1.0))?,
-            LossKind::CrossEntropy | LossKind::SequenceCe | LossKind::KlDiv | LossKind::JsDiv => {
-                unreachable!("non-regression kind guarded above")
-            }
+        let grad = match self.regression_leaf()? {
+            RegressionLeaf::Lp(power) => lp_grad(pred, target, power)?,
+            RegressionLeaf::Huber(delta) => huber_grad(pred, target, delta)?,
         };
         Ok(grad.into_iter().map(|g| g * self.weight).collect())
     }
 
     /// 分类损失对 logits 的梯度；族不符报 [`FrameError::Format`]。
     pub fn classification_grad(&self, logits: &[f32], class: usize) -> Result<Vec<f32>> {
-        self.require_classification()?;
+        self.require("classification")?;
         let grad = cross_entropy_grad_weighted(
             logits,
             class,
@@ -329,7 +287,7 @@ impl LossConfig {
 
     /// 序列 CE 对 `[rows, vocab]` logits 的展平梯度；pad 位为零。
     pub fn sequence_grad(&self, logits: &[f32], tokens: &[u32], vocab: usize) -> Result<Vec<f32>> {
-        self.require_sequence()?;
+        self.require("sequence")?;
         let grad = sequence_ce_grad(
             logits,
             tokens,
@@ -347,45 +305,46 @@ impl LossConfig {
         teacher: &[f32],
         vocab: usize,
     ) -> Result<Vec<f32>> {
-        self.require_distill()?;
         let temp = self.temperature.unwrap_or(1.0);
         let grad = match self.kind {
             LossKind::KlDiv => kl_div_grad_student(student, teacher, vocab, temp)?,
             LossKind::JsDiv => {
                 return Err(FrameError::NotImplemented("js_div gradient via autodiff"))
             }
-            _ => unreachable!("non-distill kind guarded above"),
+            _ => return Err(self.not_a("distill")),
         };
         Ok(grad.into_iter().map(|g| g * self.weight).collect())
     }
 
     // ── 域守卫 ─────────────────────────────────────────────────────
 
-    fn require_regression(&self) -> Result<()> {
-        self.require(self.kind.is_regression(), "regression")
+    /// 回归族解析：族差异与缺省超参只在此解析一次，前向与梯度读同一口径
+    /// （口径不会分叉）；非回归族按域名报错。
+    fn regression_leaf(&self) -> Result<RegressionLeaf> {
+        Ok(match self.kind {
+            LossKind::Mse => RegressionLeaf::Lp(2.0),
+            LossKind::Mae => RegressionLeaf::Lp(1.0),
+            LossKind::Lp => RegressionLeaf::Lp(self.lp_power.unwrap_or(2.0)),
+            LossKind::Huber => RegressionLeaf::Huber(self.huber_delta.unwrap_or(1.0)),
+            LossKind::CrossEntropy | LossKind::SequenceCe | LossKind::KlDiv | LossKind::JsDiv => {
+                return Err(self.not_a("regression"))
+            }
+        })
     }
 
-    fn require_classification(&self) -> Result<()> {
-        self.require(self.kind.is_classification(), "classification")
+    /// 域守卫：族与门面的输入签名不同域时，按域名报格式错误。
+    fn require(&self, domain: &str) -> Result<()> {
+        (self.kind.domain() == domain)
+            .then_some(())
+            .ok_or_else(|| self.not_a(domain))
     }
 
-    fn require_sequence(&self) -> Result<()> {
-        self.require(self.kind.is_sequence(), "sequence")
-    }
-
-    fn require_distill(&self) -> Result<()> {
-        self.require(self.kind.is_distill(), "distill")
-    }
-
-    fn require(&self, ok: bool, domain: &str) -> Result<()> {
-        if ok {
-            Ok(())
-        } else {
-            Err(FrameError::Format(format!(
-                "loss {} is not a {domain} loss",
-                self.kind.as_str()
-            )))
-        }
+    /// “族不属于该域”的格式错误；门面守卫与分派臂的兜底臂共用同一文案。
+    fn not_a(&self, domain: &str) -> FrameError {
+        FrameError::Format(format!(
+            "loss {} is not a {domain} loss",
+            self.kind.as_str()
+        ))
     }
 
     /// 标量输出乘权重；逐元素态透传（归约前不二次缩放）。
@@ -451,17 +410,10 @@ impl LossSet {
             .collect())
     }
 
-    /// 加权聚合：`Mean` 取加权分量均值、`Sum` 求和、`None` 返回加权分量向量。
+    /// 加权聚合：`Mean` 取加权分量均值、`Sum` 求和、`None` 返回加权分量向量；
+    /// 归约语义与逐元素损失共用 `reduce`。
     pub fn aggregate(&self, components: &[f32]) -> Result<LossOutput> {
-        let weighted = self.weighted(components)?;
-        Ok(match self.reduction {
-            Reduction::None => LossOutput::Elements(weighted),
-            Reduction::Sum => LossOutput::Scalar(weighted.iter().sum::<f32>()),
-            Reduction::Mean => {
-                let n = weighted.len() as f32;
-                LossOutput::Scalar(weighted.iter().sum::<f32>() / n.max(1.0))
-            }
-        })
+        Ok(reduce(self.weighted(components)?, self.reduction))
     }
 
     fn check_components(&self, components: &[f32]) -> Result<()> {
@@ -476,6 +428,12 @@ impl LossSet {
 }
 
 // ── 通用校验 / 归约辅助 ─────────────────────────────────────────────
+
+/// 单条配置取值域断言：谓词不成立即报 `loss {name} must be {requirement}`。
+fn in_domain(name: &str, ok: bool, requirement: &str) -> Result<()> {
+    ok.then_some(())
+        .ok_or_else(|| FrameError::InvalidState(format!("loss {name} must be {requirement}")))
+}
 
 /// 校验预测 / 目标等长且非空，返回元素数；不符返回 [`FrameError::ShapeMismatch`]。
 fn check_pair(pred: &[f32], target: &[f32]) -> Result<usize> {
@@ -531,6 +489,13 @@ fn softmax(values: &[f32]) -> Vec<f32> {
 
 // ── 回归叶子：Lp / Huber ───────────────────────────────────────────
 
+/// 回归叶子及其已解析超参：MSE / MAE 是 Lp 的 p=2 / p=1 特例。
+#[derive(Clone, Copy)]
+enum RegressionLeaf {
+    Lp(f32),
+    Huber(f32),
+}
+
 /// Lp 逐元素残差：`|p − t|^p`；p=2 走平方特例、p=1 走绝对值特例。
 fn lp_element(residual: f32, power: f32) -> f32 {
     match power {
@@ -547,8 +512,7 @@ pub fn lp_loss(
     power: f32,
     reduction: Reduction,
 ) -> Result<LossOutput> {
-    let n = check_pair(pred, target)?;
-    let _ = n;
+    check_pair(pred, target)?;
     let elements: Vec<f32> = pred
         .iter()
         .zip(target)
@@ -594,7 +558,7 @@ pub fn huber_loss(
     reduction: Reduction,
 ) -> Result<LossOutput> {
     check_pair(pred, target)?;
-    if delta < 0.0 {
+    if delta.is_nan() || delta < 0.0 {
         return Err(FrameError::InvalidState("huber delta must be >= 0".into()));
     }
     let elements: Vec<f32> = pred
@@ -608,7 +572,7 @@ pub fn huber_loss(
 /// Huber 对 pred 的梯度（Mean 口径）：`clip(r, −δ, δ) / n`。
 pub fn huber_grad(pred: &[f32], target: &[f32], delta: f32) -> Result<Vec<f32>> {
     let n = check_pair(pred, target)?;
-    if delta < 0.0 {
+    if delta.is_nan() || delta < 0.0 {
         return Err(FrameError::InvalidState("huber delta must be >= 0".into()));
     }
     let scale = 1.0 / n as f32;
@@ -645,21 +609,19 @@ pub fn mae_grad(pred: &[f32], target: &[f32]) -> Result<Vec<f32>> {
 
 /// 单样本交叉熵（基础口径）：`−log_softmax(logits)[class]`；`class` 越界返回形状错误。
 pub fn cross_entropy(logits: &[f32], class: usize) -> Result<f32> {
-    let probs = check_class(logits, class)?;
-    let lse = log_sum_exp(logits);
-    let _ = probs;
-    Ok(-logits[class] + lse)
+    check_class(logits, class)?;
+    Ok(-logits[class] + log_sum_exp(logits))
 }
 
-/// 校验单行 logits 非空且类别越界，返回 softmax 概率。
-fn check_class(logits: &[f32], class: usize) -> Result<Vec<f32>> {
+/// 校验单行 logits 非空且类别在域内，返回类别数。
+fn check_class(logits: &[f32], class: usize) -> Result<usize> {
     if logits.is_empty() {
         return Err(FrameError::shape_mismatch(&[0], &[]));
     }
     if class >= logits.len() {
         return Err(FrameError::shape_mismatch(&[class], &[logits.len()]));
     }
-    Ok(softmax(logits))
+    Ok(logits.len())
 }
 
 /// 目标分布：标签平滑后 `q_i = (1−α)·[i=class] + α/C`。
@@ -683,8 +645,7 @@ fn cross_entropy_weighted(
     alpha: f32,
     weights: &[f32],
 ) -> Result<f32> {
-    let probs = check_class(logits, class)?;
-    let classes = logits.len();
+    let classes = check_class(logits, class)?;
     let target = smoothed_target(class, classes, alpha);
     let weight_of = |i: usize| weights.get(i).copied().unwrap_or(1.0);
     let mass: f64 = (0..classes)
@@ -695,7 +656,7 @@ fn cross_entropy_weighted(
             "class weights mass must be > 0".into(),
         ));
     }
-    let weighted: f64 = probs
+    let weighted: f64 = softmax(logits)
         .iter()
         .zip(&target)
         .enumerate()
@@ -711,8 +672,7 @@ fn cross_entropy_grad_weighted(
     alpha: f32,
     weights: &[f32],
 ) -> Result<Vec<f32>> {
-    let probs = check_class(logits, class)?;
-    let classes = logits.len();
+    let classes = check_class(logits, class)?;
     let target = smoothed_target(class, classes, alpha);
     let weight_of = |i: usize| weights.get(i).copied().unwrap_or(1.0);
     let mass: f64 = (0..classes)
@@ -724,7 +684,7 @@ fn cross_entropy_grad_weighted(
         ));
     }
     let inv = 1.0 / mass as f32;
-    Ok(probs
+    Ok(softmax(logits)
         .iter()
         .zip(&target)
         .enumerate()
@@ -739,8 +699,14 @@ pub fn cross_entropy_grad(logits: &[f32], class: usize) -> Result<Vec<f32>> {
 
 // ── 序列叶子：next-token 交叉熵 ─────────────────────────────────────
 
-/// 校验序列布局：`tokens.len() ≥ 2`、`logits.len() == rows·vocab`、标签在域内。
-fn check_sequence(logits: &[f32], tokens: &[u32], vocab: usize) -> Result<(usize, Vec<usize>)> {
+/// 校验序列布局并统计有效位：`vocab > 0`、`tokens.len() ≥ 2`、`logits.len() == rows·vocab`、
+/// 标签在域内、pad 之外至少一个有效位；返回 `(rows, labels, valid)`。
+fn check_sequence(
+    logits: &[f32],
+    tokens: &[u32],
+    vocab: usize,
+    pad_tokens: &[usize],
+) -> Result<(usize, Vec<usize>, usize)> {
     if vocab == 0 {
         return Err(FrameError::InvalidState(
             "sequence_ce: vocab is zero".into(),
@@ -757,7 +723,13 @@ fn check_sequence(logits: &[f32], tokens: &[u32], vocab: usize) -> Result<(usize
         return Err(FrameError::shape_mismatch(&[vocab], &[]));
     }
     let labels: Vec<usize> = tokens[1..].iter().map(|&t| t as usize).collect();
-    Ok((rows, labels))
+    let valid = labels.iter().filter(|l| !pad_tokens.contains(l)).count();
+    if valid == 0 {
+        return Err(FrameError::InvalidState(
+            "sequence_ce: no non-pad positions".into(),
+        ));
+    }
+    Ok((rows, labels, valid))
 }
 
 /// 序列交叉熵均值：逐位置单行 CE，pad 位置跳过并按有效位置归一；`f64` 累加。
@@ -768,9 +740,8 @@ pub fn sequence_ce(
     alpha: f32,
     pad_tokens: &[usize],
 ) -> Result<f32> {
-    let (_rows, labels) = check_sequence(logits, tokens, vocab)?;
+    let (_rows, labels, valid) = check_sequence(logits, tokens, vocab, pad_tokens)?;
     let mut total: f64 = 0.0;
-    let mut valid = 0usize;
     for (row, &label) in labels.iter().enumerate() {
         if pad_tokens.contains(&label) {
             continue;
@@ -778,12 +749,6 @@ pub fn sequence_ce(
         let start = row * vocab;
         let row_logits = &logits[start..start + vocab];
         total += cross_entropy_weighted(row_logits, label, alpha, &[])? as f64;
-        valid += 1;
-    }
-    if valid == 0 {
-        return Err(FrameError::InvalidState(
-            "sequence_ce: no non-pad positions".into(),
-        ));
     }
     Ok((total / valid as f64) as f32)
 }
@@ -796,23 +761,16 @@ pub fn sequence_ce_grad(
     alpha: f32,
     pad_tokens: &[usize],
 ) -> Result<Vec<f32>> {
-    let (rows, labels) = check_sequence(logits, tokens, vocab)?;
+    let (rows, labels, valid) = check_sequence(logits, tokens, vocab, pad_tokens)?;
     let mut grad = vec![0.0f32; rows * vocab];
-    let mut valid = 0usize;
     for (row, &label) in labels.iter().enumerate() {
         if pad_tokens.contains(&label) {
             continue;
         }
-        valid += 1;
         let start = row * vocab;
         let row_logits = &logits[start..start + vocab];
         let row_grad = cross_entropy_grad_weighted(row_logits, label, alpha, &[])?;
         grad[start..start + vocab].copy_from_slice(&row_grad);
-    }
-    if valid == 0 {
-        return Err(FrameError::InvalidState(
-            "sequence_ce: no non-pad positions".into(),
-        ));
     }
     let inv = 1.0 / valid as f32;
     grad.iter_mut().for_each(|g| *g *= inv);
@@ -846,20 +804,38 @@ fn annealed_softmax(logits: &[f32], temp: f32) -> Vec<f32> {
     softmax(&scaled)
 }
 
+/// 退火分布对：校验学生 / 教师同形非空与 `T > 0`（NaN 温度一并拒绝，错误文案带
+/// `family` 名），返回 `(q, p) = (softmax(s/T), softmax(t/T))`。
+fn annealed_pair(
+    family: &str,
+    student: &[f32],
+    teacher: &[f32],
+    vocab: usize,
+    temp: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    check_pair_values(student, teacher, vocab)?;
+    if temp.is_nan() || temp <= 0.0 {
+        return Err(FrameError::InvalidState(format!(
+            "{family} temperature must be > 0"
+        )));
+    }
+    Ok((
+        annealed_softmax(student, temp),
+        annealed_softmax(teacher, temp),
+    ))
+}
+
+/// KL 散度和 `Σ a·ln(a/b)`（`f64` 进位）；散度叶子与梯度共用。
+fn kl_sum(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b).map(|(&ai, &bi)| kl_term(ai, bi)).sum()
+}
+
 /// KL 散度蒸馏：`T² · mean Σ q·(ln q − ln p)`，`q=softmax(s/T)`、`p=softmax(t/T)`。
 pub fn kl_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Result<f32> {
-    check_pair_values(student, teacher, vocab)?;
-    if temp <= 0.0 {
-        return Err(FrameError::InvalidState(
-            "kl temperature must be > 0".into(),
-        ));
-    }
-    let q = annealed_softmax(student, temp);
-    let p = annealed_softmax(teacher, temp);
+    let (q, p) = annealed_pair("kl", student, teacher, vocab, temp)?;
     let n = student.len() as f64;
-    let kl: f64 = q.iter().zip(&p).map(|(&qi, &pi)| kl_term(qi, pi)).sum();
     let t2 = (temp * temp) as f64;
-    Ok((t2 * kl / n) as f32)
+    Ok((t2 * kl_sum(&q, &p) / n) as f32)
 }
 
 /// KL 对学生 logits 的梯度（Mean 口径）：`T/n · qᵢ·(ln(qᵢ/pᵢ) − KL)`。
@@ -871,16 +847,9 @@ pub fn kl_div_grad_student(
     vocab: usize,
     temp: f32,
 ) -> Result<Vec<f32>> {
-    let n = check_pair_values(student, teacher, vocab)?;
-    if temp <= 0.0 {
-        return Err(FrameError::InvalidState(
-            "kl temperature must be > 0".into(),
-        ));
-    }
-    let q = annealed_softmax(student, temp);
-    let p = annealed_softmax(teacher, temp);
-    let kl: f64 = q.iter().zip(&p).map(|(&qi, &pi)| kl_term(qi, pi)).sum();
-    let scale = temp / n as f32;
+    let (q, p) = annealed_pair("kl", student, teacher, vocab, temp)?;
+    let kl = kl_sum(&q, &p);
+    let scale = temp / student.len() as f32;
     Ok(q.iter()
         .zip(&p)
         .map(|(&qi, &pi)| {
@@ -896,19 +865,10 @@ pub fn kl_div_grad_student(
 
 /// Jensen-Shannon 散度：`0.5·KL(q‖m) + 0.5·KL(p‖m)`，`m=0.5(q+p)`，按元素均值。
 pub fn js_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Result<f32> {
-    check_pair_values(student, teacher, vocab)?;
-    if temp <= 0.0 {
-        return Err(FrameError::InvalidState(
-            "js temperature must be > 0".into(),
-        ));
-    }
-    let q = annealed_softmax(student, temp);
-    let p = annealed_softmax(teacher, temp);
+    let (q, p) = annealed_pair("js", student, teacher, vocab, temp)?;
     let m: Vec<f32> = q.iter().zip(&p).map(|(&qi, &pi)| 0.5 * (qi + pi)).collect();
     let n = student.len() as f64;
-    let kl =
-        |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(&ai, &bi)| kl_term(ai, bi)).sum() };
-    let value = 0.5 * kl(&q, &m) + 0.5 * kl(&p, &m);
+    let value = 0.5 * kl_sum(&q, &m) + 0.5 * kl_sum(&p, &m);
     Ok((value / n) as f32)
 }
 
