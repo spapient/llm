@@ -15,7 +15,7 @@ use crate::prof::parameter::{Parameter, ParameterSet};
 use crate::std::error::{FrameError, Result};
 use crate::std::json::Json;
 use crate::std::toml::{extract, extract_or, load_table, reject_unknown, Table};
-use crate::weight::WeightBag;
+use crate::weight::{FormatKind, WeightBag, WeightEntry};
 
 use super::layer::{Layer, LayerRegistry};
 use super::spec::{LayerSpec, NnArchive, ParamSpec};
@@ -51,6 +51,32 @@ pub fn assemble_archive(
             assemble(registry, &spec, bag)
         })
         .collect()
+}
+
+/// 参考参数袋：按蓝图规格树物化全 1.0 确定性参考张量，键路径口径与 [`resolve_params`] 一致。
+///
+/// 主机参考轨 / 本机对拍专用；真实权重装载链接入前，装配链经此袋补齐参数视图。规格空轴
+/// 以 1 填充避免空视图，形状对账仍以 [`ParamSpec::dims`] 为准。
+pub fn reference_bag(archive: &NnArchive) -> Result<WeightBag> {
+    let mut bag = WeightBag::new(FormatKind::Torch);
+    for spec in &archive.layers {
+        fill_reference(&mut bag, spec, "")?;
+    }
+    Ok(bag)
+}
+
+fn fill_reference(bag: &mut WeightBag, spec: &LayerSpec, parent: &str) -> Result<()> {
+    let path = join_path(parent, &spec.name);
+    for ps in &spec.params {
+        let dims: Vec<usize> = ps.dims.iter().map(|&d| d.max(1)).collect();
+        let view = crate::tensor::factory::ones(&dims)?;
+        let key = join_path(&path, &ps.name);
+        bag.insert(key, WeightEntry::new(view))?;
+    }
+    for child in &spec.children {
+        fill_reference(bag, child, &path)?;
+    }
+    Ok(())
 }
 
 /// 按族登记条目门控注册表：停用族剔除工厂；启用族不改动常驻工厂（默认属性并入蓝图树）。
@@ -654,6 +680,35 @@ mod tests {
         assert!(read_f32(&out).iter().all(|v| v.is_finite()));
     });
 
+    crate::rstest!(reference_bag_materializes_blueprint_tree, [] {
+        let spec = LayerSpec {
+            kind: super::super::kind::LayerKind::Sequential,
+            name: "model".to_string(),
+            inputs: 1,
+            outputs: 1,
+            attrs: AttrMap::default(),
+            params: vec![],
+            children: vec![rmsnorm_spec("norm", 2), linear_spec("head", 2, 3, false)],
+            op_chain: vec![],
+        };
+        let archive = NnArchive {
+            layers: vec![spec],
+            families: vec![],
+        };
+        let bag = reference_bag(&archive).expect("reference bag");
+        assert_eq!(bag.entry_count(), 2);
+
+        let norm = bag.get("model.norm.weight").expect("norm weight");
+        assert_eq!(norm.tensor.shape().dims(), &[2]);
+        assert!(read_f32(&norm.tensor).iter().all(|&v| v == 1.0));
+
+        let head = bag.get("model.head.weight").expect("head weight");
+        assert_eq!(head.tensor.shape().dims(), &[2, 3]);
+
+        let mut registry = builtin_registry();
+        assemble_archive(&mut registry, &archive, &bag).expect("assemble reference bag");
+    });
+
     crate::rstest!(assemble_rejects_missing_weight, [] {
         let spec = linear_spec("head", 2, 3, false);
         let bag = WeightBag::new(FormatKind::Torch);
@@ -705,28 +760,14 @@ mod tests {
         assert_eq!(layer.children.len(), 4);
     });
 
-    /// 递归遍历蓝图规格树，按点分路径为每个参数规格生成全 1.0 权重条目；条目维度直接取
-    /// [`ParamSpec::dims`]，避免夹具手算几何维数。整树装配时路径口径与 [`resolve_params`]
-    /// 完全一致，键对不上即装配期 `missing weight` 拒绝。
+    /// 测试参考袋：复用生产 [`reference_bag`]，按单规格树物化全 1.0 权重条目；路径口径与
+    /// [`resolve_params`] 一致，键对不上即装配期 `missing weight` 拒绝。
     fn bag_from_spec(spec: &LayerSpec) -> WeightBag {
-        let mut bag = WeightBag::new(FormatKind::Torch);
-        fill_spec_bag(&mut bag, spec, "");
-        bag
-    }
-
-    fn fill_spec_bag(bag: &mut WeightBag, spec: &LayerSpec, parent: &str) {
-        let path = join_path(parent, &spec.name);
-        for ps in &spec.params {
-            let key = join_path(&path, &ps.name);
-            // 任意轴（0）在夹具袋里以 1 填充，避免空视图；装配对账仍以实测权重形状为准。
-            let concrete: Vec<usize> = ps.dims.iter().map(|&d| d.max(1)).collect();
-            let numel: usize = concrete.iter().product();
-            let view = fixture_f32(&concrete, &vec![1.0; numel]);
-            bag.insert(key, WeightEntry::new(view)).expect("bag insert");
-        }
-        for child in &spec.children {
-            fill_spec_bag(bag, child, &path);
-        }
+        let archive = NnArchive {
+            layers: vec![spec.clone()],
+            families: vec![],
+        };
+        reference_bag(&archive).expect("reference bag")
     }
 
     use crate::nn::kind::LayerKind;
