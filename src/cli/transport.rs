@@ -486,17 +486,25 @@ impl StreamChunk {
         )
     }
 
-    /// 解码一条 SSE 事件帧；按行取 `data`，经 JSON 片段回解片段字段。
+    /// 解码一条 SSE 事件帧；收集连续 `data:` 行（规范：多行以 LF 拼接，冒号后可选单空格），
+    /// 经 JSON 片段回解片段字段。
     pub fn decode_sse(frame: &str) -> Result<Self> {
-        let mut data: Option<&str> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
         for line in frame.split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
-            if let Some(rest) = line.strip_prefix("data: ") {
-                data = Some(rest);
-            }
+            let Some(rest) = line.strip_prefix("data:") else {
+                continue;
+            };
+            // 规范：冒号后首个空格为分隔符，剥离一次；`data:` 无空格同样合法。
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
         }
-        let data = data.ok_or_else(|| FrameError::Format("sse: missing data line".into()))?;
-        let Json::Obj(map) = json::parse(data)? else {
+        let data = data_lines.join("\n");
+        let data = if data.is_empty() {
+            return Err(FrameError::Format("sse: missing data line".into()));
+        } else {
+            data
+        };
+        let Json::Obj(map) = json::parse(&data)? else {
             return Err(FrameError::Format("sse: data is not an object".into()));
         };
         let number = |key: &str| -> Result<usize> {
@@ -906,6 +914,23 @@ mod tests {
     llm::rstest!(sse_rejects_frame_without_data_line, [] {
         let err = StreamChunk::decode_sse("event: chunk\r\nid: 1\r\n\r\n");
         assert!(err.is_err());
+    });
+
+    llm::rstest!(sse_decode_joins_multiple_data_lines_with_lf, [] {
+        // 外部服务端把同一 JSON 片段拆到连续两行 `data:`，解码按规范以 LF 拼接还原。
+        let frame = "event: chunk\r\nid: 5\r\ndata: {\"request_id\":5,\"token\":7,\r\ndata: \"text\":\"split\",\"finished\":false}\r\n\r\n";
+        let decoded = StreamChunk::decode_sse(frame).expect("sse decodes multi-line");
+        assert_eq!(decoded.request_id, 5);
+        assert_eq!(decoded.token, 7);
+        assert_eq!(decoded.text, "split");
+        assert!(!decoded.finished);
+    });
+
+    llm::rstest!(sse_decode_accepts_data_colon_without_space, [] {
+        let frame = "event: chunk\r\nid: 2\r\ndata:{\"request_id\":2,\"token\":3,\"text\":\"x\",\"finished\":true}\r\n\r\n";
+        let decoded = StreamChunk::decode_sse(frame).expect("sse decodes no-space");
+        assert_eq!(decoded.token, 3);
+        assert!(decoded.finished);
     });
 
     llm::rstest!(state_transition_allows_declared_path_only, [] {
