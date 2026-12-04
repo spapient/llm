@@ -4492,4 +4492,35 @@ SNN 仅后置边缘后端算子槽。
   跨后端寄存器预算对齐留后置。算子融合依赖复合内核，仓内无现成件，继续保留预留。
 
 
+## 19.71 形状推导第二波静态族补全（2026-12-04 round86）
+
+### 19.71.1 落地内容
+
+- 对照参考档 host 几何，把上一轮仍回退 `Ok(None)` 的单输出族中具备静态依据者补齐进
+  `infer_output_shape`，与既有 Conv/Embedding 同口径（关键秩/通道校验 + 输出形状，不臆造）：
+  - [`OpKind::RouteTopK`]：logits `[N,E]` 2 维，输出与 logits 同形；`k` 标量视图不参与几何。
+  - [`OpKind::Attention`]：q/k/v 三者同形，秩 2 或 3，输出取 q 形；不一致即形状错误。
+  - [`OpKind::MimoGate`]：out_r `[R,N,H]` 3 维、z `[N,H]` 2 维对齐 N/H，输出 `[N,H]`。
+  - [`OpKind::MimoRankProj`]：weight `[H,R,P]`；x 3D `[L,H,P]` 展开 → `[L,R,H,P]`，
+    x 4D `[L,R,H,P]` 压缩 → `[L,H,P]`，秩非 3/4 拒绝。
+  - [`OpKind::SsmScan`]：x 秩 2/3，输出与 x 同形。
+- 对拍 `shape_inference_advanced_families_derive_output` 六节点正向断言各输出形状；
+  `shape_inference_advanced_families_reject_mismatch` 覆盖 Attention 末维不一致、
+  RankProj 秩错、MimoGate z 通道不匹配三类拒绝路径。
+
+### 19.71.2 回归回执
+
+- lib default 1131 passed / 0 failed / 7 ignored；lib `remote-tls,remote-hole` 1131 / 0 / 7；
+  bin `llm` 90 / 0；testkit 172 / 0 / 22；agent 18 / 0；xtask 53 / 0；`cargo test --workspace` 0 failed。
+- clippy 本轮 `graph.rs` 0 error / 0 warning（既有非本轮警告未动）；`cargo fmt --all --check` clean。
+
+### 19.71.3 边界与后置
+
+- 多输出族仍不进单输出推导接口：RoPE（q/k/angle 三槽）、MimoScan（state/out_r 双槽）；
+  Split 段边界 `[axis,lo,hi]` 为运行期值；AllGather/ReduceScatter/Broadcast 输出维度依赖
+  通信组 world_size（运行期配置），均继续回退 `Ok(None)`，待多输出形状表与通信组上下文接入后补。
+- 首版仅校验各族关键秩与对齐通道，未照搬 host 全部入边几何（如 SsmScan 的 a/d/b/c 状态维度、
+  MimoGate 的 zproj/oproj 三槽对齐）；深层入边几何校验随 Pass 级形状核对补全。
+
+
 

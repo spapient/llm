@@ -618,7 +618,10 @@ fn arity_shape(kind: &OpKind, expected: usize, actual: usize) -> FrameError {
 /// 规则与参考档前向形状约定对齐：一元逐元素 / 归一化 / 激活 / 量化 / 归约同形；
 /// 二元逐元素尾部广播（含门控 Gate）；[`OpKind::Matmul`] `[M,K]×[K,N]→[M,N]`；
 /// [`OpKind::Gemv`] `[M,K]×[K]→[M]`；[`OpKind::Conv1dCausal`]
-/// `[seq,cin]×[cout,cin,k]→[seq,cout]`；[`OpKind::Embedding`] `[I]×[V,D]→[I,D]`。
+/// `[seq,cin]×[cout,cin,k]→[seq,cout]`；[`OpKind::Embedding`] `[I]×[V,D]→[I,D]`；
+/// [`OpKind::RouteTopK`] 同形 `[N,E]`；[`OpKind::Attention`] q/k/v 同形出 q 形；
+/// [`OpKind::MimoGate`] `[R,N,H]·[N,H]→[N,H]`；[`OpKind::MimoRankProj`]
+/// `[L,H,P]×[H,R,P]→[L,R,H,P]` / `[L,R,H,P]×[H,R,P]→[L,H,P]`；[`OpKind::SsmScan`] 同形。
 fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>> {
     let shape = match kind {
         OpKind::Sqrt
@@ -709,6 +712,83 @@ fn infer_output_shape(kind: &OpKind, inputs: &[&Shape]) -> Result<Option<Shape>>
             let count = ids.dim_checked(0)?;
             let dim = weight.dim_checked(1)?;
             Shape::new(&[count, dim])
+        }
+        OpKind::RouteTopK => {
+            let [logits, ..] = inputs else {
+                return Err(arity_shape(kind, 1, inputs.len()));
+            };
+            if logits.dims().len() != 2 {
+                return Err(FrameError::shape_mismatch(&[2], &[logits.dims().len()]));
+            }
+            (*logits).clone()
+        }
+        OpKind::Attention => {
+            let [q, k, v] = inputs else {
+                return Err(arity_shape(kind, 3, inputs.len()));
+            };
+            if q.dims() != k.dims() || q.dims() != v.dims() {
+                return Err(FrameError::shape_mismatch(q.dims(), k.dims()));
+            }
+            if q.dims().len() != 2 && q.dims().len() != 3 {
+                return Err(FrameError::shape_mismatch(&[2, 3], &[q.dims().len()]));
+            }
+            (*q).clone()
+        }
+        OpKind::MimoGate => {
+            let [out_r, z, ..] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            if out_r.dims().len() != 3 {
+                return Err(FrameError::shape_mismatch(&[3], &[out_r.dims().len()]));
+            }
+            let n = out_r.dim_checked(1)?;
+            let h = out_r.dim_checked(2)?;
+            if z.dims().len() != 2 || z.dim_checked(0)? != n || z.dim_checked(1)? != h {
+                return Err(FrameError::shape_mismatch(&[n, h], z.dims()));
+            }
+            Shape::new(&[n, h])
+        }
+        OpKind::MimoRankProj => {
+            let [x, w] = inputs else {
+                return Err(arity_shape(kind, 2, inputs.len()));
+            };
+            if w.dims().len() != 3 {
+                return Err(FrameError::shape_mismatch(&[3], &[w.dims().len()]));
+            }
+            let h = w.dim_checked(0)?;
+            let r = w.dim_checked(1)?;
+            let p = w.dim_checked(2)?;
+            match x.dims().len() {
+                3 => {
+                    let l = x.dim_checked(0)?;
+                    let xh = x.dim_checked(1)?;
+                    let xp = x.dim_checked(2)?;
+                    if (xh, xp) != (h, p) {
+                        return Err(FrameError::shape_mismatch(&[xh, xp], &[h, p]));
+                    }
+                    Shape::new(&[l, r, h, p])
+                }
+                4 => {
+                    let l = x.dim_checked(0)?;
+                    let xr = x.dim_checked(1)?;
+                    let xh = x.dim_checked(2)?;
+                    let xp = x.dim_checked(3)?;
+                    if (xr, xh, xp) != (r, h, p) {
+                        return Err(FrameError::shape_mismatch(&[xr, xh, xp], &[r, h, p]));
+                    }
+                    Shape::new(&[l, h, p])
+                }
+                rank => return Err(FrameError::shape_mismatch(&[3, 4], &[rank])),
+            }
+        }
+        OpKind::SsmScan => {
+            let [x, ..] = inputs else {
+                return Err(arity_shape(kind, 1, inputs.len()));
+            };
+            if x.dims().len() != 2 && x.dims().len() != 3 {
+                return Err(FrameError::shape_mismatch(&[2, 3], &[x.dims().len()]));
+            }
+            (*x).clone()
         }
         _ => return Ok(None),
     };
@@ -1559,6 +1639,135 @@ mod tests {
             table.output(&Edge { node: out, slot: 0 }).unwrap().dims(),
             &[2, 5]
         );
+    });
+
+    crate::rstest!(shape_inference_advanced_families_derive_output, [] {
+        let mut graph = Graph::default();
+        // RouteTopK 与 logits 同形 [N,E]；k 为标量视图，不参与几何。
+        let lg = graph.add_node(def_shape(OpKind::Sqrt, &[4, 8]), Vec::new(), "lg");
+        let k = graph.add_node(def_shape(OpKind::Sqrt, &[]), Vec::new(), "k");
+        let route = graph.add_node(
+            def_shape(OpKind::RouteTopK, &[4, 8]),
+            vec![Edge { node: lg, slot: 0 }, Edge { node: k, slot: 0 }],
+            "route",
+        );
+        // Attention：q/k/v 同形，输出取 q 形。
+        let q = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 8]), Vec::new(), "q");
+        let kk = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 8]), Vec::new(), "kk");
+        let v = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 8]), Vec::new(), "v");
+        let attn = graph.add_node(
+            def_shape(OpKind::Attention, &[3, 2, 8]),
+            vec![
+                Edge { node: q, slot: 0 },
+                Edge { node: kk, slot: 0 },
+                Edge { node: v, slot: 0 },
+            ],
+            "attn",
+        );
+        // MimoGate：out_r [R,N,H]、z [N,H]，输出 [N,H]。
+        let out_r = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "out_r");
+        let z = graph.add_node(def_shape(OpKind::Sqrt, &[4, 6]), Vec::new(), "z");
+        let zproj = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "zproj");
+        let oproj = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "oproj");
+        let gate = graph.add_node(
+            def_shape(OpKind::MimoGate, &[4, 6]),
+            vec![
+                Edge { node: out_r, slot: 0 },
+                Edge { node: z, slot: 0 },
+                Edge { node: zproj, slot: 0 },
+                Edge { node: oproj, slot: 0 },
+            ],
+            "gate",
+        );
+        // MimoRankProj 展开：x [L,H,P] × w [H,R,P] → [L,R,H,P]。
+        let x3 = graph.add_node(def_shape(OpKind::Sqrt, &[5, 3, 4]), Vec::new(), "x3");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 4]), Vec::new(), "w");
+        let proj_up = graph.add_node(
+            def_shape(OpKind::MimoRankProj, &[5, 2, 3, 4]),
+            vec![Edge { node: x3, slot: 0 }, Edge { node: w, slot: 0 }],
+            "proj_up",
+        );
+        // MimoRankProj 压缩：x [L,R,H,P] × w [H,R,P] → [L,H,P]。
+        let x4 = graph.add_node(def_shape(OpKind::Sqrt, &[5, 2, 3, 4]), Vec::new(), "x4");
+        let proj_down = graph.add_node(
+            def_shape(OpKind::MimoRankProj, &[5, 3, 4]),
+            vec![Edge { node: x4, slot: 0 }, Edge { node: w, slot: 0 }],
+            "proj_down",
+        );
+        // SsmScan：与 x 同形（3D）。
+        let sx = graph.add_node(def_shape(OpKind::Sqrt, &[5, 2, 3]), Vec::new(), "sx");
+        let ssm = graph.add_node(
+            def_shape(OpKind::SsmScan, &[5, 2, 3]),
+            vec![Edge { node: sx, slot: 0 }],
+            "ssm",
+        );
+        graph.set_outputs(vec![
+            Edge { node: route, slot: 0 },
+            Edge { node: attn, slot: 0 },
+            Edge { node: gate, slot: 0 },
+            Edge { node: proj_up, slot: 0 },
+            Edge { node: proj_down, slot: 0 },
+            Edge { node: ssm, slot: 0 },
+        ]);
+
+        let table = infer_shapes(&graph).expect("shapes inferred");
+        let dims = |n: NodeId| table.output(&Edge { node: n, slot: 0 }).unwrap().dims().to_vec();
+        assert_eq!(dims(route), &[4, 8]);
+        assert_eq!(dims(attn), &[3, 2, 8]);
+        assert_eq!(dims(gate), &[4, 6]);
+        assert_eq!(dims(proj_up), &[5, 2, 3, 4]);
+        assert_eq!(dims(proj_down), &[5, 3, 4]);
+        assert_eq!(dims(ssm), &[5, 2, 3]);
+    });
+
+    crate::rstest!(shape_inference_advanced_families_reject_mismatch, [] {
+        // Attention：k 末维与 q/v 不一致。
+        let mut graph = Graph::default();
+        let q = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 8]), Vec::new(), "q");
+        let k = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 4]), Vec::new(), "k");
+        let v = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 8]), Vec::new(), "v");
+        let attn = graph.add_node(
+            def_shape(OpKind::Attention, &[3, 2, 8]),
+            vec![
+                Edge { node: q, slot: 0 },
+                Edge { node: k, slot: 0 },
+                Edge { node: v, slot: 0 },
+            ],
+            "attn",
+        );
+        graph.set_outputs(vec![Edge { node: attn, slot: 0 }]);
+        assert!(infer_shapes(&graph).is_err());
+
+        // MimoRankProj：x 秩为 1，非 3/4。
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[5, 4]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2, 4]), Vec::new(), "w");
+        let proj = graph.add_node(
+            def_shape(OpKind::MimoRankProj, &[5, 3, 4]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "proj",
+        );
+        graph.set_outputs(vec![Edge { node: proj, slot: 0 }]);
+        assert!(infer_shapes(&graph).is_err());
+
+        // MimoGate：z 末维与 out_r 的 H 不一致。
+        let mut graph = Graph::default();
+        let out_r = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "out_r");
+        let z = graph.add_node(def_shape(OpKind::Sqrt, &[4, 7]), Vec::new(), "z");
+        let zproj = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "zproj");
+        let oproj = graph.add_node(def_shape(OpKind::Sqrt, &[2, 4, 6]), Vec::new(), "oproj");
+        let gate = graph.add_node(
+            def_shape(OpKind::MimoGate, &[4, 6]),
+            vec![
+                Edge { node: out_r, slot: 0 },
+                Edge { node: z, slot: 0 },
+                Edge { node: zproj, slot: 0 },
+                Edge { node: oproj, slot: 0 },
+            ],
+            "gate",
+        );
+        graph.set_outputs(vec![Edge { node: gate, slot: 0 }]);
+        assert!(infer_shapes(&graph).is_err());
     });
 
     crate::rstest!(shape_inference_quantize_keeps_input_shape, [] {
