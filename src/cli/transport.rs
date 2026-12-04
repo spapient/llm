@@ -423,6 +423,18 @@ impl GenerateResponse {
             cur.pos(),
         ))
     }
+
+    /// 编码为出站 JSON 响应体：`request_id/tokens/text/finished`，tokens 为数值数组。
+    pub fn encode_json(&self) -> String {
+        let tokens = Json::Arr(self.tokens.iter().map(|&t| Json::Num(t as f64)).collect());
+        let obj = Json::Obj(HashMap::from([
+            ("request_id".into(), Json::Num(self.request_id as f64)),
+            ("tokens".into(), tokens),
+            ("text".into(), Json::Str(self.text.clone())),
+            ("finished".into(), Json::Bool(self.finished)),
+        ]));
+        json::encode(&obj)
+    }
 }
 
 impl StreamChunk {
@@ -1146,6 +1158,27 @@ mod tests {
         let (decoded, consumed) = GenerateResponse::decode(&bytes).expect("decode");
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, resp);
+    });
+
+    llm::rstest!(response_json_roundtrip_preserves_fields, [] {
+        let resp = GenerateResponse {
+            request_id: 9,
+            tokens: vec![4, 5, 6],
+            text: "hello".into(),
+            finished: true,
+        };
+        let value = json::parse(&resp.encode_json()).expect("json");
+        assert_eq!(value.get("request_id").and_then(Json::as_usize), Some(9));
+        let tokens: Vec<u32> = value
+            .get("tokens")
+            .and_then(Json::as_arr)
+            .expect("tokens")
+            .iter()
+            .map(|t| t.as_usize().expect("token") as u32)
+            .collect();
+        assert_eq!(tokens, vec![4, 5, 6]);
+        assert_eq!(value.get("text").and_then(Json::as_str), Some("hello"));
+        assert!(matches!(value.get("finished"), Some(Json::Bool(true))));
     });
 
     llm::rstest!(chunk_roundtrip_preserves_token_and_finished, [] {
