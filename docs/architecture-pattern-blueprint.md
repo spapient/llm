@@ -140,19 +140,22 @@ reference 之后按候选表逐模块推进（模式见 §4）：
 |---|---|---|---|---|
 | R96 P4-1 | `train/loss.rs` | 损失门面解析收敛：域名单一事实源（`LossKind::domain()`）、回归 / 散度叶子只解析一次、配置逐项断言；`unreachable!` 4→0 | 1,344→1,304（生产代码行 737→688） | `812f002` |
 | R97 P4-2 | `prof/module.rs` | 契约对齐：`collect_parameters` 梯度槽置空、`import_grads` 跳过冻结参数、形状对账助手；骨架折叠经证伪否决 | 354→391（生产代码行 151→147，测试 +31） | `b327519` |
+| R98 P4-3 | `train/optimizer.rs` | 配置面收敛：`require(ok, owner, field, rule)` 顺序断言、快照共用捕获 `capture(kind, state, into)`、键并集由两族白名单派生；NaN 超参改拒绝 | 925→932（生产代码行 523→481，测试 +44） | `75ae73c` |
 
 `train/loss.rs`：近重复质量 252→153（同文件近重复对 9→6）。教训：首版按“规则表 + 分类解析帧”落地只减 8 行——规则表被 rustfmt 展开成 5 行一块，解析帧的结构体 + impl + 签名开销抵消了它去掉的重复；按分段实测重写后才 −40。对拍 4,249 条里 150 条差异全部是 NaN 口径修复，对应基线三处真缺陷：NaN 超参静默通过校验、NaN 温度下 `js_div` 返回 0.0 / `kl_div` 返回 NaN、`huber_grad` 对 NaN delta panic。剩余 6 对是门面 fwd / grad 骨架与“前向求和 vs 反传逐元素写入”的叶子（返回类型不同，帧化无净收益），计为保留项。
 
 `prof/module.rs`：近重复质量 122→27。三个遍历方法（`import_grads` / `import_tensors` / `load`）同形是树遍历骨架的自然形状，折成“带上下文的树折叠 + 闭包”净收益约 0 行且多一层间接，按 F8 否决，计为保留项（与 §4 对 `prof/` 的“预期减量 0、不新增平行抽象”一致）。测绘发现两处文档承诺与实现不符并按文档改实现：汇集参数集时带入层实例旧梯度（反传累加会叠加到已有梯度，手工训练环会跨步重复计梯）、`import_grads` 未保护冻结参数的梯度槽。两个模块的共同结论：先按 §1 判定是不是问题——真缺陷往往在“文档承诺 vs 实现”的缝里，而不在近重复分数高的地方。
 
+`train/optimizer.rs`：近重复质量 100→23。又一处同类缺陷：`validate` 用否定式比较（`<= 0` / `< 0`），`lr` / `eps` / `weight_decay` 为 NaN 时静默通过——与 R96 的 loss 同根，改成正向谓词后 NaN 自然被拒。**否定式数值校验全仓巡检列为 P2 欠账**（`scheduler.rs` 等同构 validate 待核）。三项“不是问题”的定性同样入档：`step` 内 `run_one` 的多行调用是 rustfmt `call_width` 的排版结果，为格式造壳助手无净收益；全仓 20 个 `from_table` 仅 4 处严格同质，声明宏收益不抵宏体量；SGD 动量首步 / AMSGrad 的 vmax 取最大时机与 PyTorch 的细微差异属公式本体（N1），不在重构范围，列 P2 欠账。rustfmt 教训（第二次）：规则表数组里超过 `call_width`（60 列）的元组会被拆成 5 行，顺序断言 + 短局部名才落得住。
+
 ### 下一批候选（蓝图后取证：近重复扫描 + 按模块生产码）
 
 | 候选 | 近重复分 | 形态 | 状态 |
 |---|---:|---|---|
-| `train/optimizer.rs` | 100 | 2×validate、2×from_table、capture_adamw~sgd | **下一批** |
-| `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54 | 跨文件 `load_shipped`（0.94） | 排队 |
+| `cli/transport.rs` ↔ `engine/tokenizer.rs` | 54 | 跨文件 `load_shipped`（0.94） | **下一批** |
 | `train/loss.rs` | 252→153 | fwd / grad 成对同形 18 组（cross_entropy_weighted~grad 0.88 等） | 已闭环 R96（−40 行，剩 6 对为保留项） |
 | `prof/module.rs` | 122→27 | `import_grads` ~ `import_tensors` ~ `load` | 已闭环 R97（契约对齐；骨架折叠否决，计为保留项） |
+| `train/optimizer.rs` | 100→23 | 2×validate、2×from_table、capture_adamw~sgd | 已闭环 R98（生产码 −42；剩两份 from_table，声明宏不成立） |
 | `device/registry.rs` / `device/driver.rs` / `profile.rs` | 198 / 70 / — | 同构度高 | 并发会话活跃区，暂避 |
 | `format/container.rs` / `storage.rs` | 105 / 67 | — | 并发会话活跃区，暂避 |
 
