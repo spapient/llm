@@ -187,7 +187,13 @@ L1 `nn/weight/format/reference/train`；L2 `device/engine/pipeline/context`；L3
 - `wire.rs`：`check_rank`（:302）/`bounded_count`（:311）内 `limits()?`。
 - `container.rs`：`storage_classes()`（:577）改 Result；调用 :992/:1077 `?`。
 
-**复核结论**：先前判"layout 非 Result trait 方法传染布局链、单轮超限"；本轮复核：`layout` 仅 3 实现 + 1 主干调用点，全在 Result 主干可上抛；`Manifest::from_bag` 是唯一非 Result 构造，经 `layout(bag)` 入口上推即可。全链一轮闭环估 120–160 行，diff ≤400 可行；动手前须补一条"覆写档非法 → 装配 Err 上抛"对拍（当前无该路径测试）。内置 SHIPPED 不变量失败仍归 A 类；:525 gguf 魔数 4 字节定长切片 expect 保留 Q1 例外。
+**R57 裁决落地（2026-12-04）：全链 Result 上推方案否决，:197 重定性 A 类不变量守卫。**
+
+- **否决依据**：传染实测 32 处 `spec(` + 17 处 `limits()` + 4 处 `layout(` ≈ 50 调用点，叠加 trait `layout` 与 `names/spec/checksum_algo/from_bag/alignment` 一串纯值 getter 签名上推，净增 LOC 为正（违 C5 重构轮净增 ≤0），diff 必超 400 行单轮上限；覆写档生产写入消费点实测为 0（`Cargo.toml:95` 默认随仓路径，CLI/engine/api 无外部 format 覆写写入，仅 `meta.rs:220` 测试夹具构造），预埋 Result 上推链属 F8"为以后用"膨胀；并与仓内两先例口径双标——`registry.rs:1336-1339` 静态装载 expect 归 A 类、`weight/config.rs:436` 装配失败 `unwrap_or_default` 回退。
+- **同构先例**：`weight/config.rs:431-438` 静态 OnceLock + `assemble(..).unwrap_or_default()`；`registry.rs:1330-1340` 静态装载三 expect 守卫随仓不变量。format 取回退默认语义不可行——`Archive:default()` 是空规格表，回退会把 panic 从 :197 挪到 :204；故采用 registry 同口径 A 类守卫。
+- **落地**：`format.rs:archive()` 补不变量边界 doc（内置 `SHIPPED` 编译期 5↔5 不变量；覆写档无生产消费点、缺失回落空档；可恢复错误在 `assemble -> Result` 层；非法覆写档对拍直连 `assemble` 不经静态缓存），:197 expect 标注 Q1 例外闸门。无签名传染、无 getter 上推、净减注释债务。
+- **触发回 Result 化的条件**：一旦生产出现外部 format 覆写档写入消费点，再改 `OnceLock<Result<Archive, FrameError>>` 并沿 stream/wire/container 主干上推（清单见上，届时按真实消费点重估传染面）。
+- 前置对拍已在位：`mod.rs:548-568` 两组非法档用例直连 `assemble(text).is_err()`。内置 SHIPPED 不变量失败仍归 A 类；:525 gguf 魔数 4 字节定长切片 expect 保留 Q1 例外。
 
 ## 7. 口径与反作弊声明
 

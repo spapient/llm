@@ -189,11 +189,22 @@ pub(super) fn assemble(overrides: &str) -> Result<Archive> {
     Ok(Archive { limits, specs })
 }
 
+/// 静态档案缓存。
+///
+/// 不变量边界（Q1 expect 例外，与 `device::registry::shipped_kernel_archive` 同口径）：
+/// 内置层 [`SHIPPED`] 经 `include_str!` 编译期嵌入，五变体 ↔ 五条登记一一对应（见
+/// [`spec`] 注释与 `format_archive_shipped_declares_every_format` 对拍），其装配是构建期
+/// 不变量；运行期覆写档当前无生产写入消费点（`Cargo.toml` 默认随仓路径，CLI/engine/api
+/// 不写外部 format 覆写档），文件缺失时 `read_to_string` 落空档，装配回到内置不变量。
+/// 可恢复的解析 / 校验错误已在 [`assemble`] 的 `Result` 层上报，非法覆写档对拍直连
+/// `assemble`（不经本静态缓存）。此处置信仅在部署期内置档案损坏时触发；一旦生产出现
+/// 外部覆写消费点，须把本缓存改 `OnceLock<Result<Archive, FrameError>>` 并沿格式主干上推。
 fn archive() -> &'static Archive {
     static ARCHIVE: OnceLock<Archive> = OnceLock::new();
     ARCHIVE.get_or_init(|| {
         let overrides =
             std::fs::read_to_string(&crate::meta::archive_paths().format).unwrap_or_default();
+        // 不变量闸门：内置档装配破裂属部署期档案损坏，非运行期可恢复输入。
         assemble(&overrides).expect("格式档案装配")
     })
 }
