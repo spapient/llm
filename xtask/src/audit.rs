@@ -43,6 +43,9 @@ struct FileReport {
     /// 目标为泛型占位（`for T` / `for Vec<T>` 等 blanket 适配）的 trait 名。
     blanket_impls: Vec<String>,
     concern_mask: u8,
+    test_code: usize,
+    string_dispatch: Vec<String>,
+    undocumented_pub: usize,
 }
 
 /// 递归收集 `.rs` 文件，排除 `target` 与 `*.gen.rs`。
@@ -83,16 +86,30 @@ fn module_of(path: &Path) -> String {
     name.strip_suffix(".rs").unwrap_or(&name).to_owned()
 }
 
-/// 切出生产段：首个 `#[cfg(test)]` 或 `mod tests` 之前的行。
-fn production_lines(lines: &[String]) -> &[String] {
-    let cut = lines
-        .iter()
-        .position(|line| {
-            line.trim_start().starts_with("#[cfg(test)]")
-                || line.trim_start().starts_with("mod tests")
-        })
-        .unwrap_or(lines.len());
-    &lines[..cut]
+/// 标记每行是否处于 `#[cfg(test)]` 段（简单括号配平）。
+///
+/// 旧口径在首个 `#[cfg(test)]` 处切掉文件尾，对"生产-测试交替"的文件（如 device/driver.rs
+/// 宏生成的各栈模块）会把测试模块之后的生产代码误判为测试，导致 L.code 漏算、string_dispatch
+/// 漏报、L.test 虚高。改为逐行括号配平，正确识别任意位置的测试段（与 scan_gaps.py 同口径；
+/// 字符串/注释内的 `{}` 参与配平，属已知近似）。
+fn test_flags(lines: &[String]) -> Vec<bool> {
+    let mut flags = vec![false; lines.len()];
+    let mut depth = 0i32;
+    let mut in_test = false;
+    let mut test_depth = 0i32;
+    for (i, line) in lines.iter().enumerate() {
+        let s = line.trim_start();
+        if !in_test && (s.starts_with("#[cfg(test)]") || s.starts_with("mod tests")) {
+            in_test = true;
+            test_depth = depth;
+        }
+        flags[i] = in_test;
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if in_test && depth <= test_depth && line.contains('}') {
+            in_test = false;
+        }
+    }
+    flags
 }
 
 /// 分类一行：blank / comment / code。
@@ -121,6 +138,130 @@ fn pub_names(line: &str, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// C2 允许 backend/dtype/op 名称分派的注册表/装配器模块（相对仓根路径）。
+const REGISTRY_FILES: &[&str] = &[
+    "src/registry.rs",
+    "src/device/registry.rs",
+    "src/nn/registry.rs",
+    "src/nn/assembly.rs",
+    "src/nn/kind.rs",
+    "src/api/dispatch.rs",
+    "src/api/contract.rs",
+    "src/prof/operator.rs",
+    "src/reference.rs",
+];
+
+/// 分派轴字符串字面量（后端 / dtype / op 名），C2 禁在注册表外 match/if 分派。
+const DISPATCH_LITERALS: &[&str] = &[
+    "cuda",
+    "musa",
+    "rocm",
+    "opencl",
+    "vulkan",
+    "sycl",
+    "metal",
+    "metal-mps",
+    "cpu",
+    "remote",
+    "f32",
+    "f16",
+    "bf16",
+    "f64",
+    "q4",
+    "q8",
+    "q4k",
+    "q6k",
+    "q8_0",
+    "q4_0",
+    "matmul",
+    "softmax",
+    "rms_norm",
+    "layer_norm",
+    "silu",
+    "gelu",
+    "argmax",
+    "embedding",
+];
+
+/// 该行是否同时含条件关键字（`==`/`!=`/`match`/`if`/`matches!`）与分派轴字符串字面量。
+fn is_dispatch_line(line: &str) -> bool {
+    let has_cond = line.contains("==")
+        || line.contains("!=")
+        || line.contains("match")
+        || line.contains("if ")
+        || line.contains("matches!");
+    has_cond
+        && DISPATCH_LITERALS
+            .iter()
+            .any(|lit| line.contains(&format!("\"{lit}\"")))
+}
+
+/// 该文件是否 `src/` 下且非注册表/装配器模块（C2 字符串分派扫描范围）。
+fn is_dispatch_scannable(path: &Path) -> bool {
+    let rel = path.display().to_string();
+    rel.starts_with("src/") && !REGISTRY_FILES.contains(&rel.as_str())
+}
+
+/// 是否 pub 项定义行（Q3 文档覆盖；含 pub/pub(..)/async/unsafe 修饰与 fn/struct/enum/trait/const/type/mod/union）。
+fn is_pub_item(line: &str) -> bool {
+    let mut t = line.trim_start();
+    let Some(rest) = t.strip_prefix("pub") else {
+        return false;
+    };
+    t = rest;
+    if t.starts_with('(') {
+        match t.find(')') {
+            Some(end) => t = &t[end + 1..],
+            None => return false,
+        }
+    }
+    t = t.trim_start();
+    for kw in ["async ", "unsafe ", "default "] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            t = rest.trim_start();
+        }
+    }
+    [
+        "fn ", "struct ", "enum ", "trait ", "const ", "type ", "mod ", "union ",
+    ]
+    .iter()
+    .any(|kw| t.starts_with(kw))
+}
+
+/// 统计生产段无文档 pub 项：向前跳过空行与 `#[...]` 属性行，最近 `///`/`#[doc`/`//!` 即 documented。
+fn undocumented_pub_count(lines: &[String], flags: &[bool]) -> usize {
+    let mut count = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if flags[i] || !is_pub_item(line) {
+            continue;
+        }
+        let mut j = i;
+        let mut documented = false;
+        while j > 0 {
+            j -= 1;
+            let t = lines[j].trim_start();
+            if t.is_empty() {
+                continue;
+            }
+            if flags[j] {
+                break; // 文档不跨测试模块查找
+            }
+            if t.starts_with("///") || t.starts_with("#[doc") || t.starts_with("//!") {
+                documented = true;
+                break;
+            }
+            if t.starts_with("#[") {
+                continue;
+            }
+            break;
+        }
+        if !documented {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// 提取 `use crate::<Module>` 首段模块名。
@@ -243,7 +384,8 @@ fn concern_mask(line: &str) -> u8 {
 fn analyze(path: &Path) -> Option<FileReport> {
     let text = std::fs::read_to_string(path).ok()?;
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let prod = production_lines(&lines);
+    let flags = test_flags(&lines);
+    let scannable = is_dispatch_scannable(path);
     let mut code = 0;
     let mut blanks = 0;
     let mut comments = 0;
@@ -257,7 +399,11 @@ fn analyze(path: &Path) -> Option<FileReport> {
     let mut prod_unwrap_expect = 0;
     let mut prod_panic = 0;
     let mut prod_unsafe = 0;
-    for line in prod {
+    let mut string_dispatch = Vec::new();
+    for (i, (line, is_test)) in lines.iter().zip(&flags).enumerate() {
+        if *is_test {
+            continue;
+        }
         let is_code = classify(line) == "code";
         match classify(line) {
             "blank" => blanks += 1,
@@ -270,6 +416,9 @@ fn analyze(path: &Path) -> Option<FileReport> {
                 count_matches(&code_line, "unwrap(") + count_matches(&code_line, "expect(");
             prod_panic += count_matches(&code_line, "panic!");
             prod_unsafe += keyword_count(&code_line, "unsafe");
+            if scannable && is_dispatch_line(line) {
+                string_dispatch.push(format!("{}:{}", path.display(), i + 1));
+            }
         }
         pub_names(line, &mut pub_items);
         use_modules(line, &mut uses);
@@ -285,6 +434,12 @@ fn analyze(path: &Path) -> Option<FileReport> {
             error_enums += 1;
         }
     }
+    let test_code = lines
+        .iter()
+        .zip(&flags)
+        .filter(|(line, is_test)| **is_test && classify(line) == "code")
+        .count();
+    let undocumented_pub = undocumented_pub_count(&lines, &flags);
     let module = module_of(path);
     Some(FileReport {
         path: path.display().to_string(),
@@ -302,6 +457,9 @@ fn analyze(path: &Path) -> Option<FileReport> {
         trait_impls,
         blanket_impls,
         concern_mask: mask,
+        test_code,
+        string_dispatch,
+        undocumented_pub,
         module,
     })
 }
@@ -406,8 +564,13 @@ fn duplication(reports: &[FileReport]) -> (usize, usize) {
             continue;
         };
         let raw: Vec<String> = text.lines().map(str::to_owned).collect();
-        let prod = production_lines(&raw);
-        let norm: Vec<String> = prod.iter().map(|line| normalize(line)).collect();
+        let flags = test_flags(&raw);
+        let norm: Vec<String> = raw
+            .iter()
+            .zip(&flags)
+            .filter(|(_, is_test)| !**is_test)
+            .map(|(line, _)| normalize(line))
+            .collect();
         for line in &norm {
             if !line.trim().is_empty() {
                 line_files
@@ -532,6 +695,12 @@ pub fn run(write: bool) -> i32 {
     let prod_panic = reports.iter().map(|r| r.prod_panic).sum::<usize>();
     let prod_unsafe = reports.iter().map(|r| r.prod_unsafe).sum::<usize>();
     let error_enum_count = reports.iter().map(|r| r.error_enums).sum::<usize>();
+    let test_code = reports.iter().map(|r| r.test_code).sum::<usize>();
+    let string_dispatch: Vec<String> = reports
+        .iter()
+        .flat_map(|r| r.string_dispatch.iter().cloned())
+        .collect();
+    let undocumented_pub = reports.iter().map(|r| r.undocumented_pub).sum::<usize>();
     let multi_concern: Vec<String> = reports
         .iter()
         .filter(|r| r.concern_mask.count_ones() >= 2)
@@ -606,6 +775,9 @@ pub fn run(write: bool) -> i32 {
         prod_panic,
         prod_unsafe,
         error_enum_count,
+        test_code,
+        string_dispatch,
+        undocumented_pub,
     );
 
     if write {
@@ -674,7 +846,16 @@ fn serde_json(
     prod_panic: usize,
     prod_unsafe: usize,
     error_enum_count: usize,
+    test_code: usize,
+    string_dispatch: Vec<String>,
+    undocumented_pub: usize,
 ) -> String {
+    let dispatch_n = string_dispatch.len();
+    let dispatch_sites = string_dispatch
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let concerns = multi_concern
         .iter()
         .map(|p| format!("\"{p}\""))
@@ -704,7 +885,7 @@ fn serde_json(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count} }}\n}}",
+        "{{\n  \"date\": \"{day}\",\n  \"L\": {{ \"files\": {files}, \"code\": {code}, \"blanks\": {blanks}, \"comments\": {comments}, \"test\": {test_code}, \"excluded_gen\": [] }},\n  \"D\": {{ \"min_lines\": 8, \"clusters\": {clusters}, \"duplicated_lines\": {duplicated}, \"duplication_pct\": {duplication_pct:.4} }},\n  \"R\": {{ \"shared_pub_lines\": {shared}, \"total_impl_lines\": {total_pub}, \"ratio\": {reuse_ratio:.4} }},\n  \"A\": {{ \"cycles\": {cycles}, \"cross_layer_refs\": {cross}, \"cross_layer_edges\": [{edges}], \"pub_items\": {pub_items}, \"string_dispatch\": {dispatch_n}, \"string_dispatch_sites\": [{dispatch_sites}], \"multi_concern_files\": [{concerns}], \"traits\": {{ \"total\": {traits_total}, \"zero_impl\": {zero_n}, \"single_impl\": {single_n}, \"zero_impl_names\": [{zero_list}], \"single_impl_names\": [{single_list}], \"blanket_impl\": {blanket_n}, \"blanket_impl_names\": [{blanket_list}] }} }},\n  \"Q\": {{ \"clippy_warnings\": null, \"coverage_pct\": null, \"prod_unwrap_expect\": {prod_unwrap_expect}, \"prod_panic\": {prod_panic}, \"prod_unsafe\": {prod_unsafe}, \"error_enum_count\": {error_enum_count}, \"undocumented_pub\": {undocumented_pub} }}\n}}",
         day = chrono_day(),
     )
 }
@@ -721,9 +902,60 @@ mod tests {
         assert_eq!(layer_of("unknown"), -1);
     });
 
-    rstest!(production_lines_cut_at_test_module, [] {
-        let lines = vec!["let a = 1;".into(), "#[cfg(test)]".into(), "mod tests {".into()];
-        assert_eq!(production_lines(&lines).len(), 1);
+    rstest!(test_flags_marks_test_region, [] {
+        let lines = vec![
+            "let a = 1;".into(),
+            "#[cfg(test)]".into(),
+            "mod tests {".into(),
+            "}".into(),
+        ];
+        let flags = test_flags(&lines);
+        assert!(!flags[0]);
+        assert!(flags[1] && flags[2]);
+    });
+
+    rstest!(test_flags_recovers_production_after_test_module, [] {
+        // 生产-测试-生产交替：测试模块闭合后的生产代码必须回到生产段（旧"首个cfg(test)切尾"口径在此切错）。
+        let lines: Vec<String> = vec![
+            "pub fn prod_a() {}".into(),
+            "#[cfg(test)]".into(),
+            "mod tests {".into(),
+            "    #[test]".into(),
+            "    fn t() { assert!(true); }".into(),
+            "}".into(),
+            "pub fn prod_b() {}".into(),
+        ];
+        let flags = test_flags(&lines);
+        assert!(!flags[0], "prod_a 是生产");
+        assert!(flags[2] && flags[4], "测试模块内是测试");
+        assert!(!flags[6], "测试模块闭合后的 prod_b 必须回到生产段");
+    });
+
+    rstest!(dispatch_line_requires_condition_and_literal, [] {
+        assert!(is_dispatch_line("if driver.name == \"cuda\" {"));
+        assert!(is_dispatch_line("match kind { \"matmul\" => 1, _ => 0 }"));
+        assert!(!is_dispatch_line("let s = \"cuda\";"));
+        assert!(!is_dispatch_line("if flag { do_it(); }"));
+    });
+
+    rstest!(pub_item_recognizes_modifiers_and_forms, [] {
+        assert!(is_pub_item("pub fn run() {"));
+        assert!(is_pub_item("pub(crate) struct Context {"));
+        assert!(is_pub_item("pub async fn serve() {"));
+        assert!(is_pub_item("pub const MAX: usize = 1;"));
+        assert!(!is_pub_item("fn private() {"));
+        assert!(!is_pub_item("pub use crate::x;"));
+    });
+
+    rstest!(undocumented_pub_skips_attributes_to_find_doc, [] {
+        let lines: Vec<String> = vec![
+            "/// documented".into(),
+            "#[derive(Clone)]".into(),
+            "pub struct A {".into(),
+            "pub struct B {".into(),
+        ];
+        let flags = vec![false; lines.len()];
+        assert_eq!(undocumented_pub_count(&lines, &flags), 1);
     });
 
     rstest!(module_of_strips_root_file_suffix, [] {
