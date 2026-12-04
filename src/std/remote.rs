@@ -641,9 +641,15 @@ fn wrap_tls(stream: TcpStream, host: &str) -> Result<Box<dyn Conn>> {
         None => {
             let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let client = ClientConfig::builder()
+            // 显式注入 ring provider，不依赖进程全局默认注册顺序；安全默认版本集含 1.2/1.3。
+            let provider = rustls::crypto::ring::default_provider();
+            let mut client = ClientConfig::builder_with_provider(provider.into())
+                .with_safe_default_protocol_versions()
+                .map_err(|err| FrameError::Format(format!("remote: tls versions {err}")))?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
+            // 本客户端为 HTTP/1.1 Range 传输，显式通告 ALPN 协议，避免协商到未实现的 h2。
+            client.alpn_protocols = vec![b"http/1.1".to_vec()];
             let arc = Arc::new(client);
             let _ = TLS_CONFIG.set(arc.clone());
             arc
