@@ -7,5 +7,5 @@ pub mod dataset;
 pub mod loader;
 
 pub use batcher::{Batch, BatchConfig};
-pub use dataset::{Dataset, VecDataset};
-pub use loader::{DataLoader, DistributedSampler};
+pub use dataset::{CursorDataset, Dataset, IterDataset, LineDataset, StreamDataset, VecDataset};
+pub use loader::{DataLoader, DistributedSampler, StreamLoader};

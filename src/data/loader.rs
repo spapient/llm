@@ -1,10 +1,11 @@
-//! 加载器：数据集 → 一轮批序列；含多 rank 分片采样器。
+//! 加载器：数据集 → 一轮批序列；含多 rank 分片采样器与流式加载器。
 //!
 //! 一轮流程：全量下标 → 分布式 rank 切片 → 确定性洗牌（种子 + epoch 派生随机流）→
 //! 定长切批 → 按批下标回取样本。洗牌可复现：同种子同 epoch 产出同序；epoch 推进换流。
+//! 流式源（无随机访问）走 [`StreamLoader`]，按序取批不落全量下标。
 
 use crate::data::batcher::{Batch, BatchConfig};
-use crate::data::dataset::Dataset;
+use crate::data::dataset::{Dataset, StreamDataset};
 use crate::std::error::{FrameError, Result};
 use crate::std::rng::{Rng, XorShift64};
 
@@ -117,6 +118,53 @@ impl<D: Dataset> DataLoader<D> {
                 })
             })
             .collect()
+    }
+}
+
+/// 流式加载器：绑定流式数据集与批配置，按序取批。批下标为全局取样序（连续区间，
+/// 自 0 递增）；流式源无随机访问，不洗牌、不分片（多机分片由上游流切分完成）。
+pub struct StreamLoader<S: StreamDataset> {
+    dataset: S,
+    config: BatchConfig,
+    seen: usize,
+}
+
+impl<S: StreamDataset> StreamLoader<S> {
+    /// 绑定流式数据集与批配置。
+    pub fn new(dataset: S, config: BatchConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            dataset,
+            config,
+            seen: 0,
+        })
+    }
+
+    /// 已产出样本总数。
+    pub fn seen(&self) -> usize {
+        self.seen
+    }
+
+    /// 取下一批（含取样序下标区间）；耗尽返回 `Ok(None)`。`drop_last` 语义与
+    /// [`BatchConfig::split`] 一致：不足一批的残批丢弃——流式样本已消费不可回退，
+    /// 丢弃即不再进入任何批。
+    pub fn batch(&mut self) -> Result<Option<Batch<S::Sample>>> {
+        let n = self.config.batch_size;
+        loop {
+            let samples = match self.dataset.next_batch(n)? {
+                Some(samples) => samples,
+                None => return Ok(None),
+            };
+            if samples.len() < n && self.config.drop_last {
+                continue;
+            }
+            let start = self.seen;
+            self.seen += samples.len();
+            return Ok(Some(Batch {
+                indices: (start..start + samples.len()).collect(),
+                samples,
+            }));
+        }
     }
 }
 
@@ -291,5 +339,67 @@ mod tests {
         let mut union: Vec<usize> = mk(0).into_iter().chain(mk(1)).collect();
         union.sort();
         assert_eq!(union, vec![0, 1, 2, 3, 4, 5]);
+    });
+
+    crate::rstest!(stream_loader_yields_indexed_batches_in_source_order, [] {
+        use crate::data::dataset::CursorDataset;
+        let ds = CursorDataset::new(VecDataset::new(vec![10i32, 20, 30, 40, 50]));
+        let cfg = BatchConfig {
+            batch_size: 2,
+            drop_last: false,
+        };
+        let mut loader = StreamLoader::new(ds, cfg).expect("stream loader");
+        let b0 = loader.batch().expect("b0").expect("some");
+        assert_eq!(b0.indices, vec![0, 1]);
+        assert_eq!(b0.samples, vec![10, 20]);
+        let b1 = loader.batch().expect("b1").expect("some");
+        assert_eq!(b1.indices, vec![2, 3]);
+        assert_eq!(b1.samples, vec![30, 40]);
+        let b2 = loader.batch().expect("b2").expect("some");
+        assert_eq!(b2.indices, vec![4]);
+        assert_eq!(b2.samples, vec![50]);
+        assert!(loader.batch().expect("done").is_none());
+        assert_eq!(loader.seen(), 5);
+    });
+
+    crate::rstest!(stream_loader_matches_memory_loader_on_same_config, [] {
+        use crate::data::dataset::{CursorDataset, VecDataset};
+        let samples = vec![1i32, 2, 3, 4, 5, 6, 7];
+        let cfg = BatchConfig {
+            batch_size: 3,
+            drop_last: false,
+        };
+        let memory = DataLoader::new(VecDataset::new(samples.clone()), cfg.clone())
+            .expect("memory loader")
+            .batches()
+            .expect("batches");
+        let mut stream = StreamLoader::new(CursorDataset::new(VecDataset::new(samples)), cfg)
+            .expect("stream loader");
+        let mut streamed = Vec::new();
+        while let Some(b) = stream.batch().expect("batch") {
+            streamed.push(b);
+        }
+        assert_eq!(memory.len(), streamed.len(), "批数一致");
+        for (m, s) in memory.iter().zip(streamed.iter()) {
+            assert_eq!(m.indices, s.indices, "取样序下标一致");
+            assert_eq!(m.samples, s.samples, "批样本一致");
+        }
+    });
+
+    crate::rstest!(stream_loader_drop_last_discards_partial_tail, [] {
+        use crate::data::dataset::CursorDataset;
+        let ds = CursorDataset::new(VecDataset::new(vec![10i32, 20, 30, 40, 50]));
+        let cfg = BatchConfig {
+            batch_size: 2,
+            drop_last: true,
+        };
+        let mut loader = StreamLoader::new(ds, cfg).expect("stream loader");
+        let mut count = 0;
+        while let Some(b) = loader.batch().expect("batch") {
+            assert_eq!(b.samples.len(), 2, "残批已丢弃");
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert_eq!(loader.seen(), 4);
     });
 }

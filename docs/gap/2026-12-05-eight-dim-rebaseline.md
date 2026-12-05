@@ -1,0 +1,141 @@
+# 八维差距体系化重测（R129 后复勘，2026-12-05）
+
+> 对象：NN 层、autodiff、优化器、调度、指标、数据集、图 IR、内核 DSL（合计权重 20）。
+> 口径：全部结论回链源码锚点（审计基线 R129 `61f5fde`：L.code=41587、L.test=26810、
+> prod_unsafe=14、untested_pub=293）；未实现能力一律标注「源码未体现」，不把提案写成事实。
+> 对标取自 vLLM / SGLang / Burn / PyTorch / TVM Relax 的公开能力面；本文为 R122 基线
+> `eight-dim-baseline.md` 的复勘版，§0-8 为现状重测、§9-10 为更新后路线、§11 沿用滚动进展。
+
+## 0. 总览评分（复勘）
+
+| 维 | 文件与行数 | 测试块 | 当前分(10) | 加权(20 分制) | 核心缺口（复勘结论） |
+| --- | --- | --- | --- | --- | --- |
+| NN 层 | nn/ 约 6.6k（basic 1294 / ssm 1655 / spec 941 / assembly 1837） | 121 | 6.5 | 2.5* | SSM 递归状态通道未接【ssm.rs:29,661】；缺 Conv/Dropout/独立 RoPE |
+| autodiff | train/autodiff.rs 327 | 5 | 4.0 | 2.5* | 自动图登记未落地（Trainer 要闭包手工交付 TrainStep）；js_div 梯度 NotImplemented |
+| 优化器 | train/optimizer.rs 1269 | 21 | 7.5 | 2.5* | R124 已落地分组+裁剪+续训；残余：Adam/RAdam/LAMB 变体 |
+| 调度 | engine/scheduler.rs 329 + train/scheduler.rs 729 | 10+14 | 7.0 | 2.5* | 服务侧无抢占（preempt 全仓 0 命中）；chunked prefill 无分块证据 |
+| 指标 | train/metric.rs 402 | 11 | 7.0 | 2.5* | R123 已落地 F1/AUC/回归门面+档案化；残余：多类扩展面 |
+| 数据集 | data/ 477 | 14 | 4.0 | 2.5* | 仅内存 VecDataset；无流式（Stream 全 data/ 0 命中） |
+| 图 IR | graph.rs 2450 | (test 内含) | 7.0 | 2.5* | 融合/内存规划仍是预留轨【graph.rs:7,441,492】 |
+| 内核 DSL | tile/ 1157 | 37 | 2.5 | 2.5* | 生产零 lowering；TileLowering 唯一实现是测试桩【dsl.rs:548】 |
+
+\* 权重维持 R122 的 20/8=2.5 均分假设，用户回填后重算。
+当前加权得分 = (0.65+0.40+0.75+0.70+0.70+0.40+0.70+0.25)×2.5 = **11.375 / 20**。
+R122 基线 10.0 → R123 指标 11.0 → R124 优化器 11.375；R125-R129 性能主线（fp 常驻/
+层间直连）为 driver/nn 边界能力，不直接计入八维（Layer trait 增 forward_resident/
+materialize 默认方法已计入 NN 维「层契约」资产，分数不升——加分须状态通道/层族补齐）。
+
+## 1. NN 层（6.5/10，维持）
+
+**复勘**：`LayerKind` 14 族不变【kind.rs:8】；装配与几何对账【spec.rs / assembly.rs】；
+`Layer` trait 在 R128/R129 增 `forward_resident` / `materialize` 默认方法与
+Sequential 分段驻留快路径【layer.rs:81,91 / basic.rs:619】——层契约完整度 +1，
+但维内缺口未动，分数维持。
+
+- P0：SSM 序列递归状态通道未接——`MambaBlock/MimoBlock` 前向返回未接状态
+  【ssm.rs:29,661,821,1345】，流式逐 token 推理的状态 carry 缺位。本维最大单项。
+- P1：无 Conv / Dropout / 独立 RoPE 层（源码未体现）。
+- P1：`LayerCore` 后端泛型轨无内置实现、无生产调用方【layer.rs:120】。
+- P2：LayerNorm 无 bias【basic.rs:389】。
+
+## 2. autodiff（4.0/10，维持）
+
+**复勘**：GradFn 手工图 + `backward`（根梯度数校验/拓扑逆序）落地【autodiff.rs:83】；
+但「层前向自动挂 adjoint、任意 Module 自动反向」仍无源码体现，Trainer 要闭包手工交付
+`TrainStep`【trainer.rs:6-8】。对标 PyTorch `loss.backward()` / Burn autodiff 落后。
+
+- P0：自动图登记（层前向同步挂 adjoint + 损失梯度接图）。
+- P1：JS 散度梯度显式 NotImplemented【loss.rs:313】。
+
+## 3. 优化器（7.5/10，维持）
+
+**复勘**：R124 已落地 `ParamGroup { names, lr_mult, weight_decay }` 档案化分组、
+`clip_grad_norm`（loss.rs:870）、`Optimizer` snapshot/restore + `Trainer::resume`。
+残余为变体覆盖：Adam / RAdam / LAMB 未覆盖（P2，源码未体现）。
+
+## 4. 调度（7.0/10，维持）
+
+**复勘**：训练侧 lr 调度器家族完整【train/scheduler.rs】；服务侧连续批三策略 + 双预算
+【engine/scheduler.rs】。抢占全仓 0 命中、chunked prefill 无分块证据——两项 P1/P2 未动。
+
+## 5. 指标（7.0/10，维持）
+
+**复勘**：R123 落地 precision/recall/f1/auc/mse/mae + `MetricConfig{top_k}` 档案化
+【metric.rs 402 行、11 测试块】。维内无新缺口；多类指标扩展面（Matthews / kappa）
+留 P2。
+
+## 6. 数据集（4.0/10）——下一轮 P0（分/行比最高）
+
+**复勘**：`Dataset` trait（按下标取样）+ `VecDataset`【dataset.rs:26】、
+`DistributedSampler`、`BatchConfig`、epoch 管理【loader.rs】。全 data/ 目录无任何
+流式字样——大数据集必须全量驻内存；文本/分词数据集未接（tokenizer 在 engine 侧，
+data 层不回引上层，文本行读取 + 上层分词组合是分层正确路径）。
+
+- P0：`StreamDataset` trait（`next_batch` 按需取批 + `len_hint` 可探测长度）+
+  `IterDataset`（迭代器包装）+ 流式 loader 入口 + 行读取数据集。
+- P1：文本/分词组合样例与训练入口接线。
+
+## 7. 图 IR（7.0/10，维持）
+
+**复勘**：Graph/Node/Edge、形状推导、PassPipeline、CSE、死分支回收、常量折叠、
+lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常量折叠/内存规划
+仍为预留轨」【graph.rs:7】仍准确（常量折叠已在 R122 更正为落地，但模块头未同步）。
+
+- P0：算子融合 pass 缺位——图 IR 与内核 DSL 的结合点，也是性能主线（bias+act 融合、
+  elementwise 链融合）。**依赖内核 DSL lowering 先落地**（融合要消费 DSL 产物）。
+- P1：内存规划 pass 缺位（lower 内仅槽位 liveness 注释【graph.rs:274】）。
+- P3：模块头文档漂移待更正。
+
+## 8. 内核 DSL（2.5/10）——最大结构性缺口，解锁图融合的前置
+
+**复勘**：TileStmt IR + 内核描述 + `TileKernel::validate` + ScheduleAnnot 注解
+【dsl.rs:1-16,200】；`impl TileLowering` 唯一出现仍在测试桩【dsl.rs:548】；
+模块头「真实内核映像/发射调度/设备执行不落地」【mod.rs:4】未变。DSL 只验证不执行，
+与参考内核 146 个手写 fn 互不相通。
+
+- P0：首个生产 `TileLowering` 后端——host/reference 闭环（DSL 描述 → lowering →
+  参考内核调用 → 对拍手写内核）。落地后图融合 pass 可直接消费。
+
+## 9. 交叉发现（更新）
+
+1. **诚实面不变**：生产 NotImplemented 仍集中在 protocol（9 处）+ std/error（2）+
+   loss（1）；八维落后以声明式缺口为主，R123-R129 未新增假实现。
+2. **依赖链重排**：R122 路线的「图 IR → DSL」顺序有误——融合消费 DSL 产物，
+   **DSL lowering 必须先于图融合**。修正为 DSL(R131) → 图融合(R132)。
+3. **R125-R129 性能主线与八维的交汇点**：无状态层 Device 端口（桥逐元素内核）同时
+   是 NN 层能力（激活/加性层设备执行）与混合链直连增益上限（R129 归因：切点往返主导
+   MUSA 增益）——列为横切 P0 候选，与 DSL lowering 竞争同一轮预算。
+4. **训练闭环断点链现状**：指标 7.0（R123）与优化器 7.5（R124）已补齐两端，
+   中间两环仍是数据集 4.0 与 autodiff 4.0——按依赖序补数据集 → autodiff 即打通
+   「真实模型端到端训练」叙事。
+5. **untested_pub 分布**（R129 审计）：src 顶层 61 / reference 40 / device 39 /
+   std 29 / weight 20 / format 17 / cli 15 / nn 10 / train 7 / graph 5——八维内
+   nn 10 项为主要可收敛存量，与能力缺口弱相关，独立口径处理。
+
+## 10. 优化轮次规划（R130 起，按「分/行比 × 依赖序」重排）
+
+| 轮 | 目标 | 动作要点 | 预期分变化 |
+| --- | --- | --- | --- |
+| R130 | 数据集流式化 | StreamDataset trait + IterDataset + 行读取数据集 + 流式 loader 入口 + 对拍 | 4.0→6.0 |
+| R131 | DSL lowering | TileLowering 首个生产后端（host/reference）闭环 + 对拍手写内核 | 2.5→5.5 |
+| R132 | 图 IR 融合 | elementwise 链 / bias+act 融合最小集（消费 DSL 产物）+ 内存规划 pass + 模块头更正 | 7.0→8.0 |
+| R133 | NN 递归状态 | SSM 状态通道跨调用 carry 接口 + 流式逐 token 对拍 | 6.5→7.5 |
+| R134 | autodiff 自动登记 | 层前向同步挂 adjoint + js_div 梯度补齐 + Trainer 无缝反向 | 4.0→6.0 |
+| R135 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
+| R136 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
+
+每轮按既有宪法跑：fmt/clippy 净、lib/bin/testkit 门禁全绿、审计快照归档、涉及设备 /
+桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20。
+
+## 11. 更正与轮次进展（滚动更新）
+
+沿用 `eight-dim-baseline.md` §11（#correction、R123 指标 3.0→7.0、R124 优化器
+6.0→7.5）。本文起新轮次在此滚动追加。
+
+**R130 落地（数据集 4.0 → 6.0）**
+- `dataset.rs`：`StreamDataset` trait（`next_batch` 按序取批 + `len_hint`）+
+  `IterDataset`（迭代器升级，taken 计数）+ `CursorDataset`（内存 Dataset 惰性游标）+
+  `LineDataset`（逐行 String，剥 CRLF）。
+- `loader.rs`：`StreamLoader`（批下标=全局取样序，drop_last 残批丢弃与切批语义一致）。
+- 对拍 8 块（含 StreamLoader vs DataLoader 逐批三对齐）。lib 1196→1204。
+- 审计：L.code 41587→41755、L.test 26810→26943、prod_unsafe 14 不变。加权 11.375 → 11.875 / 20。
