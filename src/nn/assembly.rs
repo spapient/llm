@@ -685,20 +685,7 @@ mod tests {
     });
 
     crate::rstest!(stack_spec_generates_n_layer_tree_and_validates, [] {
-        let arch = MambaArch {
-            d_model: 8,
-            d_state: 4,
-            heads: 2,
-            rank: 2,
-            kernel: 0,
-            vocab: 32,
-            layers: 3,
-            intermediate: 12,
-            expand: 1,
-            headdim: 4,
-            ngroups: 1,
-            rope_fraction: 0.5,
-        };
+        let arch = mini_arch(32, 3);
         let spec = stack_spec(&arch);
         spec.validate().expect("stack spec valid");
         // embedding + 3×mamba_layer + final_norm + unembed
@@ -712,6 +699,24 @@ mod tests {
         let layer = &spec.children[1];
         assert_eq!(layer.children.len(), 4);
     });
+
+    /// 小型 Mamba 几何档案：八维模型、单组、SSM 小核；仅词表与层数可变。
+    fn mini_arch(vocab: usize, layers: usize) -> MambaArch {
+        MambaArch {
+            d_model: 8,
+            d_state: 4,
+            heads: 2,
+            rank: 2,
+            kernel: 0,
+            vocab,
+            layers,
+            intermediate: 12,
+            expand: 1,
+            headdim: 4,
+            ngroups: 1,
+            rope_fraction: 0.5,
+        }
+    }
 
     /// 测试档案构造：families 置空的多处 `NnArchive` 样板收敛。
     fn archive_from(layers: Vec<LayerSpec>) -> NnArchive {
@@ -793,20 +798,7 @@ mod tests {
     crate::rstest!(stack_spec_assembles_full_tree_from_weight_bag, [] {
         // 小几何单层栈：embedding → mamba_layer(norm1/block/norm2/mlp) → final_norm → unembed。
         // 整树经 `assemble` 递归装配：点分路径解析、形状对账、各子层工厂 build 全链路打通。
-        let arch = MambaArch {
-            d_model: 8,
-            d_state: 4,
-            heads: 2,
-            rank: 2,
-            kernel: 0,
-            vocab: 16,
-            layers: 1,
-            intermediate: 12,
-            expand: 1,
-            headdim: 4,
-            ngroups: 1,
-            rope_fraction: 0.5,
-        };
+        let arch = mini_arch(16, 1);
         let spec = stack_spec(&arch);
         spec.validate().expect("stack spec valid");
         let bag = bag_from_spec(&spec);
@@ -846,20 +838,7 @@ mod tests {
     crate::rstest!(archive_assembles_full_tree_from_stack_spec, [] {
         // 整树蓝图包入档案门面：与直连 `assemble` 轨对账，验证族门控 / 默认属性合并 / 递归
         // 装配在完整 Mamba 树上等价于直连入口，档案门面不单限叶子级条目。
-        let arch = MambaArch {
-            d_model: 8,
-            d_state: 4,
-            heads: 2,
-            rank: 2,
-            kernel: 0,
-            vocab: 16,
-            layers: 1,
-            intermediate: 12,
-            expand: 1,
-            headdim: 4,
-            ngroups: 1,
-            rope_fraction: 0.5,
-        };
+        let arch = mini_arch(16, 1);
         let spec = stack_spec(&arch);
         let bag = bag_from_spec(&spec);
         let archive = archive_from(vec![spec]);
@@ -885,20 +864,7 @@ mod tests {
         // 上游 torch 口径袋（名字 / 形状对齐 mamba3-mimo 模板，小几何缩放），经
         // naming（前缀剥离 / 段改名 / 段重排）→ adapter（转置 / fc1 一对多切片）回路后，
         // 按仓内蓝图路径整树装配，形状零错配。CI 不引用本机模型路径，几何由超参推导。
-        let arch = MambaArch {
-            d_model: 8,
-            d_state: 4,
-            heads: 2,
-            rank: 2,
-            kernel: 0,
-            vocab: 16,
-            layers: 1,
-            intermediate: 12,
-            expand: 1,
-            headdim: 4,
-            ngroups: 1,
-            rope_fraction: 0.5,
-        };
+        let arch = mini_arch(16, 1);
 
         let slots = [
             "dt_bias", "D", "B_bias", "C_bias", "mimo_x", "mimo_z", "mimo_o", "B_norm",
@@ -1279,20 +1245,7 @@ mod tests {
 
     crate::rstest!(mimo_mixer_assembles_nine_slots_and_exports_tree, [] {
         // 小几何：d_model 8 / expand 1 / headdim 4 → nheads 2；rank 2 / d_state 4 / rope 1。
-        let arch = MambaArch {
-            d_model: 8,
-            d_state: 4,
-            heads: 2,
-            rank: 2,
-            kernel: 0,
-            vocab: 16,
-            layers: 1,
-            intermediate: 12,
-            expand: 1,
-            headdim: 4,
-            ngroups: 1,
-            rope_fraction: 0.5,
-        };
+        let arch = mini_arch(16, 1);
         let spec = mamba_mixer_spec("mixer", &arch);
         spec.validate().expect("mimo spec valid");
 
@@ -1367,20 +1320,7 @@ mod tests {
 
     crate::rstest!(mimo_block_spec_carries_eight_proj_splits, [] {
         // 小几何：d_model 8 / expand 1 / headdim 4 → nheads 2；rank 2 / d_state 4 / rope 1。
-        let arch = MambaArch {
-            d_model: 8,
-            d_state: 4,
-            heads: 2,
-            rank: 2,
-            kernel: 0,
-            vocab: 16,
-            layers: 1,
-            intermediate: 12,
-            expand: 1,
-            headdim: 4,
-            ngroups: 1,
-            rope_fraction: 0.5,
-        };
+        let arch = mini_arch(16, 1);
         let spec = mamba_block_spec("block", &arch);
         spec.validate().expect("mimo block spec valid");
 
