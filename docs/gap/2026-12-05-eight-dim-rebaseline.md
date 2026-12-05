@@ -139,3 +139,16 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 - `loader.rs`：`StreamLoader`（批下标=全局取样序，drop_last 残批丢弃与切批语义一致）。
 - 对拍 8 块（含 StreamLoader vs DataLoader 逐批三对齐）。lib 1196→1204。
 - 审计：L.code 41587→41755、L.test 26810→26943、prod_unsafe 14 不变。加权 11.375 → 11.875 / 20。
+
+**R131 落地（内核 DSL 2.5 → 5.5）**
+- `tile/host.rs`：首个生产 `TileLowering` 实现 `ReferenceTileLowering`（target=native，
+  lower = validate + 编码自描述字节码）+ `TileProgram` 宿主解释器（load 解码良构复核，
+  run 逐语句执行，f32）：Gemm 复用 `reference::host::matmul`（累加语义）、Reduce 沿轴
+  原地归约（行主序跨步）、Compute 映射参考激活/二元算子（未支持算子诚实拒绝）、
+  Parallel/Pipelined 顺序解释。
+- codec 手写定宽 u32 小端（无 serde）：malformed（坏 tag/坏 kind/坏 utf8/截断/尾余）全拒绝。
+- 对拍 9 块：blob 全变体 roundtrip、malformed 拒绝、Gemm e2e、流水累加、Reduce 沿轴、
+  Gemm→Silu 链、不支持算子/框架不符/输入数不符拒绝。tile 测试 37→46。
+- 审计：L.code 41755→42424、L.test 26943→27216、prod_unsafe 14 不变（快照含并发会话
+  在途增量）。纯主机路径，真机不需重测。加权 11.875 → 12.375 / 20。
+- 依赖序兑现：DSL 从此「描述 → 执行 → 对拍」闭环，R132 图融合 pass 消费其产物。
