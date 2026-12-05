@@ -838,13 +838,18 @@ mod tests {
         assert_eq!(decoded.body.len(), 4);
     });
 
-    llm::rstest!(http_response_roundtrip_preserves_status_reason_body, [] {
-        let resp = HttpResponse {
+    /// 200 响应夹具：三处同构 `HttpResponse` 构造收敛。
+    fn ok_response(body: Vec<u8>) -> HttpResponse {
+        HttpResponse {
             status: 200,
             reason: "OK".into(),
             headers: Vec::new(),
-            body: vec![9, 8, 7],
-        };
+            body,
+        }
+    }
+
+    llm::rstest!(http_response_roundtrip_preserves_status_reason_body, [] {
+        let resp = ok_response(vec![9, 8, 7]);
         let bytes = resp.encode();
         let (decoded, consumed) = HttpResponse::decode(&bytes).expect("decode");
         assert_eq!(consumed, bytes.len());
@@ -862,13 +867,7 @@ mod tests {
         bytes[..3].copy_from_slice(b"FOO");
         assert!(HttpRequest::decode(&bytes).is_err());
 
-        let mut resp = HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            headers: Vec::new(),
-            body: Vec::new(),
-        }
-        .encode();
+        let mut resp = ok_response(Vec::new()).encode();
         resp[9..12].copy_from_slice(b"abc");
         assert!(HttpResponse::decode(&resp).is_err());
 
@@ -895,12 +894,7 @@ mod tests {
         let (received, _) = HttpRequest::decode(&buf[..n]).expect("decode");
         assert_eq!(received, req);
 
-        let resp = HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            headers: Vec::new(),
-            body: b"pong".to_vec(),
-        };
+        let resp = ok_response(b"pong".to_vec());
         server.write_all(&resp.encode()).expect("write");
         let n = client.read(&mut buf).expect("read");
         let (reply, _) = HttpResponse::decode(&buf[..n]).expect("decode");

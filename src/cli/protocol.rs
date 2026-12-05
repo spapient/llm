@@ -554,12 +554,17 @@ mod tests {
         TensorView::contiguous(storage, Shape::new(dims)).expect("view")
     }
 
+    /// 双 rank 输入夹具：rank0 [1,2]、rank1 [3,4]，四处同构收敛。
+    fn rank_x(rank: u32) -> TensorView {
+        match rank {
+            0 => fixture_f32(&[2], &[1.0, 2.0]),
+            _ => fixture_f32(&[2], &[3.0, 4.0]),
+        }
+    }
+
     llm::rstest!(local_all_reduce_sums_across_two_ranks, [] {
         let outs = parallel_world(2, |rank, c| {
-            let x = match rank {
-                0 => fixture_f32(&[2], &[1.0, 2.0]),
-                _ => fixture_f32(&[2], &[3.0, 4.0]),
-            };
+            let x = rank_x(rank);
             c.all_reduce(&x, ReduceOp::Sum).expect("all_reduce")
         });
         for out in &outs {
@@ -589,10 +594,7 @@ mod tests {
 
     llm::rstest!(local_all_gather_concats_rank_order, [] {
         let outs = parallel_world(2, |rank, c| {
-            let x = match rank {
-                0 => fixture_f32(&[2], &[1.0, 2.0]),
-                _ => fixture_f32(&[2], &[3.0, 4.0]),
-            };
+            let x = rank_x(rank);
             c.all_gather(&x, 0).expect("gather")
         });
         for out in &outs {
