@@ -869,7 +869,7 @@ macro_rules! native_stack {
         $(, parity = (
             $p_tp:ident, $p_pipe:ident, $p_stress:ident,
             $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident,
-            $p_fpm:ident, $p_lrg:ident, $p_swp:ident
+            $p_fpm:ident, $p_lrg:ident, $p_swp:ident, $p_ndv:ident
         ))?
     ) => {
         fn archive() -> crate::device::KernelArchive {
@@ -918,6 +918,7 @@ macro_rules! native_stack {
                     fp_resident_model_parity = $p_fpm,
                     fp_resident_large_parity = $p_lrg,
                     fp_resident_kernel_sweep = $p_swp,
+                    fp_resident_device_chain_parity = $p_ndv,
                 ),
                 // 常驻对拍四组合（W-4 常驻 / W-5 f16 / W-6 列并行）：f32 容差取 tol，f16 固定相对容差 5e-2
                 //（hgemm 口径）；列并行项在本栈不足两张卡时跳过。
@@ -1042,7 +1043,7 @@ mod libload {
     feature = "opencl",
     feature = "vulkan"
 ))]
-mod native {
+pub(crate) mod native {
     // ── 原生桥通用引擎：配置内嵌源码 → 运行期编译 → dlopen → 统一 C ABI 契约 ──────
     //
     // Metal(MPS) / SYCL(oneMKL) 这类「厂商库没有 C ABI」的后端，把厂商调用写进各自
@@ -1527,7 +1528,7 @@ mod native {
         /// 首版不挂 `Drop` 回收（契约 6.3：悬挂 / 重复 free 风险），由内核路径在各出口显式
         /// [`release`](Self::release)；`release` 幂等，置负句柄防重复释放。句柄独占、不派生
         /// `Clone`，避免两处持有同一登记表索引。
-        struct DevBuf {
+        pub(crate) struct DevBuf {
             index: i64,
             bytes: usize,
             free: Option<FnFree>,
@@ -1538,7 +1539,7 @@ mod native {
         impl DevBuf {
             /// 经桥分配 `bytes` 字节的 Shared 缓冲；缺 `alloc`/上下行符号返回 `Ok(None)` 走主机降级
             /// 路径，桥返回负索引记 `Err`，不标设备缓冲已接通。
-            fn alloc(bridge: &Bridge, bytes: usize) -> Result<Option<Self>> {
+            pub(crate) fn alloc(bridge: &Bridge, bytes: usize) -> Result<Option<Self>> {
                 let (Some(alloc), Some(upload), Some(download)) =
                     (bridge.alloc, bridge.upload, bridge.download)
                 else {
@@ -1559,7 +1560,7 @@ mod native {
             }
 
             /// host → device；`src` 字节数须与分配长度一致，否则记形状错误。
-            fn upload(&self, src: &[u8]) -> Result<()> {
+            pub(crate) fn upload(&self, src: &[u8]) -> Result<()> {
                 let Some(upload) = self.upload else {
                     return Err(FrameError::InvalidState("native: llm_upload absent".into()));
                 };
@@ -1575,7 +1576,7 @@ mod native {
             }
 
             /// device → host；`dst` 字节数须与分配长度一致，否则记形状错误。
-            fn download(&self, dst: &mut [u8]) -> Result<()> {
+            pub(crate) fn download(&self, dst: &mut [u8]) -> Result<()> {
                 let Some(download) = self.download else {
                     return Err(FrameError::InvalidState(
                         "native: llm_download absent".into(),
@@ -1593,7 +1594,7 @@ mod native {
             }
 
             /// 登记表索引（供索引内核按句柄取设备缓冲）。
-            fn index(&self) -> i64 {
+            pub(crate) fn index(&self) -> i64 {
                 self.index
             }
 
@@ -1605,7 +1606,7 @@ mod native {
             }
 
             /// 幂等回收：仅释放非负句柄，随后置 `-1` 防重复 free。
-            fn release(&mut self) {
+            pub(crate) fn release(&mut self) {
                 if self.index >= 0 {
                     if let Some(free) = self.free {
                         // SAFETY: 索引为本句柄 alloc 得到且非负，每个出口至多回收一次。
@@ -2908,7 +2909,8 @@ mod cuda {
                 cuda_tensor_parallel_two_cards, cuda_pipeline_two_cards, cuda_parallel_stress_two_cards,
                 cuda_resident_matmul_parity, cuda_hgemm_resident_parity, cuda_sharded_resident_parity,
                 cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity,
-                cuda_fp_resident_model_parity, cuda_fp_resident_large_parity, cuda_fp_resident_kernel_sweep
+                cuda_fp_resident_model_parity, cuda_fp_resident_large_parity, cuda_fp_resident_kernel_sweep,
+                cuda_fp_resident_device_chain_parity
             )
         }
     }
@@ -2959,7 +2961,8 @@ mod musa {
                 musa_tensor_parallel_two_cards, musa_pipeline_two_cards, musa_parallel_stress_two_cards,
                 musa_resident_matmul_parity, musa_hgemm_resident_parity, musa_sharded_resident_parity,
                 musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity,
-                musa_fp_resident_model_parity, musa_fp_resident_large_parity, musa_fp_resident_kernel_sweep
+                musa_fp_resident_model_parity, musa_fp_resident_large_parity, musa_fp_resident_kernel_sweep,
+                musa_fp_resident_device_chain_parity
             )
         }
     }
@@ -4690,6 +4693,123 @@ mod vendor_test {
                 t_stateless / t_resident
             );
         }
+    }
+
+    /// 层间激活 host 往返取证（R127）：双核链 `z = (x·w1)·w2` 在 4096 级权重下对比
+    /// ①直连轨——`sgemm_idx(a,b1,c1)` 后 `c1` 不落 host 直接作第二层 A；②往返轨——
+    /// 每层 `c.download` 回 host 再 `upload`（现 `forward_impl` 行为）。首层 `c1` 单层
+    /// 对 CPU oracle（链长 1 无传播放大），两轨 `c2` 互对。直接走桥原语，不动生产接口。
+    #[cfg(any(
+        feature = "metal",
+        feature = "sycl",
+        feature = "cuda",
+        feature = "musa",
+        feature = "opencl",
+        feature = "vulkan"
+    ))]
+    pub(crate) fn fp_resident_device_chain_parity(vendor: &str, _archive: KernelArchive, tol: f32) {
+        use super::native::vendor::DevBuf;
+        use crate::storage::{slice_as_bytes, slice_as_bytes_mut};
+        let Some(ctx) = super::native::ctx(match vendor {
+            "nvidia" => "cuda",
+            "mthreads" => "musa",
+            _ => return,
+        }) else {
+            eprintln!("[fp-nodev] {vendor}: 无桥，跳过");
+            return;
+        };
+        let bridge = ctx.bridge.clone();
+        bridge.bind(0);
+        const K: usize = 4096;
+        const BYTES_K: usize = K * K * 4;
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let w1 = signal(K * K, 1);
+        let w2 = signal(K * K, 2);
+        let mut b1 = DevBuf::alloc(&bridge, BYTES_K)
+            .expect("alloc b1")
+            .expect("b1 buffers");
+        let mut b2 = DevBuf::alloc(&bridge, BYTES_K)
+            .expect("alloc b2")
+            .expect("b2 buffers");
+        b1.upload(slice_as_bytes(&w1)).expect("upload w1");
+        b2.upload(slice_as_bytes(&w2)).expect("upload w2");
+        let rounds = rounds();
+        for m in [1usize, 16, 64] {
+            let x = signal(m * K, 7);
+            let mut a = DevBuf::alloc(&bridge, m * K * 4)
+                .expect("alloc a")
+                .expect("a buffers");
+            let mut c1 = DevBuf::alloc(&bridge, m * K * 4)
+                .expect("alloc c1")
+                .expect("c1 buffers");
+            let mut c2 = DevBuf::alloc(&bridge, m * K * 4)
+                .expect("alloc c2")
+                .expect("c2 buffers");
+            a.upload(slice_as_bytes(&x)).expect("upload x");
+            let anchor = read_view::<f32>(&reference_matmul(
+                &[
+                    view(card0.clone(), &[m, K], &x),
+                    view(card0.clone(), &[K, K], &w1),
+                ],
+                &[m, K],
+            ))
+            .expect("read anchor")
+            .elems;
+            // 直连轨：c1 不落 host，直接作第二层 A。
+            let direct = |c1: &DevBuf, c2: &DevBuf| {
+                bridge
+                    .sgemm_idx(m, K, K, a.index(), b1.index(), c1.index())
+                    .expect("first gemm");
+                bridge
+                    .sgemm_idx(m, K, K, c1.index(), b2.index(), c2.index())
+                    .expect("second gemm");
+            };
+            // 往返轨：与 forward_impl 同口径——每层 download 回 host 再 upload。
+            let roundtrip = |c1: &DevBuf, c2: &DevBuf| {
+                let mut mid = vec![0f32; m * K];
+                bridge
+                    .sgemm_idx(m, K, K, a.index(), b1.index(), c1.index())
+                    .expect("first gemm");
+                c1.download(slice_as_bytes_mut(&mut mid))
+                    .expect("mid download");
+                c1.upload(slice_as_bytes(&mid)).expect("mid upload");
+                bridge
+                    .sgemm_idx(m, K, K, c1.index(), b2.index(), c2.index())
+                    .expect("second gemm");
+            };
+            direct(&c1, &c2);
+            let mut out = vec![0f32; m * K];
+            c2.download(slice_as_bytes_mut(&mut out))
+                .expect("direct download");
+            let direct_out = out.clone();
+            roundtrip(&c1, &c2);
+            c2.download(slice_as_bytes_mut(&mut out))
+                .expect("roundtrip download");
+            close(&out, &direct_out, tol, "fp nodev chain c2 双轨");
+            let mut first = vec![0f32; m * K];
+            c1.download(slice_as_bytes_mut(&mut first))
+                .expect("first download");
+            close(&first, &anchor, tol, "fp nodev chain c1 oracle");
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(direct(&c1, &c2));
+            }
+            let t_direct = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(roundtrip(&c1, &c2));
+            }
+            let t_roundtrip = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            eprintln!(
+                "[fp-nodev] vendor={vendor} seq={m} chain=2x{K}x{K} direct={t_direct:.0}us roundtrip={t_roundtrip:.0}us speedup={:.2}x rounds={rounds}",
+                t_roundtrip / t_direct
+            );
+            a.release();
+            c1.release();
+            c2.release();
+        }
+        b1.release();
+        b2.release();
     }
 }
 
