@@ -1038,13 +1038,21 @@
       "driver": "FnHgemmIdx + Bridge::hgemm_idx + bind f16 分支 + forward_f16 + f16_elems（类型化零拷贝）",
       "parity": "hgemm_resident_parity f16 vs f32 oracle 容差 5e-2 ×8 轮；win/A3000 通过（2 形状）",
       "regression": "win 桥四件套全过（hgemm 无状态/resident/sharded/linear），sgemm_idx 无回归",
-      "pending": "nmb2/sha1 云主机断连（seetacloud 拒连），恢复后补 musa 对拍与 f16 常驻基准",
       "sha1_bench": {
         "m1": "549us (f32 1042us, 1.90x)",
         "m16": "572us (f32 1108us, 1.94x)",
         "m64": "706us (f32 1498us, 2.12x)",
         "m1024": "1063us (f32 2119us, 1.99x)",
         "linear_f16": "M=1 549us 与 driver 档一致无回退",
+        "date": "2026-12-05"
+      },
+      "win_bench": {
+        "m1": "186us (f32 239us, 1.29x)",
+        "m16": "228us (f32 374us, 1.64x)",
+        "m64": "293us (f32 1088us, 3.71x)",
+        "m1024": "764us (f32 2449us, 3.21x)",
+        "linear_f16_m1": "158us",
+        "note": "nmb2 已下线，CUDA 双卡线不再维护",
         "date": "2026-12-05"
       }
     },

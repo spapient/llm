@@ -1,6 +1,6 @@
 # 权重常驻显存 · 内核层绑定契约设计（Weight-Resident Kernel）
 
-状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5 f16 常驻已落地（`4a5bbcb`+`a07151f`：桥补 `llm_hgemm_idx` + bind/forward f16 分支，win/A3000 + sha1/MUSA 对拍已过、sha1 基准全档位 ~2×，见 §6.5；nmb2 待恢复后补验）；P2 取证已闭环（deep-dive §8.2：sha1 D2H 字节线性主导、桥侧不可消、f16 即最优解）。
+状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5 f16 常驻已落地（`4a5bbcb`+`a07151f`：桥补 `llm_hgemm_idx` + bind/forward f16 分支，win/A3000 + sha1/MUSA 对拍已过、sha1 基准全档位 ~2×，见 §6.5；win 补验已过（基准见 §6.5））；P2 取证已闭环（deep-dive §8.2：sha1 D2H 字节线性主导、桥侧不可消、f16 即最优解）。
 
 范围：本文只补“内核如何复用一份已上传的权重缓冲”这一块。Storage 接缝、设备缓冲分配/拷贝/释放原语、内存池簿籍不在本文，见既有文档 `device-storage-resident-design.md`（ADR-S-001…S-006，P2-1…P2-4）与 `phase2-a1-s3a-device-buffer-plan.md`（定稿 A，`DevBuf` / `llm_sgemm_idx`）。
 
@@ -211,6 +211,18 @@ P1（A/C 缓冲复用池 + 常驻 worker 线程）落地后 TP2 常驻 vs 单卡
   全档位 ~2×，根因 D2H 字节线性主导（sha1 小尺寸段 ~16 GB/s、大尺寸段 ~2.4 GB/s），
   f16 减半 D2H 字节即全档收益；线性层生产路径与 driver 档一致（M=1 549 µs，无回退）。
   修正 P2 取证「固定 ~1ms 地板」表述（见 deep-dive §8.2）：无固定项，各尺寸段均字节线性。
+- **win/A3000 f16 常驻基准**（release，同机对照）：
+
+  | 形状 | f32 常驻 | f16 常驻 | 比值 |
+  | --- | --- | --- | --- |
+  | M=1/4096² | 239 µs | 186 µs | 1.29× |
+  | M=16 | 374 µs | 228 µs | 1.64× |
+  | M=64 | 1088 µs | 293 µs | 3.71× |
+  | 1024³ | 2449 µs | 764 µs | 3.21× |
+
+  f16 收益随 M 增大（1.29×→3.71×）：小尺寸档搬运占比低，大尺寸档 gemm f16 加速与
+  搬运减半叠加；线性层 M=1 158 µs 优于 driver 档（186 µs，层路径无中间物化）。
+  nmb2 已下线，CUDA 双卡线不再维护。
 
 ## 7. 风险与缓解
 
