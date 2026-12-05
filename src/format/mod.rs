@@ -1032,6 +1032,14 @@ mod tests {
 
     // ── 多分片 routing 门面 ──
 
+    /// 双分片测试索引夹具：清单登记 a.l2mf / b.l2mf，写回 `model.index.json` 路径。
+    fn write_index(dir: &std::path::Path) -> std::path::PathBuf {
+        let index = dir.join("model.index.json");
+        std::fs::write(&index, br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#)
+            .expect("index");
+        index
+    }
+
     fn shard_pack_dir(tag: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("llm-shard-pack-{}-{}", tag, std::process::id()));
@@ -1066,12 +1074,7 @@ mod tests {
         let dir = shard_pack_dir("full");
         write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
         write_shard(&dir, "b.l2mf", &[("w.b", &[2.0, 3.0])]);
-        let index = dir.join("model.index.json");
-        std::fs::write(
-            &index,
-            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
-        )
-        .expect("index");
+        let index = write_index(&dir);
 
         let merged = read_shard_pack(&index).expect("merge pack");
         assert_eq!(merged.format(), FormatKind::L2m);
@@ -1091,12 +1094,7 @@ mod tests {
         let dir = shard_pack_dir("lazy");
         write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
         write_shard(&dir, "b.l2mf", &[("w.b", &[2.0, 3.0])]);
-        let index = dir.join("model.index.json");
-        std::fs::write(
-            &index,
-            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
-        )
-        .expect("index");
+        let index = write_index(&dir);
 
         let mut merged = read_lazy_shard_pack(&index).expect("lazy pack");
         assert_eq!(merged.entry_count(), 2);
@@ -1123,12 +1121,7 @@ mod tests {
             "b.l2mf",
             &[("w.b", &[2.0]), ("w.extra", &[3.0])],
         );
-        let index = dir.join("model.index.json");
-        std::fs::write(
-            &index,
-            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
-        )
-        .expect("index");
+        let index = write_index(&dir);
         assert!(read_shard_pack(&index).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     });
@@ -1138,12 +1131,7 @@ mod tests {
         let dir = shard_pack_dir("missing");
         write_shard(&dir, "a.l2mf", &[("w.a", &[1.0])]);
         // 清单登记 b.l2mf，但该分片未落盘。
-        let index = dir.join("model.index.json");
-        std::fs::write(
-            &index,
-            br#"{"weight_map":{"w.a":"a.l2mf","w.b":"b.l2mf"}}"#,
-        )
-        .expect("index");
+        let index = write_index(&dir);
         assert!(read_shard_pack(&index).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     });

@@ -282,6 +282,18 @@ impl Engine {
 }
 #[cfg(test)]
 mod tests {
+    /// 测试 KV 管理器夹具：块 4、8 块、单层单头 dim1 f32——六处样本同构收敛。
+    fn fixture_kv() -> PagedKvManager {
+        PagedKvManager::new(PagedKvConfig {
+            block_size: 4,
+            num_blocks: 8,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 1,
+            dtype: DType::F32,
+        })
+    }
+
     use super::*;
     use crate::dtype::DType;
     use crate::engine::model::Model;
@@ -366,14 +378,7 @@ mod tests {
     }
 
     fn test_engine() -> Engine {
-        let kv = PagedKvManager::new(PagedKvConfig {
-            block_size: 4,
-            num_blocks: 8,
-            num_layers: 1,
-            num_kv_heads: 1,
-            head_dim: 1,
-            dtype: DType::F32,
-        });
+        let kv = fixture_kv();
         Engine::new(
             EngineConfig::default(),
             kv,
@@ -426,14 +431,7 @@ mod tests {
     });
 
     crate::rstest!(engine_loop_stops_at_eos_token, [] {
-        let kv = PagedKvManager::new(PagedKvConfig {
-            block_size: 4,
-            num_blocks: 8,
-            num_layers: 1,
-            num_kv_heads: 1,
-            head_dim: 1,
-            dtype: DType::F32,
-        });
+        let kv = fixture_kv();
         let mut engine = Engine::new(
             EngineConfig::default(),
             kv,
@@ -462,14 +460,7 @@ mod tests {
         }
         .build()
         .expect("tokenizer");
-        let kv = PagedKvManager::new(PagedKvConfig {
-            block_size: 4,
-            num_blocks: 8,
-            num_layers: 1,
-            num_kv_heads: 1,
-            head_dim: 1,
-            dtype: DType::F32,
-        });
+        let kv = fixture_kv();
         let mut engine = Engine::new(
             EngineConfig::default(),
             kv,
@@ -501,14 +492,7 @@ mod tests {
             max_batch_size: 7,
             ..EngineConfig::default()
         };
-        let kv = PagedKvManager::new(PagedKvConfig {
-            block_size: 4,
-            num_blocks: 8,
-            num_kv_heads: 1,
-            head_dim: 1,
-            num_layers: 1,
-            dtype: DType::F32,
-        });
+        let kv = fixture_kv();
         let engine = Engine::new(
             config,
             kv,
@@ -556,14 +540,7 @@ mod tests {
     });
 
     crate::rstest!(step_propagates_model_forward_error, [] {
-        let kv = PagedKvManager::new(PagedKvConfig {
-            block_size: 4,
-            num_blocks: 8,
-            num_layers: 1,
-            num_kv_heads: 1,
-            head_dim: 1,
-            dtype: DType::F32,
-        });
+        let kv = fixture_kv();
         let mut engine = Engine::new(
             EngineConfig::default(),
             kv,
@@ -580,14 +557,7 @@ mod tests {
     });
 
     crate::rstest!(submit_propagates_tokenizer_encode_error, [] {
-        let kv = PagedKvManager::new(PagedKvConfig {
-            block_size: 4,
-            num_blocks: 8,
-            num_layers: 1,
-            num_kv_heads: 1,
-            head_dim: 1,
-            dtype: DType::F32,
-        });
+        let kv = fixture_kv();
         let mut engine = Engine::new(
             EngineConfig::default(),
             kv,
