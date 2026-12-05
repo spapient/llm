@@ -769,8 +769,21 @@ mod tests {
         assert!(!metrics.e8_pass());
     });
 
+    /// 八字节惰性存储夹具：四处 `from_lazy` 同构样板收敛。
+    fn lazy8(bytes: Vec<u8>, dtype: DType) -> Arc<crate::storage::Storage> {
+        let source = Arc::new(crate::storage::LazyOwned::new(bytes));
+        crate::storage::Storage::from_lazy(
+            source,
+            0,
+            8,
+            dtype,
+            crate::identity::DeviceId::cpu(),
+            None,
+        )
+        .expect("lazy")
+    }
+
     crate::rstest!(resident_bytes_separates_materialized_and_lazy, [] {
-        use std::sync::Arc;
         let mut bag = WeightBag::new(FormatKind::L2m);
         // 已物化主机条目：2 个 f32 = 8 字节驻留。
         bag.insert(
@@ -779,16 +792,7 @@ mod tests {
         )
         .expect("valid name");
         // 惰性条目：登记 8 字节，未物化前不计主机驻留。
-        let source = Arc::new(crate::storage::LazyOwned::new(vec![0u8; 8]));
-        let lazy_storage = crate::storage::Storage::from_lazy(
-            source,
-            0,
-            8,
-            DType::F32,
-            crate::identity::DeviceId::cpu(),
-            None,
-        )
-        .expect("lazy");
+        let lazy_storage = lazy8(vec![0u8; 8], DType::F32);
         let lazy_view = TensorView::contiguous(
             lazy_storage,
             crate::shape::Shape::new(&[2]),
@@ -815,19 +819,9 @@ mod tests {
     });
 
     crate::rstest!(evict_lazy_to_recycles_resident_entries, [] {
-        use std::sync::Arc;
         let mut bag = WeightBag::new(FormatKind::L2m);
         for name in ["b", "a", "c"] {
-            let source = Arc::new(crate::storage::LazyOwned::new(vec![7u8; 8]));
-            let storage = crate::storage::Storage::from_lazy(
-                source,
-                0,
-                8,
-                DType::U8,
-                crate::identity::DeviceId::cpu(),
-                None,
-            )
-            .expect("lazy");
+            let storage = lazy8(vec![7u8; 8], DType::U8);
             let view =
                 TensorView::contiguous(storage, crate::shape::Shape::new(&[8])).expect("view");
             bag.insert(name, WeightEntry::new(view)).expect("name");
@@ -861,19 +855,9 @@ mod tests {
     });
 
     crate::rstest!(evict_lru_picks_least_recently_used, [] {
-        use std::sync::Arc;
         let mut bag = WeightBag::new(FormatKind::L2m);
         for name in ["a", "b", "c"] {
-            let source = Arc::new(crate::storage::LazyOwned::new(vec![3u8; 8]));
-            let storage = crate::storage::Storage::from_lazy(
-                source,
-                0,
-                8,
-                DType::U8,
-                crate::identity::DeviceId::cpu(),
-                None,
-            )
-            .expect("lazy");
+            let storage = lazy8(vec![3u8; 8], DType::U8);
             let view =
                 TensorView::contiguous(storage, crate::shape::Shape::new(&[8])).expect("view");
             bag.insert(name, WeightEntry::new(view)).expect("name");
@@ -905,19 +889,9 @@ mod tests {
     });
 
     crate::rstest!(materialized_auto_touches_lru_order, [] {
-        use std::sync::Arc;
         let mut bag = WeightBag::new(FormatKind::L2m);
         for name in ["a", "b", "c"] {
-            let source = Arc::new(crate::storage::LazyOwned::new(vec![5u8; 8]));
-            let storage = crate::storage::Storage::from_lazy(
-                source,
-                0,
-                8,
-                DType::U8,
-                crate::identity::DeviceId::cpu(),
-                None,
-            )
-            .expect("lazy");
+            let storage = lazy8(vec![5u8; 8], DType::U8);
             let view =
                 TensorView::contiguous(storage, crate::shape::Shape::new(&[8])).expect("view");
             bag.insert(name, WeightEntry::new(view)).expect("name");
