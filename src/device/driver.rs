@@ -816,6 +816,90 @@ macro_rules! native_parity {
     };
 }
 
+/// 栈级测试电池装配：预置内核档案 + 调度器夹具与三段电池（驱动阶梯 / 六栈同体 / 双卡常驻）
+/// 按一份声明展开，各栈 `mod tests` 只传差异。`$field` 为预置内核槽位、`$symbol` 为该栈
+/// GEMM 预置符号；`$ctx` 为 `Option<Arc<native::Ctx>>`（`None` 即无本栈设备跳过），
+/// `$bdevice` 为电池设备 `Option<DeviceId>`；`battery` 段必备，`ladder` / `parity` 段按栈选配，
+/// `caps` / `hgemm` 以 token 树原样透传下层宏。
+#[cfg(all(
+    test,
+    any(
+        feature = "cuda",
+        feature = "musa",
+        feature = "opencl",
+        feature = "vulkan",
+        feature = "sycl"
+    )
+))]
+macro_rules! native_stack {
+    (
+        backend = $backend:literal, vendor = $vendor:literal, symbol = $symbol:literal,
+        field = $field:ident, factory = $factory:ident, map = $map:ident,
+        ctx = $ctx:expr, battery_device = $bdevice:expr,
+        tol = $tol:expr, shapes = $shapes:expr, gen = ($gen_a:expr, $gen_b:expr),
+        hgemm = $hgemm:tt, gate = $gate:expr,
+        battery = ($n_map:ident, $n_buffer:ident, $n_idx:ident, $n_matmul:ident, $n_hgemm:ident, $n_assembly:ident)
+        $(, ladder = {
+            label = $version:literal, foreign = $foreign:literal, device = $device:expr,
+            caps = $caps:tt, names = ($n_probe:ident, $n_handle:ident, $n_firmware:ident)
+        })?
+        $(, parity = (
+            $p_tp:ident, $p_pipe:ident, $p_stress:ident,
+            $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident
+        ))?
+    ) => {
+        fn archive() -> crate::device::KernelArchive {
+            crate::device::driver::vendor_test::archive(
+                $backend,
+                concat!($backend, "-matmul"),
+                vec![crate::dtype::DType::F32, crate::dtype::DType::F16],
+                |e| e.$field = Some($symbol.to_string()),
+            )
+        }
+
+        fn dispatcher(device: crate::identity::DeviceId) -> crate::registry::Dispatcher {
+            crate::device::driver::vendor_test::dispatcher(&archive(), device, $factory)
+        }
+
+        native_battery! {
+            label = $backend,
+            ctx = $ctx, device = $bdevice,
+            dispatcher = dispatcher, tol = $tol, shapes = $shapes,
+            gen = ($gen_a, $gen_b),
+            hgemm = $hgemm,
+            map = $map, symbol = $symbol, absent = "softmax",
+            extra = [],
+            gate = $gate,
+            names = ($n_map, $n_buffer, $n_idx, $n_matmul, $n_hgemm, $n_assembly)
+        }
+
+        $(
+            native_ladder! {
+                label = $version, vendor = $vendor, foreign = $foreign,
+                ctx = $ctx, device = $device, version = $version,
+                caps = $caps,
+                names = ($n_probe, $n_handle, $n_firmware)
+            }
+        )?
+
+        $(
+            native_parity! {
+                vendor = $vendor, archive = archive(), tol = $tol,
+                names = (
+                    tensor_parallel_two_cards = $p_tp,
+                    pipeline_two_cards = $p_pipe,
+                    parallel_stress_two_cards = $p_stress,
+                    resident_matmul_parity = $p_res,
+                    hgemm_resident_parity = $p_hres,
+                    sharded_resident_parity = $p_shard,
+                    sharded_hgemm_resident_parity = $p_shres,
+                    linear_resident_parity = $p_lin,
+                )
+            }
+        )?
+    };
+}
+
 /// libloading 族进程级上下文 holder：给 Ctx 类型与一次性装载表达式，展开 `OnceLock` 静态 +
 /// `context()` 取值；四壳只写差异（如何 `load`），样板只此一份。Ctx 只持元数据（设备句柄以
 /// `usize` 存放），`Send + Sync` 由编译器自动推导，不手写 `unsafe impl`。
@@ -2617,59 +2701,31 @@ mod cuda {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::device::KernelArchive;
-        use crate::registry::Dispatcher;
-
-        use super::super::vendor_test as vt;
 
         fn gpu() -> DeviceId {
-            vt::gpu("nvidia")
+            crate::device::driver::vendor_test::gpu("nvidia")
         }
 
-        fn cuda_archive() -> KernelArchive {
-            vt::archive("cuda", "cuda-matmul", vec![DType::F32, DType::F16], |e| {
-                e.cublas = Some("cublasSgemm".to_string());
-            })
-        }
-
-        fn cuda_dispatcher(device: DeviceId) -> Dispatcher {
-            vt::dispatcher(&cuda_archive(), device, cuda_factory)
-        }
-
-        // 驱动阶梯电池（枚举 / 句柄 / 固件）：无 NVIDIA 设备跳过，Fp16 入实测能力档。
-        native_ladder! {
-            label = "CUDA", vendor = "nvidia", foreign = "apple",
-            ctx = context(), device = gpu(), version = "CUDA",
-            caps = [crate::capability::CapabilityFlag::Fp16],
-            names = (cuda_probe_enumerates_real_device, cuda_driver_real_handle, cuda_firmware_reports_real)
-        }
-
-        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
-        native_battery! {
-            label = "cuda",
-            ctx = context(), device = context().map(|_| gpu()),
-            dispatcher = cuda_dispatcher, tol = 1e-3, shapes = vt::GEMM_SMALL,
+        // 驱动阶梯 + 六栈同体 + 双卡常驻：夹具与三段电池按一份声明展开（无 NVIDIA 设备跳过，
+        // Fp16 入实测能力档）。
+        native_stack! {
+            backend = "cuda", vendor = "nvidia", symbol = "cublasSgemm",
+            field = cublas, factory = cuda_factory, map = cublas_map,
+            ctx = context(), battery_device = context().map(|_| gpu()),
+            tol = 1e-3, shapes = crate::device::driver::vendor_test::GEMM_SMALL,
             gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
-            hgemm = [(64, 64, 64)],
-            map = cublas_map, symbol = "cublasSgemm", absent = "softmax",
-            extra = [],
-            gate = None::<&str>,
-            names = (cuda_map_is_config_driven, cuda_buffer_roundtrip, cuda_sgemm_idx_matches_reference,
-                     cuda_matmul_matches_reference, cuda_hgemm_matches_reference, cuda_production_assembly_wires_gpu_and_cpu)
-        }
-
-        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）；常驻权重对拍三件套。
-        native_parity! {
-            vendor = "nvidia", archive = cuda_archive(), tol = 1e-3,
-            names = (
-                tensor_parallel_two_cards = cuda_tensor_parallel_two_cards,
-                pipeline_two_cards = cuda_pipeline_two_cards,
-                parallel_stress_two_cards = cuda_parallel_stress_two_cards,
-                resident_matmul_parity = cuda_resident_matmul_parity,
-                hgemm_resident_parity = cuda_hgemm_resident_parity,
-                sharded_resident_parity = cuda_sharded_resident_parity,
-                sharded_hgemm_resident_parity = cuda_sharded_hgemm_resident_parity,
-                linear_resident_parity = cuda_linear_resident_parity,
+            hgemm = [(64, 64, 64)], gate = None::<&str>,
+            battery = (cuda_map_is_config_driven, cuda_buffer_roundtrip, cuda_sgemm_idx_matches_reference,
+                       cuda_matmul_matches_reference, cuda_hgemm_matches_reference, cuda_production_assembly_wires_gpu_and_cpu),
+            ladder = {
+                label = "CUDA", foreign = "apple", device = gpu(),
+                caps = [crate::capability::CapabilityFlag::Fp16],
+                names = (cuda_probe_enumerates_real_device, cuda_driver_real_handle, cuda_firmware_reports_real)
+            },
+            parity = (
+                cuda_tensor_parallel_two_cards, cuda_pipeline_two_cards, cuda_parallel_stress_two_cards,
+                cuda_resident_matmul_parity, cuda_hgemm_resident_parity, cuda_sharded_resident_parity,
+                cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity
             )
         }
     }
@@ -2697,59 +2753,31 @@ mod musa {
 
     #[cfg(test)]
     mod tests {
-        use super::super::vendor_test as vt;
         use super::*;
-        use crate::device::KernelArchive;
-        use crate::registry::Dispatcher;
 
         fn gpu() -> DeviceId {
-            vt::gpu("mthreads")
+            crate::device::driver::vendor_test::gpu("mthreads")
         }
 
-        fn musa_archive() -> KernelArchive {
-            vt::archive("musa", "musa-matmul", vec![DType::F32, DType::F16], |e| {
-                e.musa = Some("mublasSgemm".to_string());
-            })
-        }
-
-        fn musa_dispatcher(device: DeviceId) -> Dispatcher {
-            vt::dispatcher(&musa_archive(), device, musa_factory)
-        }
-
-        // 驱动阶梯电池（枚举 / 句柄 / 固件）：无摩尔线程设备跳过。
-        native_ladder! {
-            label = "MUSA", vendor = "mthreads", foreign = "nvidia",
-            ctx = context(), device = gpu(), version = "MUSA",
-            caps = [],
-            names = (musa_probe_enumerates_real_device, musa_driver_real_handle, musa_firmware_reports_real)
-        }
-
-        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
-        native_battery! {
-            label = "musa",
-            ctx = context(), device = context().map(|_| gpu()),
-            dispatcher = musa_dispatcher, tol = 1e-3, shapes = vt::GEMM_SMALL,
+        // 驱动阶梯 + 六栈同体 + 双卡常驻：夹具与三段电池按一份声明展开（无摩尔线程设备跳过）。
+        native_stack! {
+            backend = "musa", vendor = "mthreads", symbol = "mublasSgemm",
+            field = musa, factory = musa_factory, map = musa_map,
+            ctx = context(), battery_device = context().map(|_| gpu()),
+            tol = 1e-3, shapes = crate::device::driver::vendor_test::GEMM_SMALL,
             gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
-            hgemm = [(3, 4, 2)],
-            map = musa_map, symbol = "mublasSgemm", absent = "softmax",
-            extra = [],
-            gate = None::<&str>,
-            names = (musa_map_is_config_driven, musa_buffer_roundtrip, musa_sgemm_idx_matches_reference,
-                     musa_matmul_matches_reference, musa_hgemm_matches_reference, musa_production_assembly_wires_gpu_and_cpu)
-        }
-
-        // 进程内双卡电池：张量并行分片两卡并发、流水两段各绑一卡（单卡机跳过）；常驻权重对拍三件套。
-        native_parity! {
-            vendor = "mthreads", archive = musa_archive(), tol = 1e-3,
-            names = (
-                tensor_parallel_two_cards = musa_tensor_parallel_two_cards,
-                pipeline_two_cards = musa_pipeline_two_cards,
-                parallel_stress_two_cards = musa_parallel_stress_two_cards,
-                resident_matmul_parity = musa_resident_matmul_parity,
-                hgemm_resident_parity = musa_hgemm_resident_parity,
-                sharded_resident_parity = musa_sharded_resident_parity,
-                sharded_hgemm_resident_parity = musa_sharded_hgemm_resident_parity,
-                linear_resident_parity = musa_linear_resident_parity,
+            hgemm = [(3, 4, 2)], gate = None::<&str>,
+            battery = (musa_map_is_config_driven, musa_buffer_roundtrip, musa_sgemm_idx_matches_reference,
+                       musa_matmul_matches_reference, musa_hgemm_matches_reference, musa_production_assembly_wires_gpu_and_cpu),
+            ladder = {
+                label = "MUSA", foreign = "nvidia", device = gpu(),
+                caps = [],
+                names = (musa_probe_enumerates_real_device, musa_driver_real_handle, musa_firmware_reports_real)
+            },
+            parity = (
+                musa_tensor_parallel_two_cards, musa_pipeline_two_cards, musa_parallel_stress_two_cards,
+                musa_resident_matmul_parity, musa_hgemm_resident_parity, musa_sharded_resident_parity,
+                musa_sharded_hgemm_resident_parity, musa_linear_resident_parity
             )
         }
     }
@@ -2995,9 +3023,6 @@ mod opencl {
 
         // ── L4：opencl.toml 内嵌桥真机对拍（无设备 / 无编译器时跳过）──────────
 
-        use crate::device::KernelArchive;
-        use crate::registry::Dispatcher;
-
         /// 桥内首块 GPU；无 OpenCL 设备或本机无 C++ 编译器时为 None（测试跳过）。
         fn bridge_gpu() -> Option<DeviceId> {
             let ctx = native::ctx("opencl")?;
@@ -3008,35 +3033,18 @@ mod opencl {
 
         use super::super::vendor_test as vt;
 
-        fn opencl_archive() -> KernelArchive {
-            vt::archive(
-                "opencl",
-                "opencl-matmul",
-                vec![DType::F32, DType::F16],
-                |e| {
-                    e.opencl = Some("sgemmXe".to_string());
-                },
-            )
-        }
-
-        fn opencl_dispatcher(device: DeviceId) -> Dispatcher {
-            vt::dispatcher(&opencl_archive(), device, opencl_factory)
-        }
-
         // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
         // f32 档覆盖 baseline 小矩阵 / sgemm_xe fast 路径（128×64×64 整块 tile）/ 边界路径（127×129×33 非对齐）；
         // f16 档 (128,16,32) 对齐命中 sgemm_xe_f16、(3,7,5) 走桥内转 fp32 回退；生产精确键仅挂 gpu:intel:0（gate）。
-        native_battery! {
-            label = "opencl",
-            ctx = native::ctx("opencl"), device = bridge_gpu(),
-            dispatcher = opencl_dispatcher, tol = 1e-3, shapes = vt::GEMM_SHAPES,
+        native_stack! {
+            backend = "opencl", vendor = "intel", symbol = "sgemmXe",
+            field = opencl, factory = opencl_factory, map = opencl_map,
+            ctx = native::ctx("opencl"), battery_device = bridge_gpu(),
+            tol = 1e-3, shapes = vt::GEMM_SHAPES,
             gen = (|i: usize| ((i * 7 % 13) as f32 - 6.0) / 8.0, |i: usize| ((i * 5 % 11) as f32 - 5.0) / 6.0),
-            hgemm = [(128, 16, 32), (3, 7, 5)],
-            map = opencl_map, symbol = "sgemmXe", absent = "softmax",
-            extra = [],
-            gate = Some("intel"),
-            names = (opencl_map_is_config_driven, opencl_buffer_roundtrip, opencl_sgemm_idx_matches_reference,
-                     opencl_matmul_matches_reference, opencl_hgemm_matches_reference, opencl_production_assembly_wires_gpu_and_cpu)
+            hgemm = [(128, 16, 32), (3, 7, 5)], gate = Some("intel"),
+            battery = (opencl_map_is_config_driven, opencl_buffer_roundtrip, opencl_sgemm_idx_matches_reference,
+                       opencl_matmul_matches_reference, opencl_hgemm_matches_reference, opencl_production_assembly_wires_gpu_and_cpu)
         }
     }
 }
@@ -3318,8 +3326,6 @@ mod vulkan {
     mod tests {
         use super::libload::vendor_name;
         use super::*;
-        use crate::device::KernelArchive;
-        use crate::registry::Dispatcher;
 
         /// 桥内首块 GPU；无 Vulkan 设备或本机无 C++ 编译器时为 None（测试跳过）。
         fn bridge_gpu() -> Option<DeviceId> {
@@ -3340,36 +3346,17 @@ mod vulkan {
             assert!(!devices.is_empty(), "本机应枚举到 Vulkan 设备");
         });
 
-        use super::super::vendor_test as vt;
-
-        fn vk_archive() -> KernelArchive {
-            vt::archive(
-                "vulkan",
-                "vulkan-matmul",
-                vec![DType::F32, DType::F16],
-                |e| {
-                    e.vulkan = Some("vkSgemm".to_string());
-                },
-            )
-        }
-
-        fn vk_dispatcher(device: DeviceId) -> Dispatcher {
-            vt::dispatcher(&vk_archive(), device, vulkan_factory)
-        }
-
         // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
         // f32 档按 GEMM_SHAPES 对拍枚举首块设备（双厂商 GPU 同口径）；f16 档经桥内 fp32 复用 compute shader 再转回 half。
-        native_battery! {
-            label = "vulkan",
-            ctx = native::ctx("vulkan"), device = bridge_gpu(),
-            dispatcher = vk_dispatcher, tol = 1e-3, shapes = vt::GEMM_SHAPES,
+        native_stack! {
+            backend = "vulkan", vendor = "vulkan", symbol = "vkSgemm",
+            field = vulkan, factory = vulkan_factory, map = vulkan_map,
+            ctx = native::ctx("vulkan"), battery_device = bridge_gpu(),
+            tol = 1e-3, shapes = crate::device::driver::vendor_test::GEMM_SHAPES,
             gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
-            hgemm = [(64, 64, 64)],
-            map = vulkan_map, symbol = "vkSgemm", absent = "softmax",
-            extra = [],
-            gate = None::<&str>,
-            names = (vulkan_map_is_config_driven, vulkan_buffer_roundtrip, vulkan_sgemm_idx_matches_reference,
-                     vulkan_matmul_matches_reference, vulkan_hgemm_matches_reference, vulkan_production_assembly_wires_gpu_and_cpu)
+            hgemm = [(64, 64, 64)], gate = None::<&str>,
+            battery = (vulkan_map_is_config_driven, vulkan_buffer_roundtrip, vulkan_sgemm_idx_matches_reference,
+                       vulkan_matmul_matches_reference, vulkan_hgemm_matches_reference, vulkan_production_assembly_wires_gpu_and_cpu)
         }
     }
 }
@@ -3435,43 +3422,26 @@ mod sycl {
     mod tests {
         use super::super::vendor_test as vt;
         use super::*;
-        use crate::device::KernelArchive;
-        use crate::registry::Dispatcher;
 
         fn gpu() -> DeviceId {
             vt::gpu("intel")
         }
 
-        fn sycl_archive() -> KernelArchive {
-            vt::archive("sycl", "sycl-matmul", vec![DType::F32, DType::F16], |e| {
-                e.sycl = Some("mklSgemm".to_string());
-            })
-        }
-
-        fn sycl_dispatcher(device: DeviceId) -> Dispatcher {
-            vt::dispatcher(&sycl_archive(), device, sycl_factory)
-        }
-
-        // 驱动阶梯电池（枚举 / 句柄 / 固件）：无 SYCL GPU 设备跳过。
-        native_ladder! {
-            label = "SYCL", vendor = "intel", foreign = "nvidia",
-            ctx = context(), device = gpu(), version = "SYCL",
-            caps = [],
-            names = (sycl_probe_enumerates_real_device, sycl_driver_real_handle, sycl_firmware_reports_real)
-        }
-
-        // 六栈同体电池（缓冲回环 / 索引 GEMM / 配置事实源 / f32 与 fp16 矩阵乘 / 生产装配）。
-        native_battery! {
-            label = "sycl",
-            ctx = context(), device = context().map(|_| gpu()),
-            dispatcher = sycl_dispatcher, tol = 1e-3, shapes = vt::GEMM_SMALL,
+        // 驱动阶梯 + 六栈同体：夹具与两段电池按一份声明展开（无 SYCL GPU 设备跳过）。
+        native_stack! {
+            backend = "sycl", vendor = "intel", symbol = "mklSgemm",
+            field = sycl, factory = sycl_factory, map = sycl_map,
+            ctx = context(), battery_device = context().map(|_| gpu()),
+            tol = 1e-3, shapes = vt::GEMM_SMALL,
             gen = (|i: usize| i as f32 + 1.0, |i: usize| i as f32 + 1.0),
-            hgemm = [(64, 64, 64)],
-            map = sycl_map, symbol = "mklSgemm", absent = "softmax",
-            extra = [],
-            gate = None::<&str>,
-            names = (sycl_map_is_config_driven, sycl_buffer_roundtrip, sycl_sgemm_idx_matches_reference,
-                     sycl_matmul_matches_reference, sycl_hgemm_matches_reference, sycl_production_assembly_wires_gpu_and_cpu)
+            hgemm = [(64, 64, 64)], gate = None::<&str>,
+            battery = (sycl_map_is_config_driven, sycl_buffer_roundtrip, sycl_sgemm_idx_matches_reference,
+                       sycl_matmul_matches_reference, sycl_hgemm_matches_reference, sycl_production_assembly_wires_gpu_and_cpu),
+            ladder = {
+                label = "SYCL", foreign = "nvidia", device = gpu(),
+                caps = [],
+                names = (sycl_probe_enumerates_real_device, sycl_driver_real_handle, sycl_firmware_reports_real)
+            }
         }
     }
 }
