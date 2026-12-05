@@ -152,3 +152,16 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 - 审计：L.code 41755→42424、L.test 26943→27216、prod_unsafe 14 不变（快照含并发会话
   在途增量）。纯主机路径，真机不需重测。加权 11.875 → 12.375 / 20。
 - 依赖序兑现：DSL 从此「描述 → 执行 → 对拍」闭环，R132 图融合 pass 消费其产物。
+
+**R132 落地（图 IR 7.0 → 8.0）**
+- `graph.rs`：`FusionPass`（拓扑序贪心链构造）把同形 2D 逐元素链折叠为单一 DSL 复合
+  内核节点——五单源激活 + 四双源代数可融合，唯一消费者 + 数据边直连 + 形状链恒等为
+  判据，1D/3D/多消费者/带属性节点诚实跳过；侧输入允许 1D 尾部广播。
+- 融合产物 `TileFusedKernel`：链逐节点一条 Compute 编成 TileKernel，经
+  `ReferenceTileLowering` 编译 `TileProgram` 宿主执行（消费 R131 产物）。
+- 内存规划器化：活跃区间贪心着色提取为独立 `plan_memory`（`MemoryPlan{slots,peak}`），
+  `Graph::lower` 复用同一规划器（行为不变，规划/发射解耦）。模块头预留轨更正。
+- 对拍 5 块：bias+act 与三阶段链融合前后 VM 执行逐元素一致、共享中间/1D 负例保持
+  原样、内存规划峰值与区间不交共槽断言。graph 测试 48→53。
+- 审计：L.code 42424→42712、L.test 27216→27392、prod_unsafe 14 不变、untested 293。
+  纯主机路径，真机不需重测。加权 12.375 → 12.875 / 20。

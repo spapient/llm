@@ -4,7 +4,9 @@
 //! Call/LoadConst/Ret/Goto/If 五类 opcode，自身不做数学计算，只把工作派给编译好的内核）：
 //! - [`Graph`]：节点 = 算子，边 = 张量值；常量与输入输出显式登记，输入形状表随图绑定。
 //! - 形状推导：[`infer_shapes`] 拓扑序按族推导输出几何并与静态声明对账；[`ShapeInferencePass`] 接入流水线。
-//! - [`PassPipeline`]：公共子表达式消除（[`CommonSubexprElimination`]）、死分支回收按序落地；融合 / 常量折叠 / 内存规划仍为预留轨。
+//! - [`PassPipeline`]：公共子表达式消除（[`CommonSubexprElimination`]）、死分支回收（[`DeadBranchElimination`]）、
+//!   常量折叠（[`ConstantFolding`]）、逐元素融合（[`FusionPass`]）按序落地；内存规划（[`plan_memory`]）以活跃区间
+//!   贪心着色给出寄存器槽分配与峰值，[`Graph::lower`] 复用同一规划器发射指令。
 //! - [`Graph::lower`]：拓扑序分配寄存器、内核句柄去重入表，计算节点发射 `Call`、常量叶节点发射 `LoadConst`、末尾 `Ret` 装配 [`Executable`]。
 //! - [`VMExecutor`]：寄存器帧上执行指令流；[`VMInstruction::If`] 按条件寄存器标量非零真值跳转。
 
@@ -15,6 +17,9 @@ use crate::prof::operator::{OpDef, OpKind};
 use crate::shape::{MemoryLayout, Shape};
 use crate::std::error::{FrameError, Result};
 use crate::tensor::TensorView;
+use crate::tile::desc::{MemLevel, ScheduleAnnot, TileBinding, TileDim};
+use crate::tile::dsl::{TileKernel, TileLowering, TileStmt};
+use crate::tile::host::{ReferenceTileLowering, TileProgram};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -188,39 +193,14 @@ impl Graph {
     ///
     /// 图输入边占初始帧寄存器 `0..inputs.len()`；节点输出槽依次分配后续寄存器；
     /// 同一内核句柄（[`Arc::ptr_eq`]）在表内只存一份。节点未挂句柄报不变量错误。
+    /// 槽位分配与回收统一走 [`plan_memory`] 的活跃区间贪心着色，lower 只发射指令。
     pub fn lower(&self) -> Result<Executable> {
         let order = self.topo_order_checked()?;
-        let pos: HashMap<NodeId, usize> =
-            order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-
-        let mut reg: HashMap<Edge, usize> = HashMap::new();
-        for (slot, edge) in self.inputs().iter().enumerate() {
-            reg.insert(*edge, slot);
-        }
-        let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
-
-        // 活跃区间：每条数据边的最后消费位置 `last_use`；图输出边锁定到序尾（常驻返回槽）。
-        // 区间图贪心着色：只在最后一次消费后释放其寄存器，存活区间互不共槽，峰值槽位取
-        // 最大并发活跃数（区间图色数下界，贪心达最优）。
-        let mut last_use: HashMap<Edge, usize> = HashMap::new();
-        for node in &self.nodes {
-            let u = pos[&node.id];
-            for edge in &node.inputs {
-                last_use
-                    .entry(*edge)
-                    .and_modify(|m| *m = (*m).max(u))
-                    .or_insert(u);
-            }
-        }
-        for edge in self.outputs() {
-            last_use.insert(*edge, order.len());
-        }
-
-        let mut free: Vec<usize> = Vec::new();
-        let mut next_reg = self.inputs().len();
+        let plan = plan_memory(self)?;
 
         let mut kernels: Vec<Arc<dyn ExecutableKernel>> = Vec::new();
         let mut code: Vec<VMInstruction> = Vec::new();
+        let input_nodes: HashSet<NodeId> = self.inputs().iter().map(|edge| edge.node).collect();
 
         for &id in &order {
             let node = node_at(self, id)?;
@@ -229,18 +209,12 @@ impl Graph {
                 continue;
             }
 
-            let mut out_slots = Vec::with_capacity(node.outputs.len());
-            for _ in &node.outputs {
-                let slot = take_free(&mut free).unwrap_or_else(|| {
-                    let slot = next_reg;
-                    next_reg += 1;
-                    slot
-                });
-                out_slots.push(slot);
-            }
-            for (slot, &register) in out_slots.iter().enumerate() {
-                reg.insert(Edge { node: id, slot }, register);
-            }
+            let out_slots = node
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(slot, _)| plan.slots[&Edge { node: id, slot }])
+                .collect::<Vec<_>>();
 
             // 常量叶节点：从常量表载入寄存器，不挂内核、不入内核表。
             if let Some(constant) = node.constant.clone() {
@@ -260,7 +234,7 @@ impl Graph {
                 .inputs
                 .iter()
                 .map(|edge| {
-                    reg.get(edge).copied().ok_or_else(|| {
+                    plan.slots.get(edge).copied().ok_or_else(|| {
                         FrameError::InvalidState(format!(
                             "lower: no register for edge node {} slot {}",
                             edge.node.index(),
@@ -269,17 +243,6 @@ impl Graph {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-
-            // 消费输入边：到达最后一次使用位置后，死亡槽（非外部输入）回收入自由池；
-            // 仍被后继引用的存活区间保持占用，不与后续张量共槽。
-            let u = pos[&id];
-            for edge in &node.inputs {
-                if last_use.get(edge).copied() == Some(u) && !input_nodes.contains(&edge.node) {
-                    if let Some(slot) = reg.get(edge).copied() {
-                        free.push(slot);
-                    }
-                }
-            }
 
             let kernel = node.kernel.as_ref().ok_or_else(|| {
                 FrameError::InvalidState(format!("lower: node `{}` has no kernel", node.name))
@@ -303,7 +266,7 @@ impl Graph {
             .outputs()
             .iter()
             .map(|edge| {
-                reg.get(edge).copied().ok_or_else(|| {
+                plan.slots.get(edge).copied().ok_or_else(|| {
                     FrameError::InvalidState(format!(
                         "lower: no register for output edge node {} slot {}",
                         edge.node.index(),
@@ -624,6 +587,79 @@ fn arity_shape(kind: &OpKind, expected: usize, actual: usize) -> FrameError {
 fn take_free(free: &mut Vec<usize>) -> Option<usize> {
     let idx = free.iter().enumerate().min_by_key(|(_, slot)| *slot)?.0;
     Some(free.swap_remove(idx))
+}
+
+/// 内存规划：每条数据边的最后消费位置 `last_use` 与槽位表；图输出边锁定到序尾（常驻返回槽）。
+///
+/// 区间图贪心着色：只在最后一次消费后释放其寄存器，存活区间互不共槽，峰值槽位取
+/// 最大并发活跃数（区间图色数下界，贪心达最优）。[`Graph::lower`] 复用本规划器的
+/// 槽位表发射指令，规划与发射解耦后峰值 / 槽位可独立取证。
+pub struct MemoryPlan {
+    /// 边 → 寄存器槽（图输入边固定占初始帧 `0..inputs.len()`）。
+    pub slots: HashMap<Edge, usize>,
+    /// 峰值槽位总数（输入帧 + 节点输出峰值并发活跃数）。
+    pub peak: usize,
+}
+
+/// 对图执行活跃区间分析并给出寄存器槽分配；分析失败不修改图。
+pub fn plan_memory(graph: &Graph) -> Result<MemoryPlan> {
+    let order = graph.topo_order_checked()?;
+    let pos: HashMap<NodeId, usize> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+
+    let mut slots: HashMap<Edge, usize> = HashMap::new();
+    for (slot, edge) in graph.inputs().iter().enumerate() {
+        slots.insert(*edge, slot);
+    }
+    let input_nodes: HashSet<NodeId> = graph.inputs().iter().map(|edge| edge.node).collect();
+
+    let mut last_use: HashMap<Edge, usize> = HashMap::new();
+    for node in &graph.nodes {
+        let u = pos[&node.id];
+        for edge in &node.inputs {
+            last_use
+                .entry(*edge)
+                .and_modify(|m| *m = (*m).max(u))
+                .or_insert(u);
+        }
+    }
+    for edge in graph.outputs() {
+        last_use.insert(*edge, order.len());
+    }
+
+    let mut free: Vec<usize> = Vec::new();
+    let mut next_reg = graph.inputs().len();
+
+    for &id in &order {
+        let node = node_at(graph, id)?;
+        if input_nodes.contains(&id) {
+            continue;
+        }
+        let mut out_slots = Vec::with_capacity(node.outputs.len());
+        for _ in &node.outputs {
+            let slot = take_free(&mut free).unwrap_or_else(|| {
+                let slot = next_reg;
+                next_reg += 1;
+                slot
+            });
+            out_slots.push(slot);
+        }
+        for (slot, &register) in out_slots.iter().enumerate() {
+            slots.insert(Edge { node: id, slot }, register);
+        }
+        let u = pos[&id];
+        for edge in &node.inputs {
+            if last_use.get(edge).copied() == Some(u) && !input_nodes.contains(&edge.node) {
+                if let Some(slot) = slots.get(edge).copied() {
+                    free.push(slot);
+                }
+            }
+        }
+    }
+
+    Ok(MemoryPlan {
+        slots,
+        peak: next_reg,
+    })
 }
 
 /// 按算子族从输入形状推导各输出槽形状；不支持静态推导的族返回 `Ok(None)`，不臆造形状。
@@ -1070,6 +1106,304 @@ impl Pass for ConstantFolding {
             }
         }
         graph.retain_nodes(|id| !folded.contains_key(id));
+        Ok(())
+    }
+}
+
+// ── 逐元素融合 ────────────────────────────────────────────────────────────
+
+/// 融合内核：DSL 描述的逐元素链经宿主 lowering 编译为 [`TileProgram`]，图内作为
+/// 单一可执行句柄发射——融合消费 R131 DSL 产物（描述 → 字节码 → 宿主执行）。
+struct TileFusedKernel {
+    program: TileProgram,
+}
+
+impl TileFusedKernel {
+    fn compile(kernel: &TileKernel) -> Result<Self> {
+        let compiled = ReferenceTileLowering.lower(kernel)?;
+        Ok(Self {
+            program: TileProgram::load(&compiled)?,
+        })
+    }
+}
+
+impl ExecutableKernel for TileFusedKernel {
+    fn forward(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        self.program.run(inputs)
+    }
+}
+
+/// DSL Compute 可映射族：五单源激活与四双源代数；归一化 / 归约 / 矩阵乘不在最小集。
+fn fusable_elementwise(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Silu
+            | OpKind::Gelu
+            | OpKind::Softplus
+            | OpKind::HeavyTail
+            | OpKind::Sigmoid
+            | OpKind::Add
+            | OpKind::Sub
+            | OpKind::Mul
+            | OpKind::Maximum
+    )
+}
+
+/// 节点可融合资格：单输出计算节点、可映射族、无属性；常量叶与外部输入占位不参与。
+fn fusion_eligible(node: &Node) -> bool {
+    node.constant.is_none()
+        && !node.inputs.is_empty()
+        && node.outputs.len() == 1
+        && fusable_elementwise(&node.def.kind)
+        && node.def.attrs.is_empty()
+}
+
+/// 链上某节点输出（槽 0）的唯一消费者；消费边不唯一或消费者不可融合返回 `None`。
+fn unique_elementwise_consumer(graph: &Graph, id: NodeId) -> Option<NodeId> {
+    let mut consumers = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.inputs
+                .iter()
+                .any(|edge| edge.node == id && edge.slot == 0)
+        })
+        .filter(|node| fusion_eligible(node))
+        .map(|node| node.id);
+    let only = consumers.next()?;
+    consumers.next().is_none().then_some(only)
+}
+
+/// 以 `head` 为链首构造可融合链：链上每步经「唯一可融合消费者」延伸，形状须保持
+/// 链首输出形状（2D）。数据边张量 2D 是 DSL 宿主绑定（rows×cols）的形状边界。
+fn collect_fusion_chain(graph: &Graph, table: &ShapeTable, head: NodeId) -> Result<Vec<NodeId>> {
+    let head_node = node_at(graph, head)?;
+    if !fusion_eligible(head_node) {
+        return Ok(Vec::new());
+    }
+    let Some(head_shape) = table.output(&Edge {
+        node: head,
+        slot: 0,
+    }) else {
+        return Ok(Vec::new());
+    };
+    if head_shape.dims().len() != 2 {
+        return Ok(Vec::new());
+    }
+
+    let mut chain = vec![head];
+    let mut cur = head;
+    while let Some(next) = unique_elementwise_consumer(graph, cur) {
+        // 数据边必须直接来自链尾输出槽 0，且合成形状与链首一致（广播语义由 DSL binary 承担）。
+        let node = node_at(graph, next)?;
+        let data_edge = node
+            .inputs
+            .first()
+            .copied()
+            .ok_or_else(|| FrameError::InvalidState("fusion node without data edge".into()))?;
+        if data_edge != (Edge { node: cur, slot: 0 }) {
+            break;
+        }
+        let out_ok = table
+            .output(&Edge {
+                node: next,
+                slot: 0,
+            })
+            .is_some_and(|shape| shape == head_shape);
+        if !out_ok {
+            break;
+        }
+        chain.push(next);
+        cur = next;
+    }
+    Ok(chain)
+}
+
+/// 把融合链编译为单一节点：DSL TileKernel 语句流 = 链上逐节点一条 Compute，中间产物
+/// 走内部 Alloc 缓冲（2D 形状）；侧输入允许 1D 尾部广播（宿主 binary 已支持）。
+fn build_fused(
+    graph: &Graph,
+    table: &ShapeTable,
+    chain: &[NodeId],
+) -> Result<(OpDef, Vec<Edge>, TileKernel, String)> {
+    let head = node_at(graph, chain[0])?;
+    let head_shape = table
+        .output(&Edge {
+            node: chain[0],
+            slot: 0,
+        })
+        .expect("chain head shape resolved in collect")
+        .clone();
+    let dims = head_shape.dims();
+    let (m, n) = (dims[0], dims[1]);
+
+    // 输入边铺平：链首全部入边 + 后续节点的非数据入边；`side_start` 记录各成员输入
+    // 在铺平表中的起始下标（成员 i 输入覆盖 side_start[i]..side_start[i+1]）。
+    let mut inputs: Vec<Edge> = Vec::new();
+    let mut side_start: Vec<usize> = Vec::with_capacity(chain.len() + 1);
+    side_start.push(0);
+    for (i, &member) in chain.iter().enumerate() {
+        let node = node_at(graph, member)?;
+        let data_edge = Edge {
+            node: if i == 0 { member } else { chain[i - 1] },
+            slot: 0,
+        };
+        if i == 0 {
+            inputs.extend(node.inputs.iter().copied());
+        } else {
+            inputs.extend(
+                node.inputs
+                    .iter()
+                    .copied()
+                    .filter(|edge| *edge != data_edge),
+            );
+        }
+        side_start.push(inputs.len());
+    }
+
+    let mut bindings = Vec::with_capacity(inputs.len());
+    for (slot, edge) in inputs.iter().enumerate() {
+        let shape = table.output(edge).ok_or_else(|| {
+            FrameError::InvalidState(format!(
+                "fusion: no shape for input edge node {} slot {}",
+                edge.node.index(),
+                edge.slot
+            ))
+        })?;
+        // 1D 侧输入按尾部广播落 1×n 行缓冲；2D 直译。
+        let (rows, cols) = match shape.dims() {
+            [a] => (1, *a),
+            [a, b] => (*a, *b),
+            other => {
+                return Err(FrameError::InvalidState(format!(
+                    "fusion: side input rank {} unsupported",
+                    other.len()
+                )))
+            }
+        };
+        bindings.push(TileBinding::checked(
+            format!("in_{slot}"),
+            rows,
+            cols,
+            crate::dtype::DType::F32,
+            MemLevel::Shared,
+        )?);
+    }
+    let out_binding =
+        TileBinding::checked("out", m, n, crate::dtype::DType::F32, MemLevel::Fragment)?;
+
+    // 语句流：首段写 t0，后续每段 Alloc 新缓冲承接；末段直接写输出绑定。
+    let mut stmts = Vec::new();
+    let mut prev = String::new();
+    for (i, &member) in chain.iter().enumerate() {
+        let node = node_at(graph, member)?;
+        let last = i + 1 == chain.len();
+        let dst = if last {
+            "out".to_string()
+        } else {
+            let name = format!("t{i}");
+            stmts.push(TileStmt::Alloc {
+                name: name.clone(),
+                level: MemLevel::Fragment,
+                dims: TileDim::checked(m, n, 1)?,
+                dtype: crate::dtype::DType::F32,
+            });
+            name
+        };
+        let mut srcs = Vec::new();
+        if i == 0 {
+            srcs.extend((0..side_start[1]).map(|slot| format!("in_{slot}")));
+        } else {
+            srcs.push(prev.clone());
+            srcs.extend((side_start[i]..side_start[i + 1]).map(|slot| format!("in_{slot}")));
+        }
+        stmts.push(TileStmt::Compute {
+            op: node.def.kind.clone(),
+            dst: dst.clone(),
+            srcs,
+        });
+        prev = dst;
+    }
+
+    let name = format!("fused_{}", head.name);
+    let mut def = OpDef::new(OpKind::Custom("fused_ew".into()), name.clone());
+    def.inputs = inputs
+        .iter()
+        .map(|edge| {
+            table
+                .output(edge)
+                .cloned()
+                .ok_or_else(|| FrameError::InvalidState("fusion: side input shape missing".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    def.outputs = vec![head_shape];
+
+    let kernel = TileKernel {
+        name: name.clone(),
+        grid: TileDim::scalar(1),
+        block: TileDim::checked(16, 16, 16)?,
+        schedule: ScheduleAnnot::default(),
+        inputs: bindings,
+        outputs: vec![out_binding],
+        stmts,
+    };
+    Ok((def, inputs, kernel, name))
+}
+
+/// 逐元素融合 Pass：把同形 2D 逐元素链（单源激活 / 双源代数，含 1D 尾部广播侧输入）
+/// 折叠为单一 DSL 复合内核节点——消除链上中间物化与逐节点发射开销；不可融合链保持不动。
+pub struct FusionPass;
+
+impl NodeVisitor for FusionPass {
+    fn name(&self) -> &str {
+        "fusion"
+    }
+
+    fn visit_graph(&self, graph: &mut Graph) -> Result<()> {
+        let table = infer_shapes(graph)?;
+        let order = graph.topo_order_checked()?;
+        let mut consumed: HashSet<NodeId> = HashSet::new();
+        let mut replaced: HashMap<NodeId, NodeId> = HashMap::new();
+
+        for &head in &order {
+            if consumed.contains(&head) {
+                continue;
+            }
+            let chain = collect_fusion_chain(graph, &table, head)?;
+            if chain.len() < 2 {
+                continue;
+            }
+            let (def, inputs, tile_kernel, name) = build_fused(graph, &table, &chain)?;
+            let id = graph.add_node(def, inputs, name);
+            let kernel = TileFusedKernel::compile(&tile_kernel)?;
+            graph.attach_kernel(id, Arc::new(kernel));
+            for &member in &chain {
+                consumed.insert(member);
+                replaced.insert(member, id);
+            }
+        }
+
+        if replaced.is_empty() {
+            return Ok(());
+        }
+        for node in &mut graph.nodes {
+            for edge in node.inputs.iter_mut() {
+                if let Some(&fused) = replaced.get(&edge.node) {
+                    edge.node = fused;
+                }
+            }
+        }
+        for edge in graph.outputs.iter_mut() {
+            if let Some(&fused) = replaced.get(&edge.node) {
+                edge.node = fused;
+            }
+        }
+        graph.retain_nodes(|id| !replaced.contains_key(id));
+        graph.validate()?;
         Ok(())
     }
 }
@@ -2446,5 +2780,202 @@ mod tests {
         let out = executor.run(&exec, &[]).expect("folded chain runs");
         // sqrt(4)=2，2+1=3。
         assert_close(&read_f32(&out[0]), &[3.0], 1e-5, "folded chain");
+    });
+
+    // ── 逐元素融合与内存规划 ────────────────────────────────────────────────
+
+    // 2×3 + [3] 广播 → Silu 的标准 bias+act 形态；融合后图内只剩两个占位与一个复合节点。
+    crate::rstest!(fusion_collapses_add_silu_chain, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[2, 3]), Vec::new(), "x");
+        let b = graph.add_node(def_shape(OpKind::Add, &[3]), Vec::new(), "b");
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2, 3]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Silu, &[2, 3]),
+            vec![Edge { node: add, slot: 0 }],
+            "act",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }, Edge { node: b, slot: 0 }]);
+        graph.set_input_shapes(vec![Shape::new(&[2, 3]), Shape::new(&[3])]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
+
+        let exec_before = graph.lower().expect("lower unfused");
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        fused.validate().expect("fused graph validates");
+        assert_eq!(fused.nodes().len(), 3, "two placeholders + one fused node");
+        let exec_after = fused.lower().expect("lower fused");
+
+        let xv = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let bv = fixture_f32(&[3], &[0.5, 0.5, 0.5]);
+        let mut vm = VMExecutor::new(fixture_cpu_ctx());
+        let out_before = vm
+            .run(&exec_before, &[xv.clone(), bv.clone()])
+            .expect("run unfused");
+        let out_after = vm.run(&exec_after, &[xv, bv]).expect("run fused");
+        assert_eq!(out_after[0].shape().dims(), &[2, 3]);
+        assert_close(
+            &read_f32(&out_before[0]),
+            &read_f32(&out_after[0]),
+            1e-5,
+            "fusion parity",
+        );
+    });
+
+    // 三阶段链 Add→Mul→Gelu 折叠为单一节点；侧输入同形 2D。
+    crate::rstest!(fusion_collapses_three_stage_chain, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[2, 3]), Vec::new(), "x");
+        let b = graph.add_node(def_shape(OpKind::Add, &[2, 3]), Vec::new(), "b");
+        let c = graph.add_node(def_shape(OpKind::Mul, &[2, 3]), Vec::new(), "c");
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2, 3]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        let mul = graph.add_node(
+            def_shape(OpKind::Mul, &[2, 3]),
+            vec![Edge { node: add, slot: 0 }, Edge { node: c, slot: 0 }],
+            "mul",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Gelu, &[2, 3]),
+            vec![Edge { node: mul, slot: 0 }],
+            "act",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: b, slot: 0 },
+            Edge { node: c, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![
+            Shape::new(&[2, 3]),
+            Shape::new(&[2, 3]),
+            Shape::new(&[2, 3]),
+        ]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
+
+        let exec_before = graph.lower().expect("lower unfused");
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        fused.validate().expect("fused graph validates");
+        assert_eq!(fused.nodes().len(), 4, "three placeholders + one fused node");
+
+        let xv = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let bv = fixture_f32(&[2, 3], &[0.5; 6]);
+        let cv = fixture_f32(&[2, 3], &[2.0; 6]);
+        let mut vm = VMExecutor::new(fixture_cpu_ctx());
+        let out_before = vm
+            .run(&exec_before, &[xv.clone(), bv.clone(), cv.clone()])
+            .expect("run unfused");
+        let out_after = vm
+            .run(&fused.lower().expect("lower fused"), &[xv, bv, cv])
+            .expect("run fused");
+        assert_close(
+            &read_f32(&out_before[0]),
+            &read_f32(&out_after[0]),
+            1e-5,
+            "three-stage fusion parity",
+        );
+    });
+
+    // 中间输出被两处消费（silu 与 gelu 分流）：链不可折叠，图保持原样。
+    crate::rstest!(fusion_skips_shared_intermediate, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[2, 3]), Vec::new(), "x");
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2, 3]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: x, slot: 0 }],
+            "add",
+        );
+        let s1 = graph.add_node(
+            def_shape(OpKind::Silu, &[2, 3]),
+            vec![Edge { node: add, slot: 0 }],
+            "s1",
+        );
+        let s2 = graph.add_node(
+            def_shape(OpKind::Gelu, &[2, 3]),
+            vec![Edge { node: add, slot: 0 }],
+            "s2",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        graph.set_input_shapes(vec![Shape::new(&[2, 3])]);
+        graph.set_outputs(vec![Edge { node: s1, slot: 0 }, Edge { node: s2, slot: 0 }]);
+
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        assert_eq!(fused.nodes().len(), 4, "shared intermediate blocks fusion");
+    });
+
+    // 1D 数据边超出 DSL 宿主绑定形状边界：不融合，图保持原样。
+    crate::rstest!(fusion_skips_rank1_chain, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Silu, &[4]), Vec::new(), "x");
+        let s1 = graph.add_node(
+            def_shape(OpKind::Silu, &[4]),
+            vec![Edge { node: x, slot: 0 }],
+            "s1",
+        );
+        let s2 = graph.add_node(
+            def_shape(OpKind::Silu, &[4]),
+            vec![Edge { node: s1, slot: 0 }],
+            "s2",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        graph.set_input_shapes(vec![Shape::new(&[4])]);
+        graph.set_outputs(vec![Edge { node: s2, slot: 0 }]);
+
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        assert_eq!(fused.nodes().len(), 3, "rank-1 chain stays unfused");
+    });
+
+    // 内存规划器：链式消费的活跃区间贪心复用——峰值槽位只比输入帧多一档。
+    crate::rstest!(memory_plan_reuses_slots_along_linear_chain, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Add, &[3]), Vec::new(), "x");
+        let a1 = graph.add_node(
+            def_shape(OpKind::Add, &[3]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: x, slot: 0 }],
+            "a1",
+        );
+        let a2 = graph.add_node(
+            def_shape(OpKind::Add, &[3]),
+            vec![Edge { node: a1, slot: 0 }, Edge { node: x, slot: 0 }],
+            "a2",
+        );
+        let a3 = graph.add_node(
+            def_shape(OpKind::Add, &[3]),
+            vec![Edge { node: a2, slot: 0 }, Edge { node: x, slot: 0 }],
+            "a3",
+        );
+        graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
+        graph.set_outputs(vec![Edge { node: a3, slot: 0 }]);
+
+        let plan = plan_memory(&graph).expect("plan");
+        // 输入帧 1 槽 + 两档输出槽交替复用：a2 分配时 a1 边尚未到回收点（a2 正在读它），
+        // a3 分配时 a1 槽已回收，故峰值 = 1 + 2；a1 与 a3 共槽。
+        assert_eq!(plan.peak, 3, "linear chain peak");
+        assert_eq!(
+            plan.slots[&Edge { node: a1, slot: 0 }],
+            plan.slots[&Edge { node: a3, slot: 0 }],
+            "interval-disjoint outputs share one slot"
+        );
     });
 }
