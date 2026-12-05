@@ -212,6 +212,39 @@ LLM_EXPORT int llm_sgemm_idx(int m, int n, int k,
     return st == CUBLAS_STATUS_SUCCESS ? 0 : (int)st;
 }
 
+// fp16 设备索引版 GEMM：镜像 llm_sgemm_idx，半精度（2 字节/元素），
+// cublasHgemm 按位重解释 __half，权重常驻 B 缓冲编号直通（W-5）。
+LLM_EXPORT int llm_hgemm_idx(int m, int n, int k,
+                             long long a_idx, long long b_idx, long long c_idx) {
+    if (m <= 0 || n <= 0 || k <= 0) return 0;
+    Blas& slot = blas();
+    std::lock_guard<std::mutex> lock(slot.mtx);
+    if (!slot.h) return -(3000 + (int)slot.create);
+    cublasHandle_t h = slot.h;
+    const __half* da = nullptr;
+    const __half* db = nullptr;
+    __half* dc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(buf_mtx);
+        if (a_idx < 0 || b_idx < 0 || c_idx < 0) return -1;
+        size_t ai = (size_t)a_idx, bi = (size_t)b_idx, ci = (size_t)c_idx;
+        if (ai >= buf_reg.size() || bi >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+        if (!buf_reg[ai].ptr || !buf_reg[bi].ptr || !buf_reg[ci].ptr) return -1;
+        if (buf_reg[ai].len < (size_t)m * k * 2 || buf_reg[bi].len < (size_t)k * n * 2 ||
+            buf_reg[ci].len < (size_t)m * n * 2) return -1;
+        // 三缓冲须同在本线程所绑的卡（句柄绑定该卡）。
+        if (buf_reg[ai].dev != cur_dev || buf_reg[bi].dev != cur_dev ||
+            buf_reg[ci].dev != cur_dev) return -1;
+        da = reinterpret_cast<const __half*>(buf_reg[ai].ptr);
+        db = reinterpret_cast<const __half*>(buf_reg[bi].ptr);
+        dc = reinterpret_cast<__half*>(buf_reg[ci].ptr);
+    }
+    __half alpha = __float2half(1.0f), beta = __float2half(0.0f);
+    cublasStatus_t st = cublasHgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+                                     n, m, k, &alpha, db, n, da, k, &beta, dc, n);
+    return st == CUBLAS_STATUS_SUCCESS ? 0 : (int)st;
+}
+
 // fp16：binary16 位模式直通 cublasHgemm（V100/A3000 均支持 FP16 张量核）；
 // __half 与 uint16_t 同宽同布局，按位重解释不做中间 f32 物化。
 LLM_EXPORT int llm_hgemm(int m, int n, int k,
