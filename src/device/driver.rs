@@ -2207,23 +2207,26 @@ mod native {
                 }
                 // 进程内多卡：本轮绑定执行上下文所在显卡，与无状态路径同口径。
                 self.ctx.bridge.bind(ctx.device().index);
-                if self.f16 {
-                    self.forward_f16(ctx, x)
-                } else {
-                    self.forward_f32(ctx, x)
-                }
+                self.forward_impl(ctx, x, self.f16)
             }
         }
 
         impl BoundVendorKernel {
-            /// f32 常驻前向：A 上传 → `sgemm_idx` → C 下载物化 f32 视图。
-            fn forward_f32(
+            /// f32/f16 常驻前向单轨：解包、上传、GEMM 索引符号、下载与视图物化仅按 `f16`
+            /// 分派一次；f16 全程 u16 位模式零解码（无字节转码轨），f32 走 `f32_elems`。
+            fn forward_impl(
                 &self,
                 ctx: &dyn ExecutionContext,
                 x: &TensorView,
+                f16: bool,
             ) -> Result<Vec<TensorView>> {
-                let (elems, dims) = VendorKernel::f32_elems(x)?;
-                let Some((m, n, ab, cb)) = self.check_activ(x, &dims, 4)? else {
+                let width = if f16 { 2 } else { 4 };
+                let dims = if f16 {
+                    VendorKernel::f16_elems(x)?.1
+                } else {
+                    VendorKernel::f32_elems(x)?.1
+                };
+                let Some((m, n, ab, cb)) = self.check_activ(x, &dims, width)? else {
                     return Ok(Vec::new());
                 };
                 let a = Pooled::take(
@@ -2238,60 +2241,41 @@ mod native {
                         .ok_or_else(Self::missing_alloc)?,
                     &self.pool,
                 );
-                a.get().upload(slice_as_bytes(&elems))?;
-                self.ctx.bridge.sgemm_idx(
-                    m,
-                    n,
-                    self.k,
-                    a.get().index(),
-                    self.b.index(),
-                    c.get().index(),
-                )?;
-                let mut out = vec![0f32; m * n];
-                c.get().download(slice_as_bytes_mut(&mut out))?;
-                Ok(vec![crate::tensor::TensorView::contiguous(
-                    crate::storage::Storage::from_host_f32(out, ctx.device()),
-                    crate::shape::Shape::new(&[m, n]),
-                )?])
-            }
-
-            /// f16 常驻前向（W-5）：A 上传 → `hgemm_idx` → C 下载物化 f16（binary16 位模式）视图。
-            fn forward_f16(
-                &self,
-                ctx: &dyn ExecutionContext,
-                x: &TensorView,
-            ) -> Result<Vec<TensorView>> {
-                let (elems, dims) = VendorKernel::f16_elems(x)?;
-                let Some((m, n, ab, cb)) = self.check_activ(x, &dims, 2)? else {
-                    return Ok(Vec::new());
-                };
-                let a = Pooled::take(
-                    self.pool
-                        .acquire(&self.ctx.bridge, ab)?
-                        .ok_or_else(Self::missing_alloc)?,
-                    &self.pool,
-                );
-                let c = Pooled::take(
-                    self.pool
-                        .acquire(&self.ctx.bridge, cb)?
-                        .ok_or_else(Self::missing_alloc)?,
-                    &self.pool,
-                );
-                a.get().upload(slice_as_bytes(&elems))?;
-                self.ctx.bridge.hgemm_idx(
-                    m,
-                    n,
-                    self.k,
-                    a.get().index(),
-                    self.b.index(),
-                    c.get().index(),
-                )?;
-                let mut out = vec![0u16; m * n];
-                c.get().download(slice_as_bytes_mut(&mut out))?;
-                Ok(vec![crate::tensor::TensorView::contiguous(
-                    crate::storage::Storage::from_host_u16(out, ctx.device()),
-                    crate::shape::Shape::new(&[m, n]),
-                )?])
+                if f16 {
+                    let (elems, _) = VendorKernel::f16_elems(x)?;
+                    a.get().upload(slice_as_bytes(&elems))?;
+                    self.ctx.bridge.hgemm_idx(
+                        m,
+                        n,
+                        self.k,
+                        a.get().index(),
+                        self.b.index(),
+                        c.get().index(),
+                    )?;
+                    let mut out = vec![0u16; m * n];
+                    c.get().download(slice_as_bytes_mut(&mut out))?;
+                    Ok(vec![crate::tensor::TensorView::contiguous(
+                        crate::storage::Storage::from_host_u16(out, ctx.device()),
+                        crate::shape::Shape::new(&[m, n]),
+                    )?])
+                } else {
+                    let (elems, _) = VendorKernel::f32_elems(x)?;
+                    a.get().upload(slice_as_bytes(&elems))?;
+                    self.ctx.bridge.sgemm_idx(
+                        m,
+                        n,
+                        self.k,
+                        a.get().index(),
+                        self.b.index(),
+                        c.get().index(),
+                    )?;
+                    let mut out = vec![0f32; m * n];
+                    c.get().download(slice_as_bytes_mut(&mut out))?;
+                    Ok(vec![crate::tensor::TensorView::contiguous(
+                        crate::storage::Storage::from_host_f32(out, ctx.device()),
+                        crate::shape::Shape::new(&[m, n]),
+                    )?])
+                }
             }
 
             /// 激活几何校验：二维、k 对齐；空输出（m·n==0）返回 `Ok(None)` 由调用方回空结果。
@@ -4084,275 +4068,201 @@ mod vendor_test {
     /// 权重常驻数值对拍：`bind(b)` 一次后多轮 `forward(x)` 与主机参考矩阵乘逐元素一致，
     /// 覆盖 M=1 解码形状（权重上传主导、常驻收益最大的场景）；桥缺常驻符号时 `Ok(None)` 跳过。
     pub(crate) fn resident_matmul_parity(vendor: &str, archive: KernelArchive, tol: f32) {
-        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
-        let dispatcher =
-            crate::pipeline::assemble_dispatcher(&two_card_profile(archive, Default::default()));
-        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096)] {
-            let inputs = [
-                view(card0.clone(), &[m, k], &signal(m * k, 0)),
-                view(card0.clone(), &[k, n], &signal(k * n, 3)),
-            ];
-            let expected =
-                read_view::<f32>(&reference_matmul(&inputs, &[m, n])).expect("read expected");
-            let kernel = match dispatcher.select(
-                OpKind::Matmul,
-                card0.clone(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-                &inputs,
-            ) {
-                Ok(kernel) => kernel,
-                Err(_) => {
-                    eprintln!("[resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
-                    continue;
-                }
-            };
-            let Some(bound) = kernel.bind(&inputs[1]).expect("bind") else {
-                eprintln!("[resident] {vendor}: 桥缺常驻符号，跳过 shape={m}x{k}x{n}");
-                continue;
-            };
-            let ctx = crate::test::GpuCtx(card0.clone());
-            for round in 0..rounds() {
-                let out = bound
-                    .forward(&ctx, &inputs[0])
-                    .unwrap_or_else(|err| panic!("resident matmul round {round}: {err}"));
-                close(
-                    &read_view::<f32>(&out[0]).expect("read resident").elems,
-                    &expected.elems,
-                    tol,
-                    "resident matmul",
-                );
-            }
-            eprintln!(
-                "[resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
-                rounds()
-            );
-        }
+        resident_parity_core(
+            vendor,
+            archive,
+            tol,
+            false,
+            false,
+            &[(3, 5, 7), (1, 4096, 4096)],
+            "resident",
+        );
     }
 
-    /// 张量并行常驻对拍：`tensor_world = 2` 选到列并行分片内核，`bind` 后各卡权重列段驻卡
-    /// （绑卡 1 的分片须落卡 1，错卡即对拍失败），多轮前向与主机参考逐元素一致。
     pub(crate) fn sharded_resident_parity(vendor: &str, archive: KernelArchive, tol: f32) {
-        let Some(_card1) = second_card(vendor) else {
-            return;
-        };
-        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
-        let profile = two_card_profile(
+        resident_parity_core(
+            vendor,
             archive,
-            crate::profile::ParallelConfig {
-                tensor_world: 2,
-                ..Default::default()
-            },
+            tol,
+            false,
+            true,
+            &[(3, 5, 7), (1, 4096, 4096), (16, 4096, 4096)],
+            "sharded-resident",
         );
-        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
-        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096), (16, 4096, 4096)] {
-            let inputs = [
-                view(card0.clone(), &[m, k], &signal(m * k, 0)),
-                view(card0.clone(), &[k, n], &signal(k * n, 3)),
-            ];
-            let expected =
-                read_view::<f32>(&reference_matmul(&inputs, &[m, n])).expect("read expected");
-            let kernel = match dispatcher.select(
-                OpKind::Matmul,
-                card0.clone(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-                &inputs,
-            ) {
-                Ok(kernel) => kernel,
-                Err(_) => {
-                    eprintln!("[sharded-resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
-                    continue;
-                }
-            };
-            let Some(bound) = kernel.bind(&inputs[1]).expect("bind") else {
-                eprintln!("[sharded-resident] {vendor}: 桥缺常驻符号，跳过 shape={m}x{k}x{n}");
-                continue;
-            };
-            let ctx = crate::test::GpuCtx(card0.clone());
-            for round in 0..rounds() {
-                let out = bound
-                    .forward(&ctx, &inputs[0])
-                    .unwrap_or_else(|err| panic!("sharded resident round {round}: {err}"));
-                close(
-                    &read_view::<f32>(&out[0]).expect("read resident").elems,
-                    &expected.elems,
-                    tol,
-                    "sharded resident matmul",
-                );
-            }
-            eprintln!(
-                "[sharded-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
-                rounds()
-            );
-        }
+    }
+
+    /// f16 常驻对拍（W-5）：f16 权重 bind 常驻 → 每轮 f16 A 上传 → `llm_hgemm_idx` →
+    /// f16 输出；oracle 走主机 f32 参考，相对容差 5e-2。桥缺 f16 符号时跳过。
+    pub(crate) fn hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
+        resident_parity_core(
+            vendor,
+            archive,
+            0.0,
+            true,
+            false,
+            &[(3, 5, 7), (1, 4096, 4096)],
+            "hgemm-resident",
+        );
     }
 
     /// f16 列并行常驻对拍（W-6）：f16 权重 bind 两卡列并行常驻 → 每轮 f16 A → 各卡
     /// `llm_hgemm_idx` → 主机侧 f16 拼接。oracle 走主机 f32 参考，相对容差 5e-2
     /// （与 hgemm 对拍同口径）。本栈不足两张卡时跳过。
     pub(crate) fn sharded_hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
-        use crate::dtype::float::{f16_to_f32, f32_to_f16};
-        let Some(_card1) = second_card(vendor) else {
+        resident_parity_core(
+            vendor,
+            archive,
+            0.0,
+            true,
+            true,
+            &[(3, 5, 7), (1, 4096, 4096)],
+            "sharded-hgemm-resident",
+        );
+    }
+
+    /// 常驻 GEMM 对拍通用骨架（f32/f16 × 单卡/列并行四组合）：物化、选择、绑定与逐轮
+    /// 断言仅在 `f16` 处各分派一次；f32 容差取 `tol`，f16 固定相对容差 5e-2（hgemm 口径）。
+    fn resident_parity_core(
+        vendor: &str,
+        archive: KernelArchive,
+        tol: f32,
+        f16: bool,
+        tp2: bool,
+        shapes: &[(usize, usize, usize)],
+        tag: &'static str,
+    ) {
+        if tp2 && second_card(vendor).is_none() {
             return;
-        };
+        }
         let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
         let profile = two_card_profile(
             archive,
-            crate::profile::ParallelConfig {
-                tensor_world: 2,
-                ..Default::default()
+            if tp2 {
+                crate::profile::ParallelConfig {
+                    tensor_world: 2,
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
             },
         );
         let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
-        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096)] {
-            let a32 = signal(m * k, 0);
-            let b32 = signal(k * n, 3);
-            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-            let a = crate::tensor::TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(ah, card0.clone()),
-                crate::shape::Shape::new(&[m, k]),
-            )
-            .expect("a view");
-            let b = crate::tensor::TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(bh, card0.clone()),
-                crate::shape::Shape::new(&[k, n]),
-            )
-            .expect("b view");
-            let expected = read_view::<f32>(&reference_matmul(
-                &[
-                    view(card0.clone(), &[m, k], &a32),
-                    view(card0.clone(), &[k, n], &b32),
-                ],
-                &[m, n],
-            ))
-            .expect("read expected");
+        for &(m, k, n) in shapes {
+            let (a, b, expected) = if f16 {
+                f16_pair(&card0, m, k, n)
+            } else {
+                f32_pair(&card0, m, k, n)
+            };
             let kernel = match dispatcher.select(
                 OpKind::Matmul,
                 card0.clone(),
-                DType::F16,
+                if f16 { DType::F16 } else { DType::F32 },
                 MemoryLayout::RowMajor,
                 &[a.clone(), b.clone()],
             ) {
                 Ok(kernel) => kernel,
                 Err(_) => {
-                    eprintln!(
-                        "[sharded-hgemm-resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}"
-                    );
+                    eprintln!("[{tag}] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
                     continue;
                 }
             };
             let Some(bound) = kernel.bind(&b).expect("bind") else {
-                eprintln!(
-                    "[sharded-hgemm-resident] {vendor}: 桥缺 f16 常驻符号，跳过 shape={m}x{k}x{n}"
-                );
+                eprintln!("[{tag}] {vendor}: 桥缺常驻符号，跳过 shape={m}x{k}x{n}");
                 continue;
             };
             let ctx = crate::test::GpuCtx(card0.clone());
             for round in 0..rounds() {
                 let out = bound
                     .forward(&ctx, &a)
-                    .unwrap_or_else(|err| panic!("sharded hgemm resident round {round}: {err}"));
-                let bytes = out[0].storage().host_bytes().expect("host output");
-                let actual: Vec<f32> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect();
-                assert_eq!(actual.len(), expected.elems.len());
-                for (i, (x, e)) in actual.iter().zip(&expected.elems).enumerate() {
-                    assert!(
-                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                        "index {}: sharded-hgemm-resident {} vs reference {}",
-                        i,
-                        x,
-                        e
+                    .unwrap_or_else(|err| panic!("{tag} round {round}: {err}"));
+                if f16 {
+                    assert_f16_close(&out[0], &expected, tag);
+                } else {
+                    close(
+                        &read_view::<f32>(&out[0]).expect("read resident").elems,
+                        &expected,
+                        tol,
+                        tag,
                     );
                 }
             }
             eprintln!(
-                "[sharded-hgemm-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
+                "[{tag}] vendor={vendor} shape={m}x{k}x{n} rounds={}",
                 rounds()
             );
         }
     }
 
-    /// f16 常驻对拍（W-5）：f16 权重 bind 常驻 → 每轮 f16 A 上传 → `llm_hgemm_idx` →
-    /// f16 输出。oracle 走主机 f32 参考，f16 量化相对容差 5e-2（与 hgemm 对拍同口径，
-    /// 精度档不由 `tol` 放宽）。
-    pub(crate) fn hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
-        use crate::dtype::float::{f16_to_f32, f32_to_f16};
-        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
-        let dispatcher =
-            crate::pipeline::assemble_dispatcher(&two_card_profile(archive, Default::default()));
-        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096)] {
-            let a32 = signal(m * k, 0);
-            let b32 = signal(k * n, 3);
-            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
-            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
-            let a = crate::tensor::TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(ah, card0.clone()),
-                crate::shape::Shape::new(&[m, k]),
-            )
-            .expect("a view");
-            let b = crate::tensor::TensorView::contiguous(
-                crate::storage::Storage::from_host_u16(bh, card0.clone()),
-                crate::shape::Shape::new(&[k, n]),
-            )
-            .expect("b view");
-            let expected = read_view::<f32>(&reference_matmul(
-                &[
-                    view(card0.clone(), &[m, k], &a32),
-                    view(card0.clone(), &[k, n], &b32),
-                ],
-                &[m, n],
-            ))
-            .expect("read expected");
-            let kernel = match dispatcher.select(
-                OpKind::Matmul,
-                card0.clone(),
-                DType::F16,
-                MemoryLayout::RowMajor,
-                &[a.clone(), b.clone()],
-            ) {
-                Ok(kernel) => kernel,
-                Err(_) => {
-                    eprintln!("[hgemm-resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
-                    continue;
-                }
-            };
-            let Some(bound) = kernel.bind(&b).expect("bind") else {
-                eprintln!("[hgemm-resident] {vendor}: 桥缺 f16 常驻符号，跳过 shape={m}x{k}x{n}");
-                continue;
-            };
-            let ctx = crate::test::GpuCtx(card0.clone());
-            for round in 0..rounds() {
-                let out = bound
-                    .forward(&ctx, &a)
-                    .unwrap_or_else(|err| panic!("hgemm resident round {round}: {err}"));
-                let bytes = out[0].storage().host_bytes().expect("host output");
-                let actual: Vec<f32> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect();
-                assert_eq!(actual.len(), expected.elems.len());
-                for (i, (x, e)) in actual.iter().zip(&expected.elems).enumerate() {
-                    assert!(
-                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
-                        "index {}: hgemm-resident {} vs reference {}",
-                        i,
-                        x,
-                        e
-                    );
-                }
-            }
-            eprintln!(
-                "[hgemm-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
-                rounds()
+    /// f32 对拍视图对 + oracle：与 `f16_pair` 同构，信号填充直走主机 f32 参考。
+    fn f32_pair(
+        card: &DeviceId,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> (TensorView, TensorView, Vec<f32>) {
+        let inputs = [
+            view(card.clone(), &[m, k], &signal(m * k, 0)),
+            view(card.clone(), &[k, n], &signal(k * n, 3)),
+        ];
+        let expected = read_view::<f32>(&reference_matmul(&inputs, &[m, n]))
+            .expect("read expected")
+            .elems;
+        let [a, b] = inputs;
+        (a, b, expected)
+    }
+
+    /// f16 对拍视图对 + f32 oracle：A/B 信号填充转 u16 位模式，oracle 走主机 f32 参考。
+    fn f16_pair(
+        card: &DeviceId,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> (TensorView, TensorView, Vec<f32>) {
+        use crate::dtype::float::f32_to_f16;
+        let a32 = signal(m * k, 0);
+        let b32 = signal(k * n, 3);
+        let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+        let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+        let a = crate::tensor::TensorView::contiguous(
+            crate::storage::Storage::from_host_u16(ah, card.clone()),
+            crate::shape::Shape::new(&[m, k]),
+        )
+        .expect("a view");
+        let b = crate::tensor::TensorView::contiguous(
+            crate::storage::Storage::from_host_u16(bh, card.clone()),
+            crate::shape::Shape::new(&[k, n]),
+        )
+        .expect("b view");
+        let expected = read_view::<f32>(&reference_matmul(
+            &[
+                view(card.clone(), &[m, k], &a32),
+                view(card.clone(), &[k, n], &b32),
+            ],
+            &[m, n],
+        ))
+        .expect("read expected")
+        .elems;
+        (a, b, expected)
+    }
+
+    /// f16 输出对拍断言：主机字节按 u16 小端解码，相对容差 5e-2（hgemm 对拍同口径）。
+    fn assert_f16_close(out: &TensorView, expected: &[f32], label: &str) {
+        use crate::dtype::float::f16_to_f32;
+        let bytes = out.storage().host_bytes().expect("host output");
+        let actual: Vec<f32> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (x, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                "index {}: {label} {} vs reference {}",
+                i,
+                x,
+                e
             );
         }
     }
