@@ -93,9 +93,10 @@ impl Engine {
     /// L2 装配门面：画像 → 调度器 / 上下文 → 档案超参 → 参考袋 → 模型 / 分词器 → KV 块表引擎。
     ///
     /// 后端内核登记与设备档由画像装配注入（[`assemble_dispatcher`] / [`Context::from_profile`]）；
-    /// 参考袋为全 1.0 连通性占位，真实权重数值装载归后端轮。KV 头数 / 头维按 T2 结论占位为
-    /// 1（本 MIMO 栈不持有 Transformer 式 KV 张量缓存），层数取栈超参；手写蓝图条目轨的词表
-    /// 对账口径待该轨启用后再补，本门面覆盖档案生成轨。
+    /// 参考袋为全 1.0 连通性占位，真实权重数值装载归后端轮。KV 块表只做配额计费（本 MIMO 栈
+    /// 不持有 Transformer 式 KV 张量缓存），头数 / 槽宽由模型架构的 SSM 状态几何回填
+    /// （[`MambaArch::kv_geometry`](crate::nn::MambaArch::kv_geometry)），层数取栈超参；手写蓝图
+    /// 条目轨的词表对账口径待该轨启用后再补，本门面覆盖档案生成轨。
     pub fn assemble_engine(profile: &ProfileConfig) -> Result<Self> {
         let runner = assemble_dispatcher(profile);
         let ctx = Context::from_profile(profile);
@@ -117,13 +118,14 @@ impl Engine {
         tokenizer_config.reconcile_vocab(arch.vocab)?;
         let tokenizer = tokenizer_config.build()?;
 
+        let (num_kv_heads, head_dim) = arch.kv_geometry();
         Self::with_default_kv(
             profile.engine,
             Box::new(model),
             Box::new(tokenizer),
             crate::dtype::DType::F32,
-            1,
-            1,
+            num_kv_heads,
+            head_dim,
             arch.layers,
         )
     }
@@ -392,6 +394,34 @@ mod tests {
     fn test_engine() -> Engine {
         engine_with(Box::new(FixedModel { pick: 1 }), stub_tokenizer())
     }
+
+    crate::rstest!(engine_assemble_kv_geometry_follows_model_arch, [] {
+        // KV 块表几何由模型架构回填（头数 = nheads、槽宽 = headdim·d_state），不再占位 1：
+        // 空闲块数 = 预算 / 架构几何下的单块字节。
+        let profile = ProfileConfig::load_shipped().expect("profile");
+        let arch = load_shipped_model_arch()
+            .expect("arch")
+            .expect("shipped arch");
+        let engine = Engine::assemble_engine(&profile).expect("assemble engine");
+        let (heads, head_dim) = arch.kv_geometry();
+        assert_eq!((heads, head_dim), (arch.nheads(), arch.headdim * arch.d_state));
+        let block = PagedKvConfig {
+            block_size: profile.engine.block_size,
+            num_blocks: 0,
+            num_layers: arch.layers,
+            num_kv_heads: heads,
+            head_dim,
+            dtype: DType::F32,
+        }
+        .block_bytes()
+        .expect("block bytes") as u64;
+        let total = profile
+            .engine
+            .memory_bytes
+            .unwrap_or(Engine::HOST_PLACEHOLDER_BYTES);
+        let usable = (total as f64 * f64::from(profile.engine.gpu_memory_utilization)) as u64;
+        assert_eq!(engine.kv.available() as u64, (usable / block).max(1));
+    });
 
     crate::rstest!(engine_assemble_engine_wires_reference_stack, [] {
         let profile = ProfileConfig::load_shipped().expect("profile");

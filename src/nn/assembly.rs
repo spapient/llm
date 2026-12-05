@@ -227,6 +227,13 @@ impl MambaArch {
         self.d_inner() / self.headdim
     }
 
+    /// KV 块表计费几何 `(heads, head_dim)`：SSM 递归状态按 K/V 槽口径折算——头数取
+    /// [`nheads`](Self::nheads)，槽宽取 `headdim · d_state`。块表只做配额计费、不参与前向，
+    /// 真实状态为每序列每层一份 `nheads × headdim × d_state`，按块内槽位计费是其上界。
+    pub fn kv_geometry(&self) -> (usize, usize) {
+        (self.nheads(), self.headdim * self.d_state)
+    }
+
     /// RoPE 角度数：`split = floor(d_state · rope_fraction)` 向下取偶，角度数 `split / 2`。
     pub fn rope_angles(&self) -> usize {
         let mut split = (self.d_state as f32 * self.rope_fraction) as usize;
