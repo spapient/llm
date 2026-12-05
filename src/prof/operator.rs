@@ -11,6 +11,19 @@ use crate::std::toml::{Table, Value};
 use crate::tensor::{Backend, TensorView};
 use std::collections::HashMap;
 
+/// 属性取值器：匹配 `AttrValue::<变体>` 后按 `$out` 映射输出（`$x` 为绑定名，与 `$out`
+/// 同处调用点语法上下文，规避宏卫生）；类型不符或缺失返回 `None`。
+macro_rules! attr_getter {
+    ($name:ident, $ty:ty, $variant:ident, $x:ident, $out:expr) => {
+        pub fn $name(&self, key: &str) -> Option<$ty> {
+            self.pick(key, |v| match v {
+                AttrValue::$variant($x) => $out,
+                _ => None,
+            })
+        }
+    };
+}
+
 /// 算子族：内置枚举覆盖线性层、注意力、归一化、激活、路由 / 量化与集合通信；
 /// `Custom` 承载配置层声明的扩展算子名，避免为新算子反复改枚举并重新编译内核链。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -242,40 +255,11 @@ impl AttrMap {
         self.get(key).and_then(f)
     }
 
-    pub fn i64(&self, key: &str) -> Option<i64> {
-        self.pick(key, |v| match v {
-            AttrValue::I64(x) => Some(*x),
-            _ => None,
-        })
-    }
-
-    pub fn f32(&self, key: &str) -> Option<f32> {
-        self.pick(key, |v| match v {
-            AttrValue::F32(x) => Some(*x),
-            _ => None,
-        })
-    }
-
-    pub fn bool(&self, key: &str) -> Option<bool> {
-        self.pick(key, |v| match v {
-            AttrValue::Bool(x) => Some(*x),
-            _ => None,
-        })
-    }
-
-    pub fn str(&self, key: &str) -> Option<&str> {
-        self.pick(key, |v| match v {
-            AttrValue::Str(x) => Some(x.as_str()),
-            _ => None,
-        })
-    }
-
-    pub fn shape(&self, key: &str) -> Option<&[usize]> {
-        self.pick(key, |v| match v {
-            AttrValue::Shape(x) => Some(x.as_slice()),
-            _ => None,
-        })
-    }
+    attr_getter!(i64, i64, I64, x, Some(*x));
+    attr_getter!(f32, f32, F32, x, Some(*x));
+    attr_getter!(bool, bool, Bool, x, Some(*x));
+    attr_getter!(str, &str, Str, x, Some(x.as_str()));
+    attr_getter!(shape, &[usize], Shape, x, Some(x.as_slice()));
 }
 
 /// 算子签名：输入 / 输出形状引用 + 属性。
