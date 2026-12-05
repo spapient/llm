@@ -162,3 +162,14 @@ PassPipeline、CSE、死分支回收、常量折叠、lower → Executable、VME
   roundtrip）+ profile 解析用例（含缺段回退与未知键拒绝）。lib 1182/0。
 - 审计：`L.code 40859→41056`、`L.test 25672→25743`、prod_unsafe 14、untested_pub 294
   不变。均分假设下加权得分 10.0 → 11.0 / 20。
+
+**R124 落地（优化器维 6.0 → 7.5）**
+- 参数分组：`ParamGroup { names, lr_mult, weight_decay }` 经 `[[train.param_groups]]` 档案
+  装载（`names` 必填、跨组重名拒绝、lr 乘子与调度器乘子复合、wd 绝对覆盖）；`Sgd` / `AdamW`
+  的 `step` 按参数名解析有效 lr / wd，其余超参全量基线。
+- 续训闭环：`Optimizer` trait 增 `snapshot` / `restore`；`OptimizerConfig::hydrate` 从快照
+  重建并回填状态（kind 标签 / 状态载体双校验）；`Trainer::resume(config, snapshot, step)`
+  回填状态并拨全局步数——与 `Checkpoint.optimizer` 槽（既有）拼成断点续训最后一环。
+- 对拍：SGD / AdamW 分组覆盖手工数值核算、SGD 动量轨迹「连续 vs 快照重建」双轨一致 +
+  手工步 2 值钉死、kind / 载体不匹配拒绝、分组档案 roundtrip、Trainer::resume 冒烟。lib 1189/0。
+- 审计：`L.code 41056→41209`、`L.test 25743→25938`、prod_unsafe 14 不变。均分加权 11.0 → 11.375 / 20。

@@ -24,8 +24,8 @@ pub use metric::{
     MetricConfig,
 };
 pub use optimizer::{
-    AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerConfig, OptimizerKind, OptimizerParamState,
-    OptimizerSnapshot, Sgd, SgdConfig,
+    validate_param_groups, AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerConfig,
+    OptimizerKind, OptimizerParamState, OptimizerSnapshot, ParamGroup, Sgd, SgdConfig,
 };
 pub use scheduler::{CombineOp, LrScheduleKind, LrScheduler, LrSchedulerConfig, SegmentConfig};
 pub use trace::{gradient_view, Trace};
@@ -42,6 +42,8 @@ pub struct TrainConfig {
     pub scheduler: Option<LrSchedulerConfig>,
     /// 评估指标档案（top-k 等）；缺段回退默认。
     pub metrics: MetricConfig,
+    /// 参数分组覆盖（组内 lr 乘子 / 权重衰减）；空即全量基线。
+    pub param_groups: Vec<ParamGroup>,
 }
 
 impl TrainConfig {
@@ -56,6 +58,7 @@ impl TrainConfig {
             scheduler.validate()?;
         }
         self.metrics.validate()?;
+        validate_param_groups(&self.param_groups)?;
         Ok(())
     }
 }

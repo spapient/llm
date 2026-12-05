@@ -35,7 +35,7 @@ use crate::identity::{DeviceId, IsaPreference};
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::shape::MemoryLayout;
 use crate::train::{
-    LossConfig, LossSet, LrSchedulerConfig, MetricConfig, OptimizerConfig, TrainConfig,
+    LossConfig, LossSet, LrSchedulerConfig, MetricConfig, OptimizerConfig, ParamGroup, TrainConfig,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -689,7 +689,14 @@ const PARALLEL_KEYS: &[&str] = &[
 /// 量化段允许的键。
 const QUANT_KEYS: &[&str] = &["scheme", "group_size"];
 /// 训练段允许的键；损失子段 / 组合器条目 / 优化器键白名单归 [`LossConfig`] / [`LossSet`] / [`OptimizerConfig`]。
-const TRAIN_KEYS: &[&str] = &["loss", "losses", "optimizer", "scheduler", "metrics"];
+const TRAIN_KEYS: &[&str] = &[
+    "loss",
+    "losses",
+    "optimizer",
+    "scheduler",
+    "metrics",
+    "param_groups",
+];
 
 fn parse_engine(table: &Table) -> Result<EngineConfig> {
     crate::std::toml::reject_unknown(table, ENGINE_KEYS, "engine")?;
@@ -767,12 +774,17 @@ fn parse_train(table: &Table) -> Result<TrainConfig> {
         Some(entry) => MetricConfig::from_table(entry, "train.metrics")?,
         None => MetricConfig::default(),
     };
+    let param_groups = table_array(table, "param_groups")
+        .iter()
+        .map(|entry| ParamGroup::from_table(entry, "train.param_groups"))
+        .collect::<Result<Vec<_>>>()?;
     Ok(TrainConfig {
         loss,
         set,
         optimizer,
         scheduler,
         metrics,
+        param_groups,
     })
 }
 /// 取画像自有段视图：剔除他属段后的表快照，其余键仍交根键白名单校验（拼写漂移照旧拒绝）。
@@ -2064,6 +2076,23 @@ name = "x"
         assert_eq!(base.train.metrics.top_k, 1);
         // 未知键照旧拒绝。
         let table: Table = parse("[train.metrics]\nk = 5\n").expect("toml valid");
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
+    });
+
+    crate::rstest!(train_layer_parses_param_groups, [] {
+        let table: Table = parse(
+            "[[train.param_groups]]\nnames = [\"w\"]\nlr_mult = 0.5\nweight_decay = 0.0\n",
+        )
+        .expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        assert_eq!(base.train.param_groups.len(), 1);
+        assert_eq!(base.train.param_groups[0].names, vec!["w"]);
+        assert_eq!(base.train.param_groups[0].lr_mult, Some(0.5));
+        base.train.validate().expect("groups inside range");
+        // 缺 names 拒绝。
+        let table: Table =
+            parse("[[train.param_groups]]\nlr_mult = 0.5\n").expect("toml valid");
         assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
     });
 

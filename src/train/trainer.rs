@@ -11,7 +11,7 @@ use crate::prof::parameter::ParameterSet;
 use crate::std::error::Result;
 use crate::tensor::TensorView;
 
-use super::{GradGraph, LrScheduler, Optimizer, TrainConfig};
+use super::{GradGraph, LrScheduler, Optimizer, OptimizerSnapshot, TrainConfig};
 
 /// 前向闭包产物：标量损失 + 已登记反向图 + 根梯度（与图根边一一对应）。
 ///
@@ -41,7 +41,9 @@ impl Trainer {
     /// 从训练配置构造：先递归校验子配置，再经优化器 / 调度器工厂实例化；损失配置只校验、不在此装配。
     pub fn from_config(config: &TrainConfig) -> Result<Self> {
         config.validate()?;
-        let optimizer = config.optimizer.build()?;
+        let optimizer = config
+            .optimizer
+            .build_with_groups(config.param_groups.clone())?;
         let base_lr = config.optimizer.base_lr();
         let scheduler = match &config.scheduler {
             Some(scheduler) => Some(scheduler.clone().build()?),
@@ -53,6 +55,15 @@ impl Trainer {
             base_lr,
             step_count: 0,
         })
+    }
+
+    /// 断点续训：按配置重建优化器 / 调度器与分组，回填优化器状态并把全局步数拨到
+    /// `step`；回填后续跑与连续训练轨迹一致（见 [`Optimizer::restore`]）。
+    pub fn resume(config: &TrainConfig, snapshot: &OptimizerSnapshot, step: u64) -> Result<Self> {
+        let mut trainer = Self::from_config(config)?;
+        trainer.optimizer.restore(snapshot)?;
+        trainer.step_count = step;
+        Ok(trainer)
     }
 
     /// 直接持有优化器实例装配（测试 / 自定义优化器轨用）；无调度器，基线 lr 恒定。
@@ -280,6 +291,7 @@ mod tests {
             }),
             scheduler: None,
             metrics: Default::default(),
+            param_groups: vec![],
         };
         let trainer = Trainer::from_config(&sgd).expect("sgd trainer");
         assert_eq!(trainer.optimizer_name(), "SGD");
@@ -306,6 +318,7 @@ mod tests {
                 step_size: 1,
             }),
             metrics: Default::default(),
+            param_groups: vec![],
         };
         let mut trainer = Trainer::from_config(&cfg).expect("trainer");
         assert_eq!(trainer.current_lr(), 0.1);
@@ -360,5 +373,37 @@ mod tests {
         assert_eq!(trainer.step_count(), 2);
         let w_after = read_f32(params.get("w").expect("w").tensor());
         assert!((w_after[0] - 1.925).abs() < 1e-5, "w after steps: {w_after:?}");
+    });
+
+    crate::rstest!(trainer_resume_restores_state_and_step, [] {
+        // 用带动量 SGD 跑一步制造快照（动量轨迹见 optimizer 对拍），再经 Trainer::resume
+        // 重建并把全局步数拨到 42：优化器状态回填、步数口径与调度器乘子均生效。
+        let cfg = TrainConfig {
+            loss: Default::default(),
+            set: None,
+            optimizer: OptimizerConfig::Sgd(SgdConfig {
+                lr: 0.1,
+                momentum: 0.9,
+                ..Default::default()
+            }),
+            scheduler: None,
+            metrics: Default::default(),
+            param_groups: vec![],
+        };
+        let mut opt = cfg.optimizer.build().expect("build");
+        let (mut params, ctx, registry) = {
+            let param = crate::prof::parameter::Parameter::trainable("w", fixture_f32(&[1], &[1.0]));
+            let mut set = crate::prof::parameter::ParameterSet::new(vec![param]);
+            set.get_mut("w")
+                .expect("param")
+                .set_grad(Some(fixture_f32(&[1], &[0.5])));
+            (set, fixture_cpu_ctx(), fixture_reference_registry())
+        };
+        opt.step(&mut params, &ctx, &registry).expect("step");
+        let snap = opt.snapshot();
+        let trainer = Trainer::resume(&cfg, &snap, 42).expect("resume");
+        assert_eq!(trainer.step_count(), 42);
+        assert_eq!(trainer.optimizer_name(), "SGD");
+        assert_eq!(trainer.current_lr(), 0.1);
     });
 }

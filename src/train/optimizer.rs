@@ -5,7 +5,8 @@
 //! 一阶/二阶矩只由数据梯度 `g` 估计，不再把衰减混进动量/方差。
 //!
 //! 状态生命周期、矩估计 / 衰减顺序与偏差校正系数由本层真实持有；逐元素张量
-//! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组与状态持久化留后续。
+//! 运算下沉到注册的优化器内核（通过 dispatcher）。参数分组（组内 lr 乘子 /
+//! 权重衰减覆盖）与状态快照回填（`snapshot` / `hydrate` 续训口径）本层持有。
 
 use crate::api::{ExecutionContext, KernelRunner};
 use crate::dtype::DType;
@@ -14,10 +15,10 @@ use crate::prof::operator::OpKind;
 use crate::prof::parameter::{GradEntry, ParameterSet};
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
-use crate::std::toml::{self, extract_or, Table};
+use crate::std::toml::{self, extract, extract_or, Table};
 use crate::storage::Storage;
 use crate::tensor::TensorView;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 优化器契约：每个 step 经注册表派发逐元素更新；zero_grad 清空梯度槽。
 ///
@@ -44,6 +45,12 @@ pub trait Optimizer: Send + Sync {
     fn set_lr(&mut self, lr: f32);
 
     fn name(&self) -> &str;
+
+    /// 捕获全量状态快照（检查点保存口径）。
+    fn snapshot(&self) -> OptimizerSnapshot;
+
+    /// 从状态快照回填本优化器状态（kind 标签不匹配报错）；回填后续跑与连续训练轨迹一致。
+    fn restore(&mut self, snapshot: &OptimizerSnapshot) -> Result<()>;
 }
 
 /// 不变量断言：`ok` 为假即报 `{owner} {field} must be {rule}`；NaN 上的比较为假，一并拒绝。
@@ -102,6 +109,85 @@ fn ema_update(
         &[old_scaled, grad_scaled],
         label,
     )
+}
+
+// ── 参数分组 ─────────────────────────────────────────────────────────
+
+/// 参数分组：按参数名精确匹配；组内 `lr_mult` 乘基线 lr（与调度器乘子复合，见
+/// [`Trainer`](super::Trainer) 口径），`weight_decay` 绝对覆盖基线（偏置 / 归一化层
+/// 置零权重衰减的典型用法）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParamGroup {
+    /// 组内参数名（与参数树注册名一致）；不得为空、不得跨组重复。
+    pub names: Vec<String>,
+    /// 学习率乘子；`None` 用基线。
+    pub lr_mult: Option<f32>,
+    /// 权重衰减覆盖；`None` 用基线。
+    pub weight_decay: Option<f32>,
+}
+
+/// 参数组档案段允许的键。
+const GROUP_KEYS: &[&str] = &["names", "lr_mult", "weight_decay"];
+
+impl ParamGroup {
+    /// 从 `[[train.param_groups]]` 条目装配；`names` 必填非空，未知键报 [`FrameError::Format`]。
+    pub fn from_table(table: &Table, owner: &str) -> Result<Self> {
+        toml::reject_unknown(table, GROUP_KEYS, owner)?;
+        let names = toml::extract_array::<String>(table, "names");
+        if names.is_empty() {
+            return Err(FrameError::Format(format!("{owner} missing names")));
+        }
+        Ok(Self {
+            names,
+            lr_mult: extract(table, "lr_mult"),
+            weight_decay: extract(table, "weight_decay"),
+        })
+    }
+
+    /// 单组不变量：名字非空；lr 乘子为正；权重衰减非负。
+    pub fn validate(&self) -> Result<()> {
+        if self.names.is_empty() {
+            return Err(FrameError::InvalidState(
+                "param_group names is empty".into(),
+            ));
+        }
+        if let Some(m) = self.lr_mult {
+            require(m > 0.0, "param_group", "lr_mult", "> 0")?;
+        }
+        if let Some(w) = self.weight_decay {
+            require(w >= 0.0, "param_group", "weight_decay", ">= 0")?;
+        }
+        Ok(())
+    }
+}
+
+/// 全组不变量：逐组校验 + 参数名跨组唯一（同参双组即歧义，直接拒绝）。
+pub fn validate_param_groups(groups: &[ParamGroup]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for group in groups {
+        group.validate()?;
+        for name in &group.names {
+            if !seen.insert(name.clone()) {
+                return Err(FrameError::InvalidState(format!(
+                    "param group duplicate name {name}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 按参数名解析组覆盖，返回有效 `(lr, weight_decay)`；未命中即基线。
+fn resolve_group(groups: &[ParamGroup], name: &str, base_lr: f32, base_wd: f32) -> (f32, f32) {
+    for group in groups {
+        if group.names.iter().any(|n| n == name) {
+            return (
+                base_lr * group.lr_mult.unwrap_or(1.0),
+                group.weight_decay.unwrap_or(base_wd),
+            );
+        }
+    }
+    (base_lr, base_wd)
 }
 
 // ── SGD ──────────────────────────────────────────────────────────────
@@ -171,6 +257,8 @@ struct SgdState {
 pub struct Sgd {
     config: SgdConfig,
     state: HashMap<String, SgdState>,
+    /// 参数分组覆盖；空即全量基线。
+    groups: Vec<ParamGroup>,
 }
 
 impl Sgd {
@@ -178,6 +266,7 @@ impl Sgd {
         Self {
             config,
             state: HashMap::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -198,9 +287,12 @@ impl Optimizer for Sgd {
             } = entry;
             let mut g = grad;
 
+            // 参数组覆盖：有效 lr 与权重衰减按组解析，其余超参全量基线。
+            let (lr, wd) = resolve_group(&self.groups, p.name(), cfg.lr, cfg.weight_decay);
+
             // 耦合权重衰减：g ← g + λ·p（对齐 PyTorch SGD 的 weight_decay 口径）。
-            if cfg.weight_decay != 0.0 {
-                let wd_term = scale_view(ctx, registry, &param, cfg.weight_decay, "sgd wd")?;
+            if wd != 0.0 {
+                let wd_term = scale_view(ctx, registry, &param, wd, "sgd wd")?;
                 g = crate::api::run_one(ctx, registry, OpKind::Add, &[g, wd_term], "sgd wd grad")?;
             }
 
@@ -231,7 +323,7 @@ impl Optimizer for Sgd {
                 buf
             };
 
-            let step = scale_view(ctx, registry, &direction, cfg.lr, "sgd step")?;
+            let step = scale_view(ctx, registry, &direction, lr, "sgd step")?;
             let updated =
                 crate::api::run_one(ctx, registry, OpKind::Sub, &[param, step], "sgd update")?;
             p.set_tensor(updated);
@@ -249,6 +341,37 @@ impl Optimizer for Sgd {
 
     fn name(&self) -> &str {
         "SGD"
+    }
+
+    fn snapshot(&self) -> OptimizerSnapshot {
+        OptimizerSnapshot::capture_sgd(self)
+    }
+
+    fn restore(&mut self, snapshot: &OptimizerSnapshot) -> Result<()> {
+        if snapshot.kind != "SGD" {
+            return Err(FrameError::InvalidState(format!(
+                "optimizer snapshot kind {} does not match SGD",
+                snapshot.kind
+            )));
+        }
+        for (name, state) in &snapshot.params {
+            match state {
+                OptimizerParamState::Sgd { velocity } => {
+                    self.state.insert(
+                        name.clone(),
+                        SgdState {
+                            velocity: velocity.clone(),
+                        },
+                    );
+                }
+                other => {
+                    return Err(FrameError::InvalidState(format!(
+                        "sgd snapshot holds non-sgd state {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -335,6 +458,8 @@ pub enum OptimizerParamState {
 pub struct AdamW {
     config: AdamWConfig,
     state: HashMap<String, AdamWState>,
+    /// 参数分组覆盖；空即全量基线。
+    groups: Vec<ParamGroup>,
 }
 
 impl AdamW {
@@ -342,6 +467,7 @@ impl AdamW {
         Self {
             config,
             state: HashMap::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -447,19 +573,14 @@ impl Optimizer for AdamW {
             let step =
                 crate::api::run_one(ctx, registry, OpKind::Mul, &[mhat, precond], "adamw step")?;
 
-            // 解耦权重衰减：先乘性收缩参数，再减学习率步长；衰减不进矩估计。
-            let decayed = if cfg.weight_decay != 0.0 {
-                scale_view(
-                    ctx,
-                    registry,
-                    &param,
-                    1.0 - cfg.lr * cfg.weight_decay,
-                    "adamw decay",
-                )?
+            // 参数组覆盖：有效 lr 与权重衰减按组解析；解耦衰减不进矩估计。
+            let (lr, wd) = resolve_group(&self.groups, p.name(), cfg.lr, cfg.weight_decay);
+            let decayed = if wd != 0.0 {
+                scale_view(ctx, registry, &param, 1.0 - lr * wd, "adamw decay")?
             } else {
                 param
             };
-            let lr_step = scale_view(ctx, registry, &step, cfg.lr, "adamw lr step")?;
+            let lr_step = scale_view(ctx, registry, &step, lr, "adamw lr step")?;
             let updated = crate::api::run_one(
                 ctx,
                 registry,
@@ -482,6 +603,32 @@ impl Optimizer for AdamW {
 
     fn name(&self) -> &str {
         "AdamW"
+    }
+
+    fn snapshot(&self) -> OptimizerSnapshot {
+        OptimizerSnapshot::capture_adamw(self)
+    }
+
+    fn restore(&mut self, snapshot: &OptimizerSnapshot) -> Result<()> {
+        if snapshot.kind != "AdamW" {
+            return Err(FrameError::InvalidState(format!(
+                "optimizer snapshot kind {} does not match AdamW",
+                snapshot.kind
+            )));
+        }
+        for (name, state) in &snapshot.params {
+            match state {
+                OptimizerParamState::AdamW(adam) => {
+                    self.state.insert(name.clone(), (**adam).clone());
+                }
+                other => {
+                    return Err(FrameError::InvalidState(format!(
+                        "adamw snapshot holds non-adamw state {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -555,10 +702,31 @@ impl OptimizerConfig {
 
     /// 实例化优化器：配置 → [`Optimizer`] 对象；状态缓冲在 `step` 时按需惰性分配。
     pub fn build(self) -> Result<Box<dyn Optimizer>> {
+        self.build_with_groups(Vec::new())
+    }
+
+    /// 带参数分组的实例化；分组只影响 `step` 的有效 lr 与权重衰减。
+    pub fn build_with_groups(self, groups: Vec<ParamGroup>) -> Result<Box<dyn Optimizer>> {
         Ok(match self {
-            Self::Sgd(config) => Box::new(Sgd::new(config)),
-            Self::AdamW(config) => Box::new(AdamW::new(config)),
+            Self::Sgd(config) => Box::new(Sgd {
+                config,
+                state: HashMap::new(),
+                groups,
+            }),
+            Self::AdamW(config) => Box::new(AdamW {
+                config,
+                state: HashMap::new(),
+                groups,
+            }),
         })
+    }
+
+    /// 从状态快照重建优化器并回填状态（kind 标签不一致报错）；分组经
+    /// [`build_with_groups`](Self::build_with_groups) 注入，快照只承载参数状态。
+    pub fn hydrate(&self, snapshot: &OptimizerSnapshot) -> Result<Box<dyn Optimizer>> {
+        let mut opt = self.build()?;
+        opt.restore(snapshot)?;
+        Ok(opt)
     }
 }
 
@@ -928,5 +1096,174 @@ mod tests {
         );
         assert!(SgdConfig::default().validate().is_ok());
         assert!(AdamWConfig::default().validate().is_ok());
+    });
+
+    /// 双参数夹具：`w = [1.0]`（grad 0.5）与 `b = [2.0]`（grad 1.0）+ 参考注册表 / CPU 上下文。
+    fn two_param_group_case() -> (ParameterSet, crate::context::Context, Dispatcher) {
+        let w = Parameter::trainable("w", fixture_f32(&[1], &[1.0]));
+        let b = Parameter::trainable("b", fixture_f32(&[1], &[2.0]));
+        let mut params = ParameterSet::new(vec![w, b]);
+        params
+            .get_mut("w")
+            .expect("param")
+            .set_grad(Some(fixture_f32(&[1], &[0.5])));
+        params
+            .get_mut("b")
+            .expect("param")
+            .set_grad(Some(fixture_f32(&[1], &[1.0])));
+        (params, fixture_cpu_ctx(), fixture_reference_registry())
+    }
+
+    crate::rstest!(sgd_param_group_overrides_lr_and_wd, [] {
+        // 组 ["w"]：lr_mult 2.0（有效 lr 0.2）+ wd 0.0；"b" 走基线 lr 0.1 / wd 0.01。
+        let groups = vec![ParamGroup {
+            names: vec!["w".into()],
+            lr_mult: Some(2.0),
+            weight_decay: Some(0.0),
+        }];
+        let cfg = OptimizerConfig::Sgd(SgdConfig {
+            lr: 0.1,
+            weight_decay: 0.01,
+            ..Default::default()
+        });
+        let mut sgd = cfg.build_with_groups(groups).expect("build");
+        let (mut params, ctx, registry) = two_param_group_case();
+        sgd.step(&mut params, &ctx, &registry).expect("step");
+        // w：1.0 − 0.2·0.5 = 0.9；b：g' = 1.0 + 0.01·2.0 = 1.02 → 2.0 − 0.1·1.02 = 1.898。
+        assert_eq!(read_f32(params.get("w").expect("w").tensor()), &[0.9]);
+        let b = read_f32(params.get("b").expect("b").tensor())[0];
+        assert!((b - 1.898).abs() < 1e-6, "b = {b}");
+    });
+
+    crate::rstest!(adamw_param_group_lr_mult_scales_step, [] {
+        // lr 0.1、β(0.9, 0.999)、wd 0：步 1 预条件步长 = m̂/(√v̂+ε) = 1.0（g=0.5）。
+        // "w" 组 lr_mult 2.0 → 1.0 − 0.2·1.0 = 0.8；"b" 基线 → 2.0 − 0.1·1.0 = 1.9。
+        let groups = vec![ParamGroup {
+            names: vec!["w".into()],
+            lr_mult: Some(2.0),
+            weight_decay: None,
+        }];
+        let cfg = OptimizerConfig::AdamW(AdamWConfig {
+            lr: 0.1,
+            weight_decay: 0.0,
+            ..Default::default()
+        });
+        let mut adam = cfg.build_with_groups(groups).expect("build");
+        let (mut params, ctx, registry) = two_param_group_case();
+        adam.step(&mut params, &ctx, &registry).expect("step");
+        let w = read_f32(params.get("w").expect("w").tensor())[0];
+        let b = read_f32(params.get("b").expect("b").tensor())[0];
+        assert!((w - 0.8).abs() < 1e-5, "w = {w}");
+        assert!((b - 1.9).abs() < 1e-5, "b = {b}");
+    });
+
+    crate::rstest!(snapshot_hydrate_preserves_sgd_trajectory, [] {
+        // momentum 0.9 / lr 0.1 / wd 0：步 1 v=[0.5,1.0]→p=[0.95,1.9]；步 2 v=[0.95,1.9]。
+        let cfg = OptimizerConfig::Sgd(SgdConfig {
+            lr: 0.1,
+            momentum: 0.9,
+            ..Default::default()
+        });
+        let mut a = cfg.build().expect("build");
+        let (mut params_a, ctx, registry) = two_param_case();
+        a.step(&mut params_a, &ctx, &registry).expect("step 1");
+        let snap = a.snapshot();
+        let mut b = cfg.hydrate(&snap).expect("hydrate");
+        // 快照只承载优化器状态：新参数集（检查点权重同口径）从步 1 后的权重出发续跑。
+        let after1 = read_f32(params_a.get("w").expect("w").tensor()).to_vec();
+        let w = Parameter::trainable("w", fixture_f32(&[2], &after1));
+        let mut params_b = ParameterSet::new(vec![w]);
+        params_b
+            .get_mut("w")
+            .expect("param")
+            .set_grad(Some(fixture_f32(&[2], &[0.5, 1.0])));
+        // 连续轨迹 vs 快照重建轨迹：步 2 一致。
+        a.step(&mut params_a, &ctx, &registry).expect("step 2 a");
+        b.step(&mut params_b, &ctx, &registry).expect("step 2 b");
+        assert_eq!(
+            read_f32(params_a.get("w").expect("w").tensor()),
+            read_f32(params_b.get("w").expect("w").tensor())
+        );
+        // 手工核算：v2=[0.95,1.9] → p2=[0.95−0.095, 1.9−0.19]=[0.855,1.71]。
+        assert_eq!(
+            read_f32(params_b.get("w").expect("w").tensor()),
+            &[0.855, 1.71]
+        );
+        // 状态回填本身可检：从同一快照再 hydrate 一例，恢复的 v1 对新参数集直接生效
+        // → [1.0−0.1·0.95, 2.0−0.1·1.9] = [0.905, 1.81]。
+        let mut c = cfg.hydrate(&snap).expect("hydrate c");
+        let (mut params_c, _, _) = two_param_case();
+        c.step(&mut params_c, &ctx, &registry).expect("step on fresh params");
+        assert_eq!(
+            read_f32(params_c.get("w").expect("w").tensor()),
+            &[0.905, 1.81]
+        );
+    });
+
+    crate::rstest!(snapshot_kind_or_state_mismatch_rejected, [] {
+        let sgd_snap = OptimizerSnapshot {
+            kind: "SGD".into(),
+            ..Default::default()
+        };
+        let adam_cfg = OptimizerConfig::AdamW(AdamWConfig::default());
+        assert!(adam_cfg.hydrate(&sgd_snap).is_err());
+        let mixed = OptimizerSnapshot {
+            kind: "AdamW".into(),
+            params: [(
+                "w".to_string(),
+                OptimizerParamState::Sgd { velocity: None },
+            )]
+            .into(),
+        };
+        assert!(adam_cfg.hydrate(&mixed).is_err());
+    });
+
+    crate::rstest!(param_group_table_roundtrip_and_validate, [] {
+        let table = crate::std::toml::parse(r#"names = ["w", "b"]
+lr_mult = 0.5
+"#)
+            .expect("toml");
+        let group = ParamGroup::from_table(&table, "train.param_groups").expect("group");
+        assert_eq!(group.names, vec!["w", "b"]);
+        assert_eq!(group.lr_mult, Some(0.5));
+        assert!(group.weight_decay.is_none());
+        group.validate().expect("inside range");
+        // 缺 names / 未知键拒绝。
+        let missing = crate::std::toml::parse(r#"lr_mult = 0.5
+    "#).expect("toml");
+        assert!(ParamGroup::from_table(&missing, "train.param_groups").is_err());
+        let unknown = crate::std::toml::parse(r#"names = ["w"]
+k = 1
+"#).expect("toml");
+        assert!(ParamGroup::from_table(&unknown, "train.param_groups").is_err());
+        // 单组不变量：空名、非正 lr 乘子、负 wd。
+        assert!(ParamGroup::default().validate().is_err());
+        assert!(ParamGroup {
+            names: vec!["w".into()],
+            lr_mult: Some(0.0),
+            weight_decay: None,
+        }
+        .validate()
+        .is_err());
+        assert!(ParamGroup {
+            names: vec!["w".into()],
+            lr_mult: None,
+            weight_decay: Some(-0.1),
+        }
+        .validate()
+        .is_err());
+        // 跨组重复名拒绝。
+        let dup = [
+            ParamGroup {
+                names: vec!["w".into()],
+                ..Default::default()
+            },
+            ParamGroup {
+                names: vec!["w".into()],
+                ..Default::default()
+            },
+        ];
+        assert!(validate_param_groups(&dup).is_err());
+        assert!(validate_param_groups(&[]).is_ok());
     });
 }
