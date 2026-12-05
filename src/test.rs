@@ -684,18 +684,31 @@ bench_case!(gpu_musa, {
     run("mthreads");
 });
 
+/// 常驻对照共享形状表（解码形状 → 中型方阵；iters 随形状递减）。
+#[cfg(test)]
+const RESIDENT_SHAPES: &[(usize, usize, usize, usize)] = &[
+    (1, 4096, 4096, 20),
+    (16, 4096, 4096, 20),
+    (64, 4096, 4096, 10),
+    (1024, 1024, 1024, 10),
+];
+
+/// 张量并行档形状表（方阵 → 解码形状）。
+#[cfg(test)]
+const TP_SHAPES: &[(usize, usize, usize, usize)] = &[
+    (1024, 1024, 1024, 20),
+    (2048, 2048, 2048, 10),
+    (4096, 4096, 4096, 5),
+    // 解码形状：M 很小、权重很大，耗时由权重上传主导，是并行最可能见效的场景。
+    (1, 4096, 4096, 20),
+    (16, 4096, 4096, 20),
+];
+
 /// 张量并行档：同一形状下单卡内核与 `tensor_world = 2` 分片内核对照。
 #[cfg(test)]
 #[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
 fn run_tensor_parallel(vendor: &str) {
-    for (m, k, n, iters) in [
-        (1024, 1024, 1024, 20),
-        (2048, 2048, 2048, 10),
-        (4096, 4096, 4096, 5),
-        // 解码形状：M 很小、权重很大，耗时由权重上传主导，是并行最可能见效的场景。
-        (1, 4096, 4096, 20),
-        (16, 4096, 4096, 20),
-    ] {
+    for &(m, k, n, iters) in TP_SHAPES {
         bench_matmul(vendor, DType::F32, m, k, n, iters);
         bench_tensor_parallel(vendor, m, k, n, iters);
     }
@@ -715,12 +728,7 @@ bench_case!(gpu_tp_musa, {
 #[cfg(test)]
 #[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
 fn run_resident(vendor: &str) {
-    for (m, k, n, iters) in [
-        (1, 4096, 4096, 20),
-        (16, 4096, 4096, 20),
-        (64, 4096, 4096, 10),
-        (1024, 1024, 1024, 10),
-    ] {
+    for &(m, k, n, iters) in RESIDENT_SHAPES {
         bench_resident(vendor, m, k, n, iters);
     }
 }
@@ -739,12 +747,7 @@ bench_case!(gpu_resident_musa, {
 #[cfg(test)]
 #[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
 fn run_resident_f16(vendor: &str) {
-    for (m, k, n, iters) in [
-        (1, 4096, 4096, 20),
-        (16, 4096, 4096, 20),
-        (64, 4096, 4096, 10),
-        (1024, 1024, 1024, 10),
-    ] {
+    for &(m, k, n, iters) in RESIDENT_SHAPES {
         bench_resident_f16(vendor, m, k, n, iters);
     }
 }
@@ -763,12 +766,7 @@ bench_case!(gpu_resident_f16_musa, {
 #[cfg(test)]
 #[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
 fn run_tp_resident(vendor: &str) {
-    for (m, k, n, iters) in [
-        (1, 4096, 4096, 20),
-        (16, 4096, 4096, 20),
-        (64, 4096, 4096, 10),
-        (1024, 1024, 1024, 10),
-    ] {
+    for &(m, k, n, iters) in RESIDENT_SHAPES {
         bench_resident(vendor, m, k, n, iters);
         bench_tp_resident(vendor, m, k, n, iters);
     }
@@ -788,11 +786,7 @@ bench_case!(gpu_tp_resident_musa, {
 #[cfg(test)]
 #[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
 fn run_linear_resident(vendor: &str) {
-    for (m, k, n, iters) in [
-        (1, 4096, 4096, 20),
-        (16, 4096, 4096, 20),
-        (64, 4096, 4096, 10),
-    ] {
+    for &(m, k, n, iters) in &RESIDENT_SHAPES[..3] {
         bench_linear_resident(vendor, m, k, n, iters);
     }
 }
@@ -811,11 +805,7 @@ bench_case!(gpu_linear_resident_musa, {
 #[cfg(test)]
 #[allow(dead_code)] // 仅各 feature 门控的手动基准入口调用；零后端构建未引用
 fn run_linear_resident_f16(vendor: &str) {
-    for (m, k, n, iters) in [
-        (1, 4096, 4096, 20),
-        (16, 4096, 4096, 20),
-        (64, 4096, 4096, 10),
-    ] {
+    for &(m, k, n, iters) in &RESIDENT_SHAPES[..3] {
         bench_linear_resident_f16(vendor, m, k, n, iters);
     }
 }
