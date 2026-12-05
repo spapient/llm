@@ -293,6 +293,18 @@ mod tests {
             dtype: DType::F32,
         })
     }
+    /// 默认桩分词器：16 词表、无 eos。
+    fn stub_tokenizer() -> Box<StubTokenizer> {
+        Box::new(StubTokenizer {
+            vocab: 16,
+            eos: None,
+        })
+    }
+
+    /// 测试引擎装配：默认配置 + 夹具 KV + 传入模型/分词器。
+    fn engine_with(model: Box<dyn Model>, tokenizer: Box<dyn Tokenizer>) -> Engine {
+        Engine::new(EngineConfig::default(), fixture_kv(), model, tokenizer)
+    }
 
     use super::*;
     use crate::dtype::DType;
@@ -378,16 +390,7 @@ mod tests {
     }
 
     fn test_engine() -> Engine {
-        let kv = fixture_kv();
-        Engine::new(
-            EngineConfig::default(),
-            kv,
-            Box::new(FixedModel { pick: 1 }),
-            Box::new(StubTokenizer {
-                vocab: 16,
-                eos: None,
-            }),
-        )
+        engine_with(Box::new(FixedModel { pick: 1 }), stub_tokenizer())
     }
 
     crate::rstest!(engine_assemble_engine_wires_reference_stack, [] {
@@ -431,10 +434,7 @@ mod tests {
     });
 
     crate::rstest!(engine_loop_stops_at_eos_token, [] {
-        let kv = fixture_kv();
-        let mut engine = Engine::new(
-            EngineConfig::default(),
-            kv,
+        let mut engine = engine_with(
             Box::new(FixedModel { pick: 7 }),
             Box::new(StubTokenizer {
                 vocab: 16,
@@ -460,13 +460,7 @@ mod tests {
         }
         .build()
         .expect("tokenizer");
-        let kv = fixture_kv();
-        let mut engine = Engine::new(
-            EngineConfig::default(),
-            kv,
-            Box::new(FixedModel { pick: 1 }),
-            Box::new(tokenizer),
-        );
+        let mut engine = engine_with(Box::new(FixedModel { pick: 1 }), Box::new(tokenizer));
         let sampling = SamplingConfig {
             max_new_tokens: 1,
             ..SamplingConfig::default()
@@ -492,15 +486,11 @@ mod tests {
             max_batch_size: 7,
             ..EngineConfig::default()
         };
-        let kv = fixture_kv();
         let engine = Engine::new(
             config,
-            kv,
+            fixture_kv(),
             Box::new(FixedModel { pick: 0 }),
-            Box::new(StubTokenizer {
-                vocab: 16,
-                eos: None,
-            }),
+            stub_tokenizer(),
         );
         assert_eq!(engine.config().max_batch_size, 7);
     });
@@ -509,10 +499,7 @@ mod tests {
         let engine = Engine::with_default_kv(
             EngineConfig::default(),
             Box::new(FixedModel { pick: 0 }),
-            Box::new(StubTokenizer {
-                vocab: 16,
-                eos: None,
-            }),
+            stub_tokenizer(),
             DType::F32,
             1,
             1,
@@ -527,10 +514,7 @@ mod tests {
         let result = Engine::with_default_kv(
             EngineConfig::default(),
             Box::new(FixedModel { pick: 0 }),
-            Box::new(StubTokenizer {
-                vocab: 16,
-                eos: None,
-            }),
+            stub_tokenizer(),
             DType::F32,
             1,
             0, // head_dim = 0 → 单块字节为 0，拒绝推导
@@ -540,16 +524,7 @@ mod tests {
     });
 
     crate::rstest!(step_propagates_model_forward_error, [] {
-        let kv = fixture_kv();
-        let mut engine = Engine::new(
-            EngineConfig::default(),
-            kv,
-            Box::new(FailModel),
-            Box::new(StubTokenizer {
-                vocab: 16,
-                eos: None,
-            }),
-        );
+        let mut engine = engine_with(Box::new(FailModel), stub_tokenizer());
         engine
             .submit("x", SamplingConfig::default())
             .expect("submit");

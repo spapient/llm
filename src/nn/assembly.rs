@@ -647,10 +647,7 @@ mod tests {
             children: vec![rmsnorm_spec("norm", 2), linear_spec("head", 2, 3, false)],
             op_chain: vec![],
         };
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let bag = reference_bag(&archive).expect("reference bag");
         assert_eq!(bag.entry_count(), 2);
 
@@ -716,13 +713,18 @@ mod tests {
         assert_eq!(layer.children.len(), 4);
     });
 
+    /// 测试档案构造：families 置空的多处 `NnArchive` 样板收敛。
+    fn archive_from(layers: Vec<LayerSpec>) -> NnArchive {
+        NnArchive {
+            layers,
+            families: vec![],
+        }
+    }
+
     /// 测试参考袋：复用生产 [`reference_bag`]，按单规格树物化全 1.0 权重条目；路径口径与
     /// [`resolve_params`] 一致，键对不上即装配期 `missing weight` 拒绝。
     fn bag_from_spec(spec: &LayerSpec) -> WeightBag {
-        let archive = NnArchive {
-            layers: vec![spec.clone()],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec.clone()]);
         reference_bag(&archive).expect("reference bag")
     }
 
@@ -730,13 +732,10 @@ mod tests {
     use crate::nn::spec::FamilySpec;
 
     crate::rstest!(archive_assembles_top_level_leaves, [] {
-        let archive = NnArchive {
-            layers: vec![
-                leaf_spec(LayerKind::Gelu, "act"),
-                leaf_spec(LayerKind::Softmax, "prob"),
-            ],
-            families: vec![],
-        };
+        let archive = archive_from(vec![
+            leaf_spec(LayerKind::Gelu, "act"),
+            leaf_spec(LayerKind::Softmax, "prob"),
+        ]);
         let mut registry = builtin_registry();
         let bag = WeightBag::new(FormatKind::Torch);
 
@@ -863,7 +862,7 @@ mod tests {
         };
         let spec = stack_spec(&arch);
         let bag = bag_from_spec(&spec);
-        let archive = NnArchive { layers: vec![spec], families: vec![] };
+        let archive = archive_from(vec![spec]);
         let mut registry = builtin_registry();
 
         let mut roots =
@@ -1466,10 +1465,7 @@ mod tests {
 
         let bag = bag_from_spec(&spec);
         let mut registry = builtin_registry();
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let mut roots = assemble_archive(&mut registry, &archive, &bag)
             .expect("mimo mixer assembles from archive");
         let mixer = roots.pop().expect("root");
@@ -1585,10 +1581,7 @@ mod tests {
 
         let bag = bag_from_spec(&spec);
         let mut registry = builtin_registry();
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let mut roots = assemble_archive(&mut registry, &archive, &bag)
             .expect("mimo block assembles from declared segment table");
         let block = roots.pop().expect("root");
@@ -1640,10 +1633,7 @@ mod tests {
 
         let bag = bag_from_spec(&spec);
         let mut registry = builtin_registry();
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let mut roots = assemble_archive(&mut registry, &archive, &bag)
             .expect("siso mixer assembles from archive");
         let mixer = roots.pop().expect("root");
@@ -1731,10 +1721,7 @@ mod tests {
 
         let bag = bag_from_spec(&spec);
         let mut registry = builtin_registry();
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let mut roots = assemble_archive(&mut registry, &archive, &bag)
             .expect("siso block assembles from declared segment table");
         let block = roots.pop().expect("root");
@@ -1867,10 +1854,7 @@ mod tests {
 
         let bag = bag_from_spec(&spec);
         let mut registry = builtin_registry();
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let mut roots = assemble_archive(&mut registry, &archive, &bag)
             .expect("mamba layer assembles from archive");
         let layer = roots.pop().expect("root");
@@ -1896,10 +1880,7 @@ mod tests {
 
         let bag = bag_from_spec(&spec);
         let mut registry = builtin_registry();
-        let archive = NnArchive {
-            layers: vec![spec],
-            families: vec![],
-        };
+        let archive = archive_from(vec![spec]);
         let mut roots = assemble_archive(&mut registry, &archive, &bag)
             .expect("residual assembles from archive");
         let residual = roots.pop().expect("root");
