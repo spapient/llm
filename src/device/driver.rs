@@ -841,7 +841,7 @@ macro_rules! native_stack {
         })?
         $(, parity = (
             $p_tp:ident, $p_pipe:ident, $p_stress:ident,
-            $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident
+            $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident
         ))?
     ) => {
         fn archive() -> crate::device::KernelArchive {
@@ -890,6 +890,7 @@ macro_rules! native_stack {
                     sharded_resident_parity = $p_shard,
                     sharded_hgemm_resident_parity = $p_shres,
                     linear_resident_parity = $p_lin,
+                    mmq_resident_parity = $p_mmq,
                 )
             }
         )?
@@ -1027,6 +1028,8 @@ mod native {
     //                                  long long a,long long b,long long c);
     //   int                  llm_mmq(int family,int m,int n,int k,int bl,int bb, // 可选，量化矩阵乘
     //                                  const float* a,const unsigned char* w,float* c);
+    //   int                  llm_mmq_idx(int family,int m,int n,int k,int bl,int bb, // 可选，量化矩阵乘设备索引
+    //                                  long long a,long long w,long long c);   //（权重常驻）
     //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
     //                                    const float* x,float* y);
     //   int                  llm_host_unregister(void* p,size_t n); // 可选，持久 pin 释放联动
@@ -1062,6 +1065,9 @@ mod native {
     /// `w` 为按块打包的行主序 `[k,n]` 权重（块长 `bl` / 块字节 `bb`），`c` 输出 f32 `[m,n]`。
     pub(crate) type FnMmq =
         unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, *const f32, *const u8, *mut f32) -> i32;
+    /// 量化矩阵乘设备索引版：a / w / c 为登记表索引（i64），权重打包字节常驻设备缓冲。
+    pub(crate) type FnMmqIdx =
+        unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i64, i64, i64) -> i32;
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
     /// host 释放联动：注销桥内持久页锁定注册表中被 [ptr, ptr+len) 包含的注册项。
     pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
@@ -1107,6 +1113,8 @@ mod native {
         pub softmax: Option<FnSoftmax>,
         #[allow(dead_code)] // 量化矩阵乘：仅 cuda / musa 桥导出；其余栈 None，量化键回退参考档
         pub mmq: Option<FnMmq>,
+        #[allow(dead_code)] // 量化矩阵乘常驻版：桥缺此符号时量化权重回退无状态前向
+        pub mmq_idx: Option<FnMmqIdx>,
         pub host_unregister: Option<FnHostUnregister>,
         #[allow(dead_code)]
         // 仅 native 族经 native::destroy 注入读取；libloading 族单栈编译时未引用
@@ -1325,6 +1333,7 @@ mod native {
                 hgemm_idx: symbol(&lib, b"llm_hgemm_idx\0"),
                 softmax: symbol(&lib, b"llm_softmax\0"),
                 mmq: symbol(&lib, b"llm_mmq\0"),
+                mmq_idx: symbol(&lib, b"llm_mmq_idx\0"),
                 host_unregister: symbol(&lib, b"llm_host_unregister\0"),
                 destroy: symbol(&lib, b"llm_destroy\0"),
                 alloc: symbol(&lib, b"llm_alloc\0"),
@@ -1765,6 +1774,39 @@ mod native {
                 Self::checked(rc, "mmq")
             }
 
+            /// 桥调用网关：量化矩阵乘设备索引版，权重句柄为常驻打包字节，几何口径同 [`Bridge::mmq`]。
+            #[allow(clippy::too_many_arguments)] // 桥 C ABI 逐参透传
+            pub fn mmq_idx(
+                &self,
+                family: i32,
+                m: usize,
+                n: usize,
+                k: usize,
+                block: (usize, usize),
+                a: i64,
+                w: i64,
+                c: i64,
+            ) -> Result<()> {
+                let f = self
+                    .mmq_idx
+                    .ok_or_else(|| FrameError::InvalidState("native: llm_mmq_idx absent".into()))?;
+                // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，字节数由调用方按 m·k / k·n/bl·bb / m·n 对校。
+                let rc = unsafe {
+                    f(
+                        family,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        block.0 as i32,
+                        block.1 as i32,
+                        a,
+                        w,
+                        c,
+                    )
+                };
+                Self::checked(rc, "mmq_idx")
+            }
+
             /// 返回码统一口径：0 放行，非 0 记 `InvalidState` 并附 [`rc_note`] 释义。
             fn checked(rc: i32, what: &str) -> Result<()> {
                 if rc == 0 {
@@ -1855,6 +1897,36 @@ mod native {
                             "native resident f16: 视图须为连续行主序 u16 类型化缓冲".into(),
                         )
                     })
+            }
+
+            /// 量化权重视图 → (k, n, 族号, 块几何, 打包字节)：行主序连续二维主机归属打包缓冲，
+            /// 字节长须等于 `k·n / 块长 · 块字节`。非量化精度记 `UnsupportedDtype`，布局 / 长度
+            /// 不符记形状错误（量化字节无通用解码轨，不物化）；无状态与常驻两条路径共用。
+            fn quant_weight(w: &crate::tensor::TensorView) -> Result<QuantWeight<'_>> {
+                let dims = w.shape().dims();
+                if dims.len() != 2
+                    || w.layout() != crate::shape::MemoryLayout::RowMajor
+                    || !w.is_contiguous()
+                {
+                    return Err(FrameError::InvalidState(
+                        "native mmq: 权重须为行主序连续二维打包视图".into(),
+                    ));
+                }
+                let (k, n) = (dims[0], dims[1]);
+                let unsupported = || FrameError::UnsupportedDtype(w.dtype().as_str());
+                let family = crate::dtype::codec::family_id(w.dtype()).ok_or_else(unsupported)?;
+                let codec = crate::dtype::codec::codec(w.dtype()).ok_or_else(unsupported)?;
+                let block = (codec.block_len(), codec.block_bytes());
+                let packed = w.storage().host_bytes().ok_or_else(|| {
+                    FrameError::InvalidState("native mmq: 权重须为主机归属打包缓冲".into())
+                })?;
+                if packed.len() != k * n / block.0 * block.1 {
+                    return Err(FrameError::shape_mismatch(
+                        &[k * n / block.0 * block.1],
+                        &[packed.len()],
+                    ));
+                }
+                Ok((k, n, family, block, packed))
             }
 
             /// 桥返回码释义：`-(3000 + s)` 是 cuBLAS 句柄创建失败的原始 status，
@@ -2137,38 +2209,16 @@ mod native {
                                 inputs.len()
                             )));
                         };
-                        // 激活 f32 `[m,k]`：连续缓冲零拷贝借用，否则 read_view 物化；权重须为行主序
-                        // 连续 `[k,n]` 主机归属打包缓冲（量化字节无通用解码轨，不物化）。
+                        // 激活 f32 `[m,k]`：连续缓冲零拷贝借用，否则 read_view 物化；权重经
+                        // [`quant_weight`](Self::quant_weight) 校验后以打包字节直传桥。
                         let (a_elems, da) = Self::f32_elems(a)?;
-                        let dw = w.shape().dims();
-                        if da.len() != 2
-                            || dw.len() != 2
-                            || w.layout() != crate::shape::MemoryLayout::RowMajor
-                            || !w.is_contiguous()
-                        {
-                            return Err(FrameError::InvalidState(
-                                "native mmq: 激活与权重须为行主序连续二维视图".into(),
-                            ));
+                        if da.len() != 2 {
+                            return Err(FrameError::shape_mismatch(&[2], &[da.len()]));
                         }
                         let (m, k) = (da[0], da[1]);
-                        let (k2, n) = (dw[0], dw[1]);
+                        let (k2, n, family, block, packed) = Self::quant_weight(w)?;
                         if k != k2 {
                             return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
-                        }
-                        let dtype = w.dtype();
-                        let unsupported = || FrameError::UnsupportedDtype(dtype.as_str());
-                        let family =
-                            crate::dtype::codec::family_id(dtype).ok_or_else(unsupported)?;
-                        let codec = crate::dtype::codec::codec(dtype).ok_or_else(unsupported)?;
-                        let block = (codec.block_len(), codec.block_bytes());
-                        let packed = w.storage().host_bytes().ok_or_else(|| {
-                            FrameError::InvalidState("native mmq: 权重须为主机归属打包缓冲".into())
-                        })?;
-                        if packed.len() != k * n / block.0 * block.1 {
-                            return Err(FrameError::shape_mismatch(
-                                &[k * n / block.0 * block.1],
-                                &[packed.len()],
-                            ));
                         }
                         let mut out = vec![0f32; m * n];
                         if m * n != 0 {
@@ -2207,6 +2257,47 @@ mod native {
             }
         }
 
+        /// 量化权重视图的校验结果：`(k, n, 族号, (块长, 块字节), 打包字节)`。
+        type QuantWeight<'a> = (usize, usize, i32, (usize, usize), &'a [u8]);
+
+        /// 常驻前向的计算档：权重已在设备登记表，每轮只搬激活与输出。
+        #[derive(Clone, Copy)]
+        enum Resident {
+            F32,
+            F16,
+            /// 量化矩阵乘：族号与块几何随权重固定。
+            Quant {
+                family: i32,
+                block: (usize, usize),
+            },
+        }
+
+        impl Resident {
+            /// 按档位与权重视图定常驻计划 `(档, k, n, 权重字节)`；softmax / 非二维权重回 `None`
+            /// （走无状态）。
+            fn plan(
+                op: Op,
+                b: &crate::tensor::TensorView,
+            ) -> Result<Option<(Self, usize, usize, usize)>> {
+                let two = |dims: &[usize]| match dims {
+                    [k, n] => Some((*k, *n)),
+                    _ => None,
+                };
+                Ok(match (op, b.dtype()) {
+                    (Op::SoftMax, _) => None,
+                    (Op::MatMul, DType::F16) => two(&VendorKernel::f16_elems(b)?.1)
+                        .map(|(k, n)| (Self::F16, k, n, k * n * 2)),
+                    (Op::MatMul, DType::F32) => two(&VendorKernel::f32_elems(b)?.1)
+                        .map(|(k, n)| (Self::F32, k, n, k * n * 4)),
+                    (Op::QMatMul, _) => {
+                        let (k, n, family, block, packed) = VendorKernel::quant_weight(b)?;
+                        Some((Self::Quant { family, block }, k, n, packed.len()))
+                    }
+                    _ => None,
+                })
+            }
+        }
+
         impl Kernel for VendorKernel {
             fn key(&self) -> OpKey {
                 self.key.clone()
@@ -2217,35 +2308,28 @@ mod native {
             }
 
             fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
-                // f32/f16 各有设备索引桥符号（sgemm_idx / hgemm_idx，W-5）；量化矩阵乘与 softmax
-                // 走无状态路径，均回退无状态。f16 视图须为类型化连续缓冲（无通用字节解码）。
-                if !matches!(self.op, Op::MatMul) || !matches!(b.dtype(), DType::F32 | DType::F16) {
+                // 权重常驻：f32 / f16 / 量化矩阵乘各有设备索引桥符号（sgemm_idx / hgemm_idx / mmq_idx）；
+                // softmax 走无状态。f16 视图须为类型化连续缓冲（无通用字节解码），量化权重须为主机
+                // 归属打包缓冲。
+                let Some((resident, k, n, bytes)) = Resident::plan(self.op, b)? else {
                     return Ok(None);
-                }
-                let (k, n, bytes) = if b.dtype() == DType::F32 {
-                    let (_, dims) = VendorKernel::f32_elems(b)?;
-                    if dims.len() != 2 {
-                        return Ok(None);
-                    }
-                    (dims[0], dims[1], dims[0] * dims[1] * 4)
-                } else {
-                    let (_, dims) = VendorKernel::f16_elems(b)?;
-                    if dims.len() != 2 {
-                        return Ok(None);
-                    }
-                    (dims[0], dims[1], dims[0] * dims[1] * 2)
                 };
+                if matches!(resident, Resident::Quant { .. }) && self.ctx.bridge.mmq_idx.is_none() {
+                    return Ok(None); // 桥缺量化常驻符号：回退无状态
+                }
                 // 进程内多卡：上传落本内核所在卡，先选卡再分配（分片 1 的常驻权重不得落卡 0）。
                 self.ctx.bridge.bind(self.key.device.index);
                 let Some(mut b_buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
                     return Ok(None); // 缺缓冲/上下行符号：回退无状态
                 };
-                let uploaded = if b.dtype() == DType::F32 {
-                    let (elems, _) = VendorKernel::f32_elems(b)?;
-                    b_buf.upload(slice_as_bytes(&elems))
-                } else {
-                    let (elems, _) = VendorKernel::f16_elems(b)?;
-                    b_buf.upload(slice_as_bytes(&elems))
+                let uploaded = match resident {
+                    Resident::F16 => VendorKernel::f16_elems(b)
+                        .and_then(|(elems, _)| b_buf.upload(slice_as_bytes(&elems))),
+                    Resident::F32 => VendorKernel::f32_elems(b)
+                        .and_then(|(elems, _)| b_buf.upload(slice_as_bytes(&elems))),
+                    Resident::Quant { .. } => {
+                        VendorKernel::quant_weight(b).and_then(|(.., packed)| b_buf.upload(packed))
+                    }
                 };
                 if let Err(e) = uploaded {
                     b_buf.release();
@@ -2256,7 +2340,7 @@ mod native {
                     b: b_buf,
                     k,
                     n,
-                    f16: b.dtype() == DType::F16,
+                    resident,
                     device: self.key.device.clone(),
                     pool: BufPool::new(),
                 })))
@@ -2266,13 +2350,13 @@ mod native {
         /// 权重常驻前向句柄：B 在 `bind` 时上传一次，之后每轮只搬 A/C；
         /// 索引不外泄，`Drop` 幂等释放常驻缓冲（区别于逐调用 `DevBuf` 显式 release）。
         /// A/C 经 [`BufPool`] 跨前向复用，避免每轮驱动的 alloc/free 往返。
-        /// f32/f16 走各自设备索引 GEMM（W-5），字节宽随 `f16` 标志分派。
+        /// 计算档由 [`Resident`] 固定：f32 / f16 走各自设备索引 GEMM（W-5），量化走 `llm_mmq_idx`。
         pub(crate) struct BoundVendorKernel {
             ctx: Arc<Ctx>,
             b: DevBuf,
             k: usize,
             n: usize,
-            f16: bool,
+            resident: Resident,
             device: DeviceId,
             pool: BufPool,
         }
@@ -2292,19 +2376,19 @@ mod native {
                 }
                 // 进程内多卡：本轮绑定执行上下文所在显卡，与无状态路径同口径。
                 self.ctx.bridge.bind(ctx.device().index);
-                self.forward_impl(ctx, x, self.f16)
+                self.forward_impl(ctx, x)
             }
         }
 
         impl BoundVendorKernel {
-            /// f32/f16 常驻前向单轨：解包、上传、GEMM 索引符号、下载与视图物化仅按 `f16`
-            /// 分派一次；f16 全程 u16 位模式零解码（无字节转码轨），f32 走 `f32_elems`。
+            /// 常驻前向单轨：f16 激活 / 输出按 u16 位模式零解码，f32 与量化同为 4 字节宽；
+            /// 解包、上传、计算符号与下载只在 [`Resident`] 处分派一次。
             fn forward_impl(
                 &self,
                 ctx: &dyn ExecutionContext,
                 x: &TensorView,
-                f16: bool,
             ) -> Result<Vec<TensorView>> {
+                let f16 = matches!(self.resident, Resident::F16);
                 let width = if f16 { 2 } else { 4 };
                 let dims = if f16 {
                     VendorKernel::f16_elems(x)?.1
@@ -2326,41 +2410,38 @@ mod native {
                         .ok_or_else(Self::missing_alloc)?,
                     &self.pool,
                 );
+                let (a_idx, b_idx, c_idx) = (a.get().index(), self.b.index(), c.get().index());
                 if f16 {
                     let (elems, _) = VendorKernel::f16_elems(x)?;
                     a.get().upload(slice_as_bytes(&elems))?;
-                    self.ctx.bridge.hgemm_idx(
-                        m,
-                        n,
-                        self.k,
-                        a.get().index(),
-                        self.b.index(),
-                        c.get().index(),
-                    )?;
-                    let mut out = vec![0u16; m * n];
-                    c.get().download(slice_as_bytes_mut(&mut out))?;
-                    Ok(vec![crate::tensor::TensorView::contiguous(
-                        crate::storage::Storage::from_host_u16(out, ctx.device()),
+                    self.ctx
+                        .bridge
+                        .hgemm_idx(m, n, self.k, a_idx, b_idx, c_idx)?;
+                    let mut buf = vec![0u16; m * n];
+                    c.get().download(slice_as_bytes_mut(&mut buf))?;
+                    return Ok(vec![crate::tensor::TensorView::contiguous(
+                        crate::storage::Storage::from_host_u16(buf, ctx.device()),
                         crate::shape::Shape::new(&[m, n]),
-                    )?])
-                } else {
-                    let (elems, _) = VendorKernel::f32_elems(x)?;
-                    a.get().upload(slice_as_bytes(&elems))?;
-                    self.ctx.bridge.sgemm_idx(
-                        m,
-                        n,
-                        self.k,
-                        a.get().index(),
-                        self.b.index(),
-                        c.get().index(),
-                    )?;
-                    let mut out = vec![0f32; m * n];
-                    c.get().download(slice_as_bytes_mut(&mut out))?;
-                    Ok(vec![crate::tensor::TensorView::contiguous(
-                        crate::storage::Storage::from_host_f32(out, ctx.device()),
-                        crate::shape::Shape::new(&[m, n]),
-                    )?])
+                    )?]);
                 }
+                let (elems, _) = VendorKernel::f32_elems(x)?;
+                a.get().upload(slice_as_bytes(&elems))?;
+                match self.resident {
+                    Resident::Quant { family, block } => self
+                        .ctx
+                        .bridge
+                        .mmq_idx(family, m, n, self.k, block, a_idx, b_idx, c_idx)?,
+                    _ => self
+                        .ctx
+                        .bridge
+                        .sgemm_idx(m, n, self.k, a_idx, b_idx, c_idx)?,
+                }
+                let mut buf = vec![0f32; m * n];
+                c.get().download(slice_as_bytes_mut(&mut buf))?;
+                Ok(vec![crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_f32(buf, ctx.device()),
+                    crate::shape::Shape::new(&[m, n]),
+                )?])
             }
 
             /// 激活几何校验：二维、k 对齐；空输出（m·n==0）返回 `Ok(None)` 由调用方回空结果。
@@ -2830,7 +2911,7 @@ mod cuda {
             parity = (
                 cuda_tensor_parallel_two_cards, cuda_pipeline_two_cards, cuda_parallel_stress_two_cards,
                 cuda_resident_matmul_parity, cuda_hgemm_resident_parity, cuda_sharded_resident_parity,
-                cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity
+                cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity
             )
         }
     }
@@ -2880,7 +2961,7 @@ mod musa {
             parity = (
                 musa_tensor_parallel_two_cards, musa_pipeline_two_cards, musa_parallel_stress_two_cards,
                 musa_resident_matmul_parity, musa_hgemm_resident_parity, musa_sharded_resident_parity,
-                musa_sharded_hgemm_resident_parity, musa_linear_resident_parity
+                musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity
             )
         }
     }
@@ -4217,6 +4298,98 @@ mod vendor_test {
                 i,
                 x,
                 e
+            );
+        }
+    }
+
+    /// 量化权重常驻对拍：按随仓注册表 `cuda-mmq` / `musa-mmq` 键以权重量化精度选核，权重打包字节
+    /// `bind` 一次常驻，每轮只传 f32 激活走 `llm_mmq_idx`；oracle 为同调度器在 cpu 上选到的
+    /// `ref-qmatmul`。无状态（权重每轮重传）与常驻两种前向都对拍，并计时取证常驻收益。
+    pub(crate) fn mmq_resident_parity(vendor: &str, _archive: KernelArchive, tol: f32) {
+        let shipped = crate::profile::ProfileConfig::load_shipped().expect("shipped profile");
+        let profile = crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            parallel: Default::default(),
+            ..shipped
+        };
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let cpu = DeviceId::cpu();
+        for (dtype, m, k, n) in [
+            (DType::Q4_0, 1, 512, 512),
+            (DType::Q4_0, 4, 512, 512),
+            (DType::Q6_K, 1, 1024, 512),
+            (DType::Q8_0, 16, 256, 256),
+        ] {
+            let a = view(card0.clone(), &[m, k], &signal(m * k, 0));
+            let packed = crate::dtype::codec::quantize(dtype, &signal(k * n, 3)).expect("quantize");
+            let b = crate::tensor::TensorView::contiguous(
+                crate::storage::Storage::from_host(packed, dtype, cpu.clone()),
+                crate::shape::Shape::new(&[k, n]),
+            )
+            .expect("packed weight view");
+            let inputs = [a.clone(), b.clone()];
+            let oracle = dispatcher
+                .select(
+                    OpKind::Matmul,
+                    cpu.clone(),
+                    dtype,
+                    MemoryLayout::RowMajor,
+                    &inputs,
+                )
+                .expect("reference quant matmul");
+            let expected = read_view::<f32>(
+                &oracle
+                    .forward(&crate::test::GpuCtx(cpu.clone()), &inputs)
+                    .expect("oracle forward")[0],
+            )
+            .expect("read oracle")
+            .elems;
+            let kernel = match dispatcher.select(
+                OpKind::Matmul,
+                card0.clone(),
+                dtype,
+                MemoryLayout::RowMajor,
+                &inputs,
+            ) {
+                Ok(kernel) => kernel,
+                Err(err) => {
+                    eprintln!(
+                        "[mmq-resident] {vendor}: 无 {dtype} 内核（{err}），跳过 shape={m}x{k}x{n}"
+                    );
+                    continue;
+                }
+            };
+            let bound = kernel
+                .bind(&b)
+                .expect("quant bind")
+                .expect("llm_mmq_idx resident path");
+            let ctx = crate::test::GpuCtx(card0.clone());
+            let stateless = || {
+                read_view::<f32>(&kernel.forward(&ctx, &inputs).expect("stateless mmq")[0])
+                    .expect("read stateless")
+                    .elems
+            };
+            let resident = || {
+                read_view::<f32>(&bound.forward(&ctx, &a).expect("resident mmq")[0])
+                    .expect("read resident")
+                    .elems
+            };
+            close(&stateless(), &expected, tol, "mmq stateless");
+            close(&resident(), &expected, tol, "mmq resident");
+            let rounds = rounds();
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(stateless());
+            }
+            let t_stateless = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(resident());
+            }
+            let t_resident = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            eprintln!(
+                "[mmq-resident] vendor={vendor} dtype={dtype} shape={m}x{k}x{n} stateless={t_stateless:.0}us resident={t_resident:.0}us rounds={rounds}"
             );
         }
     }

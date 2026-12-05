@@ -387,23 +387,34 @@ __device__ __forceinline__ float dequant_at(int family, const unsigned char* b, 
     }
 }
 
+// 每 32 线程的线程束负责一个输出元素：束内按 K 轮转拆分（lane, lane+32, …），shuffle 归约后
+// lane 0 写回；输出元素按组号线性 grid-stride 遍历。旧版 16×16 tile 一线程一输出，M=1 时
+// 每 tile 仅 1/16 线程有效、K 串行，解码形状（M=1）几乎空转；本版同形状并行度提升 32×16 倍。
 __global__ void llm_mmq_kernel(const float* a, const unsigned char* w, float* c,
                                int m, int n, int k, int bl, int bb, int family) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= m || col >= n) return;
-    float acc = 0.0f;
-    for (int kk = 0; kk < k; ++kk) {
-        long long idx = (long long)kk * n + col;
-        acc += a[(long long)row * k + kk] * dequant_at(family, w + (idx / bl) * bb, (int)(idx % bl));
+    const long long groups = (long long)m * n;
+    const long long stride = (long long)gridDim.x * blockDim.x / 32;
+    const int lane = threadIdx.x & 31;
+    for (long long g = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5; g < groups;
+         g += stride) {
+        const int row = (int)(g / n), col = (int)(g % n);
+        const float* ar = a + (long long)row * k;
+        float acc = 0.0f;
+        for (int kk = lane; kk < k; kk += 32) {
+            const long long idx = (long long)kk * n + col;
+            acc += ar[kk] * dequant_at(family, w + (idx / bl) * bb, (int)(idx % bl));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) c[g] = acc;
     }
-    c[(long long)row * n + col] = acc;
 }
 
 static int mmq_launch(int family, int m, int n, int k, int bl, int bb,
                       const float* da, const unsigned char* dw, float* dc) {
-    dim3 block(16, 16);
-    dim3 grid((n + 15) / 16, (m + 15) / 16);
+    const int block = 256;  // 8 束 / 块
+    const long long want = ((long long)m * n * 32 + block - 1) / block;
+    const int grid = (int)(want < 1 ? 1 : want > 4096 ? 4096 : want);
     llm_mmq_kernel<<<grid, block>>>(da, dw, dc, m, n, k, bl, bb, family);
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
