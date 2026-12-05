@@ -75,6 +75,28 @@ pub trait Layer: Module + Send + Sync + 'static {
         x: &TensorView,
     ) -> Result<TensorView>;
 
+    /// 常驻直连前向（推理轨）：单入单出。含权层在常驻槽上走驻留轨（输出留设备
+    /// 缓冲），容器层逐子层直连并末层物化；不支持驻留的实现默认回退
+    /// [`forward_one`](Self::forward_one) 主机轨。
+    fn forward_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        self.forward_one(ctx, registry, x)
+    }
+
+    /// 把驻留轨输出物化为主机视图；默认原样返回（主机轨视图无需物化）。
+    fn materialize(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        v: &TensorView,
+    ) -> Result<TensorView> {
+        Ok(v.clone())
+    }
+
     /// 训练轨可微前向：把参数叶子与算子节点经 [`Recorder`] 登记进反传磁带。
     ///
     /// 默认回退推理前向，输出边登记为常量占位（不反传）；可微叶子 / 容器覆写本方法，

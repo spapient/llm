@@ -397,7 +397,12 @@ pub enum StorageKind {
     },
     /// 设备常驻缓冲：仅簿籍后端回写的 [`BufferId`]，主机侧不解引用；
     /// 真实分配 / 释放由后端适配端口收口，中立层不持后端指针类型（ADR-S-001）。
-    Device { buffer_id: BufferId },
+    /// `release` 为可选释放回调（最后一持引用 drop 时按 id 幂等回收；`None` 表示
+    /// 释放仍由后端适配端口收口，如装配期簿籍缓冲）。
+    Device {
+        buffer_id: BufferId,
+        release: Option<DeviceRelease>,
+    },
     /// 惰性按需读入：字节尚未物化，首次经 [`Storage::materialized`] 从 [`LazySource`]
     /// 读入并缓存；未物化前 [`host_bytes`](Self::host_bytes) 返回 `None`，几何回退精度 × 形状推算。
     /// 缓存槽可重置：[`evict`](Self::evict) 淘汰后允许重新读入。
@@ -411,15 +416,10 @@ pub enum StorageKind {
     },
 }
 
-#[cfg(any(
-    feature = "metal",
-    feature = "sycl",
-    feature = "cuda",
-    feature = "musa",
-    feature = "opencl",
-    feature = "vulkan",
-    feature = "rocm"
-))]
+/// 设备缓冲释放回调：中立层仅持类型擦除闭包（簿籍语义），后端类型与调用网关
+/// 留在 driver 层（ADR-S-001）。
+pub type DeviceRelease = Box<dyn Fn(BufferId) + Send + Sync>;
+
 impl Drop for Storage {
     fn drop(&mut self) {
         // native 桥持久页锁定联动：host 内存释放前通知已加载桥按区间注销。
@@ -429,6 +429,25 @@ impl Drop for Storage {
         if self.device.is_cpu() {
             return;
         }
+        if let StorageKind::Device {
+            buffer_id,
+            release: Some(release),
+        } = &self.kind
+        {
+            // 驻留轨输出缓冲：最后一持视图 drop 即按 id 回收（driver 层闭包内幂等）。
+            if *buffer_id != 0 {
+                release(*buffer_id);
+            }
+        }
+        #[cfg(any(
+            feature = "metal",
+            feature = "sycl",
+            feature = "cuda",
+            feature = "musa",
+            feature = "opencl",
+            feature = "vulkan",
+            feature = "rocm"
+        ))]
         if let Some(bytes) = self.host_bytes() {
             crate::device::driver::host_unregister(bytes.as_ptr() as *mut u8, bytes.len());
         }
@@ -442,7 +461,7 @@ impl std::fmt::Debug for StorageKind {
             StorageKind::Slice {
                 byte_offset, len, ..
             } => write!(f, "Slice@{byte_offset}+{len}B"),
-            StorageKind::Device { buffer_id } => write!(f, "Device({buffer_id})"),
+            StorageKind::Device { buffer_id, .. } => write!(f, "Device({buffer_id})"),
             StorageKind::Lazy { offset, len, .. } => write!(f, "Lazy@{offset}+{len}B"),
         }
     }
@@ -483,7 +502,10 @@ impl Storage {
         } else {
             // 设备侧：后端端口尚未接通（P2-1 骨架），仅以零值标识登记占用，不解引用。
             Ok(Arc::new(Self {
-                kind: StorageKind::Device { buffer_id: 0 },
+                kind: StorageKind::Device {
+                    buffer_id: 0,
+                    release: None,
+                },
                 dtype,
                 device,
                 align,
@@ -510,12 +532,36 @@ impl Storage {
             ));
         }
         Ok(Arc::new(Self {
-            kind: StorageKind::Device { buffer_id },
+            kind: StorageKind::Device {
+                buffer_id,
+                release: None,
+            },
             dtype,
             device,
             align,
             byte_len,
         }))
+    }
+
+    /// 设备常驻缓冲 + 释放回调：视图最后一持 drop 时按 id 回收（driver 层驻留轨
+    /// 输出用；与 [`from_device`](Self::from_device) 的簿籍口径互补）。
+    pub fn from_device_released(
+        buffer_id: BufferId,
+        release: DeviceRelease,
+        dtype: DType,
+        device: DeviceId,
+        align: usize,
+        byte_len: usize,
+    ) -> Result<Arc<Self>> {
+        let storage = Self::from_device(buffer_id, dtype, device, align, byte_len)?;
+        let mut exclusive = storage;
+        let inner = Arc::get_mut(&mut exclusive).ok_or_else(|| {
+            FrameError::InvalidState("device storage release wiring failed".into())
+        })?;
+        if let StorageKind::Device { release: slot, .. } = &mut inner.kind {
+            *slot = Some(release);
+        }
+        Ok(exclusive)
     }
 
     /// 类型化主机缓冲统一装配：字节长度与对齐由 `T` 派生，缓冲变体经构造器注入。
@@ -809,7 +855,7 @@ impl Storage {
     /// 设备缓冲标识；主机归属块（Owned / Slice / Lazy）返回 `None`。
     pub fn buffer_id(&self) -> Option<BufferId> {
         match &self.kind {
-            StorageKind::Device { buffer_id } => Some(*buffer_id),
+            StorageKind::Device { buffer_id, .. } => Some(*buffer_id),
             StorageKind::Owned { .. } | StorageKind::Slice { .. } | StorageKind::Lazy { .. } => {
                 None
             }
@@ -1014,6 +1060,54 @@ mod tests {
         assert_eq!(storage.buffer_id(), Some(7));
         assert!(storage.host_bytes().is_none());
         assert!(format!("{storage:?}").contains("Device(7)"));
+    });
+
+    crate::rstest!(device_storage_release_fires_on_last_drop, [] {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        let freed = Arc::new(AtomicUsize::new(0));
+        let seen = freed.clone();
+        let storage = Storage::from_device_released(
+            3,
+            Box::new(move |id| {
+                assert_eq!(id, 3);
+                seen.fetch_add(1, Ordering::SeqCst);
+            }),
+            DType::F32,
+            gpu.clone(),
+            4,
+            16,
+        )
+        .expect("released storage");
+        assert_eq!(storage.buffer_id(), Some(3));
+        let twin = storage.clone();
+        assert_eq!(freed.load(Ordering::SeqCst), 0, "双持引用不触发释放");
+        drop(twin);
+        assert_eq!(freed.load(Ordering::SeqCst), 0, "尚有一持引用");
+        drop(storage);
+        assert_eq!(freed.load(Ordering::SeqCst), 1, "最后一持 drop 恰好释放一次");
+    });
+
+    crate::rstest!(device_storage_release_skips_zero_id, [] {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let gpu = DeviceId::gpu(Vendor::new("nvidia"), 0);
+        let freed = Arc::new(AtomicUsize::new(0));
+        let seen = freed.clone();
+        let storage = Storage::from_device_released(
+            0,
+            Box::new(move |_id| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }),
+            DType::F32,
+            gpu.clone(),
+            4,
+            16,
+        )
+        .expect("released storage");
+        drop(storage);
+        assert_eq!(freed.load(Ordering::SeqCst), 0, "零值 id 不解引用（簿籍占位）");
     });
 
     crate::rstest!(device_storage_zero_id_is_placeholder, [] {

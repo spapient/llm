@@ -101,6 +101,19 @@ impl<K: Operator + ?Sized> ExecutableKernel for K {
 pub trait BoundOperator: Port {
     /// 以常驻权重计算单入单出；`x` 为行主序主机连续激活视图。
     fn forward(&self, ctx: &dyn ExecutionContext, x: &TensorView) -> Result<Outputs>;
+
+    /// 驻留轨单入单出：输出保留在设备缓冲（不下载），返回视图经
+    /// [`crate::storage::Storage::from_device_released`] 持释放回调；`x` 为设备驻留
+    /// 视图时其缓冲直接作本层 A（层间直连，不落 host）。默认不支持（回退主机轨）。
+    fn forward_device(&self, ctx: &dyn ExecutionContext, _x: &TensorView) -> Result<TensorView> {
+        Err(crate::std::error::FrameError::unsupported(ctx.device()))
+    }
+
+    /// 把驻留轨输出物化回主机连续视图（按 id 下载并随原视图 drop 释放缓冲）。
+    /// 默认原样返回（主机轨输出无需物化）。
+    fn materialize(&self, _ctx: &dyn ExecutionContext, v: &TensorView) -> Result<TensorView> {
+        Ok(v.clone())
+    }
 }
 
 #[cfg(test)]

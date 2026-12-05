@@ -869,7 +869,7 @@ macro_rules! native_stack {
         $(, parity = (
             $p_tp:ident, $p_pipe:ident, $p_stress:ident,
             $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident,
-            $p_fpm:ident, $p_lrg:ident, $p_swp:ident, $p_ndv:ident
+            $p_fpm:ident, $p_lrg:ident, $p_swp:ident, $p_ndv:ident, $p_fwr:ident
         ))?
     ) => {
         fn archive() -> crate::device::KernelArchive {
@@ -919,6 +919,7 @@ macro_rules! native_stack {
                     fp_resident_large_parity = $p_lrg,
                     fp_resident_kernel_sweep = $p_swp,
                     fp_resident_device_chain_parity = $p_ndv,
+                    fp_resident_forward_resident_parity = $p_fwr,
                 ),
                 // 常驻对拍四组合（W-4 常驻 / W-5 f16 / W-6 列并行）：f32 容差取 tol，f16 固定相对容差 5e-2
                 //（hgemm 口径）；列并行项在本栈不足两张卡时跳过。
@@ -2375,6 +2376,64 @@ pub(crate) mod native {
                 self.ctx.bridge.bind(ctx.device().index);
                 self.forward_impl(ctx, x)
             }
+
+            fn forward_device(
+                &self,
+                ctx: &dyn ExecutionContext,
+                x: &TensorView,
+            ) -> Result<TensorView> {
+                if ctx.device() != self.device {
+                    return Err(FrameError::InvalidState(format!(
+                        "native resident matmul: 权重绑定于 {:?}，本次执行于 {:?}",
+                        self.device,
+                        ctx.device()
+                    )));
+                }
+                if matches!(self.resident, Resident::Quant { .. })
+                    || self.ctx.bridge.sgemm_idx.is_none()
+                {
+                    // 量化驻留轨与桥缺符号：回退主机轨。
+                    return Err(FrameError::unsupported(ctx.device()));
+                }
+                self.ctx.bridge.bind(ctx.device().index);
+                self.forward_device_impl(ctx, x)
+            }
+
+            fn materialize(
+                &self,
+                ctx: &dyn ExecutionContext,
+                v: &TensorView,
+            ) -> Result<TensorView> {
+                let Some(id) = v.storage().buffer_id() else {
+                    return Ok(v.clone());
+                };
+                if ctx.device() != self.device {
+                    return Err(FrameError::InvalidState(
+                        "native resident materialize: 设备不符".into(),
+                    ));
+                }
+                let Some(download) = self.ctx.bridge.download else {
+                    return Err(FrameError::InvalidState(
+                        "native: llm_download absent".into(),
+                    ));
+                };
+                let numel = v.numel_checked()?;
+                let mut buf = vec![0f32; numel];
+                // SAFETY: id 为本句柄驻留轨分配的有效缓冲索引；buf 长度 = numel×4。
+                let rc = ffi!(
+                    download,
+                    id as i64,
+                    buf.as_mut_ptr() as *mut u8,
+                    buf.len() * 4
+                );
+                if rc != 0 {
+                    return Err(FrameError::InvalidState(format!("native download rc={rc}")));
+                }
+                Ok(TensorView::contiguous(
+                    crate::storage::Storage::from_host_f32(buf, ctx.device()),
+                    v.shape().clone(),
+                )?)
+            }
         }
 
         impl BoundVendorKernel {
@@ -2395,25 +2454,30 @@ pub(crate) mod native {
                 let Some((m, n, ab, cb)) = self.check_activ(x, &dims, width)? else {
                     return Ok(Vec::new());
                 };
-                let a = Pooled::take(
-                    self.pool
-                        .acquire(&self.ctx.bridge, ab)?
-                        .ok_or_else(Self::missing_alloc)?,
-                    &self.pool,
-                );
                 let c = Pooled::take(
                     self.pool
                         .acquire(&self.ctx.bridge, cb)?
                         .ok_or_else(Self::missing_alloc)?,
                     &self.pool,
                 );
-                let (a_idx, b_idx, c_idx) = (a.get().index(), self.b.index(), c.get().index());
+                let c_idx = c.get().index();
                 if f16 {
                     let (elems, _) = VendorKernel::f16_elems(x)?;
+                    let a = Pooled::take(
+                        self.pool
+                            .acquire(&self.ctx.bridge, ab)?
+                            .ok_or_else(Self::missing_alloc)?,
+                        &self.pool,
+                    );
                     a.get().upload(slice_as_bytes(&elems))?;
-                    self.ctx
-                        .bridge
-                        .hgemm_idx(m, n, self.k, a_idx, b_idx, c_idx)?;
+                    self.ctx.bridge.hgemm_idx(
+                        m,
+                        n,
+                        self.k,
+                        a.get().index(),
+                        self.b.index(),
+                        c_idx,
+                    )?;
                     let mut buf = vec![0u16; m * n];
                     c.get().download(slice_as_bytes_mut(&mut buf))?;
                     return Ok(vec![crate::tensor::TensorView::contiguous(
@@ -2422,16 +2486,36 @@ pub(crate) mod native {
                     )?]);
                 }
                 let (elems, _) = VendorKernel::f32_elems(x)?;
-                a.get().upload(slice_as_bytes(&elems))?;
+                // 输入为同设备驻留视图时层间直连：其缓冲直接作本层 A，跳过 acquire/upload。
+                let (a_idx, _a) = match x.storage().buffer_id() {
+                    Some(id) if x.device() == self.device => (id as i64, None),
+                    _ => {
+                        let a = Pooled::take(
+                            self.pool
+                                .acquire(&self.ctx.bridge, ab)?
+                                .ok_or_else(Self::missing_alloc)?,
+                            &self.pool,
+                        );
+                        let idx = a.get().index();
+                        a.get().upload(slice_as_bytes(&elems))?;
+                        (idx, Some(a))
+                    }
+                };
                 match self.resident {
-                    Resident::Quant { family, block } => self
-                        .ctx
-                        .bridge
-                        .mmq_idx(family, m, n, self.k, block, a_idx, b_idx, c_idx)?,
+                    Resident::Quant { family, block } => self.ctx.bridge.mmq_idx(
+                        family,
+                        m,
+                        n,
+                        self.k,
+                        block,
+                        a_idx,
+                        self.b.index(),
+                        c_idx,
+                    )?,
                     _ => self
                         .ctx
                         .bridge
-                        .sgemm_idx(m, n, self.k, a_idx, b_idx, c_idx)?,
+                        .sgemm_idx(m, n, self.k, a_idx, self.b.index(), c_idx)?,
                 }
                 let mut buf = vec![0f32; m * n];
                 c.get().download(slice_as_bytes_mut(&mut buf))?;
@@ -2439,6 +2523,79 @@ pub(crate) mod native {
                     crate::storage::Storage::from_host_f32(buf, ctx.device()),
                     crate::shape::Shape::new(&[m, n]),
                 )?])
+            }
+
+            /// 驻留轨单入单出（仅 f32）：输出保留在设备缓冲并返回持释放回调的
+            /// [`Storage::Device`](crate::storage::StorageKind::Device) 视图；
+            /// `x` 为同设备驻留视图时层间直连。f16 / 量化档回 `UnsupportedDevice`。
+            fn forward_device_impl(
+                &self,
+                ctx: &dyn ExecutionContext,
+                x: &TensorView,
+            ) -> Result<TensorView> {
+                if !matches!(self.resident, Resident::F32) {
+                    return Err(FrameError::unsupported(ctx.device()));
+                }
+                // 输入分流先于任何主机物化：Device 驻留输入直接以缓冲编号作左操作数，
+                // 主机输入才走 f32 物化 + 上传。直连轨任何主机读取都会撞
+                // 「reference kernel cannot read foreign (device) storage」。
+                let (dims, a_upload): (Vec<usize>, Option<Cow<'_, [f32]>>) =
+                    match x.storage().buffer_id() {
+                        Some(_) if x.device() == self.device => (x.shape().dims().to_vec(), None),
+                        _ => {
+                            let (elems, dims) = VendorKernel::f32_elems(x)?;
+                            (dims, Some(elems))
+                        }
+                    };
+                let Some((m, n, ab, cb)) = self.check_activ(x, &dims, 4)? else {
+                    return Err(FrameError::InvalidState(
+                        "native resident device: 空输出".into(),
+                    ));
+                };
+                let (a_idx, _a) = match a_upload {
+                    None => (
+                        x.storage().buffer_id().expect("直连分支必有缓冲") as i64,
+                        None,
+                    ),
+                    Some(elems) => {
+                        let a = Pooled::take(
+                            self.pool
+                                .acquire(&self.ctx.bridge, ab)?
+                                .ok_or_else(Self::missing_alloc)?,
+                            &self.pool,
+                        );
+                        let idx = a.get().index();
+                        a.get().upload(slice_as_bytes(&elems))?;
+                        (idx, Some(a))
+                    }
+                };
+                // C 拔出池：驻留输出归视图所有，drop 时经释放回调回收（不进池）。
+                let c = self
+                    .pool
+                    .acquire(&self.ctx.bridge, cb)?
+                    .ok_or_else(Self::missing_alloc)?;
+                self.ctx
+                    .bridge
+                    .sgemm_idx(m, n, self.k, a_idx, self.b.index(), c.index())?;
+                let free = self.ctx.bridge.free;
+                let release = move |id: crate::storage::BufferId| {
+                    if let Some(f) = free {
+                        // SAFETY: id 为本句柄驻留轨分配的有效缓冲索引；幂等单次。
+                        let _ = ffi!(f, id as i64);
+                    }
+                };
+                let storage = crate::storage::Storage::from_device_released(
+                    c.index() as usize,
+                    Box::new(release),
+                    DType::F32,
+                    ctx.device(),
+                    4,
+                    cb,
+                )?;
+                Ok(TensorView::contiguous(
+                    storage,
+                    crate::shape::Shape::new(&[m, n]),
+                )?)
             }
 
             /// 激活几何校验：二维、k 对齐；空输出（m·n==0）返回 `Ok(None)` 由调用方回空结果。
@@ -2910,7 +3067,8 @@ mod cuda {
                 cuda_resident_matmul_parity, cuda_hgemm_resident_parity, cuda_sharded_resident_parity,
                 cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity,
                 cuda_fp_resident_model_parity, cuda_fp_resident_large_parity, cuda_fp_resident_kernel_sweep,
-                cuda_fp_resident_device_chain_parity
+                cuda_fp_resident_device_chain_parity,
+                cuda_fp_resident_forward_resident_parity
             )
         }
     }
@@ -2962,7 +3120,8 @@ mod musa {
                 musa_resident_matmul_parity, musa_hgemm_resident_parity, musa_sharded_resident_parity,
                 musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity,
                 musa_fp_resident_model_parity, musa_fp_resident_large_parity, musa_fp_resident_kernel_sweep,
-                musa_fp_resident_device_chain_parity
+                musa_fp_resident_device_chain_parity,
+                musa_fp_resident_forward_resident_parity
             )
         }
     }
@@ -4810,6 +4969,111 @@ mod vendor_test {
         }
         b1.release();
         b2.release();
+    }
+
+    /// 层间直连生产接线对照（R128）：合成 4×4096 纯 Linear 树，`bind_resident` 后对比
+    /// ①常规 forward（常驻往返轨，每层 download+upload）②forward_resident（驻留直连 +
+    /// 末层物化）双轨计时；首层单层 oracle 锚 + 双轨互对 + `resident_ops==4` 防假绿 +
+    /// 驻留轨输出须已物化回主机（`host_bytes` 非空）断言。
+    pub(crate) fn fp_resident_forward_resident_parity(
+        vendor: &str,
+        _archive: KernelArchive,
+        tol: f32,
+    ) {
+        use crate::nn::layer::Layer;
+        let shipped = crate::profile::ProfileConfig::load_shipped().expect("shipped profile");
+        let profile = crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            parallel: Default::default(),
+            ..shipped
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let ctx = crate::test::GpuCtx(card0.clone());
+        const LAYERS: usize = 4;
+        const K: usize = 4096;
+        let weights: Vec<TensorView> = (0..LAYERS)
+            .map(|i| view(card0.clone(), &[K, K], &signal(K * K, i + 1)))
+            .collect();
+        let mut root = crate::nn::Sequential::new("large");
+        for (i, w) in weights.iter().cloned().enumerate() {
+            root.push(Box::new(
+                crate::nn::basic::Linear::new(
+                    format!("w{i}"),
+                    crate::prof::parameter::Parameter::frozen("w", w),
+                    None,
+                )
+                .expect("linear builds"),
+            ));
+        }
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        for seq in [1usize, 16, 64] {
+            let x = view(card0.clone(), &[seq, K], &signal(seq * K, 7));
+            // 首层单层 oracle 锚（链式树条件数爆炸，树级只锚首层）。
+            let anchor = read_view::<f32>(&reference_matmul(
+                &[x.clone(), weights[0].clone()],
+                &[seq, K],
+            ))
+            .expect("read anchor")
+            .elems;
+            let probe = crate::nn::basic::Linear::new(
+                "w0",
+                crate::prof::parameter::Parameter::frozen("w", weights[0].clone()),
+                None,
+            )
+            .expect("probe builds");
+            let probe_out = read_view::<f32>(
+                &probe
+                    .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                    .expect("probe forward")[0],
+            )
+            .expect("read probe")
+            .elems;
+            close(&probe_out, &anchor, tol, "fp fwres first-layer anchor");
+            root.bind_resident(&ctx, &dispatcher, &x)
+                .expect("bind resident");
+            let bound = root.resident_ops(&card0);
+            assert_eq!(
+                bound, LAYERS,
+                "{vendor} seq={seq}: 常驻覆盖 {bound}/{LAYERS}"
+            );
+            let regular = || {
+                read_view::<f32>(
+                    &root
+                        .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                        .expect("regular forward")[0],
+                )
+                .expect("read regular")
+                .elems
+            };
+            let expected = regular();
+            let rounds = rounds();
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(regular());
+            }
+            let t_regular = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            let resident = || {
+                let out = root
+                    .forward_resident(&ctx, &dispatcher, &x)
+                    .expect("resident chain forward");
+                // 末层物化断言：驻留轨输出必须已回主机（host_bytes 非空）。
+                assert!(
+                    out.storage().host_bytes().is_some(),
+                    "{vendor} seq={seq}: 驻留轨输出未物化"
+                );
+                read_view::<f32>(&out).expect("read resident").elems
+            };
+            close(&resident(), &expected, tol, "fp fwres 双轨互对");
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(resident());
+            }
+            let t_resident = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            eprintln!(
+                "[fp-fwres] vendor={vendor} seq={seq} layers={LAYERS} regular={t_regular:.0}us resident={t_resident:.0}us speedup={:.2}x resident_ops={bound}/{LAYERS} rounds={rounds}",
+                t_regular / t_resident
+            );
+        }
     }
 }
 

@@ -277,6 +277,42 @@ impl Layer for Linear {
         usize::from(self.resident_for(device).is_some())
     }
 
+    /// 常驻直连前向：常驻槽上走驻留轨（输出留设备缓冲，层间直连）；桥缺驻留
+    /// 符号、未绑定或带偏置（无状态 Add 需主机输入）时回退主机轨。
+    fn forward_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        if self.bias_param().is_some() {
+            return self.forward_one(ctx, registry, x);
+        }
+        match self.resident_for(&ctx.device()) {
+            Some(bound) => match bound.forward_device(ctx, x) {
+                Ok(v) => Ok(v),
+                Err(_) => self.forward_one(ctx, registry, x),
+            },
+            None => self.forward_one(ctx, registry, x),
+        }
+    }
+
+    /// 驻留输出物化：设备驻留视图经绑定句柄下载回主机；其余原样返回。
+    fn materialize(
+        &self,
+        ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        v: &TensorView,
+    ) -> Result<TensorView> {
+        if v.storage().buffer_id().is_none() {
+            return Ok(v.clone());
+        }
+        match self.resident_for(&ctx.device()) {
+            Some(bound) => bound.materialize(ctx, v),
+            None => Ok(v.clone()),
+        }
+    }
+
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
@@ -575,6 +611,33 @@ impl Layer for Sequential {
             x = crate::tensor::first_view(outs, "sequential")?;
         }
         Ok(vec![x])
+    }
+
+    /// 常驻直连链：纯 [`Linear`](crate::nn::basic::Linear) 链时逐层驻留直连（层间
+    /// 激活不落 host）、末层物化回主机；混合链（无状态层无法消费设备驻留输入）
+    /// 回退常规前向。
+    fn forward_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        let all_linear = !self.layers.is_empty()
+            && self
+                .layers
+                .iter()
+                .all(|l| l.kind() == crate::nn::kind::LayerKind::Linear);
+        if !all_linear {
+            return self.forward_one(ctx, registry, x);
+        }
+        let mut cur = x.clone();
+        for layer in &self.layers {
+            cur = layer.forward_resident(ctx, registry, &cur)?;
+        }
+        self.layers
+            .last()
+            .expect("non-empty linear chain checked")
+            .materialize(ctx, registry, &cur)
     }
 
     fn forward_one(
@@ -1158,5 +1221,51 @@ mod tests {
             0,
             "参考注册表无常驻句柄"
         );
+    });
+
+    crate::rstest!(sequential_forward_resident_matches_regular_on_reference, [] {
+        // 纯 Linear 链在 CPU 参考轨（无驻留实现）经回退路径输出一致；物化默认原样返回。
+        use crate::nn::layer::Layer;
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let w = fixture_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let mut root = Sequential::new("root");
+        root.push(Box::new(
+            Linear::new("a", Parameter::frozen("w", w.clone()), None).expect("a builds"),
+        ));
+        root.push(Box::new(
+            Linear::new("b", Parameter::frozen("w", w.clone()), None).expect("b builds"),
+        ));
+        let x = fixture_f32(&[1, 2], &[3.0, 4.0]);
+        let regular =
+            read_f32(&root.forward(&ctx, &registry, std::slice::from_ref(&x)).expect("regular")[0]);
+        let resident = read_f32(&root.forward_resident(&ctx, &registry, &x).expect("resident"));
+        assert_eq!(regular, resident, "回退轨输出一致");
+        assert!(
+            root.materialize(&ctx, &registry, &x)
+                .expect("materialize")
+                .storage()
+                .host_bytes()
+                .is_some(),
+            "默认物化原样返回主机视图"
+        );
+    });
+
+    crate::rstest!(sequential_forward_resident_mixed_chain_falls_back, [] {
+        // 混合链（非 Linear 子层）须回退常规前向：无状态层无法消费设备驻留输入。
+        use crate::nn::layer::Layer;
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let w = fixture_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let mut root = Sequential::new("root");
+        root.push(Box::new(
+            Linear::new("a", Parameter::frozen("w", w.clone()), None).expect("a builds"),
+        ));
+        root.push(Box::new(StubLayer::new("s")));
+        let x = fixture_f32(&[1, 2], &[3.0, 4.0]);
+        let regular =
+            read_f32(&root.forward(&ctx, &registry, std::slice::from_ref(&x)).expect("regular")[0]);
+        let resident = read_f32(&root.forward_resident(&ctx, &registry, &x).expect("resident"));
+        assert_eq!(regular, resident, "混合链回退后输出一致");
     });
 }
