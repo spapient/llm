@@ -279,6 +279,7 @@ mod tests {
                 ..Default::default()
             }),
             scheduler: None,
+            metrics: Default::default(),
         };
         let trainer = Trainer::from_config(&sgd).expect("sgd trainer");
         assert_eq!(trainer.optimizer_name(), "SGD");
@@ -304,6 +305,7 @@ mod tests {
                 gamma: 0.5,
                 step_size: 1,
             }),
+            metrics: Default::default(),
         };
         let mut trainer = Trainer::from_config(&cfg).expect("trainer");
         assert_eq!(trainer.current_lr(), 0.1);

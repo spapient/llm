@@ -46,6 +46,9 @@
 # kind = "warmup"
 # steps = 500
 #
+# [train.metrics]
+# top_k = 5
+#
 # [serve]
 # port = 8080
 # max_tokens = 512

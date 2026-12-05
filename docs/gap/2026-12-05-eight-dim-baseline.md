@@ -142,3 +142,23 @@ PassPipeline、CSE、死分支回收、常量折叠、lower → Executable、VME
 
 每轮按既有宪法跑：fmt/clippy 净、lib/bin/testkit 门禁全绿、审计快照归档、涉及设备 /
 桥路径真机复测并统计 mcc/nvcc 报错；均分假设下目标加权分 10.0/20 → 15.5/20。
+
+## 11. 更正与轮次进展（滚动更新）
+
+**#correction（R123 轮，对 R122 基线的两处过度宣称）**
+- 指标维基线「MSE / MAE / perplexity 缺失」不成立：三者已在损失侧落地
+  （`src/train/loss.rs:579` mse、`:584` mae、`:771` perplexity）。真实缺口是 F1 系、
+  AUC、回归指标门面与档案化。
+- 优化器维「无梯度裁剪」不成立：`clip_grad_norm` 已在 `src/train/loss.rs:870` 并导出。
+  优化器维真实缺口收敛为参数分组、状态持久化与变体覆盖。
+
+**R123 落地（指标维 3.0 → 7.0）**
+- `metric.rs` 新增：`Average::{Binary, Macro}`、`precision` / `recall` / `f1`（逐类混淆
+  计数核，0/0 分母计 0 不 NaN）、`auc`（Mann-Whitney 秩和，并列取平均秩，非有限分数拒绝）、
+  `mse_metric` / `mae_metric`（复用 loss 数学，零重复实现）。
+- 档案化：`MetricConfig`（`top_k`）接 `TrainConfig.metrics`，经 `[train.metrics]` 装载
+  （`TRAIN_KEYS` 白名单、缺段回退默认、未知键拒绝），`.cargo/llm.toml` 增示例段。
+- 对拍：6 个新 lib 用例（F1 系手工混淆核算、AUC 手工秩和 3 例、回归 0/1 边界、配置
+  roundtrip）+ profile 解析用例（含缺段回退与未知键拒绝）。lib 1182/0。
+- 审计：`L.code 40859→41056`、`L.test 25672→25743`、prod_unsafe 14、untested_pub 294
+  不变。均分假设下加权得分 10.0 → 11.0 / 20。

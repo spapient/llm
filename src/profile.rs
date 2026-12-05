@@ -34,7 +34,9 @@ use crate::dtype::DType;
 use crate::identity::{DeviceId, IsaPreference};
 use crate::prof::operator::{AttrMap, OpKind};
 use crate::shape::MemoryLayout;
-use crate::train::{LossConfig, LossSet, LrSchedulerConfig, OptimizerConfig, TrainConfig};
+use crate::train::{
+    LossConfig, LossSet, LrSchedulerConfig, MetricConfig, OptimizerConfig, TrainConfig,
+};
 use std::collections::{HashMap, HashSet};
 
 /// 配置校验契约：所有配置在构建上下文前过一遍。
@@ -687,7 +689,7 @@ const PARALLEL_KEYS: &[&str] = &[
 /// 量化段允许的键。
 const QUANT_KEYS: &[&str] = &["scheme", "group_size"];
 /// 训练段允许的键；损失子段 / 组合器条目 / 优化器键白名单归 [`LossConfig`] / [`LossSet`] / [`OptimizerConfig`]。
-const TRAIN_KEYS: &[&str] = &["loss", "losses", "optimizer", "scheduler"];
+const TRAIN_KEYS: &[&str] = &["loss", "losses", "optimizer", "scheduler", "metrics"];
 
 fn parse_engine(table: &Table) -> Result<EngineConfig> {
     crate::std::toml::reject_unknown(table, ENGINE_KEYS, "engine")?;
@@ -761,11 +763,16 @@ fn parse_train(table: &Table) -> Result<TrainConfig> {
         Some(entry) => Some(LrSchedulerConfig::from_table(entry, "train.scheduler")?),
         None => None,
     };
+    let metrics = match extract::<&Table>(table, "metrics") {
+        Some(entry) => MetricConfig::from_table(entry, "train.metrics")?,
+        None => MetricConfig::default(),
+    };
     Ok(TrainConfig {
         loss,
         set,
         optimizer,
         scheduler,
+        metrics,
     })
 }
 /// 取画像自有段视图：剔除他属段后的表快照，其余键仍交根键白名单校验（拼写漂移照旧拒绝）。
@@ -2042,6 +2049,22 @@ name = "x"
         };
         assert_eq!(scheduler.kind(), LrScheduleKind::Linear);
         scheduler.validate().expect("scheduler inside range");
+    });
+
+    crate::rstest!(train_layer_parses_metrics, [] {
+        let table: Table = parse("[train.metrics]\ntop_k = 5\n").expect("toml valid");
+        let mut base = ProfileConfig::default();
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        assert_eq!(base.train.metrics.top_k, 5);
+        base.train.metrics.validate().expect("metrics inside range");
+        // 缺段回退默认（top_k = 1）。
+        let mut base = ProfileConfig::default();
+        let table: Table = parse("[train.optimizer]\nkind = \"sgd\"\n").expect("toml valid");
+        apply_profile_layer(&mut base, &table, "test layer").expect("layer applies");
+        assert_eq!(base.train.metrics.top_k, 1);
+        // 未知键照旧拒绝。
+        let table: Table = parse("[train.metrics]\nk = 5\n").expect("toml valid");
+        assert!(apply_profile_layer(&mut base, &table, "test layer").is_err());
     });
 
     crate::rstest!(train_layer_parses_composed_scheduler, [] {

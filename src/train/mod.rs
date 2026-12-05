@@ -19,7 +19,10 @@ pub use loss::{
     kl_div_grad_student, lp_grad, lp_loss, mae, mae_grad, mse, mse_grad, perplexity, sequence_ce,
     sequence_ce_grad, LossConfig, LossKind, LossOutput, LossSet, Reduction,
 };
-pub use metric::{accuracy, top_k_accuracy};
+pub use metric::{
+    accuracy, auc, f1, mae_metric, mse_metric, precision, recall, top_k_accuracy, Average,
+    MetricConfig,
+};
 pub use optimizer::{
     AdamW, AdamWConfig, AdamWState, Optimizer, OptimizerConfig, OptimizerKind, OptimizerParamState,
     OptimizerSnapshot, Sgd, SgdConfig,
@@ -37,6 +40,8 @@ pub struct TrainConfig {
     pub optimizer: OptimizerConfig,
     /// 学习率调度档案；`None` 时优化器基线 lr 恒定。
     pub scheduler: Option<LrSchedulerConfig>,
+    /// 评估指标档案（top-k 等）；缺段回退默认。
+    pub metrics: MetricConfig,
 }
 
 impl TrainConfig {
@@ -50,6 +55,7 @@ impl TrainConfig {
         if let Some(scheduler) = &self.scheduler {
             scheduler.validate()?;
         }
+        self.metrics.validate()?;
         Ok(())
     }
 }
