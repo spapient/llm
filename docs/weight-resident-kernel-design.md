@@ -1,6 +1,6 @@
 # 权重常驻显存 · 内核层绑定契约设计（Weight-Resident Kernel）
 
-状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5 f16 常驻已落地（`4a5bbcb`+`a07151f`：桥补 `llm_hgemm_idx` + bind/forward f16 分支，win/A3000 + sha1/MUSA 对拍已过、sha1 基准全档位 ~2×，见 §6.5；win 补验已过（基准见 §6.5））；P2 取证已闭环（deep-dive §8.2：sha1 D2H 字节线性主导、桥侧不可消、f16 即最优解）。
+状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5 f16 常驻已落地（`4a5bbcb`+`a07151f`：桥补 `llm_hgemm_idx` + bind/forward f16 分支，win/A3000 + sha1/MUSA 对拍已过、sha1 基准全档位 ~2×，见 §6.5；win 补验已过（基准见 §6.5））；P2 取证已闭环（deep-dive §8.2：sha1 D2H 字节线性主导、桥侧不可消、f16 即最优解）；W-6 f16 列并行常驻已落地（`9a24293`：TP2 解码形状打平单卡、大形状落后，判据反证——TP 在 sha1 带宽墙下不可快于单卡，见 deep-dive §8.3）。
 
 范围：本文只补“内核如何复用一份已上传的权重缓冲”这一块。Storage 接缝、设备缓冲分配/拷贝/释放原语、内存池簿籍不在本文，见既有文档 `device-storage-resident-design.md`（ADR-S-001…S-006，P2-1…P2-4）与 `phase2-a1-s3a-device-buffer-plan.md`（定稿 A，`DevBuf` / `llm_sgemm_idx`）。
 
