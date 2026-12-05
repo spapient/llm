@@ -278,22 +278,34 @@ impl Layer for Linear {
     }
 
     /// 常驻直连前向：常驻槽上走驻留轨（输出留设备缓冲，层间直连）；桥缺驻留
-    /// 符号、未绑定或带偏置（无状态 Add 需主机输入）时回退主机轨。
+    /// 符号或未绑定时回退主机轨。带偏置时驻留矩阵乘后物化回主机做 bias add
+    /// （权重仍常驻，仅激活多一次下载）。
     fn forward_resident(
         &self,
         ctx: &dyn ExecutionContext,
         registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
-        if self.bias_param().is_some() {
-            return self.forward_one(ctx, registry, x);
-        }
-        match self.resident_for(&ctx.device()) {
-            Some(bound) => match bound.forward_device(ctx, x) {
-                Ok(v) => Ok(v),
-                Err(_) => self.forward_one(ctx, registry, x),
-            },
-            None => self.forward_one(ctx, registry, x),
+        let bound = match self.resident_for(&ctx.device()) {
+            Some(b) => b,
+            None => return self.forward_one(ctx, registry, x),
+        };
+        let v = match bound.forward_device(ctx, x) {
+            Ok(v) => v,
+            Err(_) => return self.forward_one(ctx, registry, x),
+        };
+        match self.bias_param() {
+            None => Ok(v),
+            Some(bias) => {
+                let host = bound.materialize(ctx, &v)?;
+                run_one(
+                    ctx,
+                    registry,
+                    OpKind::Add,
+                    &[host, bias.tensor().clone()],
+                    "bias add",
+                )
+            }
         }
     }
 
@@ -622,22 +634,32 @@ impl Layer for Sequential {
         registry: &dyn KernelRunner,
         x: &TensorView,
     ) -> Result<TensorView> {
-        let all_linear = !self.layers.is_empty()
-            && self
-                .layers
-                .iter()
-                .all(|l| l.kind() == crate::nn::kind::LayerKind::Linear);
-        if !all_linear {
+        if self.layers.is_empty() {
             return self.forward_one(ctx, registry, x);
         }
+        // 分段驻留直连：Linear 走驻留轨（输出留设备缓冲），无状态层前经最近
+        // Linear 物化回主机再算（无状态层无设备端口）。纯 Linear 链是零切点特例；
+        // 有 bias 的 Linear 在其驻留轨内自物化，不影响分段。
         let mut cur = x.clone();
-        for layer in &self.layers {
-            cur = layer.forward_resident(ctx, registry, &cur)?;
+        let mut resident_sink: Option<usize> = None;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if layer.kind() == crate::nn::kind::LayerKind::Linear {
+                cur = layer.forward_resident(ctx, registry, &cur)?;
+                resident_sink = Some(i);
+            } else {
+                if cur.storage().buffer_id().is_some() {
+                    let sink = resident_sink.expect("设备驻留输出必有前驱驻留层");
+                    cur = self.layers[sink].materialize(ctx, registry, &cur)?;
+                }
+                cur = layer.forward_resident(ctx, registry, &cur)?;
+            }
         }
-        self.layers
-            .last()
-            .expect("non-empty linear chain checked")
-            .materialize(ctx, registry, &cur)
+        match self.layers.last() {
+            Some(l) if l.kind() == crate::nn::kind::LayerKind::Linear => {
+                l.materialize(ctx, registry, &cur)
+            }
+            _ => Ok(cur),
+        }
     }
 
     fn forward_one(
@@ -1251,8 +1273,9 @@ mod tests {
         );
     });
 
-    crate::rstest!(sequential_forward_resident_mixed_chain_falls_back, [] {
-        // 混合链（非 Linear 子层）须回退常规前向：无状态层无法消费设备驻留输入。
+    crate::rstest!(sequential_forward_resident_mixed_chain_matches_regular, [] {
+        // 混合链（Linear + 无状态层）在参考轨（无驻留绑定）经分段路径输出一致；
+        // 无状态层前物化切点仅在设备驻留输出出现时启用，CPU 轨不触发。
         use crate::nn::layer::Layer;
         let ctx = fixture_cpu_ctx();
         let registry = fixture_reference_registry();
@@ -1266,6 +1289,6 @@ mod tests {
         let regular =
             read_f32(&root.forward(&ctx, &registry, std::slice::from_ref(&x)).expect("regular")[0]);
         let resident = read_f32(&root.forward_resident(&ctx, &registry, &x).expect("resident"));
-        assert_eq!(regular, resident, "混合链回退后输出一致");
+        assert_eq!(regular, resident, "混合链分段路径输出一致");
     });
 }

@@ -869,7 +869,7 @@ macro_rules! native_stack {
         $(, parity = (
             $p_tp:ident, $p_pipe:ident, $p_stress:ident,
             $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident,
-            $p_fpm:ident, $p_lrg:ident, $p_swp:ident, $p_ndv:ident, $p_fwr:ident
+            $p_fpm:ident, $p_lrg:ident, $p_swp:ident, $p_ndv:ident, $p_fwr:ident, $p_fmx:ident
         ))?
     ) => {
         fn archive() -> crate::device::KernelArchive {
@@ -920,6 +920,7 @@ macro_rules! native_stack {
                     fp_resident_kernel_sweep = $p_swp,
                     fp_resident_device_chain_parity = $p_ndv,
                     fp_resident_forward_resident_parity = $p_fwr,
+                    fp_resident_forward_mixed_parity = $p_fmx,
                 ),
                 // 常驻对拍四组合（W-4 常驻 / W-5 f16 / W-6 列并行）：f32 容差取 tol，f16 固定相对容差 5e-2
                 //（hgemm 口径）；列并行项在本栈不足两张卡时跳过。
@@ -3068,7 +3069,8 @@ mod cuda {
                 cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity,
                 cuda_fp_resident_model_parity, cuda_fp_resident_large_parity, cuda_fp_resident_kernel_sweep,
                 cuda_fp_resident_device_chain_parity,
-                cuda_fp_resident_forward_resident_parity
+                cuda_fp_resident_forward_resident_parity,
+                cuda_fp_resident_forward_mixed_parity
             )
         }
     }
@@ -3121,7 +3123,8 @@ mod musa {
                 musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity,
                 musa_fp_resident_model_parity, musa_fp_resident_large_parity, musa_fp_resident_kernel_sweep,
                 musa_fp_resident_device_chain_parity,
-                musa_fp_resident_forward_resident_parity
+                musa_fp_resident_forward_resident_parity,
+                musa_fp_resident_forward_mixed_parity
             )
         }
     }
@@ -5073,6 +5076,140 @@ mod vendor_test {
                 "[fp-fwres] vendor={vendor} seq={seq} layers={LAYERS} regular={t_regular:.0}us resident={t_resident:.0}us speedup={:.2}x resident_ops={bound}/{LAYERS} rounds={rounds}",
                 t_regular / t_resident
             );
+        }
+    }
+
+    /// 混合链 + 偏置驻留对拍：树 A = Linear → Gelu → Linear（无状态层前物化切点），
+    /// 树 B = Linear(bias) → Linear(bias)（驻留 matmul → 物化 → host Add）。口径与
+    /// `fp_resident_forward_resident_parity` 一致：首层单层 oracle 锚 + 双轨互对 +
+    /// `resident_ops==2` + 驻留轨输出物化断言，计时行前缀 `[fp-fwres-mixed]`。
+    pub(crate) fn fp_resident_forward_mixed_parity(
+        vendor: &str,
+        _archive: KernelArchive,
+        tol: f32,
+    ) {
+        use crate::nn::layer::Layer;
+        use crate::prof::parameter::Parameter;
+        let shipped = crate::profile::ProfileConfig::load_shipped().expect("shipped profile");
+        let profile = crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            parallel: Default::default(),
+            ..shipped
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let ctx = crate::test::GpuCtx(card0.clone());
+        const K: usize = 4096;
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        for seq in [1usize, 16] {
+            let w1 = view(card0.clone(), &[K, K], &signal(K * K, 3));
+            let w2 = view(card0.clone(), &[K, K], &signal(K * K, 5));
+            let bias = view(card0.clone(), &[K], &signal(K, 9));
+            let x = view(card0.clone(), &[seq, K], &signal(seq * K, 7));
+            let anchor = read_view::<f32>(&reference_matmul(&[x.clone(), w1.clone()], &[seq, K]))
+                .expect("read anchor")
+                .elems;
+            let probe =
+                crate::nn::basic::Linear::new("p", Parameter::frozen("w", w1.clone()), None)
+                    .expect("probe builds");
+            let probe_out = read_view::<f32>(
+                &probe
+                    .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                    .expect("probe forward")[0],
+            )
+            .expect("read probe")
+            .elems;
+            close(
+                &probe_out,
+                &anchor,
+                tol,
+                "fp fwres-mixed first-layer anchor",
+            );
+            let mut mixed = crate::nn::Sequential::new("mixed");
+            mixed.push(Box::new(
+                crate::nn::basic::Linear::new("l0", Parameter::frozen("w", w1.clone()), None)
+                    .expect("l0 builds"),
+            ));
+            mixed.push(Box::new(crate::nn::basic::Gelu::new("g")));
+            mixed.push(Box::new(
+                crate::nn::basic::Linear::new("l1", Parameter::frozen("w", w2.clone()), None)
+                    .expect("l1 builds"),
+            ));
+            mixed
+                .bind_resident(&ctx, &dispatcher, &x)
+                .expect("bind mixed");
+            assert_eq!(
+                mixed.resident_ops(&card0),
+                2,
+                "{vendor} seq={seq}: 混合树常驻覆盖"
+            );
+            let mut biased = crate::nn::Sequential::new("biased");
+            biased.push(Box::new(
+                crate::nn::basic::Linear::new(
+                    "b0",
+                    Parameter::frozen("w", w1.clone()),
+                    Some(Parameter::frozen("b", bias.clone())),
+                )
+                .expect("b0 builds"),
+            ));
+            biased.push(Box::new(
+                crate::nn::basic::Linear::new(
+                    "b1",
+                    Parameter::frozen("w", w2.clone()),
+                    Some(Parameter::frozen("b", bias.clone())),
+                )
+                .expect("b1 builds"),
+            ));
+            biased
+                .bind_resident(&ctx, &dispatcher, &x)
+                .expect("bind biased");
+            assert_eq!(
+                biased.resident_ops(&card0),
+                2,
+                "{vendor} seq={seq}: 偏置树常驻覆盖"
+            );
+            for (tag, root) in [("mixed", &mixed), ("bias", &biased)] {
+                let regular = || {
+                    read_view::<f32>(
+                        &root
+                            .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                            .expect("regular forward")[0],
+                    )
+                    .expect("read regular")
+                    .elems
+                };
+                let expected = regular();
+                let rounds = rounds();
+                let started = std::time::Instant::now();
+                for _ in 0..rounds {
+                    std::hint::black_box(regular());
+                }
+                let t_regular = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+                let resident = || {
+                    let out = root
+                        .forward_resident(&ctx, &dispatcher, &x)
+                        .expect("resident forward");
+                    assert!(
+                        out.storage().host_bytes().is_some(),
+                        "{vendor} {tag} seq={seq}: 驻留轨输出未物化"
+                    );
+                    read_view::<f32>(&out).expect("read resident").elems
+                };
+                close(
+                    &resident(),
+                    &expected,
+                    tol,
+                    &format!("fp fwres-mixed {tag} 双轨互对"),
+                );
+                let started = std::time::Instant::now();
+                for _ in 0..rounds {
+                    std::hint::black_box(resident());
+                }
+                let t_resident = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+                eprintln!(
+                    "[fp-fwres-mixed] vendor={vendor} kind={tag} seq={seq} regular={t_regular:.0}us resident={t_resident:.0}us speedup={:.2}x rounds={rounds}",
+                    t_regular / t_resident
+                );
+            }
         }
     }
 }
