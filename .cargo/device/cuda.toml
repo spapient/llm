@@ -387,35 +387,52 @@ __device__ __forceinline__ float dequant_at(int family, const unsigned char* b, 
     }
 }
 
-// 每 32 线程的线程束负责一个输出元素：束内按 K 轮转拆分（lane, lane+32, …），shuffle 归约后
-// lane 0 写回；输出元素按组号线性 grid-stride 遍历。旧版 16×16 tile 一线程一输出，M=1 时
-// 每 tile 仅 1/16 线程有效、K 串行，解码形状（M=1）几乎空转；本版同形状并行度提升 32×16 倍。
+// 每 32 线程的线程束负责一列 × R 行的输出组：束内按 K 轮转拆分（lane, lane+32, …），每列权重
+// 解码一次供 R 行共用，shuffle 归约后 lane 0 写回；输出组按组号线性 grid-stride 遍历。旧版
+// 16×16 tile 一线程一输出，M=1 时每 tile 仅 1/16 线程有效、K 串行且每个输出独立解码权重。
+// R 为每束同时服务的行数：同一列权重解码一次、乘 R 个激活，解码量降到 1/R；行尾不足 R 行按
+// 行掩码（激活读 0、输出不写）。R=1 即纯解码形状（M<4 不做多行掩码开销）。
+template <int R>
 __global__ void llm_mmq_kernel(const float* a, const unsigned char* w, float* c,
                                int m, int n, int k, int bl, int bb, int family) {
-    const long long groups = (long long)m * n;
+    const long long groups = (long long)((m + R - 1) / R) * n;
     const long long stride = (long long)gridDim.x * blockDim.x / 32;
     const int lane = threadIdx.x & 31;
     for (long long g = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5; g < groups;
          g += stride) {
-        const int row = (int)(g / n), col = (int)(g % n);
-        const float* ar = a + (long long)row * k;
-        float acc = 0.0f;
+        const int row = (int)(g / n) * R, col = (int)(g % n);
+        float acc[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0f;
         for (int kk = lane; kk < k; kk += 32) {
             const long long idx = (long long)kk * n + col;
-            acc += ar[kk] * dequant_at(family, w + (idx / bl) * bb, (int)(idx % bl));
+            const float wv = dequant_at(family, w + (idx / bl) * bb, (int)(idx % bl));
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const bool live = row + r < m;  // 循环不变，编译器外提
+                acc[r] += (live ? a[(long long)(row + r) * k + kk] : 0.0f) * wv;
+            }
         }
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
-        if (lane == 0) c[g] = acc;
+        for (int r = 0; r < R; ++r) {
+            float v = acc[r];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0 && row + r < m) c[(long long)(row + r) * n + col] = v;
+        }
     }
 }
 
 static int mmq_launch(int family, int m, int n, int k, int bl, int bb,
                       const float* da, const unsigned char* dw, float* dc) {
     const int block = 256;  // 8 束 / 块
-    const long long want = ((long long)m * n * 32 + block - 1) / block;
+    const int rows = m >= 4 ? 8 : 1;
+    const long long want = ((long long)((m + rows - 1) / rows) * n * 32 + block - 1) / block;
     const int grid = (int)(want < 1 ? 1 : want > 4096 ? 4096 : want);
-    llm_mmq_kernel<<<grid, block>>>(da, dw, dc, m, n, k, bl, bb, family);
+    if (rows == 8)
+        llm_mmq_kernel<8><<<grid, block>>>(da, dw, dc, m, n, k, bl, bb, family);
+    else
+        llm_mmq_kernel<1><<<grid, block>>>(da, dw, dc, m, n, k, bl, bb, family);
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 

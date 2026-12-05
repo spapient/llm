@@ -4320,6 +4320,8 @@ mod vendor_test {
             (DType::Q4_0, 4, 512, 512),
             (DType::Q6_K, 1, 1024, 512),
             (DType::Q8_0, 16, 256, 256),
+            (DType::Q4_0, 64, 512, 512),
+            (DType::Q4_0, 128, 1024, 1024),
         ] {
             let a = view(card0.clone(), &[m, k], &signal(m * k, 0));
             let packed = crate::dtype::codec::quantize(dtype, &signal(k * n, 3)).expect("quantize");
