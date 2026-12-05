@@ -11,7 +11,8 @@ use crate::prof::parameter::ParameterSet;
 use crate::std::error::Result;
 use crate::tensor::TensorView;
 
-use super::{GradGraph, LrScheduler, Optimizer, OptimizerSnapshot, TrainConfig};
+use super::trace::gradient_view;
+use super::{GradGraph, LrScheduler, Optimizer, OptimizerSnapshot, Trace, TrainConfig};
 
 /// 前向闭包产物：标量损失 + 已登记反向图 + 根梯度（与图根边一一对应）。
 ///
@@ -123,6 +124,40 @@ impl Trainer {
         Ok(step.loss)
     }
 
+    /// 无缝反向单步：闭包只在 [`Trace`] 上做「层前向登记 + [`Trace::loss`] 损失登记」，
+    /// 返回标量损失；根梯度（标量 1.0）装配、图反传、优化器步进全部收敛进本方法——
+    /// 对标 PyTorch `loss → backward → optimizer.step` 训练循环，调用方不再手工交付
+    /// [`TrainStep`] 的图与根梯度。
+    pub fn step_loss<F>(
+        &mut self,
+        params: &mut ParameterSet,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn crate::api::KernelRegistry,
+        forward: F,
+    ) -> Result<f32>
+    where
+        F: FnOnce(
+            &mut Trace,
+            &mut ParameterSet,
+            &dyn ExecutionContext,
+            &dyn crate::api::KernelRegistry,
+        ) -> Result<f32>,
+    {
+        self.optimizer.zero_grad(params);
+        let mut trace = Trace::new();
+        let loss = forward(&mut trace, params, ctx, registry)?;
+        let graph = trace.into_graph();
+        let root = gradient_view(&[1], vec![1.0], ctx.device())?;
+        graph.backward(&[root], params, ctx, registry)?;
+        if let Some(scheduler) = &self.scheduler {
+            let lr = self.base_lr * scheduler.factor(self.step_count);
+            self.optimizer.set_lr(lr);
+        }
+        self.optimizer.step(params, ctx, registry)?;
+        self.step_count += 1;
+        Ok(loss)
+    }
+
     /// 层树一步训练闭环：参数树汇集 → 清梯度 → 前向闭包产出图与根梯度 → 反传 → 优化器步进 →
     /// 梯度与更新后权重双回填回层实例。
     ///
@@ -163,6 +198,70 @@ mod tests {
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
     use crate::train::autodiff::ConstAdjoint;
     use crate::train::{LrSchedulerConfig, OptimizerConfig, SgdConfig};
+
+    crate::rstest!(trainer_step_loss_trains_linear_without_manual_trainstep, [] {
+        // 无缝反向 e2e：闭包只做「层前向登记 + trace.loss 损失登记」，图反传与根梯度
+        // 由 Trainer 自动收敛；两步训练后损失下降、权重被更新（SGD 生效）。
+        use crate::prof::operator::OpKind;
+        use crate::train::trace::LossTarget;
+        use crate::train::LossConfig;
+
+        let w = Parameter::trainable("w", fixture_f32(&[2, 1], &[1.0, -1.0]));
+        let b = Parameter::trainable("b", fixture_f32(&[1], &[0.1]));
+        let mut params = ParameterSet::new(vec![w, b]);
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let cfg = SgdConfig {
+            lr: 0.1,
+            momentum: 0.0,
+            dampening: 0.0,
+            weight_decay: 0.0,
+            nesterov: false,
+        };
+        let mut trainer = Trainer::with_optimizer(Box::new(crate::train::Sgd::new(cfg)));
+        let x = fixture_f32(&[1, 2], &[1.0, 2.0]);
+        let target = [0.0];
+
+        let mut losses = Vec::new();
+        for _ in 0..2 {
+            let loss = trainer
+                .step_loss(&mut params, &ctx, &registry, |trace, p, ctx, reg| {
+                    // 闭包只做前向登记 + 损失登记：无 graph / root_grads 手工交付。
+                    let (w_t, b_t) = (
+                        p.get("w").expect("w").tensor().clone(),
+                        p.get("b").expect("b").tensor().clone(),
+                    );
+                    let x_edge = trace.constant();
+                    let w_edge = trace.leaf(p.get("w").expect("w"));
+                    let (z, z_edge) = trace
+                        .forward_op(ctx, reg, OpKind::Matmul, &[x.clone(), w_t], &[x_edge, w_edge])
+                        .expect("matmul");
+                    let b_edge = trace.leaf(p.get("b").expect("b"));
+                    let (y, y_edge) = trace
+                        .forward_op(ctx, reg, OpKind::Add, &[z, b_t], &[z_edge, b_edge])
+                        .expect("bias add");
+                    let (scalar, _) = trace
+                        .loss(
+                            &LossConfig::default(),
+                            &y,
+                            y_edge,
+                            LossTarget::Regression(target.to_vec()),
+                        )
+                        .expect("loss node");
+                    Ok(scalar)
+                })
+                .expect("step_loss");
+            losses.push(loss);
+        }
+        assert!(losses[1] < losses[0], "loss descends: {losses:?}");
+        assert_eq!(trainer.step_count(), 2);
+        // 权重已更新（非初始值）且梯度槽已回填。
+        let w_now = params.get("w").expect("w");
+        let w_val = read_f32(w_now.tensor());
+        assert_ne!(w_val, &[1.0, -1.0], "weights updated by SGD");
+        let grad = w_now.grad().expect("w grad after step_loss");
+        assert!(read_f32(grad).iter().any(|g| g.abs() > 1e-4), "nonzero grad");
+    });
 
     crate::rstest!(trainer_step_runs_backward_then_optimizer_update, [] {
         let w = Parameter::trainable("w", fixture_f32(&[1], &[2.0]));

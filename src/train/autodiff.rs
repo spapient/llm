@@ -76,6 +76,11 @@ impl GradGraph {
         self.roots.push(edge);
     }
 
+    /// 清空已登记根集合（损失节点登记时替换为终根）。
+    pub fn clear_roots(&mut self) {
+        self.roots.clear();
+    }
+
     /// 反向传播：从根梯度出发，逆序遍历节点，把梯度累积到叶子参数。
     ///
     /// 多路径汇聚的梯度经注册表 `Add` 内核逐元素累加；叶子参数已有梯度时同样累加，
@@ -207,11 +212,7 @@ impl GradFn for ConstAdjoint {
         "const"
     }
 
-    fn apply(
-        &self,
-        _grad_out: &[TensorView],
-        _saved: &[TensorView],
-    ) -> Result<Vec<TensorView>> {
+    fn apply(&self, _grad_out: &[TensorView], _saved: &[TensorView]) -> Result<Vec<TensorView>> {
         Ok(vec![self.grad.clone()])
     }
 }
@@ -268,6 +269,27 @@ mod tests {
             fixture_f32(&[1], &[2.0]),
         ];
         assert!(graph.backward(&two, &mut params, &ctx, &registry).is_err());
+    });
+
+    crate::rstest!(clear_roots_replaces_root_set, [] {
+        // 根集合替换语义：clear_roots 后仅剩新登记的根（损失节点登记的前置动作）。
+        let mut graph = GradGraph::default();
+        let leaf = graph.record_leaf("x".into());
+        graph.set_root(GradEdge { node: leaf, slot: 0 });
+        graph.clear_roots();
+        let node = graph.record(
+            Box::new(NoopAdjoint),
+            vec![GradEdge { node: leaf, slot: 0 }],
+            vec![],
+        );
+        graph.set_root(GradEdge { node, slot: 0 });
+        let mut params = ParameterSet::new(Vec::new());
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let grad = fixture_f32(&[1], &[1.0]);
+        graph
+            .backward(&[grad], &mut params, &ctx, &registry)
+            .expect("single replacement root backward");
     });
 
     crate::rstest!(backward_empty_graph_succeeds, [] {

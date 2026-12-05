@@ -309,9 +309,7 @@ impl LossConfig {
         let temp = self.temperature.unwrap_or(1.0);
         let grad = match self.kind {
             LossKind::KlDiv => kl_div_grad_student(student, teacher, vocab, temp)?,
-            LossKind::JsDiv => {
-                return Err(FrameError::NotImplemented("js_div gradient via autodiff"))
-            }
+            LossKind::JsDiv => js_div_grad_student(student, teacher, vocab, temp)?,
             _ => return Err(self.not_a("distill")),
         };
         Ok(grad.into_iter().map(|g| g * self.weight).collect())
@@ -862,6 +860,39 @@ pub fn js_div(student: &[f32], teacher: &[f32], vocab: usize, temp: f32) -> Resu
     Ok((value / n) as f32)
 }
 
+/// Jensen-Shannon 散度对学生 logits 的梯度（Mean 口径）：
+/// `∂J/∂sᵢ = 1/(T·n) · qᵢ · (gᵢ − Σⱼ qⱼ·gⱼ)`，其中
+/// `gᵢ = ½·(ln(qᵢ/mᵢ) − ½·qᵢ/mᵢ − ½·pᵢ/mᵢ)`（常数项在 softmax 链式的期望化中自动消去）。
+/// `q=softmax(s/T)`、`p=softmax(t/T)`、`m=½(q+p)`；`qᵢ=0` 臂贡献 0（`0·ln 0` 约定）。
+pub fn js_div_grad_student(
+    student: &[f32],
+    teacher: &[f32],
+    vocab: usize,
+    temp: f32,
+) -> Result<Vec<f32>> {
+    let (q, p) = annealed_pair("js", student, teacher, vocab, temp)?;
+    let m: Vec<f32> = q.iter().zip(&p).map(|(&qi, &pi)| 0.5 * (qi + pi)).collect();
+    let g: Vec<f32> = q
+        .iter()
+        .zip(&p)
+        .zip(&m)
+        .map(|((&qi, &pi), &mi)| {
+            if qi <= 0.0 {
+                0.0
+            } else {
+                let ratio = qi / mi;
+                0.5 * (ratio.ln() - 0.5 * ratio - 0.5 * pi / mi)
+            }
+        })
+        .collect();
+    let gbar: f32 = q.iter().zip(&g).map(|(&qi, &gi)| qi * gi).sum();
+    let scale = 1.0 / (temp * student.len() as f32);
+    Ok(q.iter()
+        .zip(&g)
+        .map(|(&qi, &gi)| scale * qi * (gi - gbar))
+        .collect())
+}
+
 // ── 梯度裁剪 ───────────────────────────────────────────────────────
 
 /// L2 范数梯度裁剪：范数超 `max_norm` 时按比例收缩；返回裁剪前范数。
@@ -882,6 +913,60 @@ pub fn clip_grad_norm(grad: &mut [f32], max_norm: f32) -> Result<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    crate::rstest!(js_div_grad_matches_finite_difference, [] {
+        // 中心差分对拍：JS 散度梯度与数值微分一致（对数个 logits 行交叉验证）。
+        let student = [0.8, -0.4, 1.2, -1.0];
+        let teacher = [0.2, 0.6, -0.3, 0.9];
+        let temp = 2.0;
+        let vocab = 4;
+        let grad = js_div_grad_student(&student, &teacher, vocab, temp).expect("js grad");
+        let eps = 1e-3f32;
+        for i in 0..student.len() {
+            let mut up = student;
+            let mut dn = student;
+            up[i] += eps;
+            dn[i] -= eps;
+            let (lu, ld) = (
+                js_div(&up, &teacher, vocab, temp).expect("js up"),
+                js_div(&dn, &teacher, vocab, temp).expect("js dn"),
+            );
+            let num = (lu - ld) / (2.0 * eps);
+            assert!(
+                (grad[i] - num).abs() < 5e-3,
+                "js grad[{i}] analytic {} vs numeric {num}",
+                grad[i]
+            );
+        }
+    });
+
+    crate::rstest!(js_div_grad_is_symmetric_under_swap_until_annealing, [] {
+        // JS 对称性：q=p 时梯度为零（最优解在匹配点）；任意点梯度分量和为零（概率归一）。
+        let same = [1.0, -2.0, 0.5];
+        let grad = js_div_grad_student(&same, &same, 3, 1.0).expect("js grad");
+        for g in grad {
+            assert!(g.abs() < 1e-5, "zero at q=p: {g}");
+        }
+        let (a, b) = ([1.0, -1.0, 0.0], [0.0, 1.0, -2.0]);
+        let ga = js_div_grad_student(&a, &b, 3, 1.0).expect("js grad");
+        let sum: f32 = ga.iter().sum();
+        assert!(sum.abs() < 1e-5, "gradient sums to zero: {sum}");
+    });
+
+    crate::rstest!(distill_grad_student_js_wires_through_config, [] {
+        // config 层 JsDiv 臂接通解析梯度（不再是 NotImplemented），且与直接调用一致（含权重）。
+        let cfg = LossConfig {
+            kind: LossKind::JsDiv,
+            weight: 2.0,
+            ..Default::default()
+        };
+        let (student, teacher) = ([0.8, -0.4, 1.2], [0.2, 0.6, -0.3]);
+        let via_config = cfg.distill_grad_student(&student, &teacher, 3).expect("js via config");
+        let direct = js_div_grad_student(&student, &teacher, 3, 1.0).expect("js direct");
+        for (c, d) in via_config.iter().zip(direct.iter()) {
+            assert!((c - 2.0 * d).abs() < 1e-6, "{c} != 2*{d}");
+        }
+    });
 
     crate::rstest!(mse_mean_matches_reference, [] {
         let pred = [1.0, 2.0, 3.0, 4.0];

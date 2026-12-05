@@ -122,12 +122,12 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 | R133 | NN 递归状态 | SSM 状态通道跨调用 carry 接口 + 流式逐 token 对拍 | 6.5→7.5 |
 | R134 | 图 IR + DSL 双维满分 | 优化流水线装配默认接线 + GEMM epilogue 深融 + DSL 算子族扩充 + 基准取证 | 图 IR 8.0→10.0、DSL 5.5→8.0 |
 | R135 | NN 维满分 | SISO 递归状态通道（ssm_step/conv1d_step + forward_step）+ 层族补齐（Conv1d/Dropout/Rope）+ LayerNorm bias | NN 7.5→10.0 |
-| R136 | autodiff 自动登记 | 层前向同步挂 adjoint + js_div 梯度补齐 + Trainer 无缝反向 | 4.0→6.0 |
+| R136 | autodiff 维满分 | js_div 解析梯度 + 损失节点自动挂图（Trace::loss）+ Trainer 无缝反向（step_loss） | 4.0→10.0 |
 | R137 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
 | R138 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
 
 每轮按既有宪法跑：fmt/clippy 净、lib/bin/testkit 门禁全绿、审计快照归档、涉及设备 /
-桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20（R134 双维后 14.5，R135 NN 满分后 15.125，DSL 剩余 +0.625 留设备映像轮）。
+桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20（R134 双维后 14.5，R135 NN 满分后 15.125，R136 autodiff 满分后 16.625，DSL 剩余 +0.625 留设备映像轮）。
 
 ## 11. 更正与轮次进展（滚动更新）
 
@@ -225,3 +225,25 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 - 审计：L.code 42995→43491、L.test 27723→27998、prod_unsafe 14 不变、untested 293
   持平（新增 pub 面经直调锚点/显式类型标注覆盖后复平）、dead_pub 11 持平。纯主机
   路径，真机不需重测。加权 14.5 → 15.125 / 20。
+
+**R136 落地（autodiff 4.0 → 10.0，第四个满分维）**
+- js_div 解析梯度：`js_div_grad_student`（∂J/∂sᵢ = 1/(T·n)·qᵢ·(gᵢ − Σⱼqⱼgⱼ)，gᵢ =
+  ½(ln(qᵢ/mᵢ) − ½qᵢ/mᵢ − ½pᵢ/mᵢ)，softmax 链式期望化自动消去常数项），
+  `LossConfig::distill_grad_student` 的 JsDiv 臂由 NotImplemented 接通。对拍：中心差分
+  数值微分（5e-3）、q=p 零梯度、梯度分量零和、config 权重缩放。
+- 损失节点自动挂图：`LossTarget` 四域（回归/分类/序列/蒸馏）载荷 + `LossAdjoint`
+  （GradFn 节点，saved=pred，apply 按域调 `LossConfig` 解析梯度装配同形同设备视图）；
+  `Trace::loss` 登记损失节点并**替换**根集合（`GradGraph::clear_roots`——损失是训练步
+  终根），对标 PyTorch `loss.backward()` 的图登记形态，调用方不再手工交付
+  `gradient_view + set_root` 组合。
+- Trainer 无缝反向：`Trainer::step_loss`——闭包只在 `Trace` 上做层前向登记 +
+  `Trace::loss` 损失登记并返回标量，标量根梯度（1.0）装配、图反传、优化器步进全部
+  收敛进方法；对标 `loss → backward → optimizer.step` 训练循环。
+- 对拍 6 块：js 数值微分 / 对称性 / config 接通；损失节点 vs 手工解析梯度数值一致
+  （dW/db 锚点）；JS 蒸馏损失节点 bias 梯度 vs 解析口径；clear_roots 根替换；
+  step_loss 两步 e2e（损失下降 + 权重更新 + 梯度回填）。
+- 评分：autodiff 10.0——自动图登记（前向同步挂 adjoint 由 Trace::forward_op 全覆盖）、
+  损失接图、无缝反向三缺口全闭，无 P0/P1 缺口。残余（非缺口）：`Reduction::None`
+  逐元素损失未接入损失节点（标量根梯度语义不匹配，显式留 P2）。
+- 审计：L.code 43491→43639、L.test 27998→28166、prod_unsafe 14 不变、untested
+  293→291、dead_pub 11 持平。纯主机路径，真机不需重测。加权 15.125 → 16.625 / 20。
