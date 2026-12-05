@@ -726,6 +726,39 @@ mod tests {
         use super::super::*;
         use std::net::TcpListener;
 
+        /// 读到 CRLFCRLF 结尾的请求头并转文本；连接失败返回 `None`（调用方退出服务线程）。
+        fn read_head(stream: &mut std::net::TcpStream) -> Option<String> {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).ok()?;
+                head.push(byte[0]);
+                if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&head).into_owned())
+        }
+
+        /// 按头部 `Range` 解析起止并回 206 定长响应（keep-alive 不关连接）；写失败返回 `false`。
+        fn serve_range(stream: &mut std::net::TcpStream, text: &str, bytes: &[u8]) -> bool {
+            let range = text.lines().find_map(|line| {
+                let value = line.strip_prefix("Range: ")?;
+                let range = value.strip_prefix("bytes=")?;
+                let (start, end) = range.split_once('-')?;
+                Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+            });
+            let (start, end) = range.unwrap_or((0, bytes.len() - 1));
+            let end = end.min(bytes.len() - 1);
+            let body = &bytes[start..=end];
+            let len = body.len();
+            let total = bytes.len();
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).is_ok() && stream.write_all(body).is_ok()
+        }
+
         /// 起一个 loopback keep-alive Range 服务器：按 `Range: bytes=a-b` 回 206 定长响应，
         /// 连接不主动关闭；返回端口与 accept 计数（验证连接池复用次数）。
         fn spawn_loopback(bytes: Vec<u8>) -> (u16, Arc<Mutex<u32>>) {
@@ -741,36 +774,10 @@ mod tests {
                     *counter.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     let bytes = bytes.clone();
                     loop {
-                        let mut head = Vec::new();
-                        let mut byte = [0u8; 1];
-                        loop {
-                            if stream.read_exact(&mut byte).is_err() {
-                                return;
-                            }
-                            head.push(byte[0]);
-                            if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        let text = String::from_utf8_lossy(&head);
-                        let range = text.lines().find_map(|line| {
-                            let value = line.strip_prefix("Range: ")?;
-                            let range = value.strip_prefix("bytes=")?;
-                            let (start, end) = range.split_once('-')?;
-                            Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
-                        });
-                        let (start, end) = range.unwrap_or((0, bytes.len() - 1));
-                        let end = end.min(bytes.len() - 1);
-                        let body = &bytes[start..=end];
-                        let len = body.len();
-                        let total = bytes.len();
-                        let resp = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n"
-                        );
-                        if stream.write_all(resp.as_bytes()).is_err() {
+                        let Some(text) = read_head(&mut stream) else {
                             return;
-                        }
-                        if stream.write_all(body).is_err() {
+                        };
+                        if !serve_range(&mut stream, &text, &bytes) {
                             return;
                         }
                     }
@@ -792,18 +799,9 @@ mod tests {
                     let Ok(mut stream) = stream else {
                         continue;
                     };
-                    let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
-                    loop {
-                        if stream.read_exact(&mut byte).is_err() {
-                            return;
-                        }
-                        head.push(byte[0]);
-                        if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&head);
+                    let Some(text) = read_head(&mut stream) else {
+                        return;
+                    };
                     let authorized =
                         !require_auth || text.contains("Proxy-Authorization: Basic dXNlcjpwYXNz");
                     if !authorized {
@@ -823,36 +821,10 @@ mod tests {
                     }
                     let bytes = bytes.clone();
                     loop {
-                        let mut req = Vec::new();
-                        let mut b = [0u8; 1];
-                        loop {
-                            if stream.read_exact(&mut b).is_err() {
-                                return;
-                            }
-                            req.push(b[0]);
-                            if req.len() >= 4 && req[req.len() - 4..].eq(b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        let req_text = String::from_utf8_lossy(&req);
-                        let range = req_text.lines().find_map(|line| {
-                            let value = line.strip_prefix("Range: ")?;
-                            let range = value.strip_prefix("bytes=")?;
-                            let (start, end) = range.split_once('-')?;
-                            Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
-                        });
-                        let (start, end) = range.unwrap_or((0, bytes.len() - 1));
-                        let end = end.min(bytes.len() - 1);
-                        let body = &bytes[start..=end];
-                        let len = body.len();
-                        let total = bytes.len();
-                        let resp = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n"
-                        );
-                        if stream.write_all(resp.as_bytes()).is_err() {
+                        let Some(req_text) = read_head(&mut stream) else {
                             return;
-                        }
-                        if stream.write_all(body).is_err() {
+                        };
+                        if !serve_range(&mut stream, &req_text, &bytes) {
                             return;
                         }
                     }
