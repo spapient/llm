@@ -13,7 +13,7 @@ use crate::api::{
 use crate::context::Context;
 use crate::device::{FrameworkArchive, KernelArchive};
 use crate::dtype::DType;
-use crate::graph::{Executable, Graph, VMExecutor};
+use crate::graph::{Executable, Graph, Pass, VMExecutor};
 use crate::identity::DeviceId;
 use crate::prof::operator::{OpDef, OpKind};
 use crate::profile::{ParallelConfig, ProfileConfig};
@@ -819,6 +819,10 @@ impl DevicePipeline {
         layout: MemoryLayout,
     ) -> Result<()> {
         graph.attach_from_selector(&*self.registry, context.device(), dtype, layout)?;
+        // 生产优化链（默认开）：常量折叠 → 死分支/CSE/逐元素+GEMM epilogue 融合，再发射。
+        // 全为语义保持 pass，编译期消除中间物化与逐节点发射；任一步失败报错不静默降级。
+        crate::graph::ConstantFolding::new(context.clone()).run(&mut graph)?;
+        crate::graph::optimize_graph(&mut graph)?;
         let executable = graph.lower()?;
         let index = self.stages.len() as u32;
         self.stages.push(PipelineStage {

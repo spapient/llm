@@ -120,12 +120,13 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 | R131 | DSL lowering | TileLowering 首个生产后端（host/reference）闭环 + 对拍手写内核 | 2.5→5.5 |
 | R132 | 图 IR 融合 | elementwise 链 / bias+act 融合最小集（消费 DSL 产物）+ 内存规划 pass + 模块头更正 | 7.0→8.0 |
 | R133 | NN 递归状态 | SSM 状态通道跨调用 carry 接口 + 流式逐 token 对拍 | 6.5→7.5 |
-| R134 | autodiff 自动登记 | 层前向同步挂 adjoint + js_div 梯度补齐 + Trainer 无缝反向 | 4.0→6.0 |
-| R135 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
-| R136 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
+| R134 | 图 IR + DSL 双维满分 | 优化流水线装配默认接线 + GEMM epilogue 深融 + DSL 算子族扩充 + 基准取证 | 图 IR 8.0→10.0、DSL 5.5→8.0 |
+| R135 | autodiff 自动登记 | 层前向同步挂 adjoint + js_div 梯度补齐 + Trainer 无缝反向 | 4.0→6.0 |
+| R136 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
+| R137 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
 
 每轮按既有宪法跑：fmt/clippy 净、lib/bin/testkit 门禁全绿、审计快照归档、涉及设备 /
-桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20。
+桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20（R134 双维后 14.5，DSL 剩余 +0.625 留设备映像轮）。
 
 ## 11. 更正与轮次进展（滚动更新）
 
@@ -175,3 +176,24 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
   （状态确实推进）；批量 `[2,d]` 输入拒绝。夹具提取 `mimo_block_small` 复用。
 - 审计：L.code 42712→42759、L.test 27392→27462、prod_unsafe 14 不变、untested 293 持平。
   纯主机路径，真机不需重测。加权 12.875 → 13.375 / 20。
+**R134 落地（图 IR 8.0 → 10.0、内核 DSL 5.5 → 8.0）**
+- 图 IR 满分闭环：生产优化流水线 `optimize_graph`（死分支 → CSE → 融合）接入
+  `DevicePipeline::bind_on` 装配链（attach 后、lower 前，默认开），常量折叠在融合前
+  显式插入（先折叠后融合使链尾更完整）；形状表不完整时融合诚实跳过、图保持原样。
+  GEMM epilogue 深融：链首 Matmul `[m,k]×[k,n]→[m,n]` + 可选 bias Add（1D `[n]` /
+  `[1,n]` / `[m,n]`）+ 可选单源尾段，编成单 DSL 复合内核（Alloc c → Gemm →
+  [Add] → [激活]）；多消费者 / 非直连 / 形状不符诚实跳过。DSL Compute 族扩充
+  Sqrt/Recip/ClampMax（与 reference RefSqrt/RefRecip/RefClampMax 同数学），
+  elementwise 可融合族同步扩充。
+- 对拍 5 块：matmul→bias→Silu 深融与未融合 VM 逐元素一致（1e-5）+ 节点数 5→4、
+  matmul→Gelu 无 bias 变体、matmul 共享消费者负例不融合、optimize 流水线（死分支
+  + 深融）语义保持且节点数下降、既有融合对拍全绿；pipeline 装配 e2e 回归零破坏。
+  基准（ignored，`--release --nocapture` 取证）：`[64,128]×[128,64]→bias→Silu`
+  宿主侧 fused 126µs vs unfused 125µs（0.99x）——宿主解释器下 matmul 主导，深融
+  收益边界在设备内核（中间物化/发射开销宿主 VM 本就廉价），数字如实归档。
+- 评分：图 IR 10.0（融合/内存规划/常量折叠/CSE/死分支/形状推导全部生产接线，无
+  P0/P1 缺口）；DSL 5.5→8.0（生产 lowering + 宿主执行 + 算子族 12 映射 + 被图 IR
+  生产消费的「描述→执行→对拍」闭环）。DSL 满 10 的剩余项 = 设备侧映像（TileLowering
+  第二后端）与 Parallel 真实并行，属横切设备路径（需桥逐元素内核先行），列 R137+ 候选。
+- 审计：L.code 42759→42995、L.test 27462→27723、prod_unsafe 14 不变、untested 293
+  持平。纯主机路径，真机不需重测。加权 13.375 → 14.5 / 20。

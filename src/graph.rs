@@ -429,6 +429,19 @@ impl PassPipeline {
     }
 }
 
+/// 生产图优化流水线（语义保持、幂等）：死分支回收 → 公共子表达式消除 → 逐元素 /
+/// GEMM epilogue 融合，按序执行。常量折叠需拥有执行上下文（`ConstantFolding::new`），
+/// 由装配侧在融合前显式插入：常量叶折叠出的新叶不参与融合（无内核句柄），先折叠后
+/// 融合使链尾更完整。形状表不完整（生产图未登记静态形状）时融合诚实跳过、图保持
+/// 原样；其余 pass 不依赖形状表，照常执行。
+pub fn optimize_graph(graph: &mut Graph) -> Result<()> {
+    let mut pipeline = PassPipeline::new();
+    pipeline.push(Box::new(VisitorPass::new(Box::new(DeadBranchElimination))));
+    pipeline.push(Box::new(CommonSubexprElimination));
+    pipeline.push(Box::new(VisitorPass::new(Box::new(FusionPass))));
+    pipeline.run(graph)
+}
+
 /// 图节点访问者：把“遍历什么”与“对节点做什么”解耦。
 ///
 /// 新增一种图优化 = 新增一个本 trait 实现，[`Node`] 结构与既有节点构造保持不动；
@@ -1137,7 +1150,8 @@ impl ExecutableKernel for TileFusedKernel {
     }
 }
 
-/// DSL Compute 可映射族：五单源激活与四双源代数；归一化 / 归约 / 矩阵乘不在最小集。
+/// DSL Compute 可映射族：七单源（五激活 + Sqrt/Recip）与五双源代数（含 ClampMax）；
+/// 归一化 / 归约 / 矩阵乘等其余族不在此集（GEMM 深融走独立链构造）。
 fn fusable_elementwise(kind: &OpKind) -> bool {
     matches!(
         kind,
@@ -1146,10 +1160,13 @@ fn fusable_elementwise(kind: &OpKind) -> bool {
             | OpKind::Softplus
             | OpKind::HeavyTail
             | OpKind::Sigmoid
+            | OpKind::Sqrt
+            | OpKind::Recip
             | OpKind::Add
             | OpKind::Sub
             | OpKind::Mul
             | OpKind::Maximum
+            | OpKind::ClampMax
     )
 }
 
@@ -1176,6 +1193,237 @@ fn unique_elementwise_consumer(graph: &Graph, id: NodeId) -> Option<NodeId> {
         .map(|node| node.id);
     let only = consumers.next()?;
     consumers.next().is_none().then_some(only)
+}
+
+/// 单源逐元素族判定（GEMM epilogue 的尾部激活段）。
+fn is_unary_elementwise(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Silu
+            | OpKind::Gelu
+            | OpKind::Softplus
+            | OpKind::HeavyTail
+            | OpKind::Sigmoid
+            | OpKind::Sqrt
+            | OpKind::Recip
+    )
+}
+
+/// GEMM epilogue 深融链：链首 Matmul `[m,k]×[k,n]→[m,n]`，后继可选 bias `Add`（侧输入
+/// `[1,n]` 尾部广播或 `[m,n]` 同形），再可选一个单源逐元素尾段；链长 ≥2 才融合。链上
+/// 形状与链首输出恒等（bias 广播由 DSL binary 承担），多消费者 / 非直连数据边诚实跳过。
+fn collect_matmul_epilogue_chain(
+    graph: &Graph,
+    table: &ShapeTable,
+    head: NodeId,
+) -> Result<Vec<NodeId>> {
+    let head_node = node_at(graph, head)?;
+    // 链首资格不查 elementwise 族（Matmul 不在该族）：单输出计算节点、无属性、
+    // 非常量叶即可；族由 `matches!(.., OpKind::Matmul)` 收紧。
+    let head_eligible = head_node.constant.is_none()
+        && !head_node.inputs.is_empty()
+        && head_node.outputs.len() == 1
+        && head_node.def.attrs.is_empty();
+    if !matches!(head_node.def.kind, OpKind::Matmul) || !head_eligible {
+        return Ok(Vec::new());
+    }
+    let Some(head_shape) = table.output(&Edge {
+        node: head,
+        slot: 0,
+    }) else {
+        return Ok(Vec::new());
+    };
+    let dims = head_shape.dims();
+    if dims.len() != 2 {
+        return Ok(Vec::new());
+    }
+    let (m, n) = (dims[0], dims[1]);
+    let data_edge = Edge {
+        node: head,
+        slot: 0,
+    };
+
+    let mut chain = vec![head];
+    let mut cur = head;
+
+    // 段 1：bias Add（可选）——数据边直连链尾，侧输入形状 `[1,n]` 或 `[m,n]`。
+    if let Some(next) = unique_elementwise_consumer(graph, cur) {
+        let node = node_at(graph, next)?;
+        if matches!(node.def.kind, OpKind::Add) {
+            let side = node
+                .inputs
+                .iter()
+                .copied()
+                .find(|edge| *edge != data_edge)
+                .ok_or_else(|| FrameError::InvalidState("matmul epilogue add lacks side".into()))?;
+            // bias 允许 1D `[n]`（尾轴广播）与 2D `[1,n]`/`[m,n]`。
+            let side_ok = table.output(&side).is_some_and(|shape| {
+                matches!(shape.dims(), [a] if *a == n)
+                    || matches!(
+                        shape.dims(),
+                        [a, b] if (*a, *b) == (m, n) || (*a, *b) == (1, n)
+                    )
+            });
+            let out_ok = table
+                .output(&Edge {
+                    node: next,
+                    slot: 0,
+                })
+                .is_some_and(|shape| shape == head_shape);
+            if side_ok && out_ok && node.inputs.contains(&data_edge) {
+                chain.push(next);
+                cur = next;
+            }
+        }
+    }
+
+    // 段 2：单源逐元素尾段（可选）——数据边直连，输出形状与链首恒等。
+    if let Some(next) = unique_elementwise_consumer(graph, cur) {
+        let node = node_at(graph, next)?;
+        if is_unary_elementwise(&node.def.kind)
+            && node.inputs.contains(&Edge { node: cur, slot: 0 })
+            && table
+                .output(&Edge {
+                    node: next,
+                    slot: 0,
+                })
+                .is_some_and(|shape| shape == head_shape)
+        {
+            chain.push(next);
+        }
+    }
+    Ok(chain)
+}
+
+/// 把 GEMM epilogue 深融链编译为单一 DSL 复合内核：`Alloc c → Gemm(a,b,c) →`[`bias
+/// Add`]`→[激活]`，中间产物走内部 Alloc 缓冲，bias 侧输入允许 1D 尾部广播。
+fn build_matmul_fused(
+    graph: &Graph,
+    table: &ShapeTable,
+    chain: &[NodeId],
+) -> Result<(OpDef, Vec<Edge>, TileKernel, String)> {
+    let head = node_at(graph, chain[0])?;
+    let head_shape = table
+        .output(&Edge {
+            node: chain[0],
+            slot: 0,
+        })
+        .expect("chain head shape resolved in collect")
+        .clone();
+    let dims = head_shape.dims();
+    let (m, n) = (dims[0], dims[1]);
+
+    // 输入铺平：matmul 两操作数 +（可选）bias 侧输入。
+    let mut inputs: Vec<Edge> = head.inputs.clone();
+    let has_bias = chain.len() >= 2 && {
+        let second = node_at(graph, chain[1])?;
+        matches!(second.def.kind, OpKind::Add)
+    };
+    if has_bias {
+        let add = node_at(graph, chain[1])?;
+        let data_edge = Edge {
+            node: chain[0],
+            slot: 0,
+        };
+        inputs.extend(add.inputs.iter().copied().filter(|edge| *edge != data_edge));
+    }
+
+    let mut bindings = Vec::with_capacity(inputs.len());
+    for (slot, edge) in inputs.iter().enumerate() {
+        let shape = table.output(edge).ok_or_else(|| {
+            FrameError::InvalidState(format!(
+                "matmul fusion: no shape for input edge node {} slot {}",
+                edge.node.index(),
+                edge.slot
+            ))
+        })?;
+        let (rows, cols) = match shape.dims() {
+            [a] => (1, *a),
+            [a, b] => (*a, *b),
+            other => {
+                return Err(FrameError::InvalidState(format!(
+                    "matmul fusion: input rank {} unsupported",
+                    other.len()
+                )))
+            }
+        };
+        bindings.push(TileBinding::checked(
+            format!("in_{slot}"),
+            rows,
+            cols,
+            crate::dtype::DType::F32,
+            MemLevel::Shared,
+        )?);
+    }
+    let out_binding =
+        TileBinding::checked("out", m, n, crate::dtype::DType::F32, MemLevel::Fragment)?;
+
+    let mut stmts = vec![
+        TileStmt::Alloc {
+            name: "c".to_string(),
+            level: MemLevel::Fragment,
+            dims: TileDim::checked(m, n, 1)?,
+            dtype: crate::dtype::DType::F32,
+        },
+        TileStmt::Gemm {
+            a: "in_0".to_string(),
+            b: "in_1".to_string(),
+            c: "c".to_string(),
+        },
+    ];
+    let mut prev = "c".to_string();
+    // bias Add：写中间缓冲 t0，尾部激活再写输出；无激活时直接写输出。
+    let tail = chain.last().copied().unwrap_or(chain[0]);
+    if has_bias {
+        let dst = if tail == chain[1] {
+            "out".to_string()
+        } else {
+            stmts.push(TileStmt::Alloc {
+                name: "t0".to_string(),
+                level: MemLevel::Fragment,
+                dims: TileDim::checked(m, n, 1)?,
+                dtype: crate::dtype::DType::F32,
+            });
+            "t0".to_string()
+        };
+        stmts.push(TileStmt::Compute {
+            op: OpKind::Add,
+            dst: dst.clone(),
+            srcs: vec![prev, "in_2".to_string()],
+        });
+        prev = dst;
+    }
+    if tail != chain[0] && !(has_bias && tail == chain[1]) {
+        let node = node_at(graph, tail)?;
+        stmts.push(TileStmt::Compute {
+            op: node.def.kind.clone(),
+            dst: "out".to_string(),
+            srcs: vec![prev],
+        });
+    }
+
+    let name = format!("fused_gemm_{}", head.name);
+    let mut def = OpDef::new(OpKind::Custom("fused_gemm".into()), name.clone());
+    def.inputs = inputs
+        .iter()
+        .map(|edge| {
+            table.output(edge).cloned().ok_or_else(|| {
+                FrameError::InvalidState("matmul fusion: input shape missing".into())
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    def.outputs = vec![head_shape];
+
+    let kernel = TileKernel {
+        name: name.clone(),
+        grid: TileDim::scalar(1),
+        block: TileDim::checked(16, 16, 16)?,
+        schedule: ScheduleAnnot::default(),
+        inputs: bindings,
+        outputs: vec![out_binding],
+        stmts,
+    };
+    Ok((def, inputs, kernel, name))
 }
 
 /// 以 `head` 为链首构造可融合链：链上每步经「唯一可融合消费者」延伸，形状须保持
@@ -1364,7 +1612,10 @@ impl NodeVisitor for FusionPass {
     }
 
     fn visit_graph(&self, graph: &mut Graph) -> Result<()> {
-        let table = infer_shapes(graph)?;
+        // 形状表不完整（生产图未登记静态形状）：融合判据无法验证，诚实跳过、图保持原样。
+        let Ok(table) = infer_shapes(graph) else {
+            return Ok(());
+        };
         let order = graph.topo_order_checked()?;
         let mut consumed: HashSet<NodeId> = HashSet::new();
         let mut replaced: HashMap<NodeId, NodeId> = HashMap::new();
@@ -1373,11 +1624,22 @@ impl NodeVisitor for FusionPass {
             if consumed.contains(&head) {
                 continue;
             }
-            let chain = collect_fusion_chain(graph, &table, head)?;
+            // GEMM epilogue 深融优先（链首 Matmul）；再回落逐元素链。
+            let gemm_chain = collect_matmul_epilogue_chain(graph, &table, head)?;
+            let chain = if gemm_chain.len() >= 2 {
+                gemm_chain
+            } else {
+                collect_fusion_chain(graph, &table, head)?
+            };
             if chain.len() < 2 {
                 continue;
             }
-            let (def, inputs, tile_kernel, name) = build_fused(graph, &table, &chain)?;
+            let (def, inputs, tile_kernel, name) =
+                if matches!(node_at(graph, chain[0])?.def.kind, OpKind::Matmul) {
+                    build_matmul_fused(graph, &table, &chain)?
+                } else {
+                    build_fused(graph, &table, &chain)?
+                };
             let id = graph.add_node(def, inputs, name);
             let kernel = TileFusedKernel::compile(&tile_kernel)?;
             graph.attach_kernel(id, Arc::new(kernel));
@@ -2922,6 +3184,288 @@ mod tests {
     });
 
     // 1D 数据边超出 DSL 宿主绑定形状边界：不融合，图保持原样。
+    // GEMM epilogue 深融：matmul → bias Add（1×n 广播）→ Silu 折叠为单 DSL 复合内核，
+    // 融合前后 VM 执行逐元素一致。
+    crate::rstest!(fusion_gemm_bias_act_matches_unfused_vm, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2]), Vec::new(), "w");
+        let b = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "b");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[2, 2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2, 2]),
+            vec![Edge { node: mm, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Silu, &[2, 2]),
+            vec![Edge { node: add, slot: 0 }],
+            "act",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: w, slot: 0 },
+            Edge { node: b, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![
+            Shape::new(&[2, 3]),
+            Shape::new(&[3, 2]),
+            Shape::new(&[2]),
+        ]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
+
+        let exec_before = graph.lower().expect("lower unfused");
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        fused.validate().expect("fused graph validates");
+        assert_eq!(fused.nodes().len(), 4, "three placeholders + one fused gemm node");
+        let exec_after = fused.lower().expect("lower fused");
+
+        let xv = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let wv = fixture_f32(&[3, 2], &[0.5, -1.0, 0.25, 2.0, -0.5, 0.75]);
+        let bv = fixture_f32(&[2], &[0.1, -0.2]);
+        let mut vm = VMExecutor::new(fixture_cpu_ctx());
+        let out_before = vm
+            .run(&exec_before, &[xv.clone(), wv.clone(), bv.clone()])
+            .expect("run unfused");
+        let out_after = vm.run(&exec_after, &[xv, wv, bv]).expect("run fused");
+        assert_eq!(out_after[0].shape().dims(), &[2, 2]);
+        assert_close(
+            &read_f32(&out_before[0]),
+            &read_f32(&out_after[0]),
+            1e-5,
+            "gemm epilogue fusion parity",
+        );
+    });
+
+    // GEMM epilogue 深融无 bias 变体：matmul → Gelu 两节点链。
+    crate::rstest!(fusion_gemm_act_without_bias_matches_unfused, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2]), Vec::new(), "w");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[2, 2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Gelu, &[2, 2]),
+            vec![Edge { node: mm, slot: 0 }],
+            "act",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: w, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![Shape::new(&[2, 3]), Shape::new(&[3, 2])]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
+
+        let exec_before = graph.lower().expect("lower unfused");
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        assert_eq!(fused.nodes().len(), 3, "two placeholders + one fused gemm node");
+        let exec_after = fused.lower().expect("lower fused");
+
+        let xv = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let wv = fixture_f32(&[3, 2], &[0.5, -1.0, 0.25, 2.0, -0.5, 0.75]);
+        let mut vm = VMExecutor::new(fixture_cpu_ctx());
+        let out_before = vm
+            .run(&exec_before, &[xv.clone(), wv.clone()])
+            .expect("run unfused");
+        let out_after = vm.run(&exec_after, &[xv, wv]).expect("run fused");
+        assert_close(
+            &read_f32(&out_before[0]),
+            &read_f32(&out_after[0]),
+            1e-5,
+            "gemm+act fusion parity",
+        );
+    });
+
+    // 负例：matmul 输出被两个消费者共享，epilogue 链不可证唯一，保持原样。
+    crate::rstest!(fusion_skips_matmul_with_shared_consumers, [] {
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2]), Vec::new(), "w");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[2, 2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        let s1 = graph.add_node(
+            def_shape(OpKind::Silu, &[2, 2]),
+            vec![Edge { node: mm, slot: 0 }],
+            "s1",
+        );
+        let s2 = graph.add_node(
+            def_shape(OpKind::Gelu, &[2, 2]),
+            vec![Edge { node: mm, slot: 0 }],
+            "s2",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: w, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![Shape::new(&[2, 3]), Shape::new(&[3, 2])]);
+        graph.set_outputs(vec![
+            Edge { node: s1, slot: 0 },
+            Edge { node: s2, slot: 0 },
+        ]);
+
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        assert_eq!(fused.nodes().len(), 5, "shared matmul output blocks fusion");
+    });
+
+    // 生产优化流水线（死分支 → CSE → 逐元素/GEMM 融合）语义保持：执行一致且节点数下降。
+    crate::rstest!(optimize_graph_pipeline_keeps_semantics, [] {
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2]), Vec::new(), "w");
+        let b = graph.add_node(def_shape(OpKind::Add, &[2]), Vec::new(), "b");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[2, 2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[2, 2]),
+            vec![Edge { node: mm, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Silu, &[2, 2]),
+            vec![Edge { node: add, slot: 0 }],
+            "act",
+        );
+        // 死分支：消费 x 但输出无任何消费者，DCE 应回收。
+        let _dead = graph.add_node(
+            def_shape(OpKind::Gelu, &[2, 3]),
+            vec![Edge { node: x, slot: 0 }],
+            "dead",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: w, slot: 0 },
+            Edge { node: b, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![
+            Shape::new(&[2, 3]),
+            Shape::new(&[3, 2]),
+            Shape::new(&[2]),
+        ]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
+
+        let exec_before = graph.lower().expect("lower unoptimized");
+        let before_nodes = graph.nodes().len();
+        let mut optimized = graph.clone();
+        optimize_graph(&mut optimized).expect("optimize pipeline runs");
+        optimized.validate().expect("optimized graph validates");
+        assert!(
+            optimized.nodes().len() < before_nodes,
+            "dead branch + fusion shrink the graph"
+        );
+        let exec_after = optimized.lower().expect("lower optimized");
+
+        let xv = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let wv = fixture_f32(&[3, 2], &[0.5, -1.0, 0.25, 2.0, -0.5, 0.75]);
+        let bv = fixture_f32(&[2], &[0.1, -0.2]);
+        let mut vm = VMExecutor::new(fixture_cpu_ctx());
+        let out_before = vm
+            .run(&exec_before, &[xv.clone(), wv.clone(), bv.clone()])
+            .expect("run unoptimized");
+        let out_after = vm.run(&exec_after, &[xv, wv, bv]).expect("run optimized");
+        assert_close(
+            &read_f32(&out_before[0]),
+            &read_f32(&out_after[0]),
+            1e-5,
+            "optimize pipeline parity",
+        );
+    });
+
+    // 基准（--ignored，手动取证）：GEMM epilogue 深融前后 VM 执行吞吐对照。
+    // `cargo test --release --lib graph::tests::bench_gemm_epilogue_fusion -- --ignored`
+    #[test]
+    #[ignore]
+    fn bench_gemm_epilogue_fusion() {
+        use std::time::Instant;
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[64, 128]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[128, 64]), Vec::new(), "w");
+        let b = graph.add_node(def_shape(OpKind::Add, &[64]), Vec::new(), "b");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[64, 64]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        let add = graph.add_node(
+            def_shape(OpKind::Add, &[64, 64]),
+            vec![Edge { node: mm, slot: 0 }, Edge { node: b, slot: 0 }],
+            "add",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Silu, &[64, 64]),
+            vec![Edge { node: add, slot: 0 }],
+            "act",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: w, slot: 0 },
+            Edge { node: b, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![
+            Shape::new(&[64, 128]),
+            Shape::new(&[128, 64]),
+            Shape::new(&[64]),
+        ]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("mount kernels");
+
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        let exec_u = graph.lower().expect("lower unfused");
+        let exec_f = fused.lower().expect("lower fused");
+        let xv = fixture_f32(&[64, 128], &vec![1.0; 64 * 128]);
+        let wv = fixture_f32(&[128, 64], &vec![0.5; 128 * 64]);
+        let bv = fixture_f32(&[64], &vec![0.1; 64]);
+        let rounds = 500u32;
+        let mut vm = VMExecutor::new(fixture_cpu_ctx());
+        let t0 = Instant::now();
+        for _ in 0..rounds {
+            vm.run(&exec_u, &[xv.clone(), wv.clone(), bv.clone()])
+                .expect("run unfused");
+        }
+        let unfused_us = t0.elapsed().as_micros() / u128::from(rounds);
+        let t1 = Instant::now();
+        for _ in 0..rounds {
+            vm.run(&exec_f, &[xv.clone(), wv.clone(), bv.clone()])
+                .expect("run fused");
+        }
+        let fused_us = t1.elapsed().as_micros() / u128::from(rounds);
+        eprintln!(
+            "[gemm-epilogue] unfused={unfused_us}us fused={fused_us}us speedup={:.2}x",
+            unfused_us as f64 / fused_us.max(1) as f64
+        );
+    }
+
     crate::rstest!(fusion_skips_rank1_chain, [] {
         let mut graph = Graph::default();
         let x = graph.add_node(def_shape(OpKind::Silu, &[4]), Vec::new(), "x");

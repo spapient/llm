@@ -362,8 +362,8 @@ fn reduce_in_place(buf: &mut TileBuf, dim: usize, kind: ReduceKind) -> Result<()
     Ok(())
 }
 
-/// Compute 算子映射：单源激活（Silu/Gelu/Softplus/Sigmoid/HeavyTail）与双源代数
-/// （Add/Sub/Mul/Maximum）落参考实现；其余诚实拒绝。
+/// Compute 算子映射：单源激活（Silu/Gelu/Softplus/Sigmoid/HeavyTail/Sqrt/Recip）与双源
+/// 代数（Add/Sub/Mul/Maximum/ClampMax）落参考实现同数学；其余诚实拒绝。
 fn compute_op(op: &OpKind, srcs: &[&TileBuf]) -> Result<Slice<f32>> {
     let single = |f: fn(&Slice<f32>) -> Vec<f32>| -> Result<Slice<f32>> {
         let x = srcs
@@ -380,11 +380,18 @@ fn compute_op(op: &OpKind, srcs: &[&TileBuf]) -> Result<Slice<f32>> {
         (OpKind::Softplus, 1) => single(host::softplus),
         (OpKind::Sigmoid, 1) => single(host::sigmoid),
         (OpKind::HeavyTail, 1) => single(host::heavy_tail),
+        // 与 reference RefSqrt/RefRecip 同数学：`sqrt`、`1/x`（f32 特化）。
+        (OpKind::Sqrt, 1) => single(|x| x.elems.iter().map(|&v| v.sqrt()).collect()),
+        (OpKind::Recip, 1) => single(|x| x.elems.iter().map(|&v| 1.0 / v).collect()),
         (OpKind::Add, 2) => host::binary(&slice_of(srcs[0]), &slice_of(srcs[1]), |a, b| a + b),
         (OpKind::Sub, 2) => host::binary(&slice_of(srcs[0]), &slice_of(srcs[1]), |a, b| a - b),
         (OpKind::Mul, 2) => host::binary(&slice_of(srcs[0]), &slice_of(srcs[1]), |a, b| a * b),
         (OpKind::Maximum, 2) => {
             host::binary(&slice_of(srcs[0]), &slice_of(srcs[1]), |a, b| a.max(b))
+        }
+        // 与 reference RefClampMax 同数学：`min(x, cap)`。
+        (OpKind::ClampMax, 2) => {
+            host::binary(&slice_of(srcs[0]), &slice_of(srcs[1]), |a, b| a.min(b))
         }
         (other, arity) => Err(FrameError::chained(
             format!("host tile compute {other:?} with {arity} sources"),
