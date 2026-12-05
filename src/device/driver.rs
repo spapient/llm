@@ -4,113 +4,76 @@
 //! 「栈的原生上下文 / 句柄如何打开与持有」。真实 FFI 上下文、命令队列与设备内存属 P2；
 //! 骨架期只提供端口契约与主机 CPU 参考实现，句柄沿用零值占位，不解引用。
 
+/// 任意 GPU 后端 feature 开启时生效的 cfg 别名（7 栈全组合）；全部共用一份列表，
+/// 新增后端时只改此一处。
+macro_rules! cfg_any_gpu {
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                feature = "metal",
+                feature = "cuda",
+                feature = "opencl",
+                feature = "rocm",
+                feature = "vulkan",
+                feature = "sycl",
+                feature = "musa"
+            ))]
+            $item
+        )*
+    };
+}
+
 use crate::device::framework::NativeHandle;
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 use crate::device::hardware::{DetectedDevice, DeviceProbe};
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+}
+cfg_any_gpu! {
+
 use crate::device::registry::{DriverArchive, DriverEntry, FirmwareEntry};
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+}
+cfg_any_gpu! {
+
 use crate::device::{FirmwareInfo, FirmwareReport, Health};
+}
 use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::storage::BufferId;
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 use crate::{
     capability::Capability,
     device::framework::{owned, Ownership, Ports},
 };
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+}
+cfg_any_gpu! {
+
 use std::sync::Arc;
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+}
+cfg_any_gpu! {
+
 use std::sync::OnceLock;
+}
 
+cfg_any_gpu! {
 /// 驱动档案进程级缓存：装配期与探测期都按栈名回读事实，避免 fn 指针闭包无法捕获 entry。
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
 static DRIVER_ARCHIVE: OnceLock<Option<DriverArchive>> = OnceLock::new();
+}
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 fn driver_archive() -> Option<&'static DriverArchive> {
     DRIVER_ARCHIVE
         .get_or_init(|| DriverArchive::load(crate::meta::archive_paths()).ok())
         .as_ref()
 }
+}
 
+cfg_any_gpu! {
 /// 按栈名取驱动档案条目；档案缺失或未登记返回 `None`。
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
 pub(crate) fn driver_entry(name: &str) -> Option<&'static DriverEntry> {
     driver_archive().and_then(|a| a.get(name))
+}
 }
 
 /// 缓冲拷贝方向（ADR-S-004）：主机↔设备、设备↔设备。统一 `copy` 端口随 P2-3 激活池化
@@ -184,21 +147,14 @@ impl NativeDriver for CpuDriver {
     }
 }
 
+cfg_any_gpu! {
 /// 定长 `i8` C 字符串解码：截到首个 NUL，按 UTF-8 lossy 转 `String`；无 NUL 用满缓冲。
 /// native 桥 / ROCm / Vulkan 枚举设备名共用同一口径，避免三处重复 NUL 截断 + 字节映射。
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
 pub(crate) fn c_str(buf: &[i8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let bytes = buf[..end].iter().map(|&b| b as u8).collect::<Vec<_>>();
     String::from_utf8_lossy(&bytes).into_owned()
+}
 }
 
 // ── 厂商绑定族执行器（自 vendor.rs 并入，零新增文件）─────────────────────────
@@ -218,61 +174,36 @@ pub(crate) fn c_str(buf: &[i8]) -> String {
 // ── 通用 L3 套件：Probe / Driver / Firmware / ports 只写一次，六端复用 ─────────
 // 各后端仅注入「上下文 + 枚举 / 句柄 / 能力实测 / 版本串」四个差异点。
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 pub(crate) struct VendorProbe<C> {
     pub(crate) context: fn() -> Option<Arc<C>>,
     pub(crate) enumerate: fn(&C) -> Vec<DetectedDevice>,
 }
+}
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
     fn probe(&self) -> Result<Vec<DetectedDevice>> {
         let ctx = (self.context)().ok_or_else(|| FrameError::InvalidState("no device".into()))?;
         Ok((self.enumerate)(&ctx))
     }
 }
+}
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 pub(crate) struct VendorDriver<C> {
     pub(crate) ownership: Ownership,
     pub(crate) ctx: Option<Arc<C>>,
     pub(crate) handle: fn(&C) -> usize,
     destroy: Option<fn(&C) -> i32>,
 }
+}
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     fn supports(&self, device: &DeviceId) -> bool {
         owned(&self.ownership, device) && self.ctx.is_some()
@@ -302,32 +233,20 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
         Ok(())
     }
 }
+}
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 pub(crate) struct VendorFirmware<C> {
     pub(crate) ownership: Ownership,
     pub(crate) ctx: Option<Arc<C>>,
     pub(crate) version: String,
     pub(crate) measure: fn(&C, &Capability) -> Capability,
 }
+}
 
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
+cfg_any_gpu! {
+
 impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
         if !owned(&self.ownership, device) {
@@ -357,17 +276,10 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
         }
     }
 }
+}
 
+cfg_any_gpu! {
 /// 端口装配：一处组装 Probe / Driver / Firmware。
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
 #[allow(clippy::too_many_arguments)] // 端口工厂差异点注入，同 codec/engine 构造惯例
 pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
     ownership: &Ownership,
@@ -394,6 +306,7 @@ pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
             measure,
         })),
     )
+}
 }
 
 /// libloading 族端口装配共用骨架：版本回读档案（缺失回退栈名），`destroy` 缺省 `None`；
@@ -3595,16 +3508,8 @@ mod sycl {
 ))]
 use crate::device::registry::DriverBinding;
 
+cfg_any_gpu! {
 /// 端口工厂总入口（`framework::ports_for` 对真实绑定族分派至此）；未落地族回退空端口。
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
 pub(crate) fn ports(
     driver: &DriverEntry,
     firmware: Option<&FirmwareEntry>,
@@ -3642,6 +3547,7 @@ pub(crate) fn ports(
     }
     let _ = (driver, firmware, ownership);
     Ports::new(None, None, None)
+}
 }
 
 #[cfg(feature = "cuda")]
