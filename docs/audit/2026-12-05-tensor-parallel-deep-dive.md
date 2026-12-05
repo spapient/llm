@@ -159,6 +159,28 @@ P1-a/P1-b（§8）落地后，预期单卡 M=64 ~0.3 ms、TP2 ~0.25 ms（反超�
 - P2 CUDA Graph / persistent kernel：桥当前 ABI 无流控制与图捕获接口，属内核桥扩展，
   需在 bjb1（A800）单卡先行验证收益模型再定。
 
+### 8.2 P2 桥侧异步流（sha1 同步地板）取证与方案（待真机执行）
+
+sha1 M=1 池化后仍 1.05 ms，nmb2 同形状 113 µs——差距 ~940 µs 与分配无关，是 MUSA 桥内
+逐调用同步路径的地板。候选构成：小字节 `musaMemcpy` 同步拷贝、`mublasSgemm` 同步等待、
+`musaHostRegister` pin 路径、互斥竞争。取证与改造分两步：
+
+- **取证（桥侧分段计时）**：musa.toml source 临时加 `LLM_BRIDGE_TIMING` 环境变量门控的
+  `steady_clock` 分段（upload / download / sgemm / 锁等待），M=1 下跑 20 轮输出各段均值，
+  定位 940 µs 落点后回滚插桩。
+- **P2-a 异步流**：桥内建常驻 `musaStream`，`llm_upload/download` 改 `musaMemcpyAsync`，
+  `mublasSetStream` 绑流，`llm_sgemm_idx` 后不逐调用 `musaStreamSynchronize`——同步点
+  收敛到 C 下载前一次；Rust 侧每轮调用序不变（契约兼容）。预期收益取决于 940 µs 中
+  同步等待占比。
+- **P2-b 备选**：若地板在驱动层不可消（小拷贝固定开销），转「激活常驻 + 双缓冲流水」：
+  A/C 全部走登记表缓冲，下载改轮换缓冲隔轮同步，把同步等待摊进下一轮前向。
+- **P2 依赖**：sha1 云主机（seetacloud）当前断连，恢复后先取证再定改造幅度；nmb2 侧
+  113 µs 已无同量级地板，CUDA 异步流不做。
+
+W-5（f16 常驻，`llm_hgemm_idx`）已落地并 win/A3000 首验通过（见
+`docs/weight-resident-kernel-design.md` §6.5），f16 常驻把解码形状的 A/C 搬运字节减半，
+是 P2 之外 sha1 解码收益的第二来源。
+
 ### 8.1 P1 实测（`f12b821`+`ae727d5`，release，同机同进程对照）
 
 TP2 常驻 vs 单卡常驻，P1 前后对比：
