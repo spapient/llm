@@ -19,3 +19,5 @@ stream = true
 api_key = ""
 # 并发连接上限；`0` 表示不限流。
 max_connections = 0
+# 对外模型标识：`GET /v1/models` 条目与补全响应的 `model` 字段。
+model = "llm"

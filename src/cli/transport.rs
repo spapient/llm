@@ -10,9 +10,10 @@
 
 #![allow(dead_code)]
 
+use super::openai::{self, Api};
 use super::wire::{
-    chunked_terminator, encode_chunk, read_http_request, Envelope, HttpRequest, HttpResponse,
-    MessageKind,
+    chunked_terminator, encode_chunk, read_http_request, Envelope, HttpMethod, HttpRequest,
+    HttpResponse, MessageKind,
 };
 use llm::api::contract::Result;
 use llm::engine::sampler::SamplingConfig;
@@ -551,6 +552,8 @@ pub struct ServeConfig {
     pub api_key: Option<String>,
     /// 并发连接上限；`0` 表示不限流。
     pub max_connections: usize,
+    /// 对外模型标识：`/v1/models` 条目与补全响应的 `model` 字段。
+    pub model: String,
 }
 
 impl Default for ServeConfig {
@@ -562,6 +565,7 @@ impl Default for ServeConfig {
             stream: true,
             api_key: None,
             max_connections: 0,
+            model: "llm".into(),
         }
     }
 }
@@ -578,6 +582,11 @@ impl Config for ServeConfig {
                 "serve max_tokens must be > 0".into(),
             ));
         }
+        if self.model.trim().is_empty() {
+            return Err(FrameError::InvalidState(
+                "serve model must be non-empty".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -589,6 +598,7 @@ const SERVE_KEYS: &[&str] = &[
     "stream",
     "api_key",
     "max_connections",
+    "model",
 ];
 
 impl ServeConfig {
@@ -630,6 +640,11 @@ impl ServeConfig {
             .and_then(Value::as_integer)
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(default.max_connections);
+        let model = table
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(default.model);
         let config = Self {
             host,
             port,
@@ -637,6 +652,7 @@ impl ServeConfig {
             stream,
             api_key,
             max_connections,
+            model,
         };
         config.validate()?;
         Ok(config)
@@ -901,10 +917,10 @@ impl<S: InferenceService> TcpServer<S> {
         req.sampling.max_new_tokens = req.sampling.max_new_tokens.min(self.config.max_tokens);
     }
 
-    /// 取服务锁并按配置选择流式 / 同步通道聚合产出；锁释放后再由各通道编码写回。
-    fn invoke(&self, req: &GenerateRequest) -> Result<Outcome> {
+    /// 取服务锁并按通道选择流式 / 同步聚合产出；锁释放后再由各通道编码写回。
+    fn invoke(&self, req: &GenerateRequest, stream: bool) -> Result<Outcome> {
         let mut service = lock_mutex(self.service.lock())?;
-        if self.config.stream {
+        if stream {
             let mut chunks = Vec::new();
             service.stream(req, &mut |chunk| chunks.push(chunk))?;
             Ok(Outcome::Stream(chunks))
@@ -926,7 +942,7 @@ impl<S: InferenceService> TcpServer<S> {
         }
         self.clamp_tokens(&mut req);
 
-        match self.invoke(&req)? {
+        match self.invoke(&req, self.config.stream)? {
             Outcome::Stream(chunks) => {
                 for chunk in &chunks {
                     write_prefixed(stream, &chunk.encode())?;
@@ -937,52 +953,185 @@ impl<S: InferenceService> TcpServer<S> {
         Ok(())
     }
 
-    /// 处理一条 HTTP/1.1 连接：鉴权 → JSON 映射 → 服务端口 → SSE 流帧或 JSON 同步响应。
+    /// 处理一条 HTTP/1.1 连接：路由查表 → 鉴权（`/health` 除外）→ 请求体映射 → 服务端口 →
+    /// JSON 同步响应或 SSE 分块流。未知路径 404、方法不符 405、请求体不合法 400、服务失败 500，
+    /// 均以 JSON 错误体回包，不再以断连表达请求错误。
     pub fn handle_http(&self, stream: &mut TcpStream) -> Result<()> {
         let request = read_http_request(stream)?;
-        if self.gate.check(authorization(&request)).is_err() {
-            let head = HttpResponse {
+        write_all(stream, &self.respond(&request).encode())
+    }
+
+    /// 单条 HTTP 请求 → 响应；状态码口径见 [`handle_http`](Self::handle_http)。
+    fn respond(&self, request: &HttpRequest) -> HttpResponse {
+        let path = request.path.split('?').next().unwrap_or("");
+        let Some(route) = route(request.method, path) else {
+            return match allowed_method(path) {
+                Some(allow) => HttpResponse {
+                    status: 405,
+                    reason: "METHOD NOT ALLOWED".into(),
+                    headers: vec![
+                        ("allow".into(), allow.into()),
+                        ("content-type".into(), "application/json".into()),
+                    ],
+                    body: error_body("method_not_allowed", path).into_bytes(),
+                },
+                None => error_response(
+                    404,
+                    "not_found",
+                    &format!("no route for {} {path}", request.method.as_str()),
+                ),
+            };
+        };
+        if route != Route::Health && self.gate.check(authorization(request)).is_err() {
+            return HttpResponse {
                 status: 401,
                 reason: "UNAUTHORIZED".into(),
                 headers: vec![("www-authenticate".into(), "Bearer".into())],
                 body: Vec::new(),
             };
-            write_all(stream, &head.encode())?;
-            return Ok(());
         }
-
-        let mut req = GenerateRequest::from_json(&request.body)?;
-        self.clamp_tokens(&mut req);
-
-        match self.invoke(&req)? {
-            Outcome::Stream(chunks) => {
-                let head = HttpResponse {
-                    status: 200,
-                    reason: "OK".into(),
-                    headers: vec![
-                        ("content-type".into(), "text/event-stream".into()),
-                        ("transfer-encoding".into(), "chunked".into()),
-                    ],
-                    body: Vec::new(),
-                };
-                write_all(stream, &head.encode())?;
-                for chunk in &chunks {
-                    let frame = chunk.encode_sse();
-                    write_all(stream, &encode_chunk(frame.as_bytes()))?;
-                }
-                write_all(stream, chunked_terminator())?;
-            }
-            Outcome::Sync(resp) => {
-                let head = HttpResponse {
-                    status: 200,
-                    reason: "OK".into(),
-                    headers: vec![("content-type".into(), "application/json".into())],
-                    body: resp.encode_json().into_bytes(),
-                };
-                write_all(stream, &head.encode())?;
-            }
+        match route {
+            Route::Health => json_response(200, r#"{"status":"ok"}"#),
+            Route::Models => json_response(200, &openai::models_json(&self.config.model)),
+            Route::Generate => GenerateRequest::from_json(&request.body).map_or_else(
+                |e| error_response(400, "invalid_request_error", &e.to_string()),
+                |mut req| self.generate(Wire::Native, &mut req, self.config.stream),
+            ),
+            Route::External(api) => api.request(&request.body).map_or_else(
+                |e| error_response(400, "invalid_request_error", &e.to_string()),
+                |mut ask| {
+                    self.generate(
+                        Wire::External(api),
+                        &mut ask.generate,
+                        ask.stream.unwrap_or(self.config.stream),
+                    )
+                },
+            ),
         }
-        Ok(())
+    }
+
+    /// 生成并按线格式编码：同步走 JSON 体，流式走 SSE 分块流；服务失败回 500。
+    fn generate(&self, wire: Wire, req: &mut GenerateRequest, stream: bool) -> HttpResponse {
+        self.clamp_tokens(req);
+        match self.invoke(req, stream) {
+            Ok(Outcome::Sync(resp)) => json_response(200, &wire.sync(&resp, &self.config.model)),
+            Ok(Outcome::Stream(chunks)) => sse_response(&wire.frames(&chunks, &self.config.model)),
+            Err(e) => error_response(500, "internal_error", &e.to_string()),
+        }
+    }
+}
+
+/// 外部路由：`/health` 免鉴权，其余先过鉴权闸门。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Health,
+    Models,
+    Generate,
+    External(Api),
+}
+
+/// 响应线格式：原生生成的 `request_id/tokens/text/finished` JSON 与 `event: chunk` 帧，
+/// 或 OpenAI 兼容补全体与 `data:` 帧（见 [`openai`]）。
+#[derive(Clone, Copy)]
+enum Wire {
+    Native,
+    External(Api),
+}
+
+impl Wire {
+    fn sync(self, resp: &GenerateResponse, model: &str) -> String {
+        match self {
+            Self::Native => resp.encode_json(),
+            Self::External(api) => api.sync_json(resp.request_id, model, resp),
+        }
+    }
+
+    fn frames(self, chunks: &[StreamChunk], model: &str) -> Vec<String> {
+        match self {
+            Self::Native => chunks.iter().map(StreamChunk::encode_sse).collect(),
+            Self::External(api) => api.sse_frames(
+                chunks.first().map_or(0, |chunk| chunk.request_id),
+                model,
+                chunks,
+            ),
+        }
+    }
+}
+
+/// 路由表：路径 → 允许的方法。单表同时驱动分发与 405 的 `Allow` 头。
+const ROUTES: &[(&str, &str)] = &[
+    ("/health", "GET"),
+    ("/v1/models", "GET"),
+    ("/v1/completions", "POST"),
+    ("/v1/chat/completions", "POST"),
+    ("/generate", "POST"),
+    ("/v1/generate", "POST"),
+];
+
+fn allowed_method(path: &str) -> Option<&'static str> {
+    ROUTES
+        .iter()
+        .find(|(route, _)| *route == path)
+        .map(|(_, method)| *method)
+}
+
+/// 方法 + 路径 → 路由；路径未登记或方法不符返 `None`。
+fn route(method: HttpMethod, path: &str) -> Option<Route> {
+    if allowed_method(path)? != method.as_str() {
+        return None;
+    }
+    Some(match path {
+        "/health" => Route::Health,
+        "/v1/models" => Route::Models,
+        "/v1/completions" => Route::External(Api::Completion),
+        "/v1/chat/completions" => Route::External(Api::Chat),
+        _ => Route::Generate,
+    })
+}
+
+/// JSON 错误体：`{"error":{"type","message"}}`。
+fn error_body(kind: &str, message: &str) -> String {
+    let error = Json::Obj(HashMap::from([
+        ("type".into(), Json::Str(kind.into())),
+        ("message".into(), Json::Str(message.into())),
+    ]));
+    json::encode(&Json::Obj(HashMap::from([("error".into(), error)])))
+}
+
+fn json_response(status: u16, body: &str) -> HttpResponse {
+    let reason = match status {
+        200 => "OK",
+        400 => "BAD REQUEST",
+        404 => "NOT FOUND",
+        _ => "INTERNAL SERVER ERROR",
+    };
+    HttpResponse {
+        status,
+        reason: reason.into(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn error_response(status: u16, kind: &str, message: &str) -> HttpResponse {
+    json_response(status, &error_body(kind, message))
+}
+
+/// SSE 分块流响应：各帧逐个 `encode_chunk`，末尾零长度终止块。
+fn sse_response(frames: &[String]) -> HttpResponse {
+    let mut body = Vec::new();
+    for frame in frames {
+        body.extend_from_slice(&encode_chunk(frame.as_bytes()));
+    }
+    body.extend_from_slice(chunked_terminator());
+    HttpResponse {
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![
+            ("content-type".into(), "text/event-stream".into()),
+            ("transfer-encoding".into(), "chunked".into()),
+        ],
+        body,
     }
 }
 
@@ -1519,6 +1668,171 @@ mod tests {
         server.handle_http(&mut server_stream).expect("handle");
         let resp = handle.join().expect("join").expect("client");
         assert_eq!(resp.status, 200);
+    });
+
+    /// 回环一发一收：客户端写请求读响应，服务端同步处理一条 HTTP 连接。
+    fn http_roundtrip(
+        server: &TcpServer<EngineService>,
+        streams: (TcpStream, TcpStream),
+        request: Vec<u8>,
+    ) -> HttpResponse {
+        let (mut client, mut server_stream) = streams;
+        let handle = std::thread::spawn(move || -> Result<HttpResponse> {
+            write_all(&mut client, &request)?;
+            read_http_response(&mut client)
+        });
+        server.handle_http(&mut server_stream).expect("handle");
+        handle.join().expect("join").expect("client")
+    }
+
+    /// 按 `method path` 与可选 bearer / 请求体拼一条 HTTP/1.1 请求。
+    fn http_request(method: &str, path: &str, bearer: Option<&str>, body: &str) -> Vec<u8> {
+        let mut head = format!("{method} {path} HTTP/1.1\r\n");
+        if let Some(token) = bearer {
+            head.push_str(&format!("authorization: Bearer {token}\r\n"));
+        }
+        head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body.as_bytes());
+        request
+    }
+
+    fn body_text(resp: &HttpResponse) -> String {
+        String::from_utf8_lossy(&resp.body).into_owned()
+    }
+
+    llm::rstest!(http_routes_health_models_and_external_apis, [] {
+        let (_guard, client, server_stream, server) = loopback_server(ServeConfig {
+            stream: false,
+            port: 0,
+            model: "llm-test".into(),
+            ..Default::default()
+        });
+        let health = http_roundtrip(&server, (client, server_stream), http_request("GET", "/health", None, ""));
+        assert_eq!(health.status, 200);
+        assert_eq!(body_text(&health), r#"{"status":"ok"}"#);
+
+        let models = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request("GET", "/v1/models?x=1", None, ""),
+        );
+        assert_eq!(models.status, 200);
+        assert!(body_text(&models).contains(r#""id":"llm-test""#), "{}", body_text(&models));
+
+        let completion = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request(
+                "POST",
+                "/v1/completions",
+                None,
+                r#"{"prompt":"the dog","max_tokens":2}"#,
+            ),
+        );
+        assert_eq!(completion.status, 200);
+        assert_eq!(completion.header("content-type"), Some("application/json"));
+        let text = body_text(&completion);
+        assert!(text.contains(r#""object":"text_completion""#), "{text}");
+        assert!(text.contains(r#""model":"llm-test""#));
+        assert!(text.contains(r#""finish_reason":"stop""#));
+
+        let chat = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request(
+                "POST",
+                "/v1/chat/completions",
+                None,
+                r#"{"messages":[{"role":"user","content":"the dog"}],"max_tokens":2}"#,
+            ),
+        );
+        assert_eq!(chat.status, 200);
+        assert!(body_text(&chat).contains(r#""object":"chat.completion""#));
+    });
+
+    llm::rstest!(http_external_stream_emits_openai_chunks_and_done, [] {
+        // 部署档缺省流式：请求级 `stream` 覆盖为同步则回 JSON 体。
+        let (_guard, client, server_stream, server) = loopback_server(ServeConfig {
+            port: 0,
+            ..Default::default()
+        });
+        let streamed = http_roundtrip(
+            &server,
+            (client, server_stream),
+            http_request(
+                "POST",
+                "/v1/chat/completions",
+                None,
+                r#"{"messages":[{"role":"user","content":"the dog"}],"max_tokens":2,"stream":true}"#,
+            ),
+        );
+        assert_eq!(streamed.status, 200);
+        assert_eq!(streamed.header("content-type"), Some("text/event-stream"));
+        let frames = body_text(&streamed);
+        assert!(frames.contains("data: {\"choices\""), "{frames}");
+        assert!(frames.contains("\"id\":\"chatcmpl-"), "{frames}");
+        assert!(frames.contains(r#""object":"chat.completion.chunk""#));
+        assert!(frames.ends_with("data: [DONE]\n\n"), "{frames}");
+
+        let synced = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request(
+                "POST",
+                "/v1/completions",
+                None,
+                r#"{"prompt":"the dog","max_tokens":2,"stream":false}"#,
+            ),
+        );
+        assert_eq!(synced.header("content-type"), Some("application/json"));
+        assert!(body_text(&synced).contains(r#""object":"text_completion""#));
+    });
+
+    llm::rstest!(http_route_errors_use_json_status_codes, [] {
+        let (_guard, client, server_stream, server) = loopback_server(ServeConfig {
+            port: 0,
+            ..Default::default()
+        });
+        let unknown = http_roundtrip(&server, (client, server_stream), http_request("GET", "/nope", None, ""));
+        assert_eq!(unknown.status, 404);
+        assert!(body_text(&unknown).contains(r#""type":"not_found""#));
+
+        let wrong_method = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request("GET", "/generate", None, ""),
+        );
+        assert_eq!(wrong_method.status, 405);
+        assert_eq!(wrong_method.header("allow"), Some("POST"));
+
+        let malformed = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request("POST", "/v1/completions", None, "{}"),
+        );
+        assert_eq!(malformed.status, 400);
+        assert!(body_text(&malformed).contains(r#""type":"invalid_request_error""#));
+    });
+
+    llm::rstest!(http_health_bypasses_auth_but_models_requires_bearer, [] {
+        let (_guard, client, server_stream, server) = loopback_auth();
+        let health = http_roundtrip(&server, (client, server_stream), http_request("GET", "/health", None, ""));
+        assert_eq!(health.status, 200);
+
+        let denied = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request("GET", "/v1/models", None, ""),
+        );
+        assert_eq!(denied.status, 401);
+
+        let granted = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request("GET", "/v1/models", Some("secret"), ""),
+        );
+        assert_eq!(granted.status, 200);
     });
 
     llm::rstest!(tcp_http_stream_emits_chunked_sse_frames, [] {
