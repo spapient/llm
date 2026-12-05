@@ -214,8 +214,8 @@ mod tests {
     use super::*;
     use crate::dtype::DType;
     use crate::nn::{reference_bag, Embedding, LayerKind, Linear, Sequential};
-    use crate::test::fixture_leaf_spec as leaf;
     use crate::prof::parameter::Parameter;
+    use crate::test::fixture_leaf_spec as leaf;
     use crate::weight::FormatKind;
 
     fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {

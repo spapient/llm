@@ -192,7 +192,10 @@ pub(crate) fn fixture_cpu_ctx() -> crate::context::Context {
 /// 无参叶子蓝图夹具：激活 / 归一化之外的纯函数族，空权重袋即可装箱；
 /// 收敛自各业务模块 mod tests 的四份同构 `spec` / `leaf` / `leaf_spec` 副本。
 #[cfg(test)]
-pub(crate) fn fixture_leaf_spec(kind: crate::nn::kind::LayerKind, name: &str) -> crate::nn::spec::LayerSpec {
+pub(crate) fn fixture_leaf_spec(
+    kind: crate::nn::kind::LayerKind,
+    name: &str,
+) -> crate::nn::spec::LayerSpec {
     crate::nn::spec::LayerSpec {
         kind,
         name: name.into(),
