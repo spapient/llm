@@ -84,7 +84,7 @@ pub trait NativeDriver: Send + Sync {
         if self.supports(device) {
             Ok(())
         } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
+            Err(FrameError::unsupported(device))
         }
     }
 
@@ -100,7 +100,7 @@ pub trait NativeDriver: Send + Sync {
     /// 分配设备缓冲并回写后端缓冲标识；未落地栈回 `UnsupportedDevice`，不静默出数。
     /// 骨架期无生产调用方；真机栈在接通批次覆写为桥 `alloc` 原语。
     fn alloc_buffer(&self, device: &DeviceId, _bytes: usize, _align: usize) -> Result<BufferId> {
-        Err(FrameError::UnsupportedDevice(device.to_string()))
+        Err(FrameError::unsupported(device))
     }
 
     /// 释放设备缓冲；未落地栈默认幂等空实现，重复释放不报错（对齐 `close` 口径）。
@@ -192,7 +192,7 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
 
     fn handle(&self, device: &DeviceId) -> Result<NativeHandle> {
         if !self.supports(device) {
-            return Err(FrameError::UnsupportedDevice(device.to_string()));
+            return Err(FrameError::unsupported(device));
         }
         let ctx = self.ctx.as_ref().expect("supports ensures ctx");
         Ok(NativeHandle {
@@ -205,7 +205,7 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
             return Ok(());
         };
         let Some(ctx) = self.ctx.as_ref() else {
-            return Err(FrameError::UnsupportedDevice(device.to_string()));
+            return Err(FrameError::unsupported(device));
         };
         let rc = destroy(ctx);
         if rc != 0 {
@@ -231,7 +231,7 @@ crate::cfg_any_gpu! {
 impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
         if !owned(&self.ownership, device) {
-            return Err(FrameError::UnsupportedDevice(device.to_string()));
+            return Err(FrameError::unsupported(device));
         }
         Ok(FirmwareInfo {
             driver_version: Some(self.version.clone()),
@@ -243,7 +243,7 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
         if owned(&self.ownership, device) && self.ctx.is_some() {
             Ok(Health::Healthy)
         } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
+            Err(FrameError::unsupported(device))
         }
     }
 

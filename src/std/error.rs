@@ -61,6 +61,11 @@ impl FrameError {
         }
     }
 
+    /// 设备不支持构造入口：设备标识归一为字符串；未落地栈统一回此错误。
+    pub fn unsupported(device: impl std::fmt::Display) -> Self {
+        FrameError::UnsupportedDevice(device.to_string())
+    }
+
     /// 链上包装：附加上下文并保留根因，错误链可经 [`std::error::Error::source`] 回溯。
     pub fn chained(context: impl Into<String>, source: FrameError) -> Self {
         FrameError::Chained {

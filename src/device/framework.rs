@@ -165,7 +165,7 @@ impl FirmwareReport for ConfigFirmware {
         if owned(&self.ownership, device) {
             Ok(FirmwareInfo::default())
         } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
+            Err(FrameError::unsupported(device))
         }
     }
 
@@ -173,7 +173,7 @@ impl FirmwareReport for ConfigFirmware {
         if owned(&self.ownership, device) {
             Ok(Health::Healthy)
         } else {
-            Err(FrameError::UnsupportedDevice(device.to_string()))
+            Err(FrameError::unsupported(device))
         }
     }
 
@@ -415,7 +415,7 @@ fn placeholder_handle(device: &DeviceId, owned: bool) -> Result<NativeHandle> {
     if owned {
         Ok(NativeHandle::NULL)
     } else {
-        Err(FrameError::UnsupportedDevice(device.to_string()))
+        Err(FrameError::unsupported(device))
     }
 }
 
