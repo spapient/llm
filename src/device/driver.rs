@@ -869,7 +869,7 @@ macro_rules! native_stack {
         $(, parity = (
             $p_tp:ident, $p_pipe:ident, $p_stress:ident,
             $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident,
-            $p_fpm:ident
+            $p_fpm:ident, $p_lrg:ident, $p_swp:ident
         ))?
     ) => {
         fn archive() -> crate::device::KernelArchive {
@@ -916,6 +916,8 @@ macro_rules! native_stack {
                     linear_resident_parity = $p_lin,
                     mmq_resident_parity = $p_mmq,
                     fp_resident_model_parity = $p_fpm,
+                    fp_resident_large_parity = $p_lrg,
+                    fp_resident_kernel_sweep = $p_swp,
                 ),
                 // 常驻对拍四组合（W-4 常驻 / W-5 f16 / W-6 列并行）：f32 容差取 tol，f16 固定相对容差 5e-2
                 //（hgemm 口径）；列并行项在本栈不足两张卡时跳过。
@@ -2906,7 +2908,7 @@ mod cuda {
                 cuda_tensor_parallel_two_cards, cuda_pipeline_two_cards, cuda_parallel_stress_two_cards,
                 cuda_resident_matmul_parity, cuda_hgemm_resident_parity, cuda_sharded_resident_parity,
                 cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity,
-                cuda_fp_resident_model_parity
+                cuda_fp_resident_model_parity, cuda_fp_resident_large_parity, cuda_fp_resident_kernel_sweep
             )
         }
     }
@@ -2957,7 +2959,7 @@ mod musa {
                 musa_tensor_parallel_two_cards, musa_pipeline_two_cards, musa_parallel_stress_two_cards,
                 musa_resident_matmul_parity, musa_hgemm_resident_parity, musa_sharded_resident_parity,
                 musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity,
-                musa_fp_resident_model_parity
+                musa_fp_resident_model_parity, musa_fp_resident_large_parity, musa_fp_resident_kernel_sweep
             )
         }
     }
@@ -4502,6 +4504,189 @@ mod vendor_test {
             eprintln!(
                 "[fp-resident] vendor={vendor} seq={seq} layers={} stateless={t_stateless:.0}us resident={t_resident:.0}us speedup={:.2}x resident_ops={bound}/{expected_ops} rounds={rounds}",
                 arch.layers,
+                t_stateless / t_resident
+            );
+        }
+    }
+
+    /// 真实尺寸 fp 权重整树常驻对照：合成 4 层 4096×4096 f32 树（出厂微型模型不体现
+    /// 权重重传成本），无状态 vs 常驻双轨计时 + 首层输出对 CPU 参考 oracle（链式树
+    /// 条件数爆炸，树级只锚首层；余下双轨互对）。`resident_ops == 层数` 断言防假绿。
+    pub(crate) fn fp_resident_large_parity(vendor: &str, _archive: KernelArchive, tol: f32) {
+        use crate::nn::layer::Layer;
+        let shipped = crate::profile::ProfileConfig::load_shipped().expect("shipped profile");
+        let profile = crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            parallel: Default::default(),
+            ..shipped
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let ctx = crate::test::GpuCtx(card0.clone());
+        const LAYERS: usize = 4;
+        const K: usize = 4096;
+        let weights: Vec<TensorView> = (0..LAYERS)
+            .map(|i| view(card0.clone(), &[K, K], &signal(K * K, i + 1)))
+            .collect();
+        let mut root = crate::nn::Sequential::new("large");
+        for (i, w) in weights.iter().cloned().enumerate() {
+            root.push(Box::new(
+                crate::nn::basic::Linear::new(
+                    format!("w{i}"),
+                    crate::prof::parameter::Parameter::frozen("w", w),
+                    None,
+                )
+                .expect("linear builds"),
+            ));
+        }
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        for seq in [1usize, 16, 64] {
+            let x = view(card0.clone(), &[seq, K], &signal(seq * K, 7));
+            // 首层单层 oracle 锚：链式树条件数爆炸会放大 GPU/CPU 求和序差异（4 层 4096
+            // 实测相对 3.8e-3 越容差，属浮点序非正确性），故树级只锚首层、余下双轨互对。
+            let anchor = read_view::<f32>(&reference_matmul(
+                &[x.clone(), weights[0].clone()],
+                &[seq, K],
+            ))
+            .expect("read anchor")
+            .elems;
+            let probe = crate::nn::basic::Linear::new(
+                "w0",
+                crate::prof::parameter::Parameter::frozen("w", weights[0].clone()),
+                None,
+            )
+            .expect("probe builds");
+            let probe_out = read_view::<f32>(
+                &probe
+                    .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                    .expect("probe forward")[0],
+            )
+            .expect("read probe")
+            .elems;
+            close(
+                &probe_out,
+                &anchor,
+                tol,
+                "fp resident large first-layer anchor",
+            );
+            let stateless = || {
+                read_view::<f32>(
+                    &root
+                        .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                        .expect("stateless large tree")[0],
+                )
+                .expect("read stateless")
+                .elems
+            };
+            let expected = stateless();
+            let rounds = rounds();
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(stateless());
+            }
+            let t_stateless = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            root.bind_resident(&ctx, &dispatcher, &x)
+                .expect("bind resident large tree");
+            let bound = root.resident_ops(&card0);
+            assert_eq!(
+                bound, LAYERS,
+                "{vendor} seq={seq}: 大权重树常驻覆盖 {bound}/{LAYERS}"
+            );
+            let resident = || {
+                read_view::<f32>(
+                    &root
+                        .forward(&ctx, &dispatcher, std::slice::from_ref(&x))
+                        .expect("resident large tree")[0],
+                )
+                .expect("read resident")
+                .elems
+            };
+            close(&resident(), &expected, tol, "fp resident large tree");
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(resident());
+            }
+            let t_resident = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            eprintln!(
+                "[fp-resident-large] vendor={vendor} seq={seq} layers={LAYERS} stateless={t_stateless:.0}us resident={t_resident:.0}us speedup={:.2}x resident_ops={bound}/{LAYERS} rounds={rounds}",
+                t_stateless / t_resident
+            );
+        }
+    }
+
+    /// fp 矩阵乘内核形状扫描：同形状无状态（厂商 GEMM，权重每轮重传）vs 常驻
+    /// （sgemm_idx，权重驻卡）计时 + 数值对 CPU 参考 oracle——定位两轨胜负区间
+    /// （R125 发现 MUSA 手写 sgemm_idx 在 M=16 小 K 下慢于 muBLAS）。
+    pub(crate) fn fp_resident_kernel_sweep(vendor: &str, _archive: KernelArchive, tol: f32) {
+        use crate::strategy::KernelStrategy;
+        let shipped = crate::profile::ProfileConfig::load_shipped().expect("shipped profile");
+        let profile = crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            parallel: Default::default(),
+            ..shipped
+        };
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let ctx = crate::test::GpuCtx(card0.clone());
+        for (m, k, n) in [
+            (1, 8, 24),
+            (16, 8, 24),
+            (1, 64, 256),
+            (16, 64, 256),
+            (1, 4096, 4096),
+            (16, 4096, 4096),
+        ] {
+            let a = view(card0.clone(), &[m, k], &signal(m * k, 0));
+            let b = view(card0.clone(), &[k, n], &signal(k * n, 3));
+            let Ok(kernel) = dispatcher.select(
+                OpKind::Matmul,
+                card0.clone(),
+                DType::F32,
+                MemoryLayout::RowMajor,
+                &[a.clone(), b.clone()],
+            ) else {
+                eprintln!("[fp-resident-kernel] {vendor}: 无内核，跳过 {m}x{k}x{n}");
+                continue;
+            };
+            if kernel.strategy() != KernelStrategy::Vendor {
+                eprintln!("[fp-resident-kernel] {vendor}: 未命中厂商内核，跳过 {m}x{k}x{n}");
+                continue;
+            }
+            let expected = read_view::<f32>(&reference_matmul(&[a.clone(), b.clone()], &[m, n]))
+                .expect("read oracle")
+                .elems;
+            let stateless = || {
+                read_view::<f32>(
+                    &kernel
+                        .forward(&ctx, &[a.clone(), b.clone()])
+                        .expect("stateless")[0],
+                )
+                .expect("read stateless")
+                .elems
+            };
+            close(&stateless(), &expected, tol, "fp kernel stateless");
+            let Some(bound) = kernel.bind(&b).expect("bind") else {
+                eprintln!("[fp-resident-kernel] {vendor}: 桥缺常驻符号，跳过 {m}x{k}x{n}");
+                continue;
+            };
+            let resident = || {
+                read_view::<f32>(&bound.forward(&ctx, &a).expect("resident")[0])
+                    .expect("read resident")
+                    .elems
+            };
+            close(&resident(), &expected, tol, "fp kernel resident");
+            let rounds = rounds();
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(stateless());
+            }
+            let t_stateless = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(resident());
+            }
+            let t_resident = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            eprintln!(
+                "[fp-resident-kernel] vendor={vendor} shape={m}x{k}x{n} stateless={t_stateless:.0}us resident={t_resident:.0}us speedup={:.2}x rounds={rounds}",
                 t_stateless / t_resident
             );
         }
