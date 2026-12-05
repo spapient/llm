@@ -150,26 +150,8 @@ mod tests {
     use crate::prof::module::ModuleTree;
     use crate::prof::parameter::Parameter;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
+    use crate::train::autodiff::ConstAdjoint;
     use crate::train::{LrSchedulerConfig, OptimizerConfig, SgdConfig};
-
-    /// 回传固定梯度的测试 adjoint：忽略上游 gout，便于断言反传到叶子后的梯度值。
-    struct ConstAdjoint {
-        grad: TensorView,
-    }
-
-    impl crate::train::GradFn for ConstAdjoint {
-        fn name(&self) -> &str {
-            "const"
-        }
-
-        fn apply(
-            &self,
-            _grad_out: &[TensorView],
-            _saved: &[TensorView],
-        ) -> Result<Vec<TensorView>> {
-            Ok(vec![self.grad.clone()])
-        }
-    }
 
     crate::rstest!(trainer_step_runs_backward_then_optimizer_update, [] {
         let w = Parameter::trainable("w", fixture_f32(&[1], &[2.0]));

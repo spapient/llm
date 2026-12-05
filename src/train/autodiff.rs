@@ -194,6 +194,28 @@ fn accumulate(
     Ok(acc)
 }
 
+/// 回传固定梯度的测试 adjoint：忽略上游 gout，便于断言多路径汇聚到叶子后的累加值；
+/// 收敛自 train/autodiff 与 train/trainer 两份同构副本，文件级共享。
+#[cfg(test)]
+pub(crate) struct ConstAdjoint {
+    pub(crate) grad: TensorView,
+}
+
+#[cfg(test)]
+impl GradFn for ConstAdjoint {
+    fn name(&self) -> &str {
+        "const"
+    }
+
+    fn apply(
+        &self,
+        _grad_out: &[TensorView],
+        _saved: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        Ok(vec![self.grad.clone()])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,25 +235,6 @@ mod tests {
             _saved: &[TensorView],
         ) -> Result<Vec<TensorView>> {
             Ok(Vec::new())
-        }
-    }
-
-    /// 回传固定梯度的测试 adjoint：忽略上游 gout，便于断言多路径汇聚到叶子后的累加值。
-    struct ConstAdjoint {
-        grad: TensorView,
-    }
-
-    impl GradFn for ConstAdjoint {
-        fn name(&self) -> &str {
-            "const"
-        }
-
-        fn apply(
-            &self,
-            _grad_out: &[TensorView],
-            _saved: &[TensorView],
-        ) -> Result<Vec<TensorView>> {
-            Ok(vec![self.grad.clone()])
         }
     }
 
