@@ -3621,45 +3621,40 @@ mod sycl {
 use crate::device::registry::DriverBinding;
 
 crate::cfg_any_gpu! {
-/// 端口工厂总入口（`framework::ports_for` 对真实绑定族分派至此）；未落地族回退空端口。
-pub(crate) fn ports(
-    driver: &DriverEntry,
-    firmware: Option<&FirmwareEntry>,
-    ownership: &Ownership,
-) -> Ports {
-    #[cfg(all(feature = "metal", target_vendor = "apple"))]
-    if driver.binding == DriverBinding::Objc2Metal {
-        return metal::ports(driver, firmware, ownership);
+    /// 端口工厂分派表：逐行 `(cfg 门, 端口模块, 绑定族[, 驱动名])`，省驱动名即仅按绑定族命中
+    /// （metal 仅 `Objc2Metal` 一种绑定）。命中即返回该族端口；新增栈只加一行。
+    macro_rules! port_factories {
+        ($d:ident, $f:ident, $o:ident; $($(#[$cfg:meta])? $module:ident => $binding:ident $(, $name:literal)?),* $(,)?) => {
+            $(
+                $(#[$cfg])?
+                if $d.binding == DriverBinding::$binding $(&& $d.name == $name)? {
+                    return $module::ports($d, $f, $o);
+                }
+            )*
+        };
     }
-    #[cfg(feature = "cuda")]
-    if driver.binding == DriverBinding::Cudarc && driver.name == "cuda" {
-        return cuda::ports(driver, firmware, ownership);
+
+    /// 端口工厂总入口（`framework::ports_for` 对真实绑定族分派至此）；未落地族回退空端口。
+    /// ROCm 仅有探测 / 驱动 / 上报三档骨架，L4 内核工厂未登记，属显式未就绪占位而非可跑内核的后端
+    /// （真实 hipBLAS / 句柄绑定留 P2 接线）。
+    pub(crate) fn ports(
+        driver: &DriverEntry,
+        firmware: Option<&FirmwareEntry>,
+        ownership: &Ownership,
+    ) -> Ports {
+        port_factories!(
+            driver, firmware, ownership;
+            #[cfg(all(feature = "metal", target_vendor = "apple"))] metal => Objc2Metal,
+            #[cfg(feature = "cuda")] cuda => Cudarc, "cuda",
+            #[cfg(feature = "musa")] musa => Libloading, "musa",
+            #[cfg(feature = "opencl")] opencl => Libloading, "opencl",
+            #[cfg(feature = "rocm")] rocm => Libloading, "rocm",
+            #[cfg(feature = "vulkan")] vulkan => Libloading, "vulkan",
+            #[cfg(feature = "sycl")] sycl => Libloading, "sycl",
+        );
+        let _ = (driver, firmware, ownership);
+        Ports::new(None, None, None)
     }
-    #[cfg(feature = "musa")]
-    if driver.binding == DriverBinding::Libloading && driver.name == "musa" {
-        return musa::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "opencl")]
-    if driver.binding == DriverBinding::Libloading && driver.name == "opencl" {
-        return opencl::ports(driver, firmware, ownership);
-    }
-    // ROCm：仅有探测 / 驱动 / 上报三档骨架，L4 内核工厂未登记（见下方工厂导出清单），
-    // 属显式未就绪占位，不是可跑内核的后端；真实 hipBLAS / 句柄绑定留 P2 接线。
-    #[cfg(feature = "rocm")]
-    if driver.binding == DriverBinding::Libloading && driver.name == "rocm" {
-        return rocm::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "vulkan")]
-    if driver.binding == DriverBinding::Libloading && driver.name == "vulkan" {
-        return vulkan::ports(driver, firmware, ownership);
-    }
-    #[cfg(feature = "sycl")]
-    if driver.binding == DriverBinding::Libloading && driver.name == "sycl" {
-        return sycl::ports(driver, firmware, ownership);
-    }
-    let _ = (driver, firmware, ownership);
-    Ports::new(None, None, None)
-}
 }
 
 #[cfg(feature = "cuda")]

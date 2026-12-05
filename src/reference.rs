@@ -1104,26 +1104,6 @@ pub(crate) mod host {
             .ok_or_else(|| FrameError::InvalidState("broadcast index out of range".into()))
     }
 
-    /// 广播对齐：把两输入按尾部维度广播到同一输出形状，物化为等长连续向量（不算算子）。
-    /// GPU 后端复用此对齐做逐元素派发；形状规则与 [`binary`] 完全一致。
-    #[allow(dead_code)] // GPU 后端 marshalling 调用（metal feature 门控）
-    pub(crate) fn broadcast_align<E: HostScalar>(
-        a: &Slice<E>,
-        b: &Slice<E>,
-    ) -> Result<(Vec<usize>, Vec<E>, Vec<E>)> {
-        let out_dims = broadcast_dims(&a.dims, &b.dims)?;
-        let numel = out_dims.iter().product();
-        let mut av = Vec::with_capacity(numel);
-        let mut bv = Vec::with_capacity(numel);
-        let mut coord = vec![0usize; out_dims.len()];
-        for flat in 0..numel {
-            unroll_into(&out_dims, flat, &mut coord);
-            av.push(index_broadcast(a, &coord)?);
-            bv.push(index_broadcast(b, &coord)?);
-        }
-        Ok((out_dims, av, bv))
-    }
-
     /// SiLU 标量闭式：`x · sigmoid(x) = x / (1 + exp(−x))`。逐元素 helper 与组合内核共用，
     /// 避免在门控编排里拼第二份激活实现。
     pub(crate) fn silu_value<E: Float>(v: E) -> E {

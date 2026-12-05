@@ -274,6 +274,25 @@ fn merge_by_key<T: Clone, K: PartialEq>(
     merged
 }
 
+/// 档案装配核：未知键拒绝 → `meta` 校验 → `[[条目数组]]` 逐条解析 → 构造 → [`Self::validate`] 对账。
+/// 四族档案（framework / driver / firmware / kernel）共用；条目字段名即 TOML 数组键名。
+macro_rules! archive_from_table {
+    ($keys:ident, $label:literal, $entries:ident, $parse:path) => {
+        /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
+        pub fn from_table(table: &Table) -> Result<Self> {
+            toml::reject_unknown(table, $keys, $label)?;
+            crate::meta::validate_meta(extract::<&Table>(table, "meta"), $label)?;
+            let $entries = table_array(table, stringify!($entries))
+                .iter()
+                .map(|entry| $parse(entry))
+                .collect::<Result<Vec<_>>>()?;
+            let archive = Self { $entries };
+            archive.validate()?;
+            Ok(archive)
+        }
+    };
+}
+
 // ── 栈登记表：编译门控 / 绑定元数据，与设备表正交 ──────────────────────────
 
 /// 接通阶段：参考路径常驻；原生栈按稳定度分层。
@@ -407,18 +426,12 @@ pub struct FrameworkArchive {
 }
 
 impl FrameworkArchive {
-    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
-    pub fn from_table(table: &Table) -> Result<Self> {
-        toml::reject_unknown(table, FRAMEWORK_ARCHIVE_KEYS, "framework archive")?;
-        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "framework archive")?;
-        let frameworks = table_array(table, "frameworks")
-            .iter()
-            .map(|entry| parse_framework(entry))
-            .collect::<Result<Vec<_>>>()?;
-        let archive = Self { frameworks };
-        archive.validate()?;
-        Ok(archive)
-    }
+    archive_from_table!(
+        FRAMEWORK_ARCHIVE_KEYS,
+        "framework archive",
+        frameworks,
+        parse_framework
+    );
 
     /// 按栈名取条目。
     pub fn get(&self, name: &str) -> Option<&FrameworkEntry> {
@@ -756,18 +769,7 @@ pub struct DriverArchive {
 }
 
 impl DriverArchive {
-    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
-    pub fn from_table(table: &Table) -> Result<Self> {
-        toml::reject_unknown(table, DRIVER_ARCHIVE_KEYS, "driver archive")?;
-        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "driver archive")?;
-        let drivers = table_array(table, "drivers")
-            .iter()
-            .map(|entry| parse_driver(entry))
-            .collect::<Result<Vec<_>>>()?;
-        let archive = Self { drivers };
-        archive.validate()?;
-        Ok(archive)
-    }
+    archive_from_table!(DRIVER_ARCHIVE_KEYS, "driver archive", drivers, parse_driver);
 
     /// 按栈名取条目。
     pub fn get(&self, name: &str) -> Option<&DriverEntry> {
@@ -988,18 +990,12 @@ pub struct FirmwareArchive {
 }
 
 impl FirmwareArchive {
-    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
-    pub fn from_table(table: &Table) -> Result<Self> {
-        toml::reject_unknown(table, FIRMWARE_ARCHIVE_KEYS, "firmware archive")?;
-        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "firmware archive")?;
-        let firmwares = table_array(table, "firmwares")
-            .iter()
-            .map(|entry| parse_firmware(entry))
-            .collect::<Result<Vec<_>>>()?;
-        let archive = Self { firmwares };
-        archive.validate()?;
-        Ok(archive)
-    }
+    archive_from_table!(
+        FIRMWARE_ARCHIVE_KEYS,
+        "firmware archive",
+        firmwares,
+        parse_firmware
+    );
 
     /// 按栈名取条目。
     pub fn get(&self, name: &str) -> Option<&FirmwareEntry> {
@@ -1247,18 +1243,7 @@ pub struct KernelArchive {
 }
 
 impl KernelArchive {
-    /// 从 TOML 表装配；装配后过 [`Self::validate`] 不变量对账。
-    pub fn from_table(table: &Table) -> Result<Self> {
-        toml::reject_unknown(table, KERNEL_ARCHIVE_KEYS, "kernel archive")?;
-        crate::meta::validate_meta(extract::<&Table>(table, "meta"), "kernel archive")?;
-        let kernels = table_array(table, "kernels")
-            .iter()
-            .map(|entry| parse_kernel(entry))
-            .collect::<Result<Vec<_>>>()?;
-        let archive = Self { kernels };
-        archive.validate()?;
-        Ok(archive)
-    }
+    archive_from_table!(KERNEL_ARCHIVE_KEYS, "kernel archive", kernels, parse_kernel);
 
     /// 按内核名取条目。
     pub fn get(&self, name: &str) -> Option<&KernelEntry> {
