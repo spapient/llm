@@ -237,6 +237,19 @@ P1（A/C 缓冲复用池 + 常驻 worker 线程）落地后 TP2 常驻 vs 单卡
   真机确认。R120/R121 收敛 TCP 测试服务器（−27）、KV 管理器与分片索引夹具（−42），均测试段，
   不动真机代码路径。
 
+- **减码轮补记（db95ecb…ade4dde，−274 行）**：engine / format / assembly / weight 夹具收敛
+  （`fixture_kv` / `write_index` / `archive_from` / `mini_arch` / `lazy8` / `stub_tokenizer`），
+  `cfg_any_gpu!` 提升为 crate 级宏，graph `attach_cpu`、transport `loopback_auth` / `dog_req`、
+  wire `ok_response`、`FrameError::unsupported` 收敛；均测试段或无行为分支，未触真机路径。
+- **R124 driver 测试电池装配（7ec4ca0，−30 行）**：cuda / musa / sycl / vulkan / opencl 五栈
+  tests 内同构的 `archive` / `dispatcher` 夹具与 ladder / battery / parity 三段电池调用收敛为
+  一份 `native_stack!` 声明（battery 必备，ladder / parity 按栈选配，`caps` / `hgemm` 以 tt
+  透传；opencl 保留手写 Intel 守卫阶梯）。快照经 `git archive` 分发（不建 worktree）：
+  sha1（MUSA）与 win（CUDA）`driver::` 各 34 项全绿、桥编译器报错 0；f16 常驻基准与
+  R118 复测一致——sha1 M=1/16/64 = 557/580/811 µs、1024³ 1052 µs（f32 同档 1060/1149/1618/2417，
+  比值 1.90–2.30×），win M=1/16/64 = 154/236/293 µs、1024³ 761 µs（f32 237/343/1139/2901，
+  比值 1.45–3.88×）；线性层 f16 M=1 sha1 553 µs / win 184 µs。
+
 ## 7. 风险与缓解
 
 - **陈旧权重**：无隐式缓存、句柄显式、权重替换 rebind（ADR-W-002）；层/加载器是唯一改写权重的所有者，职责单点。
