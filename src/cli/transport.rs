@@ -1037,6 +1037,23 @@ mod tests {
         (client, server)
     }
 
+    /// 测试夹具：port=0 起服务器并回环对接。`NET_LOCK` 守卫随返回值带出，测试体期间持有
+    /// （防止端口扫描 / 并行冲突）；配置差异点由调用方先行构造 `ServeConfig`。
+    fn loopback_server(
+        config: ServeConfig,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        TcpStream,
+        TcpStream,
+        TcpServer<EngineService>,
+    ) {
+        let guard = NET_LOCK.lock().unwrap();
+        let engine = test_engine();
+        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
+        let (client, server_stream) = loopback_pair();
+        (guard, client, server_stream, server)
+    }
+
     /// 测试侧读一条 HTTP 响应：收头块 → `Content-Length` 定长体或 `chunked` 分块流 → 构造响应。
     fn read_http_response(read: &mut TcpStream) -> Result<HttpResponse> {
         let head = read_head(read, 16 * 1024, "resp")?;
@@ -1310,15 +1327,11 @@ mod tests {
     }
 
     llm::rstest!(tcp_stream_reports_sync_response_over_frame, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "the dog".into(),
@@ -1343,16 +1356,12 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_rejects_missing_handshake_token, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             api_key: Some("secret".into()),
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "the dog".into(),
@@ -1372,16 +1381,12 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_rejects_wrong_handshake_token, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             api_key: Some("secret".into()),
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "the dog".into(),
@@ -1402,16 +1407,12 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_accepts_valid_handshake_token, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             api_key: Some("secret".into()),
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "the dog".into(),
@@ -1470,15 +1471,11 @@ mod tests {
     });
 
     llm::rstest!(tcp_http_responds_json_over_post, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
         let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
@@ -1508,16 +1505,12 @@ mod tests {
     });
 
     llm::rstest!(tcp_http_rejects_missing_bearer_with_401, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             api_key: Some("secret".into()),
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
         let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
@@ -1534,16 +1527,12 @@ mod tests {
     });
 
     llm::rstest!(tcp_http_accepts_valid_bearer_token, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             api_key: Some("secret".into()),
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
         let head = format!(
@@ -1563,15 +1552,11 @@ mod tests {
     });
 
     llm::rstest!(tcp_http_stream_emits_chunked_sse_frames, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: true,
             port: 0,
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let body = r#"{"prompt":"the","sampling":{"max_new_tokens":2}}"#;
         let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
@@ -1597,15 +1582,11 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_emits_one_frame_per_stream_chunk, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: true,
             port: 0,
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "the".into(),
@@ -1634,16 +1615,12 @@ mod tests {
     });
 
     llm::rstest!(server_clamps_request_to_config_max_tokens, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             max_tokens: 1,
             port: 0,
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "the".into(),
@@ -1666,15 +1643,11 @@ mod tests {
     });
 
     llm::rstest!(tcp_rejects_request_frame_with_trailing_bytes, [] {
-        let _guard = NET_LOCK.lock().unwrap();
-        let engine = test_engine();
-        let config = ServeConfig {
+        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
             stream: false,
             port: 0,
             ..Default::default()
-        };
-        let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
-        let (mut client, mut server_stream) = loopback_pair();
+        });
 
         let req = GenerateRequest {
             prompt: "x".into(),
