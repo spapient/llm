@@ -4223,14 +4223,29 @@ mod tests {
         read_view::<f32>(view).expect("host read").elems
     }
 
+    /// CPU 参考前向：构造执行上下文、运行 f32 单态内核并读回首输出。
+    fn run_f32(op: impl ReferenceKernel, inputs: &[TensorView]) -> Vec<f32> {
+        let ctx = crate::test::fixture_cpu_ctx();
+        let out = op
+            .run_typed::<f32>(inputs, &ctx)
+            .expect("reference kernel runs");
+        read_f32(&out[0])
+    }
+
+    /// 单位上游梯度反传：按输出形状构造全 1 `gout`，读回各输入槽梯度。
+    fn adjoint_ones(op: impl Adjoint, saved: &[TensorView], dims: &[usize]) -> Vec<Vec<f32>> {
+        let gout = view_f32(dims, &vec![1.0; dims.iter().product()]);
+        op.apply(&[gout], saved)
+            .expect("adjoint applies")
+            .iter()
+            .map(read_f32)
+            .collect()
+    }
+
     crate::rstest!(reference_matmul_numeric, [] {
         let a = view_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let b = view_f32(&[3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefMatmul
-            .run_typed::<f32>(&[a, b], &ctx)
-            .expect("matmul runs");
-        assert_eq!(read_f32(&out[0]), &[58.0, 64.0, 139.0, 154.0]);
+        assert_eq!(run_f32(RefMatmul, &[a, b]), &[58.0, 64.0, 139.0, 154.0]);
     });
 
     crate::rstest!(reference_matmul_parallel_rows_match_dot_product, [] {
@@ -4302,11 +4317,7 @@ mod tests {
     crate::rstest!(reference_gemv_numeric, [] {
         let a = view_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let x = view_f32(&[3], &[7.0, 8.0, 9.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefGemv
-            .run_typed::<f32>(&[a, x], &ctx)
-            .expect("gemv runs");
-        assert_eq!(read_f32(&out[0]), &[50.0, 122.0]);
+        assert_eq!(run_f32(RefGemv, &[a, x]), &[50.0, 122.0]);
     });
 
     fn view_quant_weight(dtype: DType, w_f32: &[f32], dims: &[usize]) -> TensorView {
@@ -4486,83 +4497,48 @@ mod tests {
     crate::rstest!(reference_add_broadcasts_trailing_dim, [] {
         let x = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let bias = view_f32(&[2], &[10.0, 20.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefAdd
-            .run_typed::<f32>(&[x, bias], &ctx)
-            .expect("add runs");
-        assert_eq!(read_f32(&out[0]), &[11.0, 22.0, 13.0, 24.0]);
+        assert_eq!(run_f32(RefAdd, &[x, bias]), &[11.0, 22.0, 13.0, 24.0]);
     });
 
     crate::rstest!(reference_mul_same_shape, [] {
         let x = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let y = view_f32(&[2, 2], &[2.0, 3.0, 4.0, 5.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefMul
-            .run_typed::<f32>(&[x, y], &ctx)
-            .expect("mul runs");
-        assert_eq!(read_f32(&out[0]), &[2.0, 6.0, 12.0, 20.0]);
+        assert_eq!(run_f32(RefMul, &[x, y]), &[2.0, 6.0, 12.0, 20.0]);
     });
 
     crate::rstest!(reference_sub_elementwise, [] {
         let x = view_f32(&[3], &[6.0, 9.0, 12.0]);
         let y = view_f32(&[3], &[2.0, 4.0, 6.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefSub
-            .run_typed::<f32>(&[x, y], &ctx)
-            .expect("sub runs");
-        assert_eq!(read_f32(&out[0]), &[4.0, 5.0, 6.0]);
+        assert_eq!(run_f32(RefSub, &[x, y]), &[4.0, 5.0, 6.0]);
     });
 
     crate::rstest!(reference_scale_broadcasts_scalar, [] {
         let x = view_f32(&[3], &[2.0, 3.0, 4.0]);
         let scalar = view_f32(&[1], &[2.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefScale
-            .run_typed::<f32>(&[x, scalar], &ctx)
-            .expect("scale runs");
-        assert_eq!(read_f32(&out[0]), &[4.0, 6.0, 8.0]);
+        assert_eq!(run_f32(RefScale, &[x, scalar]), &[4.0, 6.0, 8.0]);
     });
 
     crate::rstest!(reference_sqrt_elementwise, [] {
         let x = view_f32(&[3], &[4.0, 9.0, 16.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefSqrt
-            .run_typed::<f32>(&[x], &ctx)
-            .expect("sqrt runs");
-        assert_eq!(read_f32(&out[0]), &[2.0, 3.0, 4.0]);
+        assert_eq!(run_f32(RefSqrt, &[x]), &[2.0, 3.0, 4.0]);
     });
 
     crate::rstest!(reference_recip_elementwise, [] {
         let x = view_f32(&[3], &[2.0, 4.0, 5.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefRecip
-            .run_typed::<f32>(&[x], &ctx)
-            .expect("recip runs");
-        let values = read_f32(&out[0]);
-        for (v, e) in values.iter().zip([0.5, 0.25, 0.2].iter()) {
-            assert!((v - e).abs() < 1e-5);
-        }
+        assert_close(&run_f32(RefRecip, &[x]), &[0.5, 0.25, 0.2], 1e-5);
     });
 
     crate::rstest!(reference_maximum_elementwise, [] {
         let x = view_f32(&[3], &[3.0, 7.0, 2.0]);
         let y = view_f32(&[3], &[5.0, 2.0, 2.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefMaximum
-            .run_typed::<f32>(&[x, y], &ctx)
-            .expect("maximum runs");
-        assert_eq!(read_f32(&out[0]), &[5.0, 7.0, 2.0]);
+        assert_eq!(run_f32(RefMaximum, &[x, y]), &[5.0, 7.0, 2.0]);
     });
 
     crate::rstest!(reference_clamp_max_truncates_to_cap, [] {
         // A 阈值截断：A ≤ −A_floor（cap 为负上限）；比 cap 更接近 0 的元素被截到 cap。
         let x = view_f32(&[3], &[-1.0, -0.00005, -0.5]);
         let cap = view_f32(&[1], &[-0.0001]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefClampMax
-            .run_typed::<f32>(&[x, cap], &ctx)
-            .expect("clamp_max runs");
-        assert_eq!(read_f32(&out[0]), &[-1.0, -0.0001, -0.5]);
+        assert_eq!(run_f32(RefClampMax, &[x, cap]), &[-1.0, -0.0001, -0.5]);
     });
 
     crate::rstest!(reference_trap_mix_blends_two_endpoints, [] {
@@ -4570,11 +4546,7 @@ mod tests {
         let trap = view_f32(&[3], &[0.5, 0.0, 1.0]);
         let cur = view_f32(&[3], &[2.0, 4.0, 6.0]);
         let prev = view_f32(&[3], &[10.0, 20.0, 30.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefTrapMix
-            .run_typed::<f32>(&[trap, cur, prev], &ctx)
-            .expect("trap_mix runs");
-        assert_eq!(read_f32(&out[0]), &[6.0, 20.0, 6.0]);
+        assert_eq!(run_f32(RefTrapMix, &[trap, cur, prev]), &[6.0, 20.0, 6.0]);
     });
 
     crate::rstest!(reference_silu_matches_sigmoid_gate, [] {
@@ -4591,39 +4563,19 @@ mod tests {
     crate::rstest!(reference_rms_norm_scales_by_rms, [] {
         let x = view_f32(&[2], &[3.0, 4.0]);
         let w = view_f32(&[2], &[1.0, 1.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefRmsNorm
-            .run_typed::<f32>(&[x, w], &ctx)
-            .expect("rms_norm runs");
-        let values = read_f32(&out[0]);
-        assert!((values[0] - 0.848_528_1).abs() < 1e-5);
-        assert!((values[1] - 1.131_370_8).abs() < 1e-5);
+        assert_close(&run_f32(RefRmsNorm, &[x, w]), &[0.848_528_1, 1.131_370_8], 1e-5);
     });
 
     crate::rstest!(reference_layer_norm_centers_and_scales, [] {
         let x = view_f32(&[3], &[3.0, 4.0, 5.0]);
         let w = view_f32(&[3], &[1.0, 1.0, 1.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefLayerNorm
-            .run_typed::<f32>(&[x, w], &ctx)
-            .expect("layer_norm runs");
-        let values = read_f32(&out[0]);
-        assert!((values[0] + 1.2247449).abs() < 1e-5);
-        assert!(values[1].abs() < 1e-5);
-        assert!((values[2] - 1.2247449).abs() < 1e-5);
+        assert_close(&run_f32(RefLayerNorm, &[x, w]), &[-1.2247449, 0.0, 1.2247449], 1e-5);
     });
 
     crate::rstest!(reference_softmax_normalizes_last_dim, [] {
         let x = view_f32(&[3], &[1.0, 2.0, 3.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefSoftmax
-            .run_typed::<f32>(&[x], &ctx)
-            .expect("softmax runs");
-        let values = read_f32(&out[0]);
-        let expected = [0.0900306, 0.2447285, 0.665241];
-        for (v, e) in values.iter().zip(expected.iter()) {
-            assert!((v - e).abs() < 1e-5);
-        }
+        let values = run_f32(RefSoftmax, &[x]);
+        assert_close(&values, &[0.0900306, 0.2447285, 0.665241], 1e-5);
         assert!(values.iter().sum::<f32>() - 1.0 < 1e-5);
     });
 
@@ -4650,11 +4602,7 @@ mod tests {
         // N=2, E=3, k=2。行0 logits [1,2,0.5] 选 idx1/idx0；行1 [0,-1,3] 选 idx2/idx0。
         let logits = view_f32(&[2, 3], &[1.0, 2.0, 0.5, 0.0, -1.0, 3.0]);
         let k = view_i32(&[1], &[2]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefRouteTopK
-            .run_typed::<f32>(&[logits, k], &ctx)
-            .expect("route_topk runs");
-        let w = read_f32(&out[0]);
+        let w = run_f32(RefRouteTopK, &[logits, k]);
         // 未选专家权重置零。
         assert_eq!(w[2], 0.0);
         assert_eq!(w[4], 0.0);
@@ -4678,11 +4626,7 @@ mod tests {
     crate::rstest!(reference_embedding_looks_up_rows, [] {
         let weight = view_f32(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let ids = view_i32(&[2], &[0, 2]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefEmbedding
-            .run_typed::<f32>(&[ids, weight], &ctx)
-            .expect("embedding runs");
-        assert_eq!(read_f32(&out[0]), &[1.0, 2.0, 5.0, 6.0]);
+        assert_eq!(run_f32(RefEmbedding, &[ids, weight]), &[1.0, 2.0, 5.0, 6.0]);
     });
 
     crate::rstest!(reference_conv1d_causal_left_pads_keeps_past_only, [] {
@@ -4690,11 +4634,7 @@ mod tests {
         // t=0 旧核越界按零：y0 = w_cur·x0 = 2·1 = 2；t=1：y1 = w_old·x0 + w_cur·x1 = 1·1 + 2·2 = 5。
         let x = view_f32(&[2, 1], &[1.0, 2.0]);
         let w = view_f32(&[1, 1, 2], &[1.0, 2.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefConv1dCausal
-            .run_typed::<f32>(&[x, w], &ctx)
-            .expect("conv1d_causal runs");
-        assert_eq!(read_f32(&out[0]), &[2.0, 5.0]);
+        assert_eq!(run_f32(RefConv1dCausal, &[x, w]), &[2.0, 5.0]);
     });
 
     crate::rstest!(conv1d_causal_adjoint_backpropagates_causal_mask_and_weights, [] {
@@ -5435,12 +5375,8 @@ mod tests {
 
     crate::rstest!(reference_softplus_matches_log1p_exp, [] {
         let x = view_f32(&[3], &[0.0, -1.0, 1.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefSoftplus
-            .run_typed::<f32>(&[x], &ctx)
-            .expect("softplus runs");
         assert_close(
-            &read_f32(&out[0]),
+            &run_f32(RefSoftplus, &[x]),
             &[std::f32::consts::LN_2, 0.3132617, 1.3132617],
             1e-6,
         );
@@ -5448,25 +5384,13 @@ mod tests {
 
     crate::rstest!(reference_sigmoid_matches_logistic, [] {
         let x = view_f32(&[3], &[0.0, 1.0, -1.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefSigmoid
-            .run_typed::<f32>(&[x], &ctx)
-            .expect("sigmoid runs");
-        assert_close(
-            &read_f32(&out[0]),
-            &[0.5, 0.7310586, 0.2689414],
-            1e-6,
-        );
+        assert_close(&run_f32(RefSigmoid, &[x]), &[0.5, 0.7310586, 0.2689414], 1e-6);
     });
 
     crate::rstest!(reference_heavy_tail_piecewise, [] {
         // x ≥ 0 → 1 + x；x < 0 → 1 / (1 − x)。
         let x = view_f32(&[3], &[0.0, 1.0, -1.0]);
-        let ctx = crate::test::fixture_cpu_ctx();
-        let out = RefHeavyTail
-            .run_typed::<f32>(&[x], &ctx)
-            .expect("heavy tail runs");
-        assert_eq!(read_f32(&out[0]), &[1.0, 2.0, 0.5]);
+        assert_eq!(run_f32(RefHeavyTail, &[x]), &[1.0, 2.0, 0.5]);
     });
 
     crate::rstest!(reference_mimo_rank_proj_expand_then_compress, [] {
@@ -5580,12 +5504,9 @@ mod tests {
     crate::rstest!(mul_adjoint_chain_rule, [] {
         let x = view_f32(&[2], &[1.0, 2.0]);
         let y = view_f32(&[2], &[3.0, 4.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = MulAdjoint
-            .apply(&[gout], &[x, y])
-            .expect("adjoint applies");
-        assert_eq!(read_f32(&grads[0]), &[3.0, 4.0]);
-        assert_eq!(read_f32(&grads[1]), &[1.0, 2.0]);
+        let grads = adjoint_ones(MulAdjoint, &[x, y], &[2]);
+        assert_eq!(grads[0], &[3.0, 4.0]);
+        assert_eq!(grads[1], &[1.0, 2.0]);
     });
 
     crate::rstest!(silu_adjoint_chain_rule, [] {
@@ -5621,129 +5542,92 @@ mod tests {
 
     crate::rstest!(sqrt_adjoint_chain_rule, [] {
         let x = view_f32(&[1], &[4.0]);
-        let gout = view_f32(&[1], &[1.0]);
-        let grads = SqrtAdjoint
-            .apply(&[gout], &[x])
-            .expect("sqrt adjoint applies");
+        let grads = adjoint_ones(SqrtAdjoint, &[x], &[1]);
         // d√x/dx = 1/(2√x) = 1/4。
-        assert_eq!(read_f32(&grads[0]), &[0.25]);
+        assert_eq!(grads[0], &[0.25]);
     });
 
     crate::rstest!(recip_adjoint_chain_rule, [] {
         let x = view_f32(&[1], &[2.0]);
-        let gout = view_f32(&[1], &[1.0]);
-        let grads = RecipAdjoint
-            .apply(&[gout], &[x])
-            .expect("recip adjoint applies");
+        let grads = adjoint_ones(RecipAdjoint, &[x], &[1]);
         // d(1/x)/dx = −1/x² = −1/4。
-        assert_eq!(read_f32(&grads[0]), &[-0.25]);
+        assert_eq!(grads[0], &[-0.25]);
     });
 
     crate::rstest!(softplus_adjoint_chain_rule, [] {
         let x = view_f32(&[1], &[0.0]);
-        let gout = view_f32(&[1], &[1.0]);
-        let grads = SoftplusAdjoint
-            .apply(&[gout], &[x])
-            .expect("softplus adjoint applies");
+        let grads = adjoint_ones(SoftplusAdjoint, &[x], &[1]);
         // σ(0) = 0.5。
-        assert_eq!(read_f32(&grads[0]), &[0.5]);
+        assert_eq!(grads[0], &[0.5]);
     });
 
     crate::rstest!(sigmoid_adjoint_chain_rule, [] {
         let x = view_f32(&[1], &[0.0]);
-        let gout = view_f32(&[1], &[1.0]);
-        let grads = SigmoidAdjoint
-            .apply(&[gout], &[x])
-            .expect("sigmoid adjoint applies");
+        let grads = adjoint_ones(SigmoidAdjoint, &[x], &[1]);
         // σ(0)(1−σ(0)) = 0.25。
-        assert_eq!(read_f32(&grads[0]), &[0.25]);
+        assert_eq!(grads[0], &[0.25]);
     });
 
     crate::rstest!(heavy_tail_adjoint_chain_rule, [] {
         let x = view_f32(&[2], &[1.0, -1.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = HeavyTailAdjoint
-            .apply(&[gout], &[x])
-            .expect("heavy tail adjoint applies");
+        let grads = adjoint_ones(HeavyTailAdjoint, &[x], &[2]);
         // x≥0 → 1；x<0 → 1/(1−x)² = 1/4。
-        assert_eq!(read_f32(&grads[0]), &[1.0, 0.25]);
+        assert_eq!(grads[0], &[1.0, 0.25]);
     });
 
     crate::rstest!(sub_adjoint_chain_rule, [] {
         let a = view_f32(&[2], &[2.0, 3.0]);
         let b = view_f32(&[2], &[1.0, 1.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = SubAdjoint
-            .apply(&[gout], &[a, b])
-            .expect("sub adjoint applies");
-        assert_eq!(read_f32(&grads[0]), &[1.0, 1.0]);
-        assert_eq!(read_f32(&grads[1]), &[-1.0, -1.0]);
+        let grads = adjoint_ones(SubAdjoint, &[a, b], &[2]);
+        assert_eq!(grads[0], &[1.0, 1.0]);
+        assert_eq!(grads[1], &[-1.0, -1.0]);
     });
 
     crate::rstest!(maximum_adjoint_chain_rule, [] {
         let l = view_f32(&[2], &[3.0, 1.0]);
         let r = view_f32(&[2], &[1.0, 3.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = MaximumAdjoint
-            .apply(&[gout], &[l, r])
-            .expect("maximum adjoint applies");
-        assert_eq!(read_f32(&grads[0]), &[1.0, 0.0]);
-        assert_eq!(read_f32(&grads[1]), &[0.0, 1.0]);
+        let grads = adjoint_ones(MaximumAdjoint, &[l, r], &[2]);
+        assert_eq!(grads[0], &[1.0, 0.0]);
+        assert_eq!(grads[1], &[0.0, 1.0]);
     });
 
     crate::rstest!(clamp_max_adjoint_chain_rule, [] {
         let l = view_f32(&[2], &[1.0, 3.0]);
         let cap = view_f32(&[2], &[3.0, 1.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = ClampMaxAdjoint
-            .apply(&[gout], &[l, cap])
-            .expect("clamp max adjoint applies");
+        let grads = adjoint_ones(ClampMaxAdjoint, &[l, cap], &[2]);
         // min(l, cap)：l<cap 路回 l，cap<l 路回 cap。
-        assert_eq!(read_f32(&grads[0]), &[1.0, 0.0]);
-        assert_eq!(read_f32(&grads[1]), &[0.0, 1.0]);
+        assert_eq!(grads[0], &[1.0, 0.0]);
+        assert_eq!(grads[1], &[0.0, 1.0]);
     });
 
     crate::rstest!(gate_adjoint_chain_rule, [] {
         let gate = view_f32(&[2], &[0.0, 1.0]);
         let up = view_f32(&[2], &[2.0, 3.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = GateAdjoint
-            .apply(&[gout], &[gate, up])
-            .expect("gate adjoint applies");
+        let grads = adjoint_ones(GateAdjoint, &[gate, up], &[2]);
         // d_up = silu(gate)·gout：silu(0)=0，silu(1)≈0.7310586。
-        let grad_up = read_f32(&grads[1]);
-        assert!(grad_up[0].abs() < 1e-5);
-        assert!((grad_up[1] - 0.731_058_6).abs() < 1e-5);
+        assert_close(&grads[1], &[0.0, 0.731_058_6], 1e-5);
         // d_gate = silu'(gate)·up·gout：silu'(0)=0.5，silu'(1)≈0.9276707。
-        let grad_gate = read_f32(&grads[0]);
-        assert!((grad_gate[0] - 1.0).abs() < 1e-5);
-        assert!((grad_gate[1] - 0.927_670_7 * 3.0).abs() < 1e-5);
+        assert_close(&grads[0], &[1.0, 0.927_670_7 * 3.0], 1e-5);
     });
 
     crate::rstest!(trap_mix_adjoint_chain_rule, [] {
         let trap = view_f32(&[2], &[0.25, 0.5]);
         let cur = view_f32(&[2], &[4.0, 6.0]);
         let prev = view_f32(&[2], &[2.0, 1.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = TrapMixAdjoint
-            .apply(&[gout], &[trap, cur, prev])
-            .expect("trap mix adjoint applies");
+        let grads = adjoint_ones(TrapMixAdjoint, &[trap, cur, prev], &[2]);
         // d_cur = trap·gout；d_prev = (1−trap)·gout；d_trap = (cur−prev)·gout。
-        assert_eq!(read_f32(&grads[1]), &[0.25, 0.5]);
-        assert_eq!(read_f32(&grads[2]), &[0.75, 0.5]);
-        assert_eq!(read_f32(&grads[0]), &[2.0, 5.0]);
+        assert_eq!(grads[1], &[0.25, 0.5]);
+        assert_eq!(grads[2], &[0.75, 0.5]);
+        assert_eq!(grads[0], &[2.0, 5.0]);
     });
 
     crate::rstest!(gemv_adjoint_chain_rule, [] {
         let a = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let x = view_f32(&[2], &[5.0, 6.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = GemvAdjoint
-            .apply(&[gout], &[a, x])
-            .expect("gemv adjoint applies");
+        let grads = adjoint_ones(GemvAdjoint, &[a, x], &[2]);
         // d_A[i,p] = gout[i]·x[p]：两行均为 x 的拷贝；d_x[p] = Σ_i A[i,p]·gout[i]。
-        assert_eq!(read_f32(&grads[0]), &[5.0, 6.0, 5.0, 6.0]);
-        assert_eq!(read_f32(&grads[1]), &[4.0, 6.0]);
+        assert_eq!(grads[0], &[5.0, 6.0, 5.0, 6.0]);
+        assert_eq!(grads[1], &[4.0, 6.0]);
     });
 
     crate::rstest!(gemv_kernel_exposes_adjoint, [] {
@@ -5901,23 +5785,17 @@ mod tests {
     crate::rstest!(add_adjoint_reduces_broadcast_dim, [] {
         let x = view_f32(&[2], &[1.0, 2.0]);
         let y = view_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-        let gout = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
-        let grads = AddAdjoint
-            .apply(&[gout], &[x, y])
-            .expect("add adjoint applies");
-        assert_eq!(read_f32(&grads[0]), &[2.0, 2.0]);
-        assert_eq!(read_f32(&grads[1]), &[1.0, 1.0, 1.0, 1.0]);
+        let grads = adjoint_ones(AddAdjoint, &[x, y], &[2, 2]);
+        assert_eq!(grads[0], &[2.0, 2.0]);
+        assert_eq!(grads[1], &[1.0, 1.0, 1.0, 1.0]);
     });
 
     crate::rstest!(mul_adjoint_reduces_broadcast_dim, [] {
         let x = view_f32(&[2], &[2.0, 3.0]);
         let y = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
-        let gout = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
-        let grads = MulAdjoint
-            .apply(&[gout], &[x, y])
-            .expect("mul adjoint applies");
-        assert_eq!(read_f32(&grads[0]), &[2.0, 2.0]);
-        assert_eq!(read_f32(&grads[1]), &[2.0, 3.0, 2.0, 3.0]);
+        let grads = adjoint_ones(MulAdjoint, &[x, y], &[2, 2]);
+        assert_eq!(grads[0], &[2.0, 2.0]);
+        assert_eq!(grads[1], &[2.0, 3.0, 2.0, 3.0]);
     });
 
     crate::rstest!(softmax_adjoint_residual_form, [] {
@@ -5975,13 +5853,8 @@ mod tests {
     crate::rstest!(rms_norm_adjoint_weight_grad, [] {
         let x = view_f32(&[2], &[3.0, 4.0]);
         let w = view_f32(&[2], &[1.0, 1.0]);
-        let gout = view_f32(&[2], &[1.0, 1.0]);
-        let grads = RmsNormAdjoint
-            .apply(&[gout], &[x, w])
-            .expect("rms_norm adjoint applies");
-        let grad_w = read_f32(&grads[1]);
-        assert!((grad_w[0] - 0.8485281).abs() < 1e-5);
-        assert!((grad_w[1] - 1.1313708).abs() < 1e-5);
+        let grads = adjoint_ones(RmsNormAdjoint, &[x, w], &[2]);
+        assert_close(&grads[1], &[0.8485281, 1.1313708], 1e-5);
     });
 
     crate::rstest!(layer_norm_adjoint_weight_grad, [] {
@@ -6000,12 +5873,9 @@ mod tests {
     crate::rstest!(embedding_adjoint_accumulates_rows, [] {
         let weight = view_f32(&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let ids = view_i32(&[2], &[0, 2]);
-        let gout = view_f32(&[2, 2], &[1.0, 1.0, 1.0, 1.0]);
-        let grads = EmbeddingAdjoint
-            .apply(&[gout], &[ids, weight])
-            .expect("embedding adjoint applies");
-        assert_eq!(read_f32(&grads[0]), &[0.0, 0.0]);
-        assert_eq!(read_f32(&grads[1]), &[1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
+        let grads = adjoint_ones(EmbeddingAdjoint, &[ids, weight], &[2, 2]);
+        assert_eq!(grads[0], &[0.0, 0.0]);
+        assert_eq!(grads[1], &[1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
     });
 
     crate::rstest!(archive_ref_entries_resolve_to_factory, [] {
