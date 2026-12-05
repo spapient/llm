@@ -17,8 +17,8 @@ use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::prof::parameter::Parameter;
 use crate::prof::store::ParamStore;
 use crate::reference::host::{
-    mimo_block_seq, read_view, reshape, split_projections, write_view, HostScalar, MimoStateHost,
-    MimoWeights,
+    expand_axis, mimo_block_seq, mimo_step, read_view, reshape, split_projections, write_view,
+    HostScalar, MimoStateHost, MimoWeights,
 };
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
@@ -426,8 +426,8 @@ impl MimoState {
 
     /// 层侧四件视图 → host 参考层物化 Slice（D1 状态桥，台账 §28.21 D1）。
     ///
-    /// 形状由 [`MimoState::zero`] 契约锚定；读出的 Slice 供 `mimo_step` /
-    /// `mimo_step_seq` 编排读取。序列前向接线时由编排调用，当前仅夹具引用。
+    /// 形状由 [`MimoState::zero`] 契约锚定；读出的 Slice 供 [`mimo_step`] 编排读取，
+    /// [`MimoBlock::forward_step`] 跨调用 carry 在此读取状态。
     pub(crate) fn to_host<E: HostScalar>(&self) -> Result<MimoStateHost<E>> {
         Ok(MimoStateHost {
             angle: read_view::<E>(self.angle())?,
@@ -440,8 +440,7 @@ impl MimoState {
     /// host 参考层四件物化 Slice → 层侧视图（D1 状态桥反向）。
     ///
     /// 回写状态时按各 Slice 维度编码到 `device` 上的连续视图；形状一致性由调用方
-    /// 几何对账。序列前向回写递归状态时调用，当前仅夹具引用。
-    #[allow(dead_code)] // D1 状态桥；P1-D4 层内序列前向回写状态时调用。
+    /// 几何对账。[`MimoBlock::forward_step`] 每步回写递归状态经此入口。
     pub(crate) fn from_host<E: HostScalar>(
         host: MimoStateHost<E>,
         device: DeviceId,
@@ -742,6 +741,68 @@ impl MimoBlock {
     fn weights_host<E: HostScalar>(&self) -> Result<MimoWeights<E>> {
         mimo_weights_host(&self.mixer.flatten_parameters(), "mimo_block: mixer")
     }
+
+    /// 按几何零初始化跨调用递归状态缓存（增量推理入口的显式状态句柄）。
+    pub fn zero_state(&self) -> Result<MimoState> {
+        MimoState::zero(
+            self.geom("head")?,
+            self.geom("rank")?,
+            self.geom("state")?,
+            self.geom("headdim")?,
+            self.geom("rope_angles")?,
+        )
+    }
+
+    /// 单 token 增量步进：读入 `state` 缓存 → host 单步扫描（[`mimo_step`]）→ 回写 `state`，
+    /// 输出经 out_proj 回模型维。
+    ///
+    /// 输入 `[1, d_model]`；与 [`Layer::forward`] 的整段序列路径共享同一数学（八段列切 →
+    /// 递归扫描 → 输出投影），只把序列循环外置给调用方跨调用 carry——流式逐 token 推理的
+    /// 状态通道由此闭合。
+    pub fn forward_step(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        state: &mut MimoState,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        let shape = x.shape();
+        if shape.rank() != 2 || shape.dim(0) != 1 {
+            return Err(FrameError::shape_mismatch(&[1, shape.dim(0)], shape.dims()));
+        }
+        let head = self.geom("head")?;
+        let rank = self.geom("rank")?;
+        let state_dim = self.geom("state")?;
+        let headdim = self.geom("headdim")?;
+        let rope_angles = self.geom("rope_angles")?;
+        let a_floor = self.attrs.f32("a_floor").unwrap_or(1e-4);
+
+        // 输入投影 → 八段列切；单 token 段形状 `[1, width_i]`。
+        let proj = self.in_proj.forward_one(ctx, registry, x)?;
+        let proj_s = read_view::<f32>(&proj)?;
+        let parts = split_projections(&proj_s, &self.segs)?;
+
+        // 重排到 [`mimo_step`] 契约形状（与 [`mimo_block_seq`] 同口径，seq=1）。
+        let z = reshape(&parts[0], &[head, headdim])?;
+        let xs = reshape(&parts[1], &[head, headdim])?;
+        let b = expand_axis(&reshape(&parts[2], &[rank, 1, state_dim])?, 1, head)?;
+        let c = expand_axis(&reshape(&parts[3], &[rank, 1, state_dim])?, 1, head)?;
+        let dd_dt = reshape(&parts[4], &[head])?;
+        let dd_a = reshape(&parts[5], &[head])?;
+        let trap = reshape(&parts[6], &[head])?;
+        let angles = expand_axis(&reshape(&parts[7], &[1, rope_angles])?, 0, head)?;
+
+        let weights = self.weights_host::<f32>()?;
+        let host = state.to_host::<f32>()?;
+        let (y, next) = mimo_step(
+            &xs, &z, &b, &c, &dd_dt, &dd_a, &trap, &angles, &weights, &host, a_floor,
+        )?;
+        *state = MimoState::from_host::<f32>(next, x.device())?;
+
+        let y_flat = reshape(&y, &[1, head * headdim])?;
+        let y_view = write_view(&y_flat.dims, &y_flat.elems, x.device())?;
+        self.out_proj.forward_one(ctx, registry, &y_view)
+    }
 }
 
 impl Layer for MimoBlock {
@@ -817,9 +878,11 @@ impl Layer for MimoBlock {
         resident_ops_children([&*self.in_proj, &*self.mixer, &*self.out_proj], device)
     }
 
-    // 增量单 token 跨调用缓存入出参仍属 P2（`Layer` trait 无状态通道）；整段序列前向
-    // 经 [`Layer::forward`] 栈上流转，本入口保留未接状态。
-    stub_forward_one!("mimo_block: incremental recurrent cache not wired (see §28.6)");
+    // 无状态单入单出入口对递归层语义不完整：单 token 步进须带 [`MimoState`] 缓存，
+    // 走 [`MimoBlock::forward_step`]；整段序列前向经 [`Layer::forward`] 栈上流转。
+    stub_forward_one!(
+        "mimo_block: stateless single-token entry undefined, use forward_step with MimoState"
+    );
 }
 
 container_store!(MimoBlock, [in_proj, mixer, out_proj]);
@@ -1356,12 +1419,20 @@ mod tests {
         assert!(matches!(err, FrameError::InvalidState(_)));
     });
 
-    crate::rstest!(mimo_block_forward_runs_sequence_scan_with_host_oracle, [] {
-        // 小几何 N=1, R=1, S=2, H=1, Rd=1；整段序列 `[L, d_model]` 经 in_proj → 八段列切
-        // → host `mimo_block_seq` 栈上递归扫描 → out_proj 回模型维，形状贯通、零状态起流转。
+    // 小几何 N=1, R=1, S=2, H=1, Rd=1 的 MIMO block 夹具：输入投影/八段/mixer/输出投影全实数。
+    fn mimo_block_small() -> (MimoBlock, usize) {
         let (head, rank, state, hd, rd) = (1, 1, 2, 1, 1);
-        let (d_model, l) = (2, 2);
-        let widths = [head * hd, head * hd, rank * state, rank * state, head, head, head, rd];
+        let d_model = 2;
+        let widths = [
+            head * hd,
+            head * hd,
+            rank * state,
+            rank * state,
+            head,
+            head,
+            head,
+            rd,
+        ];
         let mut segs = Vec::with_capacity(8);
         let mut cursor = 0usize;
         for w in widths {
@@ -1377,8 +1448,16 @@ mod tests {
             "mixer",
             p("dt_bias", &[head], vec![0.0; head]),
             p("D", &[head], vec![1.0; head]),
-            p("B_bias", &[head, rank, state], vec![1.0; head * rank * state]),
-            p("C_bias", &[head, rank, state], vec![1.0; head * rank * state]),
+            p(
+                "B_bias",
+                &[head, rank, state],
+                vec![1.0; head * rank * state],
+            ),
+            p(
+                "C_bias",
+                &[head, rank, state],
+                vec![1.0; head * rank * state],
+            ),
             p("mimo_x", &[head, rank, hd], vec![1.0; head * rank * hd]),
             p("mimo_z", &[head, rank, hd], vec![1.0; head * rank * hd]),
             p("mimo_o", &[head, rank, hd], vec![1.0; head * rank * hd]),
@@ -1400,7 +1479,11 @@ mod tests {
         .expect("in proj");
         let out_proj = Linear::new(
             "out_proj",
-            p("weight", &[head * hd, d_model], vec![1.0; head * hd * d_model]),
+            p(
+                "weight",
+                &[head * hd, d_model],
+                vec![1.0; head * hd * d_model],
+            ),
             None,
         )
         .expect("out proj");
@@ -1422,7 +1505,14 @@ mod tests {
             attrs,
         )
         .expect("mimo block");
+        (block, d_model)
+    }
 
+    crate::rstest!(mimo_block_forward_runs_sequence_scan_with_host_oracle, [] {
+        // 整段序列 `[L, d_model]` 经 in_proj → 八段列切 → host `mimo_block_seq` 栈上递归
+        // 扫描 → out_proj 回模型维，形状贯通、零状态起流转。
+        let (block, d_model) = mimo_block_small();
+        let l = 2;
         let ctx = fixture_cpu_ctx();
         let registry = fixture_reference_registry();
         let input = fixture_f32(&[l, d_model], &vec![1.0; l * d_model]);
@@ -1431,6 +1521,59 @@ mod tests {
             .expect("sequence forward runs");
         assert_eq!(outs.len(), 1);
         assert_eq!(outs[0].shape().dims(), &[l, d_model]);
+    });
+
+    crate::rstest!(mimo_block_stream_steps_match_batched_forward, [] {
+        // 流式契约：zero 状态起逐 token `forward_step` 循环（状态跨调用 carry），输出拼接
+        // 与整段 `forward` 数值一致，且步进后递归状态非零（确实推进）。
+        let (block, d_model) = mimo_block_small();
+        let l = 4;
+        let elems: Vec<f32> = (0..l * d_model).map(|v| v as f32 + 1.0).collect();
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+
+        let input = fixture_f32(&[l, d_model], &elems);
+        let batched = block
+            .forward(&ctx, &registry, &[input])
+            .expect("sequence forward runs");
+        let batched_flat = read_f32(&batched[0]);
+
+        let mut state = block.zero_state().expect("zero state");
+        let mut streamed = Vec::with_capacity(l * d_model);
+        for t in 0..l {
+            let row = &elems[t * d_model..(t + 1) * d_model];
+            let token = fixture_f32(&[1, d_model], row);
+            let out = block
+                .forward_step(&ctx, &registry, &mut state, &token)
+                .expect("single-token step runs");
+            streamed.extend_from_slice(&read_f32(&out));
+        }
+        assert_eq!(streamed.len(), batched_flat.len());
+        for (i, (a, b)) in batched_flat.iter().zip(streamed.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "token-stream vs batch mismatch at {i}: {a} != {b}"
+            );
+        }
+
+        // 末态 ssm 缓存非零：状态跨调用 carry 生效而非每步重置。
+        let ssm_after = read_f32(state.ssm());
+        assert!(
+            ssm_after.iter().any(|v| v.abs() > 1e-6),
+            "ssm state should advance over streamed steps"
+        );
+    });
+
+    crate::rstest!(mimo_block_forward_step_rejects_batched_input, [] {
+        // 步进入口严格单 token：`[1, d_model]` 之外拒绝（批量路径归 `forward`）。
+        let (block, d_model) = mimo_block_small();
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let batch = fixture_f32(&[2, d_model], &vec![1.0; 2 * d_model]);
+        let err = block
+            .forward_step(&ctx, &registry, &mut block.zero_state().expect("zero"), &batch)
+            .expect_err("batch input must be rejected");
+        assert!(matches!(err, FrameError::ShapeMismatch { .. }));
     });
 
     crate::rstest!(mimo_block_constructor_rejects_bad_segment_table, [] {

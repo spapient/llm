@@ -165,3 +165,13 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
   原样、内存规划峰值与区间不交共槽断言。graph 测试 48→53。
 - 审计：L.code 42424→42712、L.test 27216→27392、prod_unsafe 14 不变、untested 293。
   纯主机路径，真机不需重测。加权 12.375 → 12.875 / 20。
+**R133 落地（NN 6.5 → 7.5）**
+- `MimoBlock` 新增显式状态通道：`zero_state()`（按几何零初始化四状态缓存）与
+  `forward_step(ctx, registry, &mut MimoState, x)`——单 token `[1, d_model]` 走 in_proj →
+  八段列切 → host `mimo_step` 单步扫描 → 回写状态 → out_proj，序列循环外置给调用方
+  跨调用 carry；与整段 `forward` 共享同一数学。`MimoState::to_host/from_host` D1 桥
+  转生产调用（去 dead_code），`forward_one` 保留拒绝但消息指向新入口。
+- 对拍 2 块：流式逐 token 循环 vs 整段 forward 逐元素一致（1e-4）+ 末态 ssm 缓存非零
+  （状态确实推进）；批量 `[2,d]` 输入拒绝。夹具提取 `mimo_block_small` 复用。
+- 审计：L.code 42712→42759、L.test 27392→27462、prod_unsafe 14 不变、untested 293 持平。
+  纯主机路径，真机不需重测。加权 12.875 → 13.375 / 20。
