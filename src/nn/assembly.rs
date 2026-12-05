@@ -585,6 +585,7 @@ mod tests {
     use super::*;
     use crate::nn::builtin_registry;
     use crate::std::json::parse;
+    use crate::test::fixture_leaf_spec as leaf_spec;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
     use crate::weight::adapter::{AdapterConfig, AdapterOp, AdapterRule};
     use crate::weight::naming::{FilterConfig, MoveMode, NamingConfig, RemapRule};
@@ -727,20 +728,6 @@ mod tests {
 
     use crate::nn::kind::LayerKind;
     use crate::nn::spec::FamilySpec;
-
-    /// 无参叶子蓝图夹具：激活 / 归一化之外的纯函数族，空袋即可装箱。
-    fn leaf_spec(kind: LayerKind, name: &str) -> LayerSpec {
-        LayerSpec {
-            kind,
-            name: name.to_string(),
-            inputs: 1,
-            outputs: 1,
-            attrs: AttrMap::default(),
-            params: vec![],
-            children: vec![],
-            op_chain: vec![],
-        }
-    }
 
     crate::rstest!(archive_assembles_top_level_leaves, [] {
         let archive = NnArchive {

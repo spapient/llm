@@ -213,28 +213,14 @@ impl Model for AssembledModel {
 mod tests {
     use super::*;
     use crate::dtype::DType;
-    use crate::nn::{reference_bag, Embedding, LayerKind, LayerSpec, Linear, Sequential};
-    use crate::prof::operator::AttrMap;
+    use crate::nn::{reference_bag, Embedding, LayerKind, Linear, Sequential};
+    use crate::test::fixture_leaf_spec as leaf;
     use crate::prof::parameter::Parameter;
     use crate::weight::FormatKind;
 
     fn f32_view(dims: &[usize], elems: &[f32]) -> TensorView {
         let storage = Storage::from_host_f32(elems.to_vec(), DeviceId::cpu());
         TensorView::contiguous(storage, Shape::new(dims)).expect("view")
-    }
-
-    /// 无参叶子蓝图夹具：空权重袋即可装箱。
-    fn leaf(kind: LayerKind, name: &str) -> LayerSpec {
-        LayerSpec {
-            kind,
-            name: name.into(),
-            inputs: 1,
-            outputs: 1,
-            attrs: AttrMap::default(),
-            params: vec![],
-            children: vec![],
-            op_chain: vec![],
-        }
     }
 
     crate::rstest!(assembled_model_forward_returns_last_row_vocab_logits, [] {

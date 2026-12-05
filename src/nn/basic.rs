@@ -678,29 +678,15 @@ mod tests {
     use crate::nn::kind::LayerKind;
     use crate::nn::layer::{Layer, LayerFactory};
     use crate::nn::registry::builtin_registry;
-    use crate::nn::spec::LayerSpec;
     use crate::nn::stub::StubLayer;
-    use crate::prof::operator::AttrMap;
     use crate::prof::parameter::{Parameter, ParameterSet};
+    use crate::test::fixture_leaf_spec as spec;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
     use crate::train::{gradient_view, LossConfig, Trace};
     use std::sync::Arc;
 
     /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`；工厂可装箱为 `dyn LayerFactory`。
     fn assert_layer_object_safe<T: Layer + ?Sized>() {}
-
-    fn spec(kind: LayerKind, name: &str) -> LayerSpec {
-        LayerSpec {
-            kind,
-            name: name.into(),
-            inputs: 1,
-            outputs: 1,
-            attrs: AttrMap::default(),
-            params: Vec::new(),
-            children: Vec::new(),
-            op_chain: Vec::new(),
-        }
-    }
 
     crate::rstest!(layer_object_safe, [] {
         assert_layer_object_safe::<Linear>();

@@ -189,6 +189,22 @@ pub(crate) fn fixture_cpu_ctx() -> crate::context::Context {
     crate::context::Context::new(DeviceId::cpu(), crate::identity::Framework::native())
 }
 
+/// 无参叶子蓝图夹具：激活 / 归一化之外的纯函数族，空权重袋即可装箱；
+/// 收敛自各业务模块 mod tests 的四份同构 `spec` / `leaf` / `leaf_spec` 副本。
+#[cfg(test)]
+pub(crate) fn fixture_leaf_spec(kind: crate::nn::kind::LayerKind, name: &str) -> crate::nn::spec::LayerSpec {
+    crate::nn::spec::LayerSpec {
+        kind,
+        name: name.into(),
+        inputs: 1,
+        outputs: 1,
+        attrs: crate::prof::operator::AttrMap::default(),
+        params: Vec::new(),
+        children: Vec::new(),
+        op_chain: Vec::new(),
+    }
+}
+
 // ── 设备 / 基线手动基准夹具（feature 门控，release + `--ignored` 触发）─────────────
 // 与主机 CPU 参考路径夹具不同，本段触设备厂商句柄；无对应 feature / 真机时入口空跑跳过。
 

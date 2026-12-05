@@ -940,28 +940,15 @@ mod tests {
     use crate::nn::kind::LayerKind;
     use crate::nn::layer::Layer;
     use crate::nn::registry::builtin_registry;
-    use crate::nn::spec::LayerSpec;
     use crate::nn::stub::StubLayer;
     use crate::prof::module::Module;
     use crate::prof::operator::{AttrMap, AttrValue};
     use crate::prof::parameter::{Parameter, ParameterSet};
     use crate::reference::host::{MimoStateHost, Slice};
     use crate::std::error::FrameError;
+    use crate::test::fixture_leaf_spec as spec;
     use crate::test::{fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32};
     use std::collections::HashMap;
-
-    fn spec(kind: LayerKind, name: &str) -> LayerSpec {
-        LayerSpec {
-            kind,
-            name: name.into(),
-            inputs: 1,
-            outputs: 1,
-            attrs: AttrMap::default(),
-            params: Vec::new(),
-            children: Vec::new(),
-            op_chain: Vec::new(),
-        }
-    }
 
     crate::rstest!(mamba_mixer_wires_conv_then_ssm_scan, [] {
         // H=1, D=1, L=2, K=2, rank=1。序列张量 `[L,H,D]=[2,1,1]`；卷积在通道维压平为 `[L,C]`，扫描在还原后的序列上递归。
