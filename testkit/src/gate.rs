@@ -17,7 +17,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use llm::alloc::AllocStats;
+use llm::alloc::{measure, AllocStats};
 use llm::format::FormatKind;
 use toml::{Table, Value};
 
@@ -488,6 +488,45 @@ pub fn check_rounds(rounds: &[AllocStats], slack: u64) -> Result<(), String> {
         }
     }
     Ok(())
+}
+/// 门禁裁决结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeakVerdict {
+    /// 全部窗口平衡且跨轮存活未增长；附实际轮次。
+    Balanced { rounds: usize },
+    /// 计数分配器未安装：跳过取证，不计通过也不计失败。
+    SkippedInactive,
+    /// 检出泄漏 / 生命周期越界，附首轮失配原因。
+    Violation(String),
+}
+
+/// 按 leak 门禁配置跑多轮同一闭包并裁决；分配器未安装时回退跳过，不空过。
+/// 真实取证须由安装 [`CountingAlloc`](llm::alloc::CountingAlloc) 全局分配器的集成测试目标
+/// 调用（lib 测试树不替换分配器，此处恒定 [`LeakVerdict::SkippedInactive`]）。
+pub fn run_leak_gate<F, R>(round: F) -> LeakVerdict
+where
+    F: Fn() -> R,
+{
+    let cfg = GateConfig::resolved();
+    let mut rounds = Vec::with_capacity(cfg.leak.rounds as usize);
+    for _ in 0..cfg.leak.rounds {
+        let Some((stats, _)) = measure(&round) else {
+            return LeakVerdict::SkippedInactive;
+        };
+        rounds.push(stats);
+    }
+
+    if let Err(cause) = check_rounds(&rounds, cfg.leak.survival_slack) {
+        return LeakVerdict::Violation(cause);
+    }
+    for (index, stats) in rounds.iter().enumerate() {
+        if let Err(cause) = check_window(stats, cfg.leak.survival_slack) {
+            return LeakVerdict::Violation(format!("round {index}: {cause}"));
+        }
+    }
+    LeakVerdict::Balanced {
+        rounds: rounds.len(),
+    }
 }
 
 impl GateConfig {
@@ -1247,45 +1286,7 @@ mod tests {
 
     // ── 泄漏 / 生命周期门禁 ──
 
-    use llm::alloc::{measure, CountingAlloc};
-
-    /// 门禁裁决结果。
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum LeakVerdict {
-        /// 全部窗口平衡且跨轮存活未增长；附实际轮次。
-        Balanced { rounds: usize },
-        /// 计数分配器未安装：跳过取证，不计通过也不计失败。
-        SkippedInactive,
-        /// 检出泄漏 / 生命周期越界，附首轮失配原因。
-        Violation(String),
-    }
-
-    /// 按 leak 门禁配置跑多轮同一闭包并裁决；分配器未安装时回退跳过，不空过。
-    fn run_leak_gate<F, R>(round: F) -> LeakVerdict
-    where
-        F: Fn() -> R,
-    {
-        let cfg = GateConfig::resolved();
-        let mut rounds = Vec::with_capacity(cfg.leak.rounds as usize);
-        for _ in 0..cfg.leak.rounds {
-            let Some((stats, _)) = measure(&round) else {
-                return LeakVerdict::SkippedInactive;
-            };
-            rounds.push(stats);
-        }
-
-        if let Err(cause) = check_rounds(&rounds, cfg.leak.survival_slack) {
-            return LeakVerdict::Violation(cause);
-        }
-        for (index, stats) in rounds.iter().enumerate() {
-            if let Err(cause) = check_window(stats, cfg.leak.survival_slack) {
-                return LeakVerdict::Violation(format!("round {index}: {cause}"));
-            }
-        }
-        LeakVerdict::Balanced {
-            rounds: rounds.len(),
-        }
-    }
+    use llm::alloc::CountingAlloc;
 
     fn stats(alloc: usize, free: usize) -> AllocStats {
         AllocStats {
