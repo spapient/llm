@@ -60,6 +60,13 @@ pub trait Layer: Module + Send + Sync + 'static {
         Ok(())
     }
 
+    /// 常驻前向句柄计数（装载取证口径）：`bind_resident` 后绑定于 `device` 的常驻
+    /// 矩阵乘句柄数。含权层返回自身槽位占用（0 或 1），容器层递归求和；无 matmul
+    /// 常驻的叶子默认 0。装载方以此对账「常驻是否覆盖整条 forward」。
+    fn resident_ops(&self, _device: &crate::identity::DeviceId) -> usize {
+        0
+    }
+
     /// 单入单出前向；叶子层实现此方法即可。
     fn forward_one(
         &self,
@@ -109,6 +116,32 @@ pub trait Layer: Module + Send + Sync + 'static {
             .unwrap_or_else(|| recorder.constant());
         Ok((out, edge))
     }
+}
+
+/// 容器层 [`Layer::bind_resident`] 递归公用体：把每个子层的权重一次性上传常驻显存
+/// （W-3 消费点）。未覆写该方法的子层（无 matmul 权重的归一化 / 混频层）保持默认
+/// 无操作；`x` 直通各子层（选核只看设备 / 精度 / 布局，形状不参与匹配）。
+pub(crate) fn bind_children<'a>(
+    children: impl IntoIterator<Item = &'a dyn Layer>,
+    ctx: &dyn ExecutionContext,
+    registry: &dyn KernelRegistry,
+    x: &TensorView,
+) -> Result<()> {
+    for child in children {
+        child.bind_resident(ctx, registry, x)?;
+    }
+    Ok(())
+}
+
+/// 容器层 [`Layer::resident_ops`] 递归公用体：子层常驻句柄数求和（装载取证口径）。
+pub(crate) fn resident_ops_children<'a>(
+    children: impl IntoIterator<Item = &'a dyn Layer>,
+    device: &crate::identity::DeviceId,
+) -> usize {
+    children
+        .into_iter()
+        .map(|child| child.resident_ops(device))
+        .sum()
 }
 
 /// 编译期单态层：绑定后端 `B` 与元素精度 `E`。

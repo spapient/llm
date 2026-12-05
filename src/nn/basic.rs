@@ -9,7 +9,7 @@ use crate::container_store;
 use crate::identity::DeviceId;
 use crate::leaf_store;
 use crate::nn::kind::LayerKind;
-use crate::nn::layer::Layer;
+use crate::nn::layer::{bind_children, resident_ops_children, Layer};
 use crate::nn::store::LeafStore;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
@@ -272,6 +272,11 @@ impl Layer for Linear {
         Ok(())
     }
 
+    /// 常驻槽占用计数：绑定于 `device` 的常驻句柄为 1，否则 0（装载取证口径）。
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        usize::from(self.resident_for(device).is_some())
+    }
+
     fn forward_one(
         &self,
         ctx: &dyn ExecutionContext,
@@ -485,6 +490,20 @@ impl Layer for GatedMlp {
         self.down
             .forward_one_tracked(ctx, registry, recorder, &mixed, mixed_edge)
     }
+
+    /// 三路线性门权全部一次上传常驻显存（推理轨）。
+    fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        bind_children([&*self.gate, &*self.up, &*self.down], ctx, registry, x)
+    }
+
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        resident_ops_children([&*self.gate, &*self.up, &*self.down], device)
+    }
 }
 
 container_store!(GatedMlp, [gate, up, down]);
@@ -534,10 +553,11 @@ impl Layer for Sequential {
         registry: &dyn KernelRegistry,
         x: &TensorView,
     ) -> Result<()> {
-        for layer in &self.layers {
-            layer.bind_resident(ctx, registry, x)?;
-        }
-        Ok(())
+        bind_children(self.layers.iter().map(|l| &**l), ctx, registry, x)
+    }
+
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        resident_ops_children(self.layers.iter().map(|l| &**l), device)
     }
 
     fn forward(
@@ -666,6 +686,20 @@ impl Layer for Residual {
             &[x.clone(), hidden],
             &[x_edge, hidden_edge],
         )
+    }
+
+    /// 内层权重一次上传常驻显存（推理轨）。
+    fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        bind_children([&*self.inner], ctx, registry, x)
+    }
+
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        resident_ops_children([&*self.inner], device)
     }
 }
 
@@ -1028,5 +1062,101 @@ mod tests {
                 .expect("build activation");
             assert_eq!(layer.kind(), kind);
         }
+    });
+
+    /// 计数 `bind_resident` 调用的探针层：绑定计数上抛，前向与常驻计数委托内部层。
+    struct BindProbe {
+        inner: Box<dyn Layer>,
+        calls: std::sync::Arc<std::sync::Mutex<usize>>,
+    }
+
+    impl crate::prof::module::Module for BindProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+    }
+
+    impl Layer for BindProbe {
+        fn kind(&self) -> LayerKind {
+            LayerKind::Sequential
+        }
+
+        fn forward_one(
+            &self,
+            ctx: &dyn crate::api::ExecutionContext,
+            registry: &dyn crate::api::KernelRunner,
+            x: &TensorView,
+        ) -> crate::std::error::Result<TensorView> {
+            self.inner.forward_one(ctx, registry, x)
+        }
+
+        fn bind_resident(
+            &self,
+            ctx: &dyn crate::api::ExecutionContext,
+            registry: &dyn crate::api::KernelRegistry,
+            x: &TensorView,
+        ) -> crate::std::error::Result<()> {
+            *self.calls.lock().expect("probe lock") += 1;
+            self.inner.bind_resident(ctx, registry, x)
+        }
+
+        fn resident_ops(&self, device: &crate::identity::DeviceId) -> usize {
+            self.inner.resident_ops(device)
+        }
+    }
+
+    fn probe_linear(name: &str, calls: &std::sync::Arc<std::sync::Mutex<usize>>) -> Box<dyn Layer> {
+        let linear = Linear::new(
+            name,
+            Parameter::frozen("w", fixture_f32(&[2, 2], &[1.0; 4])),
+            None,
+        )
+        .expect("linear builds");
+        Box::new(BindProbe {
+            inner: Box::new(linear),
+            calls: calls.clone(),
+        })
+    }
+
+    crate::rstest!(container_bind_resident_recurses_through_gated_mlp_and_residual, [] {
+        // Sequential → GatedMlp[Linear×3] + Residual[Linear]：绑定递归须穿透两层容器到达
+        // 全部 4 个线性叶子（此前 GatedMlp / Residual 未覆写 bind_resident，递归在此断链）。
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let gated = GatedMlp::new(
+            "mlp",
+            probe_linear("gate", &calls),
+            probe_linear("up", &calls),
+            probe_linear("down", &calls),
+        );
+        let residual = Residual::new("res", probe_linear("inner", &calls));
+        let mut root = Sequential::new("root");
+        root.push(Box::new(gated));
+        root.push(Box::new(residual));
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let x = fixture_f32(&[1, 2], &[0.5; 2]);
+        root.bind_resident(&ctx, &registry, &x).expect("bind tree");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            4,
+            "绑定递归穿透 GatedMlp 与 Residual 到达全部线性叶子"
+        );
+    });
+
+    crate::rstest!(bind_children_and_resident_ops_helpers_are_directly_exercised, [] {
+        // 公用体直呼对拍：审计口径要求测试语料按名触达；绑定计数 1、常驻句柄 0（参考内核不回绑）。
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let child = probe_linear("leaf", &calls);
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let x = fixture_f32(&[1, 2], &[0.5; 2]);
+        crate::nn::layer::bind_children([&*child], &ctx, &registry, &x)
+            .expect("bind via helper");
+        assert_eq!(*calls.lock().expect("lock"), 1, "公用体绑定透传一次");
+        assert_eq!(
+            crate::nn::layer::resident_ops_children([&*child], &crate::identity::DeviceId::cpu()),
+            0,
+            "参考注册表无常驻句柄"
+        );
     });
 }

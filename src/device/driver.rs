@@ -868,7 +868,8 @@ macro_rules! native_stack {
         })?
         $(, parity = (
             $p_tp:ident, $p_pipe:ident, $p_stress:ident,
-            $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident
+            $p_res:ident, $p_hres:ident, $p_shard:ident, $p_shres:ident, $p_lin:ident, $p_mmq:ident,
+            $p_fpm:ident
         ))?
     ) => {
         fn archive() -> crate::device::KernelArchive {
@@ -914,6 +915,7 @@ macro_rules! native_stack {
                     parallel_stress_two_cards = $p_stress,
                     linear_resident_parity = $p_lin,
                     mmq_resident_parity = $p_mmq,
+                    fp_resident_model_parity = $p_fpm,
                 ),
                 // 常驻对拍四组合（W-4 常驻 / W-5 f16 / W-6 列并行）：f32 容差取 tol，f16 固定相对容差 5e-2
                 //（hgemm 口径）；列并行项在本栈不足两张卡时跳过。
@@ -2903,7 +2905,8 @@ mod cuda {
             parity = (
                 cuda_tensor_parallel_two_cards, cuda_pipeline_two_cards, cuda_parallel_stress_two_cards,
                 cuda_resident_matmul_parity, cuda_hgemm_resident_parity, cuda_sharded_resident_parity,
-                cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity
+                cuda_sharded_hgemm_resident_parity, cuda_linear_resident_parity, cuda_mmq_resident_parity,
+                cuda_fp_resident_model_parity
             )
         }
     }
@@ -2953,7 +2956,8 @@ mod musa {
             parity = (
                 musa_tensor_parallel_two_cards, musa_pipeline_two_cards, musa_parallel_stress_two_cards,
                 musa_resident_matmul_parity, musa_hgemm_resident_parity, musa_sharded_resident_parity,
-                musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity
+                musa_sharded_hgemm_resident_parity, musa_linear_resident_parity, musa_mmq_resident_parity,
+                musa_fp_resident_model_parity
             )
         }
     }
@@ -3682,6 +3686,7 @@ mod vendor_test {
     use crate::device::framework::Ownership;
     use crate::device::registry::{KernelArchive, KernelEntry};
     use crate::dtype::DType;
+    use crate::engine::model::Model;
     use crate::identity::{DeviceId, DeviceKind, Vendor};
     use crate::pipeline::register_kernels;
     use crate::prof::operator::OpKind;
@@ -4380,6 +4385,126 @@ mod vendor_test {
             );
         }
         eprintln!("[linear-resident] vendor={vendor} rounds={}", rounds());
+    }
+
+    /// fp 权重常驻整树对拍：按随仓出厂模型树（`stack_spec` + 参考袋）装配整条 forward，
+    /// 同一棵树先无绑定（无状态，fp 权重每轮重传）后 `bind_resident`（权重驻卡，每轮只搬
+    /// 激活）双轨对拍输出一致并计时取证；`resident_ops` 计数断言块内矩阵乘全部驻卡——
+    /// 容器递归接线断链时两轨同为无状态、数值仍一致但计数归零，此断言即防假绿。
+    pub(crate) fn fp_resident_model_parity(vendor: &str, _archive: KernelArchive, tol: f32) {
+        let shipped = crate::profile::ProfileConfig::load_shipped().expect("shipped profile");
+        let profile = crate::profile::ProfileConfig {
+            frameworks: crate::test::fixture_frameworks(),
+            parallel: Default::default(),
+            ..shipped
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let ctx = crate::test::GpuCtx(card0.clone());
+        let arch = crate::nn::load_shipped_model_arch()
+            .expect("shipped arch loads")
+            .expect("shipped arch section present");
+        let spec = crate::nn::stack_spec(&arch);
+        let archive = crate::nn::NnArchive {
+            layers: vec![spec.clone()],
+            families: vec![],
+        };
+        let bag = crate::nn::reference_bag(&archive).expect("reference bag");
+        let registry = crate::nn::builtin_registry();
+        let root = crate::nn::assemble(&registry, &spec, &bag).expect("assemble stack");
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        // CPU 参考 oracle：同档案同袋装箱，出口为末位序列行 logits；两轨都对它、互为参照，
+        // 不双倍容差陷阱。
+        let oracle_model =
+            crate::engine::model::AssembledModel::host_reference_archive(&archive, &bag)
+                .expect("cpu oracle model");
+        let vocab = arch.vocab;
+        // 每层 5 路矩阵乘（in/out/gate/up/down）+ unembed；归一化 / 混频 / 嵌入无矩阵乘。
+        let expected_ops = 1 + 5 * arch.layers;
+        for seq in [1usize, 16] {
+            let ids: Vec<u32> = (0..seq as u32).map(|i| i % 2).collect();
+            let ids_view = {
+                let mut bytes = Vec::with_capacity(seq * 4);
+                for &id in &ids {
+                    bytes.extend_from_slice(&(id as i32).to_le_bytes());
+                }
+                crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host(
+                        bytes,
+                        crate::dtype::DType::I32,
+                        card0.clone(),
+                    ),
+                    crate::shape::Shape::new(&[seq]),
+                )
+                .expect("ids view")
+            };
+            let stateless = || {
+                read_view::<f32>(
+                    &root
+                        .forward(&ctx, &dispatcher, std::slice::from_ref(&ids_view))
+                        .expect("stateless tree")[0],
+                )
+                .expect("read stateless")
+                .elems
+            };
+            let oracle = || {
+                read_view::<f32>(
+                    &oracle_model
+                        .forward(&ids, vocab)
+                        .expect("cpu oracle forward"),
+                )
+                .expect("read oracle")
+                .elems
+            };
+            // 末位序列行对拍：树输出 [seq, vocab] 与 oracle [vocab] 都截最后一行。
+            let last_row = |out: &[f32]| out[out.len() - vocab..].to_vec();
+            let expected = oracle();
+            let before = stateless();
+            close(
+                &last_row(&before),
+                &expected,
+                tol,
+                "fp stateless tree vs cpu oracle",
+            );
+            // 无状态计时必须在 bind 之前：绑定后槽位常驻，同一闭包即走常驻轨。
+            let rounds = rounds();
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(stateless());
+            }
+            let t_stateless = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            root.bind_resident(&ctx, &dispatcher, &ids_view)
+                .expect("bind resident tree");
+            let bound = root.resident_ops(&card0);
+            let resident = || {
+                read_view::<f32>(
+                    &root
+                        .forward(&ctx, &dispatcher, std::slice::from_ref(&ids_view))
+                        .expect("resident tree")[0],
+                )
+                .expect("read resident")
+                .elems
+            };
+            close(
+                &last_row(&resident()),
+                &expected,
+                tol,
+                "fp resident tree vs cpu oracle",
+            );
+            assert_eq!(
+                bound, expected_ops,
+                "{vendor} seq={seq}: 常驻覆盖 {bound}/{expected_ops}，块内 fp 矩阵乘未全部驻卡"
+            );
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(resident());
+            }
+            let t_resident = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            eprintln!(
+                "[fp-resident] vendor={vendor} seq={seq} layers={} stateless={t_stateless:.0}us resident={t_resident:.0}us speedup={:.2}x resident_ops={bound}/{expected_ops} rounds={rounds}",
+                arch.layers,
+                t_stateless / t_resident
+            );
+        }
     }
 }
 

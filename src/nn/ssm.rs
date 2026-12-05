@@ -4,13 +4,13 @@
 //! 构造期一次性形状对账。基础族（线性/嵌入/归一化/激活/容器）见 [`super::basic`]。
 
 use crate::api::run_one;
-use crate::api::{ExecutionContext, KernelRunner};
+use crate::api::{ExecutionContext, KernelRegistry, KernelRunner};
 use crate::container_store;
 use crate::dtype::DType;
 use crate::identity::DeviceId;
 use crate::leaf_store;
 use crate::nn::kind::LayerKind;
-use crate::nn::layer::Layer;
+use crate::nn::layer::{bind_children, resident_ops_children, Layer};
 use crate::nn::store::LeafStore;
 use crate::prof::module::Module;
 use crate::prof::operator::{AttrMap, AttrValue, OpKind};
@@ -622,6 +622,25 @@ impl Layer for MambaBlock {
             Ok(out)
         }
     }
+
+    /// 出入投影两路权重一次上传常驻显存（推理轨）；mixer 无矩阵乘权重，保持默认无操作。
+    fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        bind_children(
+            [&*self.in_proj, &*self.mixer, &*self.out_proj],
+            ctx,
+            registry,
+            x,
+        )
+    }
+
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        resident_ops_children([&*self.in_proj, &*self.mixer, &*self.out_proj], device)
+    }
 }
 
 container_store!(MambaBlock, [in_proj, mixer, out_proj]);
@@ -779,6 +798,25 @@ impl Layer for MimoBlock {
         Ok(vec![out])
     }
 
+    /// 出入投影两路权重一次上传常驻显存（推理轨）；mixer 无矩阵乘权重，保持默认无操作。
+    fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        bind_children(
+            [&*self.in_proj, &*self.mixer, &*self.out_proj],
+            ctx,
+            registry,
+            x,
+        )
+    }
+
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        resident_ops_children([&*self.in_proj, &*self.mixer, &*self.out_proj], device)
+    }
+
     // 增量单 token 跨调用缓存入出参仍属 P2（`Layer` trait 无状态通道）；整段序列前向
     // 经 [`Layer::forward`] 栈上流转，本入口保留未接状态。
     stub_forward_one!("mimo_block: incremental recurrent cache not wired (see §28.6)");
@@ -890,6 +928,29 @@ impl Layer for MambaLayer {
             OpKind::Add,
             &[x, y2],
             "mamba layer residual 2",
+        )
+    }
+
+    /// 递归把块内 / MLP 内全部矩阵乘权重一次上传常驻显存（推理轨）；归一化层无矩阵乘
+    /// 权重，保持默认无操作。
+    fn bind_resident(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        x: &TensorView,
+    ) -> Result<()> {
+        bind_children(
+            [&*self.norm1, &*self.block, &*self.norm2, &*self.mlp],
+            ctx,
+            registry,
+            x,
+        )
+    }
+
+    fn resident_ops(&self, device: &DeviceId) -> usize {
+        resident_ops_children(
+            [&*self.norm1, &*self.block, &*self.norm2, &*self.mlp],
+            device,
         )
     }
 }
@@ -1502,5 +1563,93 @@ mod tests {
         assert_eq!(back.ssm.elems, vec![0.25; 32]);
         assert_eq!(back.k.elems, vec![0.75; 16]);
         assert_eq!(back.v.elems, vec![1.5; 8]);
+    });
+
+    /// 计数 `bind_resident` 调用的探针层：绑定计数上抛，前向与常驻计数委托内部层。
+    struct BindProbe {
+        inner: Box<dyn Layer>,
+        calls: std::sync::Arc<std::sync::Mutex<usize>>,
+    }
+
+    impl Module for BindProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+    }
+
+    impl Layer for BindProbe {
+        fn kind(&self) -> LayerKind {
+            LayerKind::Sequential
+        }
+
+        fn forward_one(
+            &self,
+            ctx: &dyn crate::api::ExecutionContext,
+            registry: &dyn crate::api::KernelRunner,
+            x: &crate::tensor::TensorView,
+        ) -> crate::std::error::Result<crate::tensor::TensorView> {
+            self.inner.forward_one(ctx, registry, x)
+        }
+
+        fn bind_resident(
+            &self,
+            ctx: &dyn crate::api::ExecutionContext,
+            registry: &dyn crate::api::KernelRegistry,
+            x: &crate::tensor::TensorView,
+        ) -> crate::std::error::Result<()> {
+            *self.calls.lock().expect("probe lock") += 1;
+            self.inner.bind_resident(ctx, registry, x)
+        }
+
+        fn resident_ops(&self, device: &crate::identity::DeviceId) -> usize {
+            self.inner.resident_ops(device)
+        }
+    }
+
+    fn probe_linear(name: &str, calls: &std::sync::Arc<std::sync::Mutex<usize>>) -> Box<dyn Layer> {
+        let linear = Linear::new(
+            name,
+            Parameter::frozen("w", fixture_f32(&[2, 2], &[1.0; 4])),
+            None,
+        )
+        .expect("linear builds");
+        Box::new(BindProbe {
+            inner: Box::new(linear),
+            calls: calls.clone(),
+        })
+    }
+
+    crate::rstest!(mamba_containers_bind_resident_recurses_to_projection_linears, [] {
+        // MambaLayer → MimoBlock[in_proj / out_proj Linear]：绑定递归须穿透两层 SSM 容器
+        // 到达出入投影线性叶子（此前 MambaLayer / MimoBlock 未覆写 bind_resident，递归断链，
+        // 块内 fp 权重每轮重传）。
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let segs: Vec<(usize, usize)> = (0..8).map(|i| (i, i + 1)).collect();
+        let block = MimoBlock::new(
+            "block",
+            probe_linear("in_proj", &calls),
+            Box::new(Sequential::new("mixer")),
+            probe_linear("out_proj", &calls),
+            segs,
+            true,
+            AttrMap::default(),
+        )
+        .expect("mimo block builds");
+        let layer = MambaLayer::new(
+            "layer",
+            Box::new(Sequential::new("norm1")),
+            Box::new(block),
+            Box::new(Sequential::new("norm2")),
+            Box::new(Sequential::new("mlp")),
+        );
+        let ctx = fixture_cpu_ctx();
+        let registry = fixture_reference_registry();
+        let x = fixture_f32(&[1, 2], &[0.5; 2]);
+        layer.bind_resident(&ctx, &registry, &x).expect("bind tree");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            2,
+            "绑定递归穿透 MambaLayer 与 MimoBlock 到达出入投影线性叶子"
+        );
     });
 }
