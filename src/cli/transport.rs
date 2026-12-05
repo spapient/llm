@@ -554,6 +554,12 @@ pub struct ServeConfig {
     pub max_connections: usize,
     /// 对外模型标识：`/v1/models` 条目与补全响应的 `model` 字段。
     pub model: String,
+    /// 连接读超时（毫秒），含协议探测与请求读取；`0` 表示不超时。
+    pub read_timeout_ms: u64,
+    /// 连接写超时（毫秒），含 JSON / SSE / 帧写回；`0` 表示不超时。
+    pub write_timeout_ms: u64,
+    /// 单请求推理超时（毫秒），超时回 504 且后台调用结果丢弃；`0` 表示不超时。
+    pub request_timeout_ms: u64,
 }
 
 impl Default for ServeConfig {
@@ -566,6 +572,9 @@ impl Default for ServeConfig {
             api_key: None,
             max_connections: 0,
             model: "llm".into(),
+            read_timeout_ms: 30_000,
+            write_timeout_ms: 30_000,
+            request_timeout_ms: 60_000,
         }
     }
 }
@@ -599,9 +608,27 @@ const SERVE_KEYS: &[&str] = &[
     "api_key",
     "max_connections",
     "model",
+    "read_timeout_ms",
+    "write_timeout_ms",
+    "request_timeout_ms",
 ];
 
 impl ServeConfig {
+    /// 连接读 / 写超时：`0` 映射为 `None`（不超时），供 `TcpStream` 直接消费。
+    fn socket_timeouts(&self) -> (Option<std::time::Duration>, Option<std::time::Duration>) {
+        let to_duration = |ms: u64| (ms > 0).then(|| std::time::Duration::from_millis(ms));
+        (
+            to_duration(self.read_timeout_ms),
+            to_duration(self.write_timeout_ms),
+        )
+    }
+
+    /// 单请求推理超时；`0` 表示不超时（调用在当线程内联执行）。
+    fn request_timeout(&self) -> Option<std::time::Duration> {
+        (self.request_timeout_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.request_timeout_ms))
+    }
+
     /// 从档案表装配；白名单外键在解析期拒绝，装配后过不变量校验。
     pub fn from_table(table: &Table) -> Result<Self> {
         for key in table.keys() {
@@ -645,6 +672,12 @@ impl ServeConfig {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or(default.model);
+        let timeout = |key: &str| {
+            table
+                .get(key)
+                .and_then(Value::as_integer)
+                .and_then(|value| u64::try_from(value).ok())
+        };
         let config = Self {
             host,
             port,
@@ -653,6 +686,9 @@ impl ServeConfig {
             api_key,
             max_connections,
             model,
+            read_timeout_ms: timeout("read_timeout_ms").unwrap_or(default.read_timeout_ms),
+            write_timeout_ms: timeout("write_timeout_ms").unwrap_or(default.write_timeout_ms),
+            request_timeout_ms: timeout("request_timeout_ms").unwrap_or(default.request_timeout_ms),
         };
         config.validate()?;
         Ok(config)
@@ -857,6 +893,12 @@ enum Outcome {
     Sync(GenerateResponse),
 }
 
+/// 服务调用失败：超时单列（HTTP 映射 504，帧通道映射超时文本），其余为服务内部错误。
+enum InvokeError {
+    Timeout,
+    Service(FrameError),
+}
+
 /// 推理服务 TCP 端：绑定监听地址，经互斥锁共享服务端口，按连接派发处理。
 pub struct TcpServer<S: InferenceService> {
     config: ServeConfig,
@@ -866,7 +908,7 @@ pub struct TcpServer<S: InferenceService> {
     limiter: ConnLimiter,
 }
 
-impl<S: InferenceService> TcpServer<S> {
+impl<S: InferenceService + 'static> TcpServer<S> {
     /// 按部署档绑定监听地址；绑定失败归 [`FrameError::Internal`]。
     pub fn bind(config: ServeConfig, service: S) -> Result<Self> {
         let listener = TcpListener::bind(config.bind_addr())
@@ -896,12 +938,16 @@ impl<S: InferenceService> TcpServer<S> {
     }
 
     /// accept 循环：取限流许可证 → 协议探测 → 作用域线程派发；连接级错误不中断主循环。
+    /// 超限连接不再静默丢弃：HTTP 通道回 503 + `retry-after`，帧通道按协议无错误帧直接关闭。
     pub fn serve(&self) -> Result<()> {
         std::thread::scope(|scope| loop {
             let stream = self.accept()?;
             let permit = match self.limiter.acquire() {
                 Ok(permit) => permit,
-                Err(_) => continue,
+                Err(_) => {
+                    scope.spawn(move || self.reject_overloaded(stream));
+                    continue;
+                }
             };
             scope.spawn(move || {
                 let _permit = permit;
@@ -912,8 +958,37 @@ impl<S: InferenceService> TcpServer<S> {
         })
     }
 
-    /// 单连接入口：peek 首行判别 HTTP/1.1 与前缀帧两通道。
+    /// 超限连接背压响应：HTTP 回 503 `rate_limit_error` 并带 `retry-after: 1`。
+    fn reject_overloaded(&self, mut stream: TcpStream) {
+        if looks_http(&stream) {
+            let mut response = error_response(503, "rate_limit_error", "connection limit reached");
+            response.headers.push(("retry-after".into(), "1".into()));
+            if write_all(&mut stream, &response.encode()).is_err() {
+                return;
+            }
+            // 先半关闭写向再有界排空剩余请求字节：Windows 在接收缓冲仍有未读数据时直接 close
+            // 会发 RST(10054)，把已写入的 503 一并丢弃；排空后正常 FIN，响应可送达。
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+            let mut sink = [0u8; 512];
+            for _ in 0..8 {
+                match std::io::Read::read(&mut stream, &mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    /// 单连接入口：按部署档施加读 / 写超时，再 peek 首行判别 HTTP/1.1 与前缀帧两通道。
     fn handle(&self, mut stream: TcpStream) -> Result<()> {
+        let (read, write) = self.config.socket_timeouts();
+        stream
+            .set_read_timeout(read)
+            .map_err(|e| FrameError::Internal(format!("serve read timeout: {e}")))?;
+        stream
+            .set_write_timeout(write)
+            .map_err(|e| FrameError::Internal(format!("serve write timeout: {e}")))?;
         if looks_http(&stream) {
             self.handle_http(&mut stream)
         } else {
@@ -927,15 +1002,40 @@ impl<S: InferenceService> TcpServer<S> {
     }
 
     /// 取服务锁并按通道选择流式 / 同步聚合产出；锁释放后再由各通道编码写回。
-    fn invoke(&self, req: &GenerateRequest, stream: bool) -> Result<Outcome> {
-        let mut service = lock_mutex(self.service.lock())?;
-        if stream {
-            let mut chunks = Vec::new();
-            service.stream(req, &mut |chunk| chunks.push(chunk))?;
-            Ok(Outcome::Stream(chunks))
-        } else {
-            let resp = service.generate(req)?;
-            Ok(Outcome::Sync(resp))
+    /// 配置请求超时时改由后台线程执行并限时等待：超时回 [`InvokeError::Timeout`]，
+    /// 后台调用自然结束后结果被丢弃（服务锁随后台线程持有一段时间，属预期背压）。
+    fn invoke(
+        &self,
+        req: &GenerateRequest,
+        stream: bool,
+    ) -> std::result::Result<Outcome, InvokeError> {
+        fn call<S: InferenceService>(
+            service: Arc<Mutex<S>>,
+            req: &GenerateRequest,
+            stream: bool,
+        ) -> Result<Outcome> {
+            let mut service = lock_mutex(service.lock())?;
+            if stream {
+                let mut chunks = Vec::new();
+                service.stream(req, &mut |chunk| chunks.push(chunk))?;
+                Ok(Outcome::Stream(chunks))
+            } else {
+                let resp = service.generate(req)?;
+                Ok(Outcome::Sync(resp))
+            }
+        }
+        let Some(limit) = self.config.request_timeout() else {
+            return call(Arc::clone(&self.service), req, stream).map_err(InvokeError::Service);
+        };
+        let service = Arc::clone(&self.service);
+        let req = req.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(call(service, &req, stream));
+        });
+        match rx.recv_timeout(limit) {
+            Ok(result) => result.map_err(InvokeError::Service),
+            Err(_) => Err(InvokeError::Timeout),
         }
     }
 
@@ -951,7 +1051,10 @@ impl<S: InferenceService> TcpServer<S> {
         }
         self.clamp_tokens(&mut req);
 
-        match self.invoke(&req, self.config.stream)? {
+        match self.invoke(&req, self.config.stream).map_err(|e| match e {
+            InvokeError::Timeout => FrameError::InvalidState("serve request timeout".into()),
+            InvokeError::Service(e) => e,
+        })? {
             Outcome::Stream(chunks) => {
                 for chunk in &chunks {
                     write_prefixed(stream, &chunk.encode())?;
@@ -1030,7 +1133,10 @@ impl<S: InferenceService> TcpServer<S> {
         match self.invoke(req, stream) {
             Ok(Outcome::Sync(resp)) => json_response(200, &wire.sync(&resp, &self.config.model)),
             Ok(Outcome::Stream(chunks)) => sse_response(&wire.frames(&chunks, &self.config.model)),
-            Err(e) => error_response(500, "internal_error", &e.to_string()),
+            Err(InvokeError::Timeout) => {
+                error_response(504, "timeout_error", "inference request timed out")
+            }
+            Err(InvokeError::Service(e)) => error_response(500, "internal_error", &e.to_string()),
         }
     }
 }
@@ -1210,7 +1316,7 @@ mod tests {
         TcpStream,
         TcpServer<EngineService>,
     ) {
-        let guard = NET_LOCK.lock().unwrap();
+        let guard = NET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let engine = test_engine();
         let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (client, server_stream) = loopback_pair();
@@ -1587,7 +1693,7 @@ mod tests {
     });
 
     llm::rstest!(serve_shipped_engine_responds_over_frame, [] {
-        let _guard = NET_LOCK.lock().unwrap();
+        let _guard = NET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let profile = ProfileConfig::load_shipped().expect("profile");
         let engine = Engine::assemble_engine(&profile).expect("shipped engine assembles");
         let config = ServeConfig {
@@ -1685,8 +1791,8 @@ mod tests {
     });
 
     /// 回环一发一收：客户端写请求读响应，服务端同步处理一条 HTTP 连接。
-    fn http_roundtrip(
-        server: &TcpServer<EngineService>,
+    fn http_roundtrip<S: InferenceService + 'static>(
+        server: &TcpServer<S>,
         streams: (TcpStream, TcpStream),
         request: Vec<u8>,
     ) -> HttpResponse {
@@ -2249,6 +2355,190 @@ mod tests {
         let service = EngineService::new(engine);
         assert_send::<EngineService>();
         let _ = service;
+    });
+
+    /// 慢服务夹具：固定延迟后产出一个 token，供请求超时与背压的可重复取证。
+    struct SlowService {
+        delay: std::time::Duration,
+    }
+
+    impl InferenceService for SlowService {
+        fn generate(&mut self, _req: &GenerateRequest) -> Result<GenerateResponse> {
+            std::thread::sleep(self.delay);
+            Ok(GenerateResponse {
+                request_id: 1,
+                tokens: vec![1],
+                text: "dog".into(),
+                finished: true,
+            })
+        }
+
+        fn stream(
+            &mut self,
+            _req: &GenerateRequest,
+            on_chunk: &mut dyn FnMut(StreamChunk),
+        ) -> Result<()> {
+            std::thread::sleep(self.delay);
+            on_chunk(StreamChunk {
+                request_id: 1,
+                token: 1,
+                text: "dog".into(),
+                finished: true,
+            });
+            Ok(())
+        }
+    }
+
+    llm::rstest!(serve_timeout_keys_parse_and_zero_disables, [] {
+        let table: Table = toml::from_str("read_timeout_ms = 0\nwrite_timeout_ms = 25\nrequest_timeout_ms = 1250\n")
+            .expect("timeout table");
+        let config = ServeConfig::from_table(&table).expect("timeout config");
+        assert_eq!(
+            (config.read_timeout_ms, config.write_timeout_ms, config.request_timeout_ms),
+            (0, 25, 1250)
+        );
+        assert_eq!(
+            config.socket_timeouts(),
+            (None, Some(std::time::Duration::from_millis(25)))
+        );
+        assert_eq!(
+            config.request_timeout(),
+            Some(std::time::Duration::from_millis(1250))
+        );
+        // 随仓档案三键齐备且均为非零默认（超时不再是缺失能力）。
+        let shipped = ServeConfig::load_shipped().expect("shipped serve");
+        assert!(shipped.read_timeout_ms > 0 && shipped.write_timeout_ms > 0);
+        assert!(shipped.request_timeout_ms > 0);
+        let bogus: Table = toml::from_str("bogus_timeout = 1\n").expect("bogus table");
+        assert!(ServeConfig::from_table(&bogus).is_err());
+    });
+
+    llm::rstest!(serve_read_timeout_closes_idle_connection, [] {
+        // 客户端保持连接但不发任何字节：50ms 读超时必须在协议探测后的读取处触发，
+        // 而不是让空转连接永久占用一个并发槽。
+        let (_guard, _client, server_stream, server) = loopback_server(ServeConfig {
+            port: 0,
+            read_timeout_ms: 50,
+            ..Default::default()
+        });
+        let start = std::time::Instant::now();
+        let err = server.handle(server_stream).expect_err("idle read times out");
+        let elapsed = start.elapsed();
+        assert!(elapsed >= std::time::Duration::from_millis(40), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        assert!(!err.to_string().is_empty());
+    });
+
+    llm::rstest!(http_request_timeout_returns_504, [] {
+        let _guard = NET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = TcpServer::bind(
+            ServeConfig {
+                stream: false,
+                port: 0,
+                request_timeout_ms: 50,
+                ..Default::default()
+            },
+            SlowService {
+                delay: std::time::Duration::from_millis(400),
+            },
+        )
+        .expect("server");
+        let resp = http_roundtrip(
+            &server,
+            loopback_pair(),
+            http_request(
+                "POST",
+                "/v1/completions",
+                None,
+                r#"{"prompt":"the dog","max_tokens":1}"#,
+            ),
+        );
+        assert_eq!(resp.status, 504);
+        assert!(body_text(&resp).contains("timeout_error"), "{}", body_text(&resp));
+    });
+
+    llm::rstest!(connection_limit_backpressure_returns_503, [] {
+        let (_guard, client, server_stream, server) = loopback_server(ServeConfig {
+            port: 0,
+            max_connections: 1,
+            ..Default::default()
+        });
+        let permit = server.limiter.acquire().expect("first permit");
+        assert!(server.limiter.acquire().is_err(), "second permit rejected");
+        let mut client = client;
+        let handle = std::thread::spawn(move || -> Result<HttpResponse> {
+            write_all(&mut client, &http_request("GET", "/health", None, ""))?;
+            read_http_response(&mut client)
+        });
+        server.reject_overloaded(server_stream);
+        let resp = handle.join().expect("join").expect("client");
+        assert_eq!(resp.status, 503);
+        assert_eq!(resp.header("retry-after"), Some("1"));
+        assert!(body_text(&resp).contains("rate_limit_error"));
+        drop(permit);
+        assert!(server.limiter.acquire().is_ok(), "permit returned on drop");
+    });
+
+    llm::rstest!(http_stress_latency_budget, [] {
+        // 压测门禁：8 线程 × 16 同步补全（共 128 请求，真实引擎 + 互斥服务端口），
+        // 全部 200 且 p99 < 1s；延迟分位数直接打印供台账归档。
+        let _guard = NET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let engine = test_engine();
+        let server = TcpServer::bind(
+            ServeConfig {
+                stream: false,
+                port: 0,
+                ..Default::default()
+            },
+            EngineService::new(engine),
+        )
+        .expect("server");
+        let server = &server;
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 16;
+        let mut latencies = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::with_capacity(PER_THREAD);
+                        for _ in 0..PER_THREAD {
+                            let start = std::time::Instant::now();
+                            let resp = http_roundtrip(
+                                server,
+                                loopback_pair(),
+                                http_request(
+                                    "POST",
+                                    "/v1/completions",
+                                    None,
+                                    r#"{"prompt":"the dog","max_tokens":2}"#,
+                                ),
+                            );
+                            assert_eq!(resp.status, 200);
+                            local.push(start.elapsed().as_micros());
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut all = Vec::new();
+            for handle in handles {
+                all.extend(handle.join().expect("worker"));
+            }
+            all
+        });
+        latencies.sort_unstable();
+        let p50 = latencies[latencies.len() / 2];
+        let p99 = latencies[latencies.len() * 99 / 100];
+        println!(
+            "[serve-stress] requests={} threads={} p50_us={} p99_us={} max_us={}",
+            latencies.len(),
+            THREADS,
+            p50,
+            p99,
+            latencies.last().copied().unwrap_or(0)
+        );
+        assert_eq!(latencies.len(), THREADS * PER_THREAD);
+        assert!(p99 < 1_000_000, "p99 regression: {p99}us");
     });
 
     llm::rstest!(shipped_serve_honors_llm_overlay, [] {

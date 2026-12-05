@@ -21,3 +21,9 @@ api_key = ""
 max_connections = 0
 # 对外模型标识：`GET /v1/models` 条目与补全响应的 `model` 字段。
 model = "llm"
+# 连接读超时（毫秒），含协议探测与请求读取；`0` 表示不超时。
+read_timeout_ms = 30000
+# 连接写超时（毫秒），含 JSON / SSE / 帧写回；`0` 表示不超时。
+write_timeout_ms = 30000
+# 单请求推理超时（毫秒），超时回 504；`0` 表示不超时。
+request_timeout_ms = 60000
