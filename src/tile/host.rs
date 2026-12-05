@@ -15,7 +15,7 @@ use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
 use crate::storage::Storage;
 use crate::tensor::TensorView;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 宿主（reference）lowering：DSL 描述 → 自描述字节码；目标框架固定 native。
 #[derive(Clone, Copy, Debug, Default)]
@@ -109,9 +109,7 @@ impl TileProgram {
                 },
             );
         }
-        for stmt in &self.kernel.stmts {
-            exec_stmt(stmt, &mut bufs)?;
-        }
+        exec_stmts(&self.kernel.stmts, &mut bufs)?;
         let mut outs = Vec::with_capacity(self.kernel.outputs.len());
         for binding in &self.kernel.outputs {
             let buf = bufs
@@ -129,6 +127,7 @@ impl TileProgram {
 }
 
 /// 宿主符号表缓冲：行主序 f32 + 形状（含 1 维，与 TileDim 直译一致）。
+#[derive(Clone)]
 struct TileBuf {
     dims: Vec<usize>,
     data: Vec<f32>,
@@ -138,6 +137,178 @@ impl TileBuf {
     fn numel(&self) -> usize {
         self.data.len()
     }
+}
+
+/// Parallel 并行执行模式：累加归约（body 对循环外缓冲的写全部为累加器）或顺序降级。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParMode {
+    /// 每线程私有缓冲跑一段迭代，退出后按 Sum 合并累加器（浮点加法重排，容差见对拍）。
+    Accumulate,
+    /// body 含非累加写（Clear / Copy / Reduce / 非 Add 覆盖写），顺序解释保持串行语义。
+    Sequential,
+}
+
+/// 判定 Parallel body 的并行模式：写集（Gemm c、Compute dst、Copy dst、Clear buf、
+/// Reduce dst）中落在循环外缓冲（不在 body 内 Alloc 集）的写，必须全部是累加器语义
+/// （Gemm 累加 c += a·b；Add 且 dst ∈ srcs 即 dst += src1），否则顺序降级。
+fn par_mode(body: &[TileStmt]) -> ParMode {
+    fn visit(stmts: &[TileStmt], body_allocs: &HashSet<String>) -> bool {
+        stmts.iter().all(|s| match s {
+            // Gemm c 为累加器语义（c += a·b），写循环外缓冲合法。
+            TileStmt::Gemm { .. } => true,
+            TileStmt::Compute { op, dst, srcs, .. } => {
+                body_allocs.contains(dst) || (*op == OpKind::Add && srcs.iter().any(|s| s == dst))
+            }
+            TileStmt::Copy { dst, .. } | TileStmt::Clear { buf: dst } => body_allocs.contains(dst),
+            TileStmt::Reduce { dst, .. } => body_allocs.contains(dst),
+            TileStmt::Parallel { body, .. } | TileStmt::Pipelined { body, .. } => {
+                visit(body, body_allocs)
+            }
+            TileStmt::Alloc { .. } => true,
+        })
+    }
+    if visit(body, &allocs_of(body)) {
+        ParMode::Accumulate
+    } else {
+        ParMode::Sequential
+    }
+}
+
+/// 语句序列（递归）内的 Alloc 名集。
+fn allocs_of(stmts: &[TileStmt]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    fn visit(stmts: &[TileStmt], set: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                TileStmt::Alloc { name, .. } => {
+                    set.insert(name.clone());
+                }
+                TileStmt::Parallel { body, .. } | TileStmt::Pipelined { body, .. } => {
+                    visit(body, set)
+                }
+                _ => {}
+            }
+        }
+    }
+    visit(stmts, &mut set);
+    set
+}
+
+/// body 写循环外缓冲的累加器名集（并行合并时按这些名字 Sum 汇总）。
+fn par_writes(body: &[TileStmt], allocs_before: &HashSet<String>) -> HashSet<String> {
+    let body_allocs = allocs_of(body);
+    let mut writes = HashSet::new();
+    fn visit(
+        stmts: &[TileStmt],
+        body_allocs: &HashSet<String>,
+        allocs_before: &HashSet<String>,
+        writes: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                TileStmt::Gemm { c, .. } => {
+                    if !body_allocs.contains(c) && allocs_before.contains(c) {
+                        writes.insert(c.clone());
+                    }
+                }
+                TileStmt::Compute { op, dst, srcs, .. } => {
+                    if !body_allocs.contains(dst)
+                        && *op == OpKind::Add
+                        && srcs.iter().any(|s| s == dst)
+                        && allocs_before.contains(dst)
+                    {
+                        writes.insert(dst.clone());
+                    }
+                }
+                TileStmt::Parallel { body, .. } | TileStmt::Pipelined { body, .. } => {
+                    visit(body, body_allocs, allocs_before, writes)
+                }
+                _ => {}
+            }
+        }
+    }
+    visit(body, &body_allocs, allocs_before, &mut writes);
+    writes
+}
+
+/// 语句序列执行：`Parallel` 先做并行性判定——累加归约模式走真实多线程（每线程私有
+/// 缓冲表跑一段迭代、退出后 Sum 合并累加器），否则顺序解释（与旧语义逐位一致）。
+/// 其它语句（含 `Pipelined`，软件流水注解仍只校验不加速）原样顺序执行。
+fn exec_stmts(stmts: &[TileStmt], bufs: &mut HashMap<String, TileBuf>) -> Result<()> {
+    let mut allocs_before: HashSet<String> = HashSet::new();
+    for stmt in stmts {
+        if let TileStmt::Parallel { range, body, .. } = stmt {
+            if par_mode(body) == ParMode::Accumulate {
+                exec_parallel(*range, body, bufs, &allocs_before)?;
+                continue;
+            }
+        }
+        if let TileStmt::Alloc { name, .. } = stmt {
+            allocs_before.insert(name.clone());
+        }
+        exec_stmt(stmt, bufs)?;
+    }
+    Ok(())
+}
+
+/// 累加归约并行执行：写集缓冲清零后（增量语义）按 range 分片给 N 个线程，每线程深拷贝
+/// 入环前缓冲表（循环外缓冲只读，body 不写——判定保证）跑自己的迭代段，退出后主线程
+/// 把各线程的累加器 Sum 合并。线程数取 min(range.len(), 逻辑核数, 8)。
+fn exec_parallel(
+    range: (usize, usize),
+    body: &[TileStmt],
+    bufs: &mut HashMap<String, TileBuf>,
+    allocs_before: &HashSet<String>,
+) -> Result<()> {
+    let writes = par_writes(body, allocs_before);
+    for name in &writes {
+        bufs.get_mut(name)
+            .ok_or_else(|| FrameError::InvalidState(format!("par write buf `{name}` absent")))?
+            .data
+            .fill(0.0);
+    }
+    let n = range.1.saturating_sub(range.0);
+    if n == 0 {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(2)
+        .min(n)
+        .min(8);
+    let parts = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let lo = range.0 + n * t / threads;
+            let hi = range.0 + n * (t + 1) / threads;
+            let outer = &*bufs;
+            handles.push(s.spawn(move || -> Result<HashMap<String, TileBuf>> {
+                let mut local = outer.clone();
+                for _ in lo..hi {
+                    for inner in body {
+                        exec_stmt(inner, &mut local)?;
+                    }
+                }
+                Ok(local)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("par worker panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for local in parts {
+        for name in &writes {
+            let acc = bufs.get_mut(name).expect("par write buf pre-checked");
+            let part = local
+                .get(name)
+                .ok_or_else(|| FrameError::InvalidState(format!("par part buf `{name}` absent")))?;
+            for (a, p) in acc.data.iter_mut().zip(part.data.iter()) {
+                *a += p;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 单条语句解释执行；缓冲表原地更新。
@@ -271,13 +442,18 @@ fn exec_stmt(stmt: &TileStmt, bufs: &mut HashMap<String, TileBuf>) -> Result<()>
 
 /// GEMM 形状推导：`a[m,k] · b[k,n] → c[m,n]`；rank 与内维不齐拒绝。
 fn gemm_shape(a: &TileBuf, b: &TileBuf) -> Result<(usize, usize, usize)> {
-    if a.dims.len() != 2 || b.dims.len() != 2 {
+    gemm_shape_dims(&a.dims, &b.dims)
+}
+
+/// GEMM 形状推导（dim 切片版）：宿主 / 设备映像后端共用。
+pub(crate) fn gemm_shape_dims(a: &[usize], b: &[usize]) -> Result<(usize, usize, usize)> {
+    if a.len() != 2 || b.len() != 2 {
         return Err(FrameError::InvalidState(
             "host tile gemm requires rank-2 operands".into(),
         ));
     }
-    let (m, k) = (a.dims[0], a.dims[1]);
-    let (k2, n) = (b.dims[0], b.dims[1]);
+    let (m, k) = (a[0], a[1]);
+    let (k2, n) = (b[0], b[1]);
     if k != k2 {
         return Err(FrameError::InvalidState(format!(
             "host tile gemm inner dim mismatch {k} != {k2}"
@@ -675,7 +851,7 @@ fn get_binding(bytes: &[u8], pos: &mut usize) -> Result<TileBinding> {
     )
 }
 
-fn encode_kernel(kernel: &TileKernel) -> Result<Vec<u8>> {
+pub(crate) fn encode_kernel(kernel: &TileKernel) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     put_str(&mut out, &kernel.name)?;
     put_dim(&mut out, kernel.grid)?;
@@ -696,7 +872,7 @@ fn encode_kernel(kernel: &TileKernel) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_kernel(blob: &[u8]) -> Result<TileKernel> {
+pub(crate) fn decode_kernel(blob: &[u8]) -> Result<TileKernel> {
     let mut pos = 0usize;
     let name = get_str(blob, &mut pos)?;
     let grid = get_dim(blob, &mut pos)?;
@@ -920,6 +1096,204 @@ mod tests {
         }
     });
 
+    crate::rstest!(parallel_reduction_matches_serial, [] {
+        // 6 轮 Gemm 累加走并行归约（每线程私有表跑一段、退出后 Sum 合并），
+        // 结果与串行 6·(a·b) 一致（浮点加法重排，容差 1e-5）。
+        let mut kernel = gemm_kernel();
+        kernel.stmts = vec![
+            TileStmt::Alloc {
+                name: "acc".into(),
+                level: MemLevel::Fragment,
+                dims: TileDim::checked(2, 4, 1).expect("dim"),
+                dtype: DType::F32,
+            },
+            TileStmt::Clear { buf: "acc".into() },
+            TileStmt::Parallel {
+                var: "i".into(),
+                range: (0, 6),
+                body: vec![TileStmt::Gemm {
+                    a: "a".into(),
+                    b: "b".into(),
+                    c: "acc".into(),
+                }],
+            },
+            TileStmt::Copy {
+                src: "acc".into(),
+                dst: "c".into(),
+                src_tile: TileDim::checked(2, 4, 1).expect("dim"),
+                dst_tile: TileDim::checked(2, 4, 1).expect("dim"),
+            },
+        ];
+        let a = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = vec![1.0f32, 0.0, 2.0, 1.0, 0.0, 3.0, 1.0, 2.0, 0.0, 1.0, 3.0, 2.0];
+        let mut expect = naive_matmul(&a, &b);
+        for v in expect.iter_mut() {
+            *v *= 6.0;
+        }
+        let compiled = ReferenceTileLowering.lower(&kernel).expect("lower");
+        let program = TileProgram::load(&compiled).expect("load");
+        let outs = program.run(&[view(2, 3, a), view(3, 4, b)]).expect("run");
+        let got = elems(&outs[0]);
+        for (g, e) in got.iter().zip(expect.iter()) {
+            assert!((g - e).abs() < 1e-5, "par accum {g} != {e}");
+        }
+    });
+
+    crate::rstest!(parallel_sequential_fallback_body_clear, [] {
+        // body 内 Clear 写循环外缓冲（非累加器）→ 判定 Sequential，串行解释逐位一致。
+        let mut kernel = gemm_kernel();
+        kernel.stmts = vec![
+            TileStmt::Alloc {
+                name: "acc".into(),
+                level: MemLevel::Fragment,
+                dims: TileDim::checked(2, 4, 1).expect("dim"),
+                dtype: DType::F32,
+            },
+            TileStmt::Clear { buf: "acc".into() },
+            TileStmt::Parallel {
+                var: "i".into(),
+                range: (0, 3),
+                body: vec![
+                    TileStmt::Clear { buf: "acc".into() },
+                    TileStmt::Gemm {
+                        a: "a".into(),
+                        b: "b".into(),
+                        c: "acc".into(),
+                    },
+                ],
+            },
+            TileStmt::Copy {
+                src: "acc".into(),
+                dst: "c".into(),
+                src_tile: TileDim::checked(2, 4, 1).expect("dim"),
+                dst_tile: TileDim::checked(2, 4, 1).expect("dim"),
+            },
+        ];
+        let a = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = vec![1.0f32, 0.0, 2.0, 1.0, 0.0, 3.0, 1.0, 2.0, 0.0, 1.0, 3.0, 2.0];
+        let compiled = ReferenceTileLowering.lower(&kernel).expect("lower");
+        let program = TileProgram::load(&compiled).expect("load");
+        let outs = program.run(&[view(2, 3, a.clone()), view(3, 4, b.clone())]).expect("run");
+        let got = elems(&outs[0]);
+        for (g, e) in got.iter().zip(naive_matmul(&a, &b).iter()) {
+            assert!((g - e).abs() < 1e-5, "serial fallback {g} != {e}");
+        }
+    });
+
+    crate::rstest!(parallel_add_accumulate_matches_serial, [] {
+        // Gemm 累加 + Add 累加（dst ∈ srcs）混合 body：四轮 (acc += a·b; acc += x)，
+        // 并行归约后与串行一致。
+        let mut kernel = gemm_kernel();
+        kernel.stmts = vec![
+            TileStmt::Alloc {
+                name: "acc".into(),
+                level: MemLevel::Fragment,
+                dims: TileDim::checked(2, 4, 1).expect("dim"),
+                dtype: DType::F32,
+            },
+            TileStmt::Alloc {
+                name: "x".into(),
+                level: MemLevel::Fragment,
+                dims: TileDim::checked(2, 4, 1).expect("dim"),
+                dtype: DType::F32,
+            },
+            TileStmt::Clear { buf: "acc".into() },
+            TileStmt::Clear { buf: "x".into() },
+            TileStmt::Copy {
+                src: "a".into(),
+                dst: "x".into(),
+                src_tile: TileDim::scalar(2),
+                dst_tile: TileDim::scalar(2),
+            },
+            TileStmt::Parallel {
+                var: "i".into(),
+                range: (0, 4),
+                body: vec![
+                    TileStmt::Gemm {
+                        a: "a".into(),
+                        b: "b".into(),
+                        c: "acc".into(),
+                    },
+                    TileStmt::Compute {
+                        op: OpKind::Add,
+                        dst: "acc".into(),
+                        srcs: vec!["acc".into(), "x".into()],
+                    },
+                ],
+            },
+            TileStmt::Copy {
+                src: "acc".into(),
+                dst: "c".into(),
+                src_tile: TileDim::checked(2, 4, 1).expect("dim"),
+                dst_tile: TileDim::checked(2, 4, 1).expect("dim"),
+            },
+        ];
+        let a = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = vec![1.0f32, 0.0, 2.0, 1.0, 0.0, 3.0, 1.0, 2.0, 0.0, 1.0, 3.0, 2.0];
+        // Add 的 x 行主序前缀取 a 前 2 元素（scalar(2) tile，x 为 [2,4] 零初值）。
+        let expect: Vec<f32> = naive_matmul(&a, &b)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| 4.0 * (v + if i == 0 { 1.0 } else if i == 1 { 2.0 } else { 0.0 }))
+            .collect();
+        let compiled = ReferenceTileLowering.lower(&kernel).expect("lower");
+        let program = TileProgram::load(&compiled).expect("load");
+        let outs = program.run(&[view(2, 3, a), view(3, 4, b)]).expect("run");
+        let got = elems(&outs[0]);
+        for (g, e) in got.iter().zip(expect.iter()) {
+            assert!((g - e).abs() < 1e-4, "add accum {g} != {e}");
+        }
+    });
+
+    crate::rstest!(par_mode_classifies, [] {
+        use crate::tile::desc::MemLevel;
+        use crate::tile::dsl::ReduceKind;
+        use crate::tile::host::{par_mode, ParMode};
+        let gemm_body = vec![TileStmt::Gemm {
+            a: "a".into(),
+            b: "b".into(),
+            c: "acc".into(),
+        }];
+        assert_eq!(par_mode(&gemm_body), ParMode::Accumulate);
+        let add_body = vec![TileStmt::Compute {
+            op: OpKind::Add,
+            dst: "acc".into(),
+            srcs: vec!["acc".into(), "x".into()],
+        }];
+        assert_eq!(par_mode(&add_body), ParMode::Accumulate);
+        let clear_body = vec![TileStmt::Clear { buf: "acc".into() }];
+        assert_eq!(par_mode(&clear_body), ParMode::Sequential);
+        let copy_body = vec![TileStmt::Copy {
+            src: "a".into(),
+            dst: "acc".into(),
+            src_tile: TileDim::scalar(1),
+            dst_tile: TileDim::scalar(1),
+        }];
+        assert_eq!(par_mode(&copy_body), ParMode::Sequential);
+        // body 内 Alloc 的缓冲写不受限。
+        let priv_body = vec![
+            TileStmt::Alloc {
+                name: "t".into(),
+                level: MemLevel::Fragment,
+                dims: TileDim::scalar(1),
+                dtype: DType::F32,
+            },
+            TileStmt::Compute {
+                op: OpKind::Silu,
+                dst: "t".into(),
+                srcs: vec!["a".into()],
+            },
+        ];
+        assert_eq!(par_mode(&priv_body), ParMode::Accumulate);
+        // Reduce 写循环外 → 顺序。
+        let reduce_body = vec![TileStmt::Reduce {
+            dst: "acc".into(),
+            dim: 1,
+            kind: ReduceKind::Sum,
+        }];
+        assert_eq!(par_mode(&reduce_body), ParMode::Sequential);
+    });
+
     crate::rstest!(reduce_along_axis_matches_naive, [] {
         let x = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]; // 2×3 行主序
         let mut sum_dim1 = gemm_kernel();
@@ -1028,4 +1402,95 @@ mod tests {
         assert!(program.run(&[view(2, 3, vec![1.0f32; 6])]).is_err());
         assert!(program.run(&[]).is_err());
     });
+
+    // 基准（--ignored，手动取证）：Parallel 累加归约真实多线程 vs Pipelined 顺序解释
+    // 吞吐对照。`cargo test --release --lib tile::host::tests::bench_parallel_accumulate
+    // -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_parallel_accumulate() {
+        use std::time::Instant;
+        let (m, k, n, iters) = (64usize, 128, 64, 64usize);
+        let a: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.01).sin()).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.02).cos()).collect();
+        let mk = |par: bool| {
+            let mut kernel = gemm_kernel();
+            kernel.inputs = vec![
+                binding("a", m, k, MemLevel::Shared),
+                binding("b", k, n, MemLevel::Shared),
+            ];
+            kernel.outputs = vec![binding("c", m, n, MemLevel::Shared)];
+            kernel.stmts = vec![
+                TileStmt::Alloc {
+                    name: "acc".into(),
+                    level: MemLevel::Fragment,
+                    dims: TileDim::checked(m, n, 1).expect("dim"),
+                    dtype: DType::F32,
+                },
+                TileStmt::Clear { buf: "acc".into() },
+                if par {
+                    TileStmt::Parallel {
+                        var: "i".into(),
+                        range: (0, iters),
+                        body: vec![TileStmt::Gemm {
+                            a: "a".into(),
+                            b: "b".into(),
+                            c: "acc".into(),
+                        }],
+                    }
+                } else {
+                    // 顺序对照：Pipelined 保持顺序解释（流水注解只校验不加速）。
+                    TileStmt::Pipelined {
+                        var: "i".into(),
+                        range: (0, iters),
+                        stages: 1,
+                        body: vec![TileStmt::Gemm {
+                            a: "a".into(),
+                            b: "b".into(),
+                            c: "acc".into(),
+                        }],
+                    }
+                },
+                TileStmt::Copy {
+                    src: "acc".into(),
+                    dst: "c".into(),
+                    src_tile: TileDim::checked(m, n, 1).expect("dim"),
+                    dst_tile: TileDim::checked(m, n, 1).expect("dim"),
+                },
+            ];
+            let compiled = ReferenceTileLowering.lower(&kernel).expect("lower");
+            let program = TileProgram::load(&compiled).expect("load");
+            let av = view(m, k, a.clone());
+            let bv = view(k, n, b.clone());
+            let t0 = Instant::now();
+            let outs = program.run(&[av, bv]).expect("run");
+            let elapsed = t0.elapsed();
+            let got = elems(&outs[0]);
+            (elapsed, got)
+        };
+        let rounds = 5;
+        let mut par_total = std::time::Duration::ZERO;
+        let mut ser_total = std::time::Duration::ZERO;
+        let mut par_out = Vec::new();
+        for _ in 0..rounds {
+            let (t, o) = mk(true);
+            par_total += t;
+            par_out = o;
+        }
+        let mut ser_out = Vec::new();
+        for _ in 0..rounds {
+            let (t, o) = mk(false);
+            ser_total += t;
+            ser_out = o;
+        }
+        for (p, s) in par_out.iter().zip(ser_out.iter()) {
+            assert!((p - s).abs() < 1e-3, "par/ser mismatch {p} vs {s}");
+        }
+        eprintln!(
+            "[par-accumulate] shape {m}x{k}x{n} iters={iters} rounds={rounds} parallel {:.2} ms/run serial {:.2} ms/run ratio {:.2}x",
+            par_total.as_secs_f64() * 1e3 / rounds as f64,
+            ser_total.as_secs_f64() * 1e3 / rounds as f64,
+            ser_total.as_secs_f64() / par_total.as_secs_f64()
+        );
+    }
 }

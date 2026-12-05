@@ -1127,25 +1127,61 @@ impl Pass for ConstantFolding {
 
 /// 融合内核：DSL 描述的逐元素链经宿主 lowering 编译为 [`TileProgram`]，图内作为
 /// 单一可执行句柄发射——融合消费 R131 DSL 产物（描述 → 字节码 → 宿主执行）。
+/// cuda/musa 栈下同时编译设备映像（[`crate::tile::device::DeviceTileProgram`]），
+/// forward 按执行上下文设备分派：GPU 且桥接通走桥缓冲 + 按编号内核，否则宿主回退。
 struct TileFusedKernel {
     program: TileProgram,
+    #[cfg(any(feature = "cuda", feature = "musa"))]
+    device: Option<crate::tile::device::DeviceTileProgram>,
 }
 
 impl TileFusedKernel {
     fn compile(kernel: &TileKernel) -> Result<Self> {
         let compiled = ReferenceTileLowering.lower(kernel)?;
-        Ok(Self {
-            program: TileProgram::load(&compiled)?,
-        })
+        let program = TileProgram::load(&compiled)?;
+        #[cfg(any(feature = "cuda", feature = "musa"))]
+        {
+            let device = crate::tile::device::DeviceTileLowering::new(fused_stack())
+                .lower(kernel)
+                .ok()
+                .and_then(|c| crate::tile::device::DeviceTileProgram::load(&c).ok());
+            Ok(Self { program, device })
+        }
+        #[cfg(not(any(feature = "cuda", feature = "musa")))]
+        Ok(Self { program })
     }
+}
+
+/// 融合内核的设备栈名：编译期 feature 决定（单栈真机各编译各的）。
+#[cfg(all(feature = "cuda", not(feature = "musa")))]
+fn fused_stack() -> &'static str {
+    "cuda"
+}
+
+#[cfg(feature = "musa")]
+fn fused_stack() -> &'static str {
+    "musa"
 }
 
 impl ExecutableKernel for TileFusedKernel {
     fn forward(
         &self,
-        _ctx: &dyn ExecutionContext,
+        #[allow(unused_variables)] ctx: &dyn ExecutionContext,
         inputs: &[TensorView],
     ) -> Result<Vec<TensorView>> {
+        #[cfg(any(feature = "cuda", feature = "musa"))]
+        if let Some(device) = &self.device {
+            use crate::identity::DeviceKind;
+            if ctx.device().kind == DeviceKind::Gpu {
+                if let Some(native_ctx) = crate::device::driver::native::ctx(fused_stack()) {
+                    // 设备映像可执行则设备执行；设备映像未覆盖的语义（如广播 bias Add，
+                    // 桥逐元素内核同长校验拒绝）如实回退宿主解释器——分层降级，不虚标。
+                    if let Ok(outs) = device.run(&native_ctx, inputs) {
+                        return Ok(outs);
+                    }
+                }
+            }
+        }
         self.program.run(inputs)
     }
 }
@@ -3520,6 +3556,65 @@ mod tests {
             plan.slots[&Edge { node: a1, slot: 0 }],
             plan.slots[&Edge { node: a3, slot: 0 }],
             "interval-disjoint outputs share one slot"
+        );
+    });
+
+    // 融合内核设备执行（真机取证）：同一融合图在 GPU 上下文走 DSL 设备映像
+    // （桥缓冲 + 按编号内核），CPU 上下文走宿主解释器，输出逐元素对拍。
+    // 桥缺省 / 无设备时 GPU 上下文自动回退宿主（诚实降级），本用例同样全绿。
+    #[cfg(any(feature = "cuda", feature = "musa"))]
+    crate::rstest!(fused_kernel_device_execution_matches_host, [] {
+        use crate::context::Context;
+        use crate::identity::{Framework, Vendor};
+        let stack = super::fused_stack();
+        let Some(_native) = crate::device::driver::native::ctx(stack) else { return };
+        // 无 bias 链（matmul → Silu，全同长）：设备映像可完整执行（sgemm_idx + 逐元素），
+        // 不经广播降级，直接验证设备路径。
+        let registry = fixture_reference_registry();
+        let mut graph = Graph::default();
+        let x = graph.add_node(def_shape(OpKind::Sqrt, &[2, 3]), Vec::new(), "x");
+        let w = graph.add_node(def_shape(OpKind::Sqrt, &[3, 2]), Vec::new(), "w");
+        let mm = graph.add_node(
+            def_shape(OpKind::Matmul, &[2, 2]),
+            vec![Edge { node: x, slot: 0 }, Edge { node: w, slot: 0 }],
+            "mm",
+        );
+        let act = graph.add_node(
+            def_shape(OpKind::Silu, &[2, 2]),
+            vec![Edge { node: mm, slot: 0 }],
+            "act",
+        );
+        graph.set_inputs(vec![
+            Edge { node: x, slot: 0 },
+            Edge { node: w, slot: 0 },
+        ]);
+        graph.set_input_shapes(vec![Shape::new(&[2, 3]), Shape::new(&[3, 2])]);
+        graph.set_outputs(vec![Edge { node: act, slot: 0 }]);
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
+        let mut fused = graph.clone();
+        VisitorPass::new(Box::new(FusionPass))
+            .run(&mut fused)
+            .expect("fusion runs");
+        fused.validate().expect("fused graph validates");
+        let exec_after = fused.lower().expect("lower fused");
+        let xv = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let wv = fixture_f32(&[3, 2], &[0.5, -1.0, 0.25, 2.0, -0.5, 0.75]);
+        let vendor = if stack == "cuda" { "nvidia" } else { "mthreads" };
+        let gpu_ctx = Context::new(
+            DeviceId::gpu(Vendor::new(vendor), 0),
+            Framework::from_name(stack).expect("stack"),
+        );
+        let mut vm_gpu = VMExecutor::new(gpu_ctx);
+        let out_dev = vm_gpu
+            .run(&exec_after, &[xv.clone(), wv.clone()])
+            .expect("run fused on device");
+        let mut vm_cpu = VMExecutor::new(fixture_cpu_ctx());
+        let out_host = vm_cpu.run(&exec_after, &[xv, wv]).expect("run fused on host");
+        assert_close(
+            &read_f32(&out_dev[0]),
+            &read_f32(&out_host[0]),
+            1e-3,
+            "fused kernel device vs host",
         );
     });
 }

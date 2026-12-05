@@ -1107,6 +1107,8 @@ pub(crate) mod native {
         pub(crate) FnFree = fn(i64) -> i32;
         pub(crate) FnUpload = fn(i64, *const u8, usize) -> i32;
         pub(crate) FnDownload = fn(i64, *mut u8, usize) -> i32;
+        pub(crate) FnElemwise = fn(i32, i64, i64, i64, i64) -> i32;
+        pub(crate) FnFill = fn(i64, f32, i64) -> i32;
         pub(crate) FnGemm<T> = fn(i32, i32, i32, *const T, *const T, *mut T) -> i32;
     }
 
@@ -1161,6 +1163,8 @@ pub(crate) mod native {
             free: FnFree = b"llm_free\0",
             upload: FnUpload = b"llm_upload\0",
             download: FnDownload = b"llm_download\0",
+            elemwise: FnElemwise = b"llm_elemwise_f32\0",
+            fill: FnFill = b"llm_fill_f32\0",
         ]
     }
 
@@ -1732,6 +1736,26 @@ pub(crate) mod native {
                 // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，长度按半精度 2 字节/元素由调用方保证。
                 let rc = ffi!(f, m as i32, n as i32, k as i32, a, b, c);
                 Self::checked(rc, "hgemm_idx")
+            }
+
+            /// 桥调用网关：逐元素算子（设备索引版）。op 码与桥内核 elem_op 对齐：
+            /// 1=silu 2=gelu 3=softplus 4=sigmoid 5=heavy_tail 6=sqrt 7=recip（一元）；
+            /// 8=add 9=sub 10=mul 11=maximum 12=clamp_max 13=copy（二元）；一元 op 传 b=-1。
+            pub fn elemwise_f32(&self, op: i32, n: usize, a: i64, b: i64, c: i64) -> Result<()> {
+                let f = self.elemwise.ok_or_else(|| {
+                    FrameError::InvalidState("native: llm_elemwise_f32 absent".into())
+                })?;
+                let rc = ffi!(f, op, a, b, c, n as i64);
+                Self::checked(rc, "elemwise_f32")
+            }
+
+            /// 桥调用网关：常数填充（设备索引版），c 缓冲前 n 个 f32 写入 val。
+            pub fn fill_f32(&self, c: i64, val: f32, n: usize) -> Result<()> {
+                let f = self.fill.ok_or_else(|| {
+                    FrameError::InvalidState("native: llm_fill_f32 absent".into())
+                })?;
+                let rc = ffi!(f, c, val, n as i64);
+                Self::checked(rc, "fill_f32")
             }
 
             /// 桥调用网关：逐行 softmax，`x` / `out` 等长且为 `rows · d`。

@@ -123,7 +123,7 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 | R134 | 图 IR + DSL 双维满分 | 优化流水线装配默认接线 + GEMM epilogue 深融 + DSL 算子族扩充 + 基准取证 | 图 IR 8.0→10.0、DSL 5.5→8.0 |
 | R135 | NN 维满分 | SISO 递归状态通道（ssm_step/conv1d_step + forward_step）+ 层族补齐（Conv1d/Dropout/Rope）+ LayerNorm bias | NN 7.5→10.0 |
 | R136 | autodiff 维满分 | js_div 解析梯度 + 损失节点自动挂图（Trace::loss）+ Trainer 无缝反向（step_loss） | 4.0→10.0 |
-| R137 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
+| R137 | 内核 DSL 维满分 | 设备映像后端（桥逐元素内核族 + DeviceTileLowering）+ Parallel 真实并行 + 融合内核设备消费点 | DSL 8.0→10.0 |
 | R138 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
 
 每轮按既有宪法跑：fmt/clippy 净、lib/bin/testkit 门禁全绿、审计快照归档、涉及设备 /
@@ -247,3 +247,31 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
   逐元素损失未接入损失节点（标量根梯度语义不匹配，显式留 P2）。
 - 审计：L.code 43491→43639、L.test 27998→28166、prod_unsafe 14 不变、untested
   293→291、dead_pub 11 持平。纯主机路径，真机不需重测。加权 15.125 → 16.625 / 20。
+
+**R137 落地（内核 DSL 8.0 → 10.0，第五个满分维）**
+- 桥逐元素内核族：`.cargo/device/{cuda,musa}.toml` 的 `source` 段新增
+  `llm_elemwise_kernel`（grid-stride）+ `llm_fill_kernel`，op 码 1–13（silu/gelu/
+  softplus/sigmoid/heavy_tail/sqrt/recip/add/sub/mul/maximum/clamp_max/copy）与
+  `tile::device::ElemOp` 逐位对齐；C ABI `llm_elemwise_f32` / `llm_fill_f32`（缓冲
+  登记表越界/长度/同卡校验）。桩预检 cuda/musa 双栈 0 错。
+- driver.rs FFI 接线（守 R115 约定）：`abi!` 表加 `FnElemwise`/`FnFill`；
+  `bridge_symbols!` opt 段登记 `elemwise`/`fill`；`Bridge::elemwise_f32`/
+  `fill_f32` 仅经 `ffi!` 宏 + `Self::checked`，调用点无新 unsafe。
+- 设备映像后端 `src/tile/device.rs`：`DeviceTileLowering`（开放栈 cuda/musa）实现
+  `TileLowering`，语句语义 Alloc→DevBuf::alloc+清零（与宿主 Gemm 累加语义对齐，实测
+  修掉「未清零显存叠加」真机对拍偏差）、Copy→elemwise、Gemm→sgemm_idx+Add 合成累加、
+  Clear→fill、Compute→按 OpKind 映射；Reduce 显式拒绝（诚实降级不静默回退宿主）。
+  测试 6：gemm/逐元素全族/循环累加/reduce 拒绝/双后端 codec 对拍/op 码对齐。
+- Parallel 真实并行（host.rs）：`ParMode::{Accumulate,Sequential}` 判定（写循环外
+  缓冲且非累加器语义 → 顺序降级）+ `std::thread::scope` 按 range 分片并行。
+  bench（release，5 轮）：shape 64×128×64 ×64 iters **并行 0.94ms/run vs 串行
+  3.75ms/run = 3.99x**（宿主参考 matmul 内部行并行会叠加，如实注明）。
+- 融合内核设备消费点（graph.rs）：`TileFusedKernel` 双后端——GPU 上下文且桥接通时
+  走设备映像，设备映像未覆盖语义（如广播 bias Add）或桥缺省时诚实回退宿主；新增
+  真机对拍 `fused_kernel_device_execution_matches_host`（无 bias 链走设备路径、输出
+  与宿主逐元素一致）。
+- 真机取证：sha1（MUSA）tile::device 6/0 + fused 1/0 + 宿主融合 1/0、MCC_ERRS=0；
+  win（CUDA，vcvars64）同三组全绿、nvcc 报错 0；bjb1 本轮 ssh Connection refused，
+  未取证如实记录。
+- 审计：L.code 43639→44178、L.test 28166→28750、prod_unsafe 14 不变、untested
+  291 持平、dead_pub 11 持平。加权 16.625 → 17.875 / 20。

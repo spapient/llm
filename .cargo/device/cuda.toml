@@ -485,6 +485,94 @@ LLM_EXPORT int llm_mmq_idx(int family, int m, int n, int k, int bl, int bb,
     return mmq_launch(family, m, n, k, bl, bb, da, dw, dc);
 }
 
+// ── 逐元素内核族（DSL 设备映像后端）：op 码与 Rust 侧 tile::device::ElemOp 对齐 ──
+// 1=silu 2=gelu 3=softplus 4=sigmoid 5=heavy_tail 6=sqrt 7=recip（一元，忽略 b）；
+// 8=add 9=sub 10=mul 11=maximum 12=clamp_max 13=copy。数学与 reference 标量族一致。
+__device__ inline float elem_op(int op, float x, float y) {
+    switch (op) {
+        case 1: return x / (1.0f + expf(-x));
+        case 2: return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
+        case 3: return log1pf(expf(x));
+        case 4: return 1.0f / (1.0f + expf(-x));
+        case 5: return x >= 0.0f ? 1.0f + x : 1.0f / (1.0f - x);
+        case 6: return sqrtf(x);
+        case 7: return 1.0f / x;
+        case 8: return x + y;
+        case 9: return x - y;
+        case 10: return x * y;
+        case 11: return fmaxf(x, y);
+        case 12: return fminf(x, y);
+        default: return x;
+    }
+}
+
+__global__ void llm_elemwise_kernel(int op, const float* a, const float* b, float* c, long long n) {
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long)gridDim.x * blockDim.x) {
+        c[i] = elem_op(op, a[i], b ? b[i] : 0.0f);
+    }
+}
+
+static int elemwise_launch(int op, long long a_idx, long long b_idx, long long c_idx, long long n) {
+    const float *da = nullptr, *db = nullptr;
+    float* dc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(buf_mtx);
+        if (a_idx < 0 || c_idx < 0 || n <= 0) return -1;
+        size_t ai = (size_t)a_idx, ci = (size_t)c_idx;
+        if (ai >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+        if (!buf_reg[ai].ptr || !buf_reg[ci].ptr) return -1;
+        if (buf_reg[ai].len < (size_t)n * 4 || buf_reg[ci].len < (size_t)n * 4) return -1;
+        if (b_idx >= 0) {
+            size_t bi = (size_t)b_idx;
+            if (bi >= buf_reg.size() || !buf_reg[bi].ptr) return -1;
+            if (buf_reg[bi].len < (size_t)n * 4) return -1;
+            db = reinterpret_cast<const float*>(buf_reg[bi].ptr);
+        }
+        // 三缓冲须同在本线程所绑的卡。
+        if (buf_reg[ai].dev != cur_dev || buf_reg[ci].dev != cur_dev) return -1;
+        if (db && buf_reg[(size_t)b_idx].dev != cur_dev) return -1;
+        da = reinterpret_cast<const float*>(buf_reg[ai].ptr);
+        dc = reinterpret_cast<float*>(buf_reg[ci].ptr);
+    }
+    const int block = 256;
+    const long long want = (n + block - 1) / block;
+    const int grid = (int)(want < 1 ? 1 : want > 65535 ? 65535 : want);
+    llm_elemwise_kernel<<<grid, block>>>(op, da, db, dc, n);
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+// 逐元素算子（设备索引版）：a/b/c 为登记表索引；一元 op 传 b_idx=-1。越界/长度不足 -1，
+// 内核发射失败 -3。数学逐元素与 Rust reference 一致，误差在 f32 舍入级。
+LLM_EXPORT int llm_elemwise_f32(int op, long long a_idx, long long b_idx, long long c_idx, long long n) {
+    return elemwise_launch(op, a_idx, b_idx, c_idx, n);
+}
+
+__global__ void llm_fill_kernel(float* c, float val, long long n) {
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long)gridDim.x * blockDim.x) {
+        c[i] = val;
+    }
+}
+
+// 常数填充（设备索引版）：c 缓冲写入 val，长度 n 个 f32。
+LLM_EXPORT int llm_fill_f32(long long c_idx, float val, long long n) {
+    float* dc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(buf_mtx);
+        if (c_idx < 0 || n <= 0) return -1;
+        size_t ci = (size_t)c_idx;
+        if (ci >= buf_reg.size() || !buf_reg[ci].ptr) return -1;
+        if (buf_reg[ci].len < (size_t)n * 4 || buf_reg[ci].dev != cur_dev) return -1;
+        dc = reinterpret_cast<float*>(buf_reg[ci].ptr);
+    }
+    const int block = 256;
+    const long long want = (n + block - 1) / block;
+    const int grid = (int)(want < 1 ? 1 : want > 65535 ? 65535 : want);
+    llm_fill_kernel<<<grid, block>>>(dc, val, n);
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
 '''
 
 [meta]
