@@ -72,6 +72,44 @@ macro_rules! stateless_layer {
     };
 }
 
+/// 双输入（`x` + 权重）前向对：无状态 `forward_one` 与追踪版 `forward_one_tracked` 共用模板。
+macro_rules! dual_input_forward {
+    ($op:expr, $label:expr) => {
+        fn forward_one(
+            &self,
+            ctx: &dyn ExecutionContext,
+            registry: &dyn KernelRunner,
+            x: &TensorView,
+        ) -> Result<TensorView> {
+            run_one(
+                ctx,
+                registry,
+                $op,
+                &[x.clone(), self.weight().tensor().clone()],
+                $label,
+            )
+        }
+
+        fn forward_one_tracked(
+            &self,
+            ctx: &dyn ExecutionContext,
+            registry: &dyn KernelRegistry,
+            recorder: &mut dyn Recorder,
+            x: &TensorView,
+            x_edge: Edge,
+        ) -> Result<(TensorView, Edge)> {
+            let w_edge = recorder.record_leaf(self.weight());
+            recorder.apply(
+                ctx,
+                registry,
+                $op,
+                &[x.clone(), self.weight().tensor().clone()],
+                &[x_edge, w_edge],
+            )
+        }
+    };
+}
+
 /// 权重 + `eps` 归一化族：存储持单权重，`eps` 进属性表；前向 `(x, weight)` 喂对应归一化算子。
 macro_rules! norm_layer {
     ($struct:ident, $doc:expr, $kind:expr, $op:expr, $label:expr) => {
@@ -115,38 +153,7 @@ macro_rules! norm_layer {
                 Some(&self.attrs)
             }
 
-            fn forward_one(
-                &self,
-                ctx: &dyn ExecutionContext,
-                registry: &dyn KernelRunner,
-                x: &TensorView,
-            ) -> Result<TensorView> {
-                run_one(
-                    ctx,
-                    registry,
-                    $op,
-                    &[x.clone(), self.weight().tensor().clone()],
-                    $label,
-                )
-            }
-
-            fn forward_one_tracked(
-                &self,
-                ctx: &dyn ExecutionContext,
-                registry: &dyn KernelRegistry,
-                recorder: &mut dyn Recorder,
-                x: &TensorView,
-                x_edge: Edge,
-            ) -> Result<(TensorView, Edge)> {
-                let w_edge = recorder.record_leaf(self.weight());
-                recorder.apply(
-                    ctx,
-                    registry,
-                    $op,
-                    &[x.clone(), self.weight().tensor().clone()],
-                    &[x_edge, w_edge],
-                )
-            }
+            dual_input_forward!($op, $label);
         }
 
         leaf_store!($struct);
@@ -362,38 +369,7 @@ impl Layer for Embedding {
         LayerKind::Embedding
     }
 
-    fn forward_one(
-        &self,
-        ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRunner,
-        ids: &TensorView,
-    ) -> Result<TensorView> {
-        run_one(
-            ctx,
-            registry,
-            OpKind::Embedding,
-            &[ids.clone(), self.weight().tensor().clone()],
-            "embedding",
-        )
-    }
-
-    fn forward_one_tracked(
-        &self,
-        ctx: &dyn ExecutionContext,
-        registry: &dyn KernelRegistry,
-        recorder: &mut dyn Recorder,
-        ids: &TensorView,
-        ids_edge: Edge,
-    ) -> Result<(TensorView, Edge)> {
-        let w_edge = recorder.record_leaf(self.weight());
-        recorder.apply(
-            ctx,
-            registry,
-            OpKind::Embedding,
-            &[ids.clone(), self.weight().tensor().clone()],
-            &[ids_edge, w_edge],
-        )
-    }
+    dual_input_forward!(OpKind::Embedding, "embedding");
 }
 
 leaf_store!(Embedding);
