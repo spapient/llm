@@ -1039,6 +1039,22 @@
       "parity": "hgemm_resident_parity f16 vs f32 oracle 容差 5e-2 ×8 轮；win/A3000 通过（2 形状）",
       "regression": "win 桥四件套全过（hgemm 无状态/resident/sharded/linear），sgemm_idx 无回归",
       "pending": "nmb2/sha1 云主机断连（seetacloud 拒连），恢复后补 musa 对拍与 f16 常驻基准"
+    },
+    "p2_musa_sync_floor_forensics": {
+      "date": "2026-12-05",
+      "method": "LLM_BRIDGE_TIMING 桥侧分段计时（sha1 真机临时插桩，已回滚）",
+      "findings": {
+        "upload_16KB": "~20us",
+        "sgemm_m1": "~33us",
+        "download_16KB": "~988us (94%)",
+        "fit": "~1ms 固定 + ~1.4GB/s 带宽（84B~100us / 16KB~988us / 4MB~4ms）"
+      },
+      "experiments": {
+        "E3_pin": "无效（16KB 仍 988us）",
+        "E2_async_stream": "与裸 memcpy 同成本"
+      },
+      "conclusion": "固定成本在 MUSA 驱动 DMA 引擎深层，桥侧不可消；f16 常驻对固定区间无收益；剩余路线=sha1 单 token 转流水并行或接受地板",
+      "pending": "nmb2 断连，f16 常驻 nmb2 对拍/基准待补"
     }
   }
 }
