@@ -1,6 +1,6 @@
 # 权重常驻显存 · 内核层绑定契约设计（Weight-Resident Kernel）
 
-状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5（f16 常驻）与 P2（桥侧异步流/设备侧归约）待做。
+状态：W-1/W-2/W-3/W-4 已落地并双机真机测数（`942f7a9`+`73ab561`+`baf7a81`，见 §6 实测）；P1 已落地（`f12b821`+`ae727d5`，见 §6.3）；W-3 生产链路已接线（`c0b27a6`：`Layer::bind_resident` 递归 + `AssembledModel` 首前向装载绑定 + rebind 入口）；W-5 f16 常驻已落地（`4a5bbcb`+`a07151f`：桥补 `llm_hgemm_idx` + bind/forward f16 分支，win/A3000 对拍已过，见 §6.5；nmb2/sha1 云主机恢复后补验）；P2（桥侧异步流/设备侧归约）待真机取证后落地。
 
 范围：本文只补“内核如何复用一份已上传的权重缓冲”这一块。Storage 接缝、设备缓冲分配/拷贝/释放原语、内存池簿籍不在本文，见既有文档 `device-storage-resident-design.md`（ADR-S-001…S-006，P2-1…P2-4）与 `phase2-a1-s3a-device-buffer-plan.md`（定稿 A，`DevBuf` / `llm_sgemm_idx`）。
 
@@ -185,6 +185,19 @@ P1（A/C 缓冲复用池 + 常驻 worker 线程）落地后 TP2 常驻 vs 单卡
 - 验证：`BindProbe` 计数测试（首前向绑定恰好一次、重复前向不重绑、显式调用即 rebind）；
   两机 `resident` 对拍三件套 6 项全过（trait 化零回归），nmb2 线性层基准 M=1 112.8 µs
   （527×）无回退。
+
+### 6.5 实测（W-5 f16 常驻，`4a5bbcb`+`a07151f`，release）
+
+- 桥补 `llm_hgemm_idx`：cuda.toml / musa.toml source 段各 +33 行（镜像 `llm_sgemm_idx`，
+  `cublasHgemm` / `mublasHgemm` 按位重解释 `__half`，长度按 2 字节/元素校验，锁序与
+  sgemm_idx 同构）；driver 增 `FnHgemmIdx` 契约 / `Bridge::hgemm_idx` 网关 / `bind`
+  f16 分支 / `BoundVendorKernel::forward_f16`（A/C 池与几何校验共用，字节宽分派）。
+- f16 视图契约：常驻要求连续行主序 u16 类型化缓冲零拷贝（`f16_elems`），无通用字节
+  解码轨，不符即上抛不伪接通。
+- 对拍 `hgemm_resident_parity`（f16 常驻 vs 主机 f32 oracle，相对容差 5e-2，×8 轮）：
+  **win/A3000 CUDA 通过**（3×5×7 与 1×4096×4096 两形状，nvcc 新桥编译成功）；桥回归
+  四件套（hgemm 无状态 / resident / sharded / linear）全过，sgemm_idx 无回归。
+  nmb2（CUDA）/ sha1（MUSA）待云主机恢复后补验。
 
 ## 7. 风险与缓解
 
