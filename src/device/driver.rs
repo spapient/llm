@@ -1049,6 +1049,8 @@ mod native {
     //                                  const float* a,const float* b,float* c);
     //   int                  llm_hgemm(int m,int n,int k,        // 可选，fp16（binary16 位模式）
     //                                  const uint16_t* a,const uint16_t* b,uint16_t* c);
+    //   int                  llm_hgemm_idx(int m,int n,int k,    // 可选，fp16 设备索引（W-5）
+    //                                  long long a,long long b,long long c);
     //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
     //                                    const float* x,float* y);
     //   int                  llm_host_unregister(void* p,size_t n); // 可选，持久 pin 释放联动
@@ -1078,6 +1080,8 @@ mod native {
     /// fp16 GEMM：指针为 IEEE754 binary16 位模式（2 字节/元素）。
     pub(crate) type FnHgemm =
         unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
+    /// fp16 设备索引 GEMM：a/b/c 为登记表索引（i64），行主序 C=A·B（W-5 常驻）。
+    pub(crate) type FnHgemmIdx = unsafe extern "C" fn(i32, i32, i32, i64, i64, i64) -> i32;
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
     /// host 释放联动：注销桥内持久页锁定注册表中被 [ptr, ptr+len) 包含的注册项。
     pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
@@ -1117,6 +1121,8 @@ mod native {
         pub sgemm_idx: Option<FnSgemmIdx>,
         #[allow(dead_code)]
         pub hgemm: Option<FnHgemm>,
+        #[allow(dead_code)] // 设备索引 fp16 GEMM：W-5 f16 常驻装配读取，其余栈 None 降级
+        pub hgemm_idx: Option<FnHgemmIdx>,
         #[allow(dead_code)]
         pub softmax: Option<FnSoftmax>,
         pub host_unregister: Option<FnHostUnregister>,
@@ -1334,6 +1340,7 @@ mod native {
                 sgemm: symbol(&lib, b"llm_sgemm\0"),
                 sgemm_idx: symbol(&lib, b"llm_sgemm_idx\0"),
                 hgemm: symbol(&lib, b"llm_hgemm\0"),
+                hgemm_idx: symbol(&lib, b"llm_hgemm_idx\0"),
                 softmax: symbol(&lib, b"llm_softmax\0"),
                 host_unregister: symbol(&lib, b"llm_host_unregister\0"),
                 destroy: symbol(&lib, b"llm_destroy\0"),
@@ -1696,6 +1703,24 @@ mod native {
                 Self::checked(rc, "sgemm_idx")
             }
 
+            /// 桥调用网关：fp16 设备索引 GEMM（W-5 常驻），口径同 [`Bridge::sgemm_idx`]。
+            pub fn hgemm_idx(
+                &self,
+                m: usize,
+                n: usize,
+                k: usize,
+                a: i64,
+                b: i64,
+                c: i64,
+            ) -> Result<()> {
+                let f = self.hgemm_idx.ok_or_else(|| {
+                    FrameError::InvalidState("native: llm_hgemm_idx absent".into())
+                })?;
+                // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，长度按半精度 2 字节/元素由调用方保证。
+                let rc = unsafe { f(m as i32, n as i32, k as i32, a, b, c) };
+                Self::checked(rc, "hgemm_idx")
+            }
+
             /// 桥调用网关：逐行 softmax，`x` / `out` 等长且为 `rows · d`。
             pub fn softmax(&self, x: &[f32], out: &mut [f32], rows: usize, d: usize) -> Result<()> {
                 let f = self
@@ -1784,6 +1809,18 @@ mod native {
                         Ok((Cow::Owned(v.elems), v.dims))
                     }
                 }
+            }
+
+            /// f16 视图物化：连续行主序 u16 缓冲零拷贝借用；无通用字节解码（binary16 位模式
+            /// 无 read_view 解码轨），非类型化归属缓冲直接上抛，不伪接通。
+            fn f16_elems(view: &crate::tensor::TensorView) -> Result<(Cow<'_, [u16]>, Vec<usize>)> {
+                Self::f16_slice(view)
+                    .map(|(slice, dims)| (Cow::Borrowed(slice), dims))
+                    .ok_or_else(|| {
+                        FrameError::InvalidState(
+                            "native resident f16: 视图须为连续行主序 u16 类型化缓冲".into(),
+                        )
+                    })
             }
 
             /// 桥返回码释义：`-(3000 + s)` 是 cuBLAS 句柄创建失败的原始 status，
@@ -2095,23 +2132,37 @@ mod native {
             }
 
             fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
-                // 首版 f32-only：f16 无 llm_hgemm_idx、量化/其余 dtype 走参考内核，均回退无状态。
-                if !matches!(self.op, Op::MatMul) || b.dtype() != DType::F32 {
+                // f32/f16 各有设备索引桥符号（sgemm_idx / hgemm_idx，W-5）；量化/其余 dtype
+                // 走参考内核，均回退无状态。f16 视图须为类型化连续缓冲（无通用字节解码）。
+                if !matches!(self.op, Op::MatMul) || !matches!(b.dtype(), DType::F32 | DType::F16) {
                     return Ok(None);
                 }
-                // 与无状态前向同口径：类型化缓冲零拷贝借用，否则字节解码物化；非二维不常驻。
-                let (elems, dims) = VendorKernel::f32_elems(b)?;
-                if dims.len() != 2 {
-                    return Ok(None);
-                }
-                let (k, n) = (dims[0], dims[1]);
-                let bytes = k * n * 4;
+                let (k, n, bytes) = if b.dtype() == DType::F32 {
+                    let (_, dims) = VendorKernel::f32_elems(b)?;
+                    if dims.len() != 2 {
+                        return Ok(None);
+                    }
+                    (dims[0], dims[1], dims[0] * dims[1] * 4)
+                } else {
+                    let (_, dims) = VendorKernel::f16_elems(b)?;
+                    if dims.len() != 2 {
+                        return Ok(None);
+                    }
+                    (dims[0], dims[1], dims[0] * dims[1] * 2)
+                };
                 // 进程内多卡：上传落本内核所在卡，先选卡再分配（分片 1 的常驻权重不得落卡 0）。
                 self.ctx.bridge.bind(self.key.device.index);
                 let Some(mut b_buf) = DevBuf::alloc(&self.ctx.bridge, bytes)? else {
                     return Ok(None); // 缺缓冲/上下行符号：回退无状态
                 };
-                if let Err(e) = b_buf.upload(slice_as_bytes(&elems)) {
+                let uploaded = if b.dtype() == DType::F32 {
+                    let (elems, _) = VendorKernel::f32_elems(b)?;
+                    b_buf.upload(slice_as_bytes(&elems))
+                } else {
+                    let (elems, _) = VendorKernel::f16_elems(b)?;
+                    b_buf.upload(slice_as_bytes(&elems))
+                };
+                if let Err(e) = uploaded {
                     b_buf.release();
                     return Err(e);
                 }
@@ -2120,6 +2171,7 @@ mod native {
                     b: b_buf,
                     k,
                     n,
+                    f16: b.dtype() == DType::F16,
                     device: self.key.device.clone(),
                     pool: BufPool::new(),
                 })))
@@ -2129,11 +2181,13 @@ mod native {
         /// 权重常驻前向句柄：B 在 `bind` 时上传一次，之后每轮只搬 A/C；
         /// 索引不外泄，`Drop` 幂等释放常驻缓冲（区别于逐调用 `DevBuf` 显式 release）。
         /// A/C 经 [`BufPool`] 跨前向复用，避免每轮驱动的 alloc/free 往返。
+        /// f32/f16 走各自设备索引 GEMM（W-5），字节宽随 `f16` 标志分派。
         pub(crate) struct BoundVendorKernel {
             ctx: Arc<Ctx>,
             b: DevBuf,
             k: usize,
             n: usize,
+            f16: bool,
             device: DeviceId,
             pool: BufPool,
         }
@@ -2153,32 +2207,35 @@ mod native {
                 }
                 // 进程内多卡：本轮绑定执行上下文所在显卡，与无状态路径同口径。
                 self.ctx.bridge.bind(ctx.device().index);
+                if self.f16 {
+                    self.forward_f16(ctx, x)
+                } else {
+                    self.forward_f32(ctx, x)
+                }
+            }
+        }
+
+        impl BoundVendorKernel {
+            /// f32 常驻前向：A 上传 → `sgemm_idx` → C 下载物化 f32 视图。
+            fn forward_f32(
+                &self,
+                ctx: &dyn ExecutionContext,
+                x: &TensorView,
+            ) -> Result<Vec<TensorView>> {
                 let (elems, dims) = VendorKernel::f32_elems(x)?;
-                if dims.len() != 2 {
-                    return Err(FrameError::shape_mismatch(&[self.k, self.n], &dims));
-                }
-                let (m, k_in) = (dims[0], dims[1]);
-                if k_in != self.k {
-                    return Err(FrameError::shape_mismatch(&[self.k, self.n], &dims));
-                }
-                let n = self.n;
-                if m * n == 0 {
+                let Some((m, n, ab, cb)) = self.check_activ(x, &dims, 4)? else {
                     return Ok(Vec::new());
-                }
-                let (ab, cb) = (m * self.k * 4, m * n * 4);
-                let missing_alloc = || {
-                    FrameError::InvalidState("native: llm_alloc absent for resident matmul".into())
                 };
                 let a = Pooled::take(
                     self.pool
                         .acquire(&self.ctx.bridge, ab)?
-                        .ok_or_else(missing_alloc)?,
+                        .ok_or_else(Self::missing_alloc)?,
                     &self.pool,
                 );
                 let c = Pooled::take(
                     self.pool
                         .acquire(&self.ctx.bridge, cb)?
-                        .ok_or_else(missing_alloc)?,
+                        .ok_or_else(Self::missing_alloc)?,
                     &self.pool,
                 );
                 a.get().upload(slice_as_bytes(&elems))?;
@@ -2196,6 +2253,72 @@ mod native {
                     crate::storage::Storage::from_host_f32(out, ctx.device()),
                     crate::shape::Shape::new(&[m, n]),
                 )?])
+            }
+
+            /// f16 常驻前向（W-5）：A 上传 → `hgemm_idx` → C 下载物化 f16（binary16 位模式）视图。
+            fn forward_f16(
+                &self,
+                ctx: &dyn ExecutionContext,
+                x: &TensorView,
+            ) -> Result<Vec<TensorView>> {
+                let (elems, dims) = VendorKernel::f16_elems(x)?;
+                let Some((m, n, ab, cb)) = self.check_activ(x, &dims, 2)? else {
+                    return Ok(Vec::new());
+                };
+                let a = Pooled::take(
+                    self.pool
+                        .acquire(&self.ctx.bridge, ab)?
+                        .ok_or_else(Self::missing_alloc)?,
+                    &self.pool,
+                );
+                let c = Pooled::take(
+                    self.pool
+                        .acquire(&self.ctx.bridge, cb)?
+                        .ok_or_else(Self::missing_alloc)?,
+                    &self.pool,
+                );
+                a.get().upload(slice_as_bytes(&elems))?;
+                self.ctx.bridge.hgemm_idx(
+                    m,
+                    n,
+                    self.k,
+                    a.get().index(),
+                    self.b.index(),
+                    c.get().index(),
+                )?;
+                let mut out = vec![0u16; m * n];
+                c.get().download(slice_as_bytes_mut(&mut out))?;
+                Ok(vec![crate::tensor::TensorView::contiguous(
+                    crate::storage::Storage::from_host_u16(out, ctx.device()),
+                    crate::shape::Shape::new(&[m, n]),
+                )?])
+            }
+
+            /// 激活几何校验：二维、k 对齐；空输出（m·n==0）返回 `Ok(None)` 由调用方回空结果。
+            /// 返回 `Some((m, n, a 字节, c 字节))`，`elem_bytes` 为元素字节宽。
+            fn check_activ(
+                &self,
+                x: &TensorView,
+                dims: &[usize],
+                elem_bytes: usize,
+            ) -> Result<Option<(usize, usize, usize, usize)>> {
+                if dims.len() != 2 {
+                    return Err(FrameError::shape_mismatch(&[self.k, self.n], dims));
+                }
+                let (m, k_in) = (dims[0], dims[1]);
+                if k_in != self.k {
+                    return Err(FrameError::shape_mismatch(&[self.k, self.n], dims));
+                }
+                let _ = x; // 形状已由 dims 校验；视图仅作来源
+                if m * self.n == 0 {
+                    return Ok(None);
+                }
+                let n = self.n;
+                Ok(Some((m, n, m * self.k * elem_bytes, m * n * elem_bytes)))
+            }
+
+            fn missing_alloc() -> FrameError {
+                FrameError::InvalidState("native: llm_alloc absent for resident matmul".into())
             }
         }
 
@@ -2665,6 +2788,7 @@ mod cuda {
                 pipeline_two_cards = cuda_pipeline_two_cards,
                 parallel_stress_two_cards = cuda_parallel_stress_two_cards,
                 resident_matmul_parity = cuda_resident_matmul_parity,
+                hgemm_resident_parity = cuda_hgemm_resident_parity,
                 sharded_resident_parity = cuda_sharded_resident_parity,
                 linear_resident_parity = cuda_linear_resident_parity,
             )
@@ -2743,6 +2867,7 @@ mod musa {
                 pipeline_two_cards = musa_pipeline_two_cards,
                 parallel_stress_two_cards = musa_parallel_stress_two_cards,
                 resident_matmul_parity = musa_resident_matmul_parity,
+                hgemm_resident_parity = musa_hgemm_resident_parity,
                 sharded_resident_parity = musa_sharded_resident_parity,
                 linear_resident_parity = musa_linear_resident_parity,
             )
@@ -4056,6 +4181,84 @@ mod vendor_test {
             }
             eprintln!(
                 "[sharded-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
+                rounds()
+            );
+        }
+    }
+
+    /// f16 常驻对拍（W-5）：f16 权重 bind 常驻 → 每轮 f16 A 上传 → `llm_hgemm_idx` →
+    /// f16 输出。oracle 走主机 f32 参考，f16 量化相对容差 5e-2（与 hgemm 对拍同口径，
+    /// 精度档不由 `tol` 放宽）。
+    pub(crate) fn hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
+        use crate::dtype::float::{f16_to_f32, f32_to_f16};
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let dispatcher =
+            crate::pipeline::assemble_dispatcher(&two_card_profile(archive, Default::default()));
+        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096)] {
+            let a32 = signal(m * k, 0);
+            let b32 = signal(k * n, 3);
+            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+            let a = crate::tensor::TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(ah, card0.clone()),
+                crate::shape::Shape::new(&[m, k]),
+            )
+            .expect("a view");
+            let b = crate::tensor::TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(bh, card0.clone()),
+                crate::shape::Shape::new(&[k, n]),
+            )
+            .expect("b view");
+            let expected = read_view::<f32>(&reference_matmul(
+                &[
+                    view(card0.clone(), &[m, k], &a32),
+                    view(card0.clone(), &[k, n], &b32),
+                ],
+                &[m, n],
+            ))
+            .expect("read expected");
+            let kernel = match dispatcher.select(
+                OpKind::Matmul,
+                card0.clone(),
+                DType::F16,
+                MemoryLayout::RowMajor,
+                &[a.clone(), b.clone()],
+            ) {
+                Ok(kernel) => kernel,
+                Err(_) => {
+                    eprintln!("[hgemm-resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}");
+                    continue;
+                }
+            };
+            let Some(bound) = kernel.bind(&b).expect("bind") else {
+                eprintln!("[hgemm-resident] {vendor}: 桥缺 f16 常驻符号，跳过 shape={m}x{k}x{n}");
+                continue;
+            };
+            let ctx = crate::test::GpuCtx(card0.clone());
+            for round in 0..rounds() {
+                let out = bound
+                    .forward(&ctx, &a)
+                    .unwrap_or_else(|err| panic!("hgemm resident round {round}: {err}"));
+                let bytes = out[0].storage().host_bytes().expect("host output");
+                let actual: Vec<f32> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                assert_eq!(actual.len(), expected.elems.len());
+                for (i, (x, e)) in actual.iter().zip(&expected.elems).enumerate() {
+                    assert!(
+                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                        "index {}: hgemm-resident {} vs reference {}",
+                        i,
+                        x,
+                        e
+                    );
+                }
+            }
+            eprintln!(
+                "[hgemm-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
                 rounds()
             );
         }
