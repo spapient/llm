@@ -1706,50 +1706,48 @@ pub(crate) mod host {
         })
     }
 
-    /// 矩阵乘反传 A 路：`∂C/∂A = gout·Bᵀ`；gout `[M,N]`，B `[K,N]`，输出 `[M,K]`。
-    pub(crate) fn matmul_grad_a<E: HostScalar>(
-        gout: &Slice<E>,
-        b: &Slice<E>,
+    /// 矩阵乘反传统一：`const A` 为真算 `∂C/∂A = gout·Bᵀ`（x=gout `[M,N]`、y=B `[K,N]`，输出 `[M,K]`），
+    /// 为假算 `∂C/∂B = Aᵀ·gout`（x=A `[M,K]`、y=gout `[M,N]`，输出 `[K,N]`）；两分支各自保留
+    /// 原公式运算顺序，const 泛型下编译器对两实例特化为无分支代码，位级不变。
+    pub(crate) fn matmul_grad<E: HostScalar, const A: bool>(
+        x: &Slice<E>,
+        y: &Slice<E>,
     ) -> Result<(Vec<usize>, Vec<E>)> {
-        let (m, n) = (gout.dims[0], gout.dims[1]);
-        let (k, n2) = (b.dims[0], b.dims[1]);
-        if n != n2 {
-            return Err(mismatch(&[k, n], &[k, n2]));
-        }
-        let mut out = vec![E::zero(); m * k];
-        for i in 0..m {
+        if A {
+            let (m, n) = (x.dims[0], x.dims[1]);
+            let (k, n2) = (y.dims[0], y.dims[1]);
+            if n != n2 {
+                return Err(mismatch(&[k, n], &[k, n2]));
+            }
+            let mut out = vec![E::zero(); m * k];
+            for i in 0..m {
+                for p in 0..k {
+                    let mut acc = E::zero();
+                    for j in 0..n {
+                        acc = acc + x.elems[i * n + j] * y.elems[p * n + j];
+                    }
+                    out[i * k + p] = acc;
+                }
+            }
+            Ok((vec![m, k], out))
+        } else {
+            let (m, k) = (x.dims[0], x.dims[1]);
+            let (m2, n) = (y.dims[0], y.dims[1]);
+            if m != m2 {
+                return Err(mismatch(&[m, k], &[m2, n]));
+            }
+            let mut out = vec![E::zero(); k * n];
             for p in 0..k {
-                let mut acc = E::zero();
                 for j in 0..n {
-                    acc = acc + gout.elems[i * n + j] * b.elems[p * n + j];
+                    let mut acc = E::zero();
+                    for i in 0..m {
+                        acc = acc + x.elems[i * k + p] * y.elems[i * n + j];
+                    }
+                    out[p * n + j] = acc;
                 }
-                out[i * k + p] = acc;
             }
+            Ok((vec![k, n], out))
         }
-        Ok((vec![m, k], out))
-    }
-
-    /// 矩阵乘反传 B 路：`∂C/∂B = Aᵀ·gout`；A `[M,K]`，gout `[M,N]`，输出 `[K,N]`。
-    pub(crate) fn matmul_grad_b<E: HostScalar>(
-        a: &Slice<E>,
-        gout: &Slice<E>,
-    ) -> Result<(Vec<usize>, Vec<E>)> {
-        let (m, k) = (a.dims[0], a.dims[1]);
-        let (m2, n) = (gout.dims[0], gout.dims[1]);
-        if m != m2 {
-            return Err(mismatch(&[m, k], &[m2, n]));
-        }
-        let mut out = vec![E::zero(); k * n];
-        for p in 0..k {
-            for j in 0..n {
-                let mut acc = E::zero();
-                for i in 0..m {
-                    acc = acc + a.elems[i * k + p] * gout.elems[i * n + j];
-                }
-                out[p * n + j] = acc;
-            }
-        }
-        Ok((vec![k, n], out))
     }
 
     /// Softmax 反传：`grad_x = y ⊙ (gout − Σ(y⊙gout))`，按最后一维归约。
@@ -2765,12 +2763,12 @@ mod kernels {
     use super::host::{
         arity, attention, attention_grad, binary, conv1d_causal, conv1d_causal_grad, embedding,
         embedding_grad, gelu, gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail,
-        heavy_tail_grad, layer_norm, matmul, matmul_grad_a, matmul_grad_b, mimo_gate,
-        mimo_gate_grad, mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, norm_grad,
-        read_ids, read_view, recip_grad, reduce_to, rms_norm, rope, rope_grad, route_topk,
-        route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus,
-        softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix,
-        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        heavy_tail_grad, layer_norm, matmul, matmul_grad, mimo_gate, mimo_gate_grad,
+        mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, norm_grad, read_ids,
+        read_view, recip_grad, reduce_to, rms_norm, rope, rope_grad, route_topk, route_topk_grad,
+        sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus, softplus_grad,
+        split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix, unary,
+        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3073,8 +3071,8 @@ mod kernels {
         Ok(vec![(vec![a.dims[0], b.dims[1]], matmul(&a, &b)?)])
     }, adjoint = MatmulAdjoint);
     ref_grad!(MatmulAdjoint, "matmul", [g]; [a, b], {
-        let (da, ga) = matmul_grad_a(&g, &b)?;
-        let (db, gb) = matmul_grad_b(&a, &g)?;
+        let (da, ga) = matmul_grad::<E, true>(&g, &b)?;
+        let (db, gb) = matmul_grad::<E, false>(&a, &g)?;
         Ok(vec![(da, ga), (db, gb)])
     }, doc = "矩阵乘反向：`C=A·B`，`grad_A = gout·Bᵀ`，`grad_B = Aᵀ·gout`。");
 

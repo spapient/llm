@@ -24,6 +24,27 @@ pub struct Stage {
 }
 
 impl Stage {
+    /// 构造器公共核：全字段直填；`program` 与逐包标志由壳注入。
+    const fn stage(
+        program: &'static str,
+        id: &'static str,
+        category: &'static str,
+        tool: &'static str,
+        args: &'static [&'static str],
+        is_default: bool,
+        per_package: bool,
+    ) -> Self {
+        Self {
+            id,
+            category,
+            tool,
+            program,
+            args,
+            is_default,
+            per_package,
+        }
+    }
+
     /// cargo 工作区阶段：入口固定 `cargo`，非逐包展开。
     pub(crate) const fn cargo(
         id: &'static str,
@@ -32,15 +53,7 @@ impl Stage {
         args: &'static [&'static str],
         is_default: bool,
     ) -> Self {
-        Self {
-            id,
-            category,
-            tool,
-            program: "cargo",
-            args,
-            is_default,
-            per_package: false,
-        }
+        Self::stage("cargo", id, category, tool, args, is_default, false)
     }
 
     /// cargo 逐包阶段：命令不支持 workspace 单命令，执行层按库成员展开；默认进默认集。
@@ -50,15 +63,7 @@ impl Stage {
         tool: &'static str,
         args: &'static [&'static str],
     ) -> Self {
-        Self {
-            id,
-            category,
-            tool,
-            program: "cargo",
-            args,
-            is_default: true,
-            per_package: true,
-        }
+        Self::stage("cargo", id, category, tool, args, true, true)
     }
 
     /// 外部二进制直连阶段（非 cargo 入口）。
@@ -70,15 +75,7 @@ impl Stage {
         args: &'static [&'static str],
         is_default: bool,
     ) -> Self {
-        Self {
-            id,
-            category,
-            tool,
-            program,
-            args,
-            is_default,
-            per_package: false,
-        }
+        Self::stage(program, id, category, tool, args, is_default, false)
     }
 }
 
