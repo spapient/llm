@@ -36,6 +36,28 @@ crate::cfg_any_gpu! {
 use std::sync::OnceLock;
 }
 
+/// 桥 C ABI 函数指针类型表：`[可见性] 类型名[<泛型>] = fn(参数) -> 返回` 每条展开为
+/// `unsafe extern "C" fn` 别名（可见性可省略，默认模块私有），类型层的 `unsafe` 限定只在本宏出现一次；
+/// 调用一律经 [`ffi`] 网关。
+#[allow(unused_macros)] // 仅各栈 cfg_any_gpu 段与各栈 cfg(test) 电池使用
+macro_rules! abi {
+    ($($vis:vis $name:ident $(<$g:ident>)? = fn($($arg:ty),* $(,)?) -> $ret:ty;)*) => {
+        $($vis type $name $(<$g>)? = unsafe extern "C" fn($($arg),*) -> $ret;)*
+    };
+}
+
+/// FFI 调用单一网关：本文件所有桥 / 系统库调用只经此宏发生。
+///
+/// SAFETY 契约（调用方保证）：`$f` 为经 [`symbol`](native::symbol) 解引用的自编译桥或系统库 C ABI
+/// 函数指针；实参按该符号的桥契约校验——设备 / 缓冲索引有效、主机缓冲长度与桥期望字节数一致、
+/// 几何非负；桥内对索引与长度二次校验并以非 0 rc 报错，调用方经 `checked` 或显式判定 rc。
+#[allow(unused_macros)] // 同上
+macro_rules! ffi {
+    ($f:expr $(, $arg:expr)* $(,)?) => {
+        unsafe { ($f)($($arg),*) }
+    };
+}
+
 crate::cfg_any_gpu! {
 /// 驱动档案进程级缓存：装配期与探测期都按栈名回读事实，避免 fn 指针闭包无法捕获 entry。
 static DRIVER_ARCHIVE: OnceLock<Option<DriverArchive>> = OnceLock::new();
@@ -583,16 +605,15 @@ macro_rules! native_battery {
             let download = b.download.expect("llm_download");
             let src: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
             let bytes = src.len() * 4;
-            // SAFETY: C ABI；索引由桥登记表校验，两向量等长、区间各自有效。
-            let idx = unsafe { alloc(bytes, 0) };
+            let idx = ffi!(alloc, bytes, 0);
             assert!(idx >= 0, "device alloc failed");
             let mut back = vec![0f32; src.len()];
-            let rc1 = unsafe { upload(idx, src.as_ptr() as *const u8, bytes) };
-            let rc2 = unsafe { download(idx, back.as_mut_ptr() as *mut u8, bytes) };
+            let rc1 = ffi!(upload, idx, src.as_ptr() as *const u8, bytes);
+            let rc2 = ffi!(download, idx, back.as_mut_ptr() as *mut u8, bytes);
             assert_eq!(rc1, 0);
             assert_eq!(rc2, 0);
             assert_eq!(back, src);
-            let _ = unsafe { free(idx) };
+            let _ = ffi!(free, idx);
         });
 
         // 索引链路直测：输入 upload 到登记表缓冲，桥按索引完成 GEMM，结果 download 回 host 对账。
@@ -612,19 +633,18 @@ macro_rules! native_battery {
             let a_bytes = m * k * 4;
             let b_bytes = k * n * 4;
             let c_bytes = m * n * 4;
-            // SAFETY: C ABI；三索引长度各自匹配，登记表校验越界。
-            let ai = unsafe { alloc(a_bytes, 0) };
-            let bi = unsafe { alloc(b_bytes, 0) };
-            let ci = unsafe { alloc(c_bytes, 0) };
+            let ai = ffi!(alloc, a_bytes, 0);
+            let bi = ffi!(alloc, b_bytes, 0);
+            let ci = ffi!(alloc, c_bytes, 0);
             assert!(ai >= 0 && bi >= 0 && ci >= 0);
-            assert_eq!(unsafe { upload(ai, a.as_ptr() as *const u8, a_bytes) }, 0);
-            assert_eq!(unsafe { upload(bi, bb.as_ptr() as *const u8, b_bytes) }, 0);
-            let rc = unsafe { gemm_idx(m as i32, n as i32, k as i32, ai, bi, ci) };
+            assert_eq!(ffi!(upload, ai, a.as_ptr() as *const u8, a_bytes), 0);
+            assert_eq!(ffi!(upload, bi, bb.as_ptr() as *const u8, b_bytes), 0);
+            let rc = ffi!(gemm_idx, m as i32, n as i32, k as i32, ai, bi, ci);
             assert_eq!(rc, 0, "indexed GEMM failed");
             let mut out = vec![0f32; m * n];
-            assert_eq!(unsafe { download(ci, out.as_mut_ptr() as *mut u8, c_bytes) }, 0);
+            assert_eq!(ffi!(download, ci, out.as_mut_ptr() as *mut u8, c_bytes), 0);
             for i in [ai, bi, ci] {
-                let _ = unsafe { free(i) };
+                let _ = ffi!(free, i);
             }
             let av = vt::view(device.clone(), &[m, k], &a);
             let bv = vt::view(device, &[k, n], &bb);
@@ -799,16 +819,23 @@ macro_rules! native_battery {
 /// `names` 以「共享用例 = 本栈用例名」成对列出，逐对展开为一条回归用例。
 #[cfg(any(feature = "cuda", feature = "musa"))]
 #[allow(unused_macros)] // 仅各栈 cfg(test) 电池调用
+/// `names` 段每项映射到 `vendor_test` 同名入口；`residents` 段直接以 `(f16, tp2, 形状表, 标签)`
+/// 驱动常驻对拍骨架 `resident_parity_core`，免写薄包装。
 macro_rules! native_parity {
     (
         vendor = $vendor:expr, archive = $archive:expr, tol = $tol:expr,
-        names = ($($call:ident = $name:ident),+ $(,)?)
+        names = ($($call:ident = $name:ident),* $(,)?)
+        $(, residents = ($($rname:ident = ($f16:expr, $tp2:expr, $shapes:expr, $tag:literal)),* $(,)?))?
     ) => {
         $(
             crate::rstest!($name, [] {
                 $crate::device::driver::vendor_test::$call($vendor, $archive, $tol);
             });
-        )+
+        )*
+        $($(crate::rstest!($rname, [] {
+            $crate::device::driver::vendor_test::resident_parity_core(
+                $vendor, $archive, $tol, $f16, $tp2, &$shapes, $tag);
+        });)*)?
     };
 }
 
@@ -885,12 +912,16 @@ macro_rules! native_stack {
                     tensor_parallel_two_cards = $p_tp,
                     pipeline_two_cards = $p_pipe,
                     parallel_stress_two_cards = $p_stress,
-                    resident_matmul_parity = $p_res,
-                    hgemm_resident_parity = $p_hres,
-                    sharded_resident_parity = $p_shard,
-                    sharded_hgemm_resident_parity = $p_shres,
                     linear_resident_parity = $p_lin,
                     mmq_resident_parity = $p_mmq,
+                ),
+                // 常驻对拍四组合（W-4 常驻 / W-5 f16 / W-6 列并行）：f32 容差取 tol，f16 固定相对容差 5e-2
+                //（hgemm 口径）；列并行项在本栈不足两张卡时跳过。
+                residents = (
+                    $p_res = (false, false, [(3, 5, 7), (1, 4096, 4096)], "resident"),
+                    $p_hres = (true, false, [(3, 5, 7), (1, 4096, 4096)], "hgemm-resident"),
+                    $p_shard = (false, true, [(3, 5, 7), (1, 4096, 4096), (16, 4096, 4096)], "sharded-resident"),
+                    $p_shres = (true, true, [(3, 5, 7), (1, 4096, 4096)], "sharded-hgemm-resident"),
                 )
             }
         )?
@@ -995,7 +1026,7 @@ mod libload {
             .iter()
             .find(|l| l.platform.as_deref().is_some_and(platform_matches))?;
         // SAFETY: 配置声明的系统运行库路径，dlopen 装载系统库。
-        unsafe { libloading::Library::new(&branch.path) }.ok()
+        ffi!(libloading::Library::new, &branch.path).ok()
     }
 }
 
@@ -1046,41 +1077,31 @@ mod native {
     use std::path::PathBuf;
     use std::process::Command;
 
-    pub(crate) type FnDevCount = unsafe extern "C" fn() -> i32;
-    pub(crate) type FnDevName = unsafe extern "C" fn(i32, *mut c_char, i32) -> i32;
-    pub(crate) type FnDevHandle = unsafe extern "C" fn(i32) -> u64;
-    /// 线程绑卡：此后的句柄取用 / 缓冲分配 / 拷贝均落在该卡；越界 -1、切换失败 -2。
-    pub(crate) type FnDevSelect = unsafe extern "C" fn(i32) -> i32;
-    pub(crate) type FnCapFlags = unsafe extern "C" fn(i32) -> i32;
-    pub(crate) type FnSgemm =
-        unsafe extern "C" fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> i32;
-    /// 设备索引 GEMM：a/b/c 为登记表索引（i64），行主序 C=A·B；数据已在 Shared 缓冲内。
-    pub(crate) type FnSgemmIdx = unsafe extern "C" fn(i32, i32, i32, i64, i64, i64) -> i32;
-    /// fp16 GEMM：指针为 IEEE754 binary16 位模式（2 字节/元素）。
-    pub(crate) type FnHgemm =
-        unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
-    /// fp16 设备索引 GEMM：a/b/c 为登记表索引（i64），行主序 C=A·B（W-5 常驻）。
-    pub(crate) type FnHgemmIdx = unsafe extern "C" fn(i32, i32, i32, i64, i64, i64) -> i32;
-    /// 量化权重矩阵乘（mmq；M=1 即 mmvq 同核）：`family` 为 codec 族号，`a` 激活 f32 `[m,k]`，
-    /// `w` 为按块打包的行主序 `[k,n]` 权重（块长 `bl` / 块字节 `bb`），`c` 输出 f32 `[m,n]`。
-    pub(crate) type FnMmq =
-        unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, *const f32, *const u8, *mut f32) -> i32;
-    /// 量化矩阵乘设备索引版：a / w / c 为登记表索引（i64），权重打包字节常驻设备缓冲。
-    pub(crate) type FnMmqIdx =
-        unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i64, i64, i64) -> i32;
-    pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
-    /// host 释放联动：注销桥内持久页锁定注册表中被 [ptr, ptr+len) 包含的注册项。
-    pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
-    /// 常驻静态缓存复位：device/queue 留进程退出析构；幂等，rc!=0 记错误。
-    pub(crate) type FnDestroy = unsafe extern "C" fn() -> i32;
-    /// 设备缓冲分配：按字节数 + dtype 标签分配 Shared 缓冲，返回桥内登记表索引；`-1` 失败。
-    pub(crate) type FnAlloc = unsafe extern "C" fn(usize, i32) -> i64;
-    /// 释放登记表索引；未知索引幂等返 `-1`，其余 rc!=0 记错误。
-    pub(crate) type FnFree = unsafe extern "C" fn(i64) -> i32;
-    /// host → device：dst 索引、host 指针、字节数。
-    pub(crate) type FnUpload = unsafe extern "C" fn(i64, *const u8, usize) -> i32;
-    /// device → host：src 索引、host 输出指针、字节数。
-    pub(crate) type FnDownload = unsafe extern "C" fn(i64, *mut u8, usize) -> i32;
+    // 桥符号类型（契约注释见模块头的 C ABI 说明）：FnDevSelect 线程绑卡（越界 -1 / 切换失败 -2）；
+    // FnSgemmIdx / FnHgemmIdx 的 a/b/c 为登记表索引（i64）；FnMmq 族号为 codec 表序、w 为按块打包的
+    // 行主序 [k,n] 权重；FnHostUnregister 注销桥内页锁定注册表；FnAlloc 按字节分配返回登记表索引；
+    // FnGemm<T> 为按元素类型单态化的 GEMM 桥签名（f32 → sgemm / f16 → hgemm）。
+    abi! {
+        pub(crate) FnDevCount = fn() -> i32;
+        pub(crate) FnDevName = fn(i32, *mut c_char, i32) -> i32;
+        pub(crate) FnDevHandle = fn(i32) -> u64;
+        pub(crate) FnDevSelect = fn(i32) -> i32;
+        pub(crate) FnCapFlags = fn(i32) -> i32;
+        pub(crate) FnSgemm = fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> i32;
+        pub(crate) FnSgemmIdx = fn(i32, i32, i32, i64, i64, i64) -> i32;
+        pub(crate) FnHgemm = fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
+        pub(crate) FnHgemmIdx = fn(i32, i32, i32, i64, i64, i64) -> i32;
+        pub(crate) FnMmq = fn(i32, i32, i32, i32, i32, i32, *const f32, *const u8, *mut f32) -> i32;
+        pub(crate) FnMmqIdx = fn(i32, i32, i32, i32, i32, i32, i64, i64, i64) -> i32;
+        pub(crate) FnSoftmax = fn(i32, i32, *const f32, *mut f32) -> i32;
+        pub(crate) FnHostUnregister = fn(*mut c_void, usize) -> i32;
+        pub(crate) FnDestroy = fn() -> i32;
+        pub(crate) FnAlloc = fn(usize, i32) -> i64;
+        pub(crate) FnFree = fn(i64) -> i32;
+        pub(crate) FnUpload = fn(i64, *const u8, usize) -> i32;
+        pub(crate) FnDownload = fn(i64, *mut u8, usize) -> i32;
+        pub(crate) FnGemm<T> = fn(i32, i32, i32, *const T, *const T, *mut T) -> i32;
+    }
 
     /// 能力位（与 `llm_cap_flags` 对应）。
     /// opencl 仅用 L4 契约，L3 能力实测走 libloading 族，故这些项可能未引用。
@@ -1089,80 +1110,82 @@ mod native {
     #[allow(dead_code)]
     pub(crate) const CAP_BF16: i32 = 2;
 
-    /// 仅持 `Library` 与函数指针，`Send + Sync` 由编译器自动推导。
-    pub(crate) struct Bridge {
-        _lib: libloading::Library,
-        pub count: FnDevCount,
-        #[allow(dead_code)]
-        pub name: FnDevName,
-        #[allow(dead_code)]
-        pub handle: Option<FnDevHandle>,
-        #[allow(dead_code)] // 仅 cuda / musa 桥导出；其余栈 None，保持设备 0 语义
-        pub select: Option<FnDevSelect>,
-        #[allow(dead_code)]
-        pub cap_flags: Option<FnCapFlags>,
-        #[allow(dead_code)] // L4 契约入口：metal/cuda 等算子工厂使用，sycl 仅用 L3
-        pub sgemm: Option<FnSgemm>,
-        #[allow(dead_code)] // 设备索引 GEMM：仅 Metal 索引链路装配时读取，其余栈 None 降级
-        pub sgemm_idx: Option<FnSgemmIdx>,
-        #[allow(dead_code)]
-        pub hgemm: Option<FnHgemm>,
-        #[allow(dead_code)] // 设备索引 fp16 GEMM：W-5 f16 常驻装配读取，其余栈 None 降级
-        pub hgemm_idx: Option<FnHgemmIdx>,
-        #[allow(dead_code)]
-        pub softmax: Option<FnSoftmax>,
-        #[allow(dead_code)] // 量化矩阵乘：仅 cuda / musa 桥导出；其余栈 None，量化键回退参考档
-        pub mmq: Option<FnMmq>,
-        #[allow(dead_code)] // 量化矩阵乘常驻版：桥缺此符号时量化权重回退无状态前向
-        pub mmq_idx: Option<FnMmqIdx>,
-        pub host_unregister: Option<FnHostUnregister>,
-        #[allow(dead_code)]
-        // 仅 native 族经 native::destroy 注入读取；libloading 族单栈编译时未引用
-        pub destroy: Option<FnDestroy>,
-        #[allow(dead_code)]
-        // L5 设备缓冲原语：VendorKernel 上下行回环读取；libloading 族本批 None 降级
-        pub alloc: Option<FnAlloc>,
-        #[allow(dead_code)]
-        pub free: Option<FnFree>,
-        #[allow(dead_code)]
-        pub upload: Option<FnUpload>,
-        #[allow(dead_code)]
-        pub download: Option<FnDownload>,
+    /// 桥符号声明表：必选（req）缺失即整桥装载失败；可选（opt）缺失按 `None` 降级——仅部分栈导出
+    /// 的算子 / 选卡 / 能力符号与 L5 缓冲原语（libloading 族为 None），新增桥符号只加一行。
+    macro_rules! bridge_symbols {
+        (req: [$($rf:ident : $rt:ident = $rn:literal),* $(,)?], opt: [$($of:ident : $ot:ident = $on:literal),* $(,)?]) => {
+            /// 仅持 `Library` 与函数指针，`Send + Sync` 由编译器自动推导。
+            pub(crate) struct Bridge {
+                _lib: libloading::Library,
+                $(pub $rf: $rt,)*
+                $(#[allow(dead_code)] pub $of: Option<$ot>,)*
+            }
+
+            impl Bridge {
+                /// 自编译桥装载：库句柄打开与符号解引用均经 [`ffi`] 网关，可选符号缺失按 `None` 降级。
+                fn from_lib(lib: libloading::Library) -> Option<Self> {
+                    $(let $rf: $rt = ffi!(symbol, &lib, $rn)?;)*
+                    $(let $of: Option<$ot> = ffi!(symbol, &lib, $on);)*
+                    Some(Self { $($rf,)* $($of,)* _lib: lib })
+                }
+            }
+        };
     }
+
+    bridge_symbols! {
+        req: [
+            count: FnDevCount = b"llm_dev_count\0",
+            name: FnDevName = b"llm_dev_name\0",
+        ],
+        opt: [
+            handle: FnDevHandle = b"llm_dev_handle\0",
+            select: FnDevSelect = b"llm_dev_select\0",
+            cap_flags: FnCapFlags = b"llm_cap_flags\0",
+            sgemm: FnSgemm = b"llm_sgemm\0",
+            sgemm_idx: FnSgemmIdx = b"llm_sgemm_idx\0",
+            hgemm: FnHgemm = b"llm_hgemm\0",
+            hgemm_idx: FnHgemmIdx = b"llm_hgemm_idx\0",
+            softmax: FnSoftmax = b"llm_softmax\0",
+            mmq: FnMmq = b"llm_mmq\0",
+            mmq_idx: FnMmqIdx = b"llm_mmq_idx\0",
+            host_unregister: FnHostUnregister = b"llm_host_unregister\0",
+            destroy: FnDestroy = b"llm_destroy\0",
+            alloc: FnAlloc = b"llm_alloc\0",
+            free: FnFree = b"llm_free\0",
+            upload: FnUpload = b"llm_upload\0",
+            download: FnDownload = b"llm_download\0",
+        ]
+    }
+
     #[allow(dead_code)] // L3 枚举/句柄/能力实测仅 metal/cuda/sycl 使用，opencl 只用 L4 契约
     impl Bridge {
         /// 设备名（两段式：固定缓冲，失败给空串）。
         pub fn device_name(&self, idx: i32) -> String {
             let mut buf = [0i8; 256];
-            // SAFETY: 桥符号为 C ABI，缓冲长度固定 256。
-            if unsafe { (self.name)(idx, buf.as_mut_ptr(), buf.len() as i32) } != 0 {
+            if ffi!(self.name, idx, buf.as_mut_ptr(), buf.len() as i32) != 0 {
                 return String::new();
             }
             c_str(&buf)
         }
 
         pub fn handle_of(&self, idx: i32) -> u64 {
-            // SAFETY: 可选桥符号，缺失回退 0。
-            self.handle.map(|h| unsafe { h(idx) }).unwrap_or(0)
+            self.handle.map(|h| ffi!(h, idx)).unwrap_or(0)
         }
 
         /// 线程绑卡：无选卡符号的桥保持设备 0（单卡栈语义不变）。
         pub fn bind(&self, index: u32) {
-            // SAFETY: 可选桥符号，C ABI；卡号越界由桥内校验。
             if let Some(select) = self.select {
-                unsafe { select(index as i32) };
+                ffi!(select, index as i32);
             }
         }
 
         pub fn caps_of(&self, idx: i32) -> i32 {
-            // SAFETY: 可选桥符号，缺失回退 0（能力回退档案）。
-            self.cap_flags.map(|f| unsafe { f(idx) }).unwrap_or(0)
+            self.cap_flags.map(|f| ffi!(f, idx)).unwrap_or(0)
         }
 
         /// 设备计数（`llm_dev_count`）：枚举与各栈装载判定共用的单一入口。
         pub fn device_count(&self) -> i32 {
-            // SAFETY: 桥符号为 C ABI。
-            unsafe { (self.count)() }
+            ffi!(self.count)
         }
 
         /// 能力实测：`cap_flags` → fp16/bf16，余量回退档案；metal/cuda/musa/sycl 共用。
@@ -1318,39 +1341,15 @@ mod native {
             );
         }
         let artifact = compile(name, &source, &cfg)?;
-        // SAFETY: 自编译的桥动态库；符号解引用仅经 [`symbol`] 发生，可选符号缺失按 None 降级。
-        unsafe {
-            let lib = libloading::Library::new(&artifact).ok()?;
-            Some(Bridge {
-                count: symbol(&lib, b"llm_dev_count\0")?,
-                name: symbol(&lib, b"llm_dev_name\0")?,
-                handle: symbol(&lib, b"llm_dev_handle\0"),
-                select: symbol(&lib, b"llm_dev_select\0"),
-                cap_flags: symbol(&lib, b"llm_cap_flags\0"),
-                sgemm: symbol(&lib, b"llm_sgemm\0"),
-                sgemm_idx: symbol(&lib, b"llm_sgemm_idx\0"),
-                hgemm: symbol(&lib, b"llm_hgemm\0"),
-                hgemm_idx: symbol(&lib, b"llm_hgemm_idx\0"),
-                softmax: symbol(&lib, b"llm_softmax\0"),
-                mmq: symbol(&lib, b"llm_mmq\0"),
-                mmq_idx: symbol(&lib, b"llm_mmq_idx\0"),
-                host_unregister: symbol(&lib, b"llm_host_unregister\0"),
-                destroy: symbol(&lib, b"llm_destroy\0"),
-                alloc: symbol(&lib, b"llm_alloc\0"),
-                free: symbol(&lib, b"llm_free\0"),
-                upload: symbol(&lib, b"llm_upload\0"),
-                download: symbol(&lib, b"llm_download\0"),
-                _lib: lib,
-            })
-        }
+        Bridge::from_lib(ffi!(libloading::Library::new, &artifact).ok()?)
     }
 
     /// 取桥符号并解引用为裸函数指针；符号缺失按 `None` 降级。
     ///
     /// # Safety
     /// `T` 须为该符号的 C ABI 函数指针类型；`lib` 须在返回值使用期间存活（由 [`Bridge`] 持有）。
-    unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Option<T> {
-        Some(*lib.get::<T>(name).ok()?)
+    pub(super) unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Option<T> {
+        Some(ffi!(std::ptr::read, &*lib.get::<T>(name).ok()?))
     }
 
     /// 桥进程级缓存：首次触发编译，后续进程命中磁盘缓存。
@@ -1370,8 +1369,7 @@ mod native {
         let loaded: Vec<Arc<Bridge>> = BRIDGES.values_cloned().into_iter().flatten().collect();
         for b in loaded {
             if let Some(f) = b.host_unregister {
-                // SAFETY: C ABI；调用发生于 Storage 字段释放前，区间仍有效。
-                unsafe { f(ptr as *mut c_void, len) };
+                ffi!(f, ptr as *mut c_void, len);
             }
         }
     }
@@ -1432,7 +1430,7 @@ mod native {
     #[cfg(any(feature = "metal", feature = "cuda", feature = "musa"))]
     pub(crate) fn destroy(ctx: &Ctx) -> i32 {
         // SAFETY: 可选桥符号，缺失回退 0。
-        ctx.bridge.destroy.map(|d| unsafe { d() }).unwrap_or(0)
+        ctx.bridge.destroy.map(|d| ffi!(d)).unwrap_or(0)
     }
 
     // ── 通用 L4 厂商预置内核：配置标签 → 统一契约（sgemm/hgemm/softmax），五端共享 ──
@@ -1446,7 +1444,7 @@ mod native {
         feature = "vulkan"
     ))]
     pub(crate) mod vendor {
-        use super::native::{Bridge, FnDownload, FnFree, FnUpload};
+        use super::native::{Bridge, FnDownload, FnFree, FnGemm, FnUpload};
         use super::{ctx, Ctx};
         use crate::api::{BoundOperator, ExecutionContext, Kernel, OpKey, Operator};
         use crate::device::registry::KernelEntry;
@@ -1543,7 +1541,7 @@ mod native {
                     return Ok(None);
                 };
                 // SAFETY: C ABI；`bytes` 按元素精度派生，dtype 标签首版保留 0。
-                let index = unsafe { alloc(bytes, 0) };
+                let index = ffi!(alloc, bytes, 0);
                 if index < 0 {
                     return Err(FrameError::InvalidState("device alloc failed".into()));
                 }
@@ -1565,7 +1563,7 @@ mod native {
                     return Err(FrameError::shape_mismatch(&[self.bytes], &[src.len()]));
                 }
                 // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；`src` 为有效切片。
-                let rc = unsafe { upload(self.index, src.as_ptr(), src.len()) };
+                let rc = ffi!(upload, self.index, src.as_ptr(), src.len());
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!("native upload rc={rc}")));
                 }
@@ -1583,7 +1581,7 @@ mod native {
                     return Err(FrameError::shape_mismatch(&[self.bytes], &[dst.len()]));
                 }
                 // SAFETY: 长度经对校等于分配字节数；索引为桥登记表有效句柄；`dst` 为有效切片。
-                let rc = unsafe { download(self.index, dst.as_mut_ptr(), dst.len()) };
+                let rc = ffi!(download, self.index, dst.as_mut_ptr(), dst.len());
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!("native download rc={rc}")));
                 }
@@ -1607,7 +1605,7 @@ mod native {
                 if self.index >= 0 {
                     if let Some(free) = self.free {
                         // SAFETY: 索引为本句柄 alloc 得到且非负，每个出口至多回收一次。
-                        let _ = unsafe { free(self.index) };
+                        let _ = ffi!(free, self.index);
                     }
                     self.index = -1;
                 }
@@ -1707,7 +1705,7 @@ mod native {
                     FrameError::InvalidState("native: llm_sgemm_idx absent".into())
                 })?;
                 // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，形状与各缓冲长度一致由调用方保证。
-                let rc = unsafe { f(m as i32, n as i32, k as i32, a, b, c) };
+                let rc = ffi!(f, m as i32, n as i32, k as i32, a, b, c);
                 Self::checked(rc, "sgemm_idx")
             }
 
@@ -1725,7 +1723,7 @@ mod native {
                     FrameError::InvalidState("native: llm_hgemm_idx absent".into())
                 })?;
                 // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，长度按半精度 2 字节/元素由调用方保证。
-                let rc = unsafe { f(m as i32, n as i32, k as i32, a, b, c) };
+                let rc = ffi!(f, m as i32, n as i32, k as i32, a, b, c);
                 Self::checked(rc, "hgemm_idx")
             }
 
@@ -1735,7 +1733,7 @@ mod native {
                     .softmax
                     .ok_or_else(|| FrameError::InvalidState("native: llm_softmax absent".into()))?;
                 // SAFETY: 桥 C ABI；输入 / 输出为有效 f32 切片，长度经对校等于 rows · d。
-                let rc = unsafe { f(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
+                let rc = ffi!(f, rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr());
                 Self::checked(rc, "softmax")
             }
 
@@ -1757,20 +1755,18 @@ mod native {
                 let f = self
                     .mmq
                     .ok_or_else(|| FrameError::InvalidState("native: llm_mmq absent".into()))?;
-                // SAFETY: 桥 C ABI；`a` 长 m·k、`w` 长 k·n/bl·bb、`out` 长 m·n，均由调用方对校。
-                let rc = unsafe {
-                    f(
-                        family,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        block.0 as i32,
-                        block.1 as i32,
-                        a.as_ptr(),
-                        w.as_ptr(),
-                        out.as_mut_ptr(),
-                    )
-                };
+                let rc = ffi!(
+                    f,
+                    family,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    block.0 as i32,
+                    block.1 as i32,
+                    a.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                );
                 Self::checked(rc, "mmq")
             }
 
@@ -1790,20 +1786,18 @@ mod native {
                 let f = self
                     .mmq_idx
                     .ok_or_else(|| FrameError::InvalidState("native: llm_mmq_idx absent".into()))?;
-                // SAFETY: 桥 C ABI；三句柄为桥登记表有效索引，字节数由调用方按 m·k / k·n/bl·bb / m·n 对校。
-                let rc = unsafe {
-                    f(
-                        family,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        block.0 as i32,
-                        block.1 as i32,
-                        a,
-                        w,
-                        c,
-                    )
-                };
+                let rc = ffi!(
+                    f,
+                    family,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    block.0 as i32,
+                    block.1 as i32,
+                    a,
+                    w,
+                    c
+                );
                 Self::checked(rc, "mmq_idx")
             }
 
@@ -1941,7 +1935,7 @@ mod native {
             /// 通用 GEMM 桥调用：行主序 C=A·B，零初始化输出并校验返回码；f32/f16 单态化共用一份。
             /// `f` 为桥导出的同元素类型 C ABI GEMM，`a` / `b` 长度须匹配 m·k / k·n。
             fn gemm<T: Clone + Default>(
-                f: unsafe extern "C" fn(i32, i32, i32, *const T, *const T, *mut T) -> i32,
+                f: FnGemm<T>,
                 a: &[T],
                 b: &[T],
                 m: usize,
@@ -1953,17 +1947,15 @@ mod native {
                     return Ok(Vec::new());
                 }
                 let mut out = vec![T::default(); m * n];
-                // SAFETY: 桥 C ABI；`f` 与 `T` 同元素类型，三缓冲长度分别为 m·k / k·n / m·n。
-                let rc = unsafe {
-                    f(
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        a.as_ptr(),
-                        b.as_ptr(),
-                        out.as_mut_ptr(),
-                    )
-                };
+                let rc = ffi!(
+                    f,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    out.as_mut_ptr()
+                );
                 if rc != 0 {
                     return Err(FrameError::InvalidState(format!(
                         "native {what} {}",
@@ -2806,10 +2798,10 @@ mod metal {
                 let upload = b.upload.expect("llm_upload");
                 let download = b.download.expect("llm_download");
                 let mut scratch = [0u8; 4];
-                assert_ne!(unsafe { free(-1) }, 0);
-                assert_ne!(unsafe { free(9999) }, 0);
-                assert_ne!(unsafe { upload(9999, scratch.as_ptr(), 4) }, 0);
-                assert_ne!(unsafe { download(9999, scratch.as_mut_ptr(), 4) }, 0);
+                assert_ne!(ffi!(free, -1), 0);
+                assert_ne!(ffi!(free, 9999), 0);
+                assert_ne!(ffi!(upload, 9999, scratch.as_ptr(), 4), 0);
+                assert_ne!(ffi!(download, 9999, scratch.as_mut_ptr(), 4), 0);
             });
 
             // 行 softmax：配置驱动厂商内核 vs 主机 oracle。
@@ -2993,16 +2985,11 @@ mod opencl {
     const CL_DEVICE_NAME: u32 = 0x102B;
     const CL_DEVICE_VENDOR: u32 = 0x102C;
 
-    type FnGetPlatformIDs = unsafe extern "C" fn(ClUint, *mut ClPlatformId, *mut ClUint) -> ClInt;
-    type FnGetDeviceIDs = unsafe extern "C" fn(
-        ClPlatformId,
-        ClDeviceType,
-        ClUint,
-        *mut ClDeviceId,
-        *mut ClUint,
-    ) -> ClInt;
-    type FnGetDeviceInfo =
-        unsafe extern "C" fn(ClDeviceId, u32, usize, *mut c_void, *mut usize) -> ClInt;
+    abi! {
+        FnGetPlatformIDs = fn(ClUint, *mut ClPlatformId, *mut ClUint) -> ClInt;
+        FnGetDeviceIDs = fn(ClPlatformId, ClDeviceType, ClUint, *mut ClDeviceId, *mut ClUint) -> ClInt;
+                FnGetDeviceInfo = fn(ClDeviceId, u32, usize, *mut c_void, *mut usize) -> ClInt;
+    }
 
     /// 配置读 Lib：运行期 dlopen `driver.toml` 声明的当前平台 OpenCL 运行库。
     static LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
@@ -3026,28 +3013,29 @@ mod opencl {
 
     dl_ctx!(OpenclCtx, load());
 
-    fn device_string(
-        get_info: &libloading::Symbol<FnGetDeviceInfo>,
-        dev: ClDeviceId,
-        param: u32,
-    ) -> String {
-        // SAFETY: get_info 为合法 OpenCL 符号，dev 为枚举所得设备句柄；两段式查询首查定长、
-        // 次查写入按该长度分配的缓冲，返回字符串再剥尾零。
-        unsafe {
-            let mut size: usize = 0;
-            if get_info(dev, param, 0, std::ptr::null_mut(), &mut size) != CL_SUCCESS || size == 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u8; size];
-            if get_info(dev, param, size, buf.as_mut_ptr() as *mut c_void, &mut size) != CL_SUCCESS
-            {
-                return String::new();
-            }
-            while buf.last() == Some(&0) {
-                buf.pop();
-            }
-            String::from_utf8_lossy(&buf).into_owned()
+    /// 两段式查询：首查定长、次查写入按该长度分配的缓冲，返回字符串再剥尾零。
+    fn device_string(get_info: FnGetDeviceInfo, dev: ClDeviceId, param: u32) -> String {
+        let mut size: usize = 0;
+        if ffi!(get_info, dev, param, 0, std::ptr::null_mut(), &mut size) != CL_SUCCESS || size == 0
+        {
+            return String::new();
         }
+        let mut buf = vec![0u8; size];
+        if ffi!(
+            get_info,
+            dev,
+            param,
+            size,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size
+        ) != CL_SUCCESS
+        {
+            return String::new();
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf8_lossy(&buf).into_owned()
     }
 
     fn enumerate() -> Option<Vec<(usize, String, String)>> {
@@ -3056,59 +3044,38 @@ mod opencl {
         let platform_sym = e.driver_symbols.get("platform")?;
         let ids_sym = e.probe_symbols.get("ids")?;
         let info_sym = e.probe_symbols.get("info")?;
-        // SAFETY: 符号名取自配置且为 OpenCL 标准 C ABI；缓冲长度由返回计数确定。
-        unsafe {
-            let get_platforms: libloading::Symbol<FnGetPlatformIDs> =
-                lib.get(platform_sym.as_bytes()).ok()?;
-            let get_devices: libloading::Symbol<FnGetDeviceIDs> =
-                lib.get(ids_sym.as_bytes()).ok()?;
-            let get_info: libloading::Symbol<FnGetDeviceInfo> =
-                lib.get(info_sym.as_bytes()).ok()?;
-            let mut np: ClUint = 0;
-            if get_platforms(0, std::ptr::null_mut(), &mut np) != CL_SUCCESS || np == 0 {
-                return None;
+        let get_platforms: FnGetPlatformIDs =
+            ffi!(super::native::symbol, lib, platform_sym.as_bytes())?;
+        let get_devices: FnGetDeviceIDs = ffi!(super::native::symbol, lib, ids_sym.as_bytes())?;
+        let get_info: FnGetDeviceInfo = ffi!(super::native::symbol, lib, info_sym.as_bytes())?;
+        let mut np: ClUint = 0;
+        if ffi!(get_platforms, 0, std::ptr::null_mut(), &mut np) != CL_SUCCESS || np == 0 {
+            return None;
+        }
+        let mut platforms: Vec<ClPlatformId> = vec![std::ptr::null_mut(); np as usize];
+        if ffi!(get_platforms, np, platforms.as_mut_ptr(), &mut np) != CL_SUCCESS {
+            return None;
+        }
+        let mut out = Vec::new();
+        for platform in platforms {
+            let query = |n: ClUint, devs: *mut ClDeviceId, ndev: &mut ClUint| {
+                ffi!(get_devices, platform, CL_DEVICE_TYPE_GPU, n, devs, ndev)
+            };
+            let mut ndev: ClUint = 0;
+            if query(0, std::ptr::null_mut(), &mut ndev) != CL_SUCCESS || ndev == 0 {
+                continue;
             }
-            let mut platforms: Vec<ClPlatformId> = vec![std::ptr::null_mut(); np as usize];
-            if get_platforms(np, platforms.as_mut_ptr(), &mut np) != CL_SUCCESS {
-                return None;
+            let mut devices: Vec<ClDeviceId> = vec![std::ptr::null_mut(); ndev as usize];
+            if query(ndev, devices.as_mut_ptr(), &mut ndev) != CL_SUCCESS {
+                continue;
             }
-            let mut out = Vec::new();
-            for platform in platforms {
-                let mut ndev: ClUint = 0;
-                if get_devices(
-                    platform,
-                    CL_DEVICE_TYPE_GPU,
-                    0,
-                    std::ptr::null_mut(),
-                    &mut ndev,
-                ) != CL_SUCCESS
-                    || ndev == 0
-                {
-                    continue;
-                }
-                let mut devices: Vec<ClDeviceId> = vec![std::ptr::null_mut(); ndev as usize];
-                if get_devices(
-                    platform,
-                    CL_DEVICE_TYPE_GPU,
-                    ndev,
-                    devices.as_mut_ptr(),
-                    &mut ndev,
-                ) != CL_SUCCESS
-                {
-                    continue;
-                }
-                for dev in devices {
-                    let name = device_string(&get_info, dev, CL_DEVICE_NAME);
-                    let vendor = device_string(&get_info, dev, CL_DEVICE_VENDOR);
-                    out.push((dev as usize, name, vendor));
-                }
-            }
-            if out.is_empty() {
-                None
-            } else {
-                Some(out)
+            for dev in devices {
+                let name = device_string(get_info, dev, CL_DEVICE_NAME);
+                let vendor = device_string(get_info, dev, CL_DEVICE_VENDOR);
+                out.push((dev as usize, name, vendor));
             }
         }
+        (!out.is_empty()).then_some(out)
     }
 
     /// 探测枚举：列出本机全部 GPU（含 Intel 核显），型号 / 厂商取设备信息。
@@ -3247,8 +3214,10 @@ mod rocm {
     type HipError = i32;
     const HIP_SUCCESS: HipError = 0;
 
-    type FnGetDeviceCount = unsafe extern "C" fn(*mut i32) -> HipError;
-    type FnGetDeviceName = unsafe extern "C" fn(*mut c_char, i32, i32) -> HipError;
+    abi! {
+        FnGetDeviceCount = fn(*mut i32) -> HipError;
+        FnGetDeviceName = fn(*mut c_char, i32, i32) -> HipError;
+    }
 
     /// 进程级 ROCm GPU 设备快照：型号列表（ordinal = 下标）。
     pub(crate) struct RocmCtx {
@@ -3269,24 +3238,21 @@ mod rocm {
         let e = entry("rocm")?;
         let count_sym = e.probe_symbols.get("count")?;
         let name_sym = e.probe_symbols.get("name")?;
-        // SAFETY: 符号名取自配置且为 HIP 标准 C ABI；名称缓冲长度固定 256。
-        unsafe {
-            let count: libloading::Symbol<FnGetDeviceCount> = lib.get(count_sym.as_bytes()).ok()?;
-            let name: libloading::Symbol<FnGetDeviceName> = lib.get(name_sym.as_bytes()).ok()?;
-            let mut n = 0i32;
-            if count(&mut n) != HIP_SUCCESS || n <= 0 {
-                return None;
-            }
-            let mut names = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                let mut buf = [0i8; 256];
-                if name(buf.as_mut_ptr(), buf.len() as i32, i) != HIP_SUCCESS {
-                    continue;
-                }
-                names.push(c_str(&buf));
-            }
-            (!names.is_empty()).then_some(names)
+        let count: FnGetDeviceCount = ffi!(super::native::symbol, &lib, count_sym.as_bytes())?;
+        let name: FnGetDeviceName = ffi!(super::native::symbol, &lib, name_sym.as_bytes())?;
+        let mut n = 0i32;
+        if ffi!(count, &mut n) != HIP_SUCCESS || n <= 0 {
+            return None;
         }
+        let mut names = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let mut buf = [0i8; 256];
+            if ffi!(name, buf.as_mut_ptr(), buf.len() as i32, i) != HIP_SUCCESS {
+                continue;
+            }
+            names.push(c_str(&buf));
+        }
+        (!names.is_empty()).then_some(names)
     }
 
     fn list_devices(ctx: &RocmCtx) -> Vec<DetectedDevice> {
@@ -3368,16 +3334,31 @@ mod vulkan {
         _tail: [u8; 1024],
     }
 
-    type FnCreateInstance = unsafe extern "C" fn(
-        *const VkInstanceCreateInfo,
-        *const c_void,
-        *mut VkInstance,
-    ) -> VkResult;
-    type FnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void) -> ();
-    type FnEnumeratePhysicalDevices =
-        unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
-    type FnGetPhysicalDeviceProperties =
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties) -> ();
+    impl VkPhysicalDeviceProperties {
+        /// 全字段零值：Vulkan 以出参填充，调用前清零即满足 C ABI 期望的初始状态。
+        fn zeroed() -> Self {
+            Self {
+                api_version: 0,
+                driver_version: 0,
+                vendor_id: 0,
+                device_id: 0,
+                device_type: 0,
+                device_name: [0; 256],
+                _tail: [0; 1024],
+            }
+        }
+    }
+
+    abi! {
+        FnCreateInstance = fn(
+            *const VkInstanceCreateInfo,
+            *const c_void,
+            *mut VkInstance,
+        ) -> VkResult;
+        FnDestroyInstance = fn(VkInstance, *const c_void) -> ();
+        FnEnumeratePhysicalDevices = fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
+        FnGetPhysicalDeviceProperties = fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties) -> ();
+    }
 
     /// 进程级 Vulkan GPU 设备快照：(vendorID, 型号)。句柄不跨 instance 存活，故只存元数据。
     pub(crate) struct VulkanCtx {
@@ -3411,61 +3392,63 @@ mod vulkan {
         let destroy_sym = e.driver_symbols.get("destroy")?;
         let ids_sym = e.probe_symbols.get("ids")?;
         let props_sym = e.probe_symbols.get("props")?;
-        // SAFETY: 符号名取自配置且为 Vulkan 标准 C ABI；结构体按 Vulkan 头布局。
-        unsafe {
-            let create_instance: libloading::Symbol<FnCreateInstance> =
-                lib.get(instance_sym.as_bytes()).ok()?;
-            let destroy_instance: libloading::Symbol<FnDestroyInstance> =
-                lib.get(destroy_sym.as_bytes()).ok()?;
-            let enumerate_devs: libloading::Symbol<FnEnumeratePhysicalDevices> =
-                lib.get(ids_sym.as_bytes()).ok()?;
-            let get_props: libloading::Symbol<FnGetPhysicalDeviceProperties> =
-                lib.get(props_sym.as_bytes()).ok()?;
+        let create_instance: FnCreateInstance =
+            ffi!(super::native::symbol, &lib, instance_sym.as_bytes())?;
+        let destroy_instance: FnDestroyInstance =
+            ffi!(super::native::symbol, &lib, destroy_sym.as_bytes())?;
+        let enumerate_devs: FnEnumeratePhysicalDevices =
+            ffi!(super::native::symbol, &lib, ids_sym.as_bytes())?;
+        let get_props: FnGetPhysicalDeviceProperties =
+            ffi!(super::native::symbol, &lib, props_sym.as_bytes())?;
 
-            let app_info = VkApplicationInfo {
-                s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-                p_next: std::ptr::null(),
-                p_application_name: c"llm".as_ptr(),
-                application_version: 0,
-                p_engine_name: std::ptr::null(),
-                engine_version: 0,
-                api_version: 0,
-            };
-            let create_info = VkInstanceCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-                p_next: std::ptr::null(),
-                flags: 0,
-                p_application_info: &app_info,
-                enabled_layer_count: 0,
-                pp_enabled_layer_names: std::ptr::null(),
-                enabled_extension_count: 0,
-                pp_enabled_extension_names: std::ptr::null(),
-            };
+        let app_info = VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: std::ptr::null(),
+            p_application_name: c"llm".as_ptr(),
+            application_version: 0,
+            p_engine_name: std::ptr::null(),
+            engine_version: 0,
+            api_version: 0,
+        };
+        let create_info = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            p_application_info: &app_info,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: std::ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: std::ptr::null(),
+        };
 
-            let mut instance: VkInstance = std::ptr::null_mut();
-            if create_instance(&create_info, std::ptr::null(), &mut instance) != VK_SUCCESS {
-                return None;
-            }
-            let mut n = 0u32;
-            if enumerate_devs(instance, &mut n, std::ptr::null_mut()) != VK_SUCCESS || n == 0 {
-                destroy_instance(instance, std::ptr::null());
-                return None;
-            }
-            let mut devs: Vec<VkPhysicalDevice> = vec![std::ptr::null_mut(); n as usize];
-            if enumerate_devs(instance, &mut n, devs.as_mut_ptr()) != VK_SUCCESS {
-                destroy_instance(instance, std::ptr::null());
-                return None;
-            }
-            let mut out = Vec::with_capacity(n as usize);
-            for dev in devs {
-                let mut props =
-                    std::mem::MaybeUninit::<VkPhysicalDeviceProperties>::zeroed().assume_init();
-                get_props(dev, &mut props);
-                out.push((props.vendor_id, c_str(&props.device_name)));
-            }
-            destroy_instance(instance, std::ptr::null());
-            (!out.is_empty()).then_some(out)
+        let mut instance: VkInstance = std::ptr::null_mut();
+        if ffi!(
+            create_instance,
+            &create_info,
+            std::ptr::null(),
+            &mut instance
+        ) != VK_SUCCESS
+        {
+            return None;
         }
+        let mut n = 0u32;
+        if ffi!(enumerate_devs, instance, &mut n, std::ptr::null_mut()) != VK_SUCCESS || n == 0 {
+            ffi!(destroy_instance, instance, std::ptr::null());
+            return None;
+        }
+        let mut devs: Vec<VkPhysicalDevice> = vec![std::ptr::null_mut(); n as usize];
+        if ffi!(enumerate_devs, instance, &mut n, devs.as_mut_ptr()) != VK_SUCCESS {
+            ffi!(destroy_instance, instance, std::ptr::null());
+            return None;
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for dev in devs {
+            let mut props = VkPhysicalDeviceProperties::zeroed();
+            ffi!(get_props, dev, &mut props);
+            out.push((props.vendor_id, c_str(&props.device_name)));
+        }
+        ffi!(destroy_instance, instance, std::ptr::null());
+        (!out.is_empty()).then_some(out)
     }
 
     fn list_devices(ctx: &VulkanCtx) -> Vec<DetectedDevice> {
@@ -4100,64 +4083,11 @@ mod vendor_test {
         }
     }
 
-    /// 权重常驻数值对拍：`bind(b)` 一次后多轮 `forward(x)` 与主机参考矩阵乘逐元素一致，
-    /// 覆盖 M=1 解码形状（权重上传主导、常驻收益最大的场景）；桥缺常驻符号时 `Ok(None)` 跳过。
-    pub(crate) fn resident_matmul_parity(vendor: &str, archive: KernelArchive, tol: f32) {
-        resident_parity_core(
-            vendor,
-            archive,
-            tol,
-            false,
-            false,
-            &[(3, 5, 7), (1, 4096, 4096)],
-            "resident",
-        );
-    }
-
-    pub(crate) fn sharded_resident_parity(vendor: &str, archive: KernelArchive, tol: f32) {
-        resident_parity_core(
-            vendor,
-            archive,
-            tol,
-            false,
-            true,
-            &[(3, 5, 7), (1, 4096, 4096), (16, 4096, 4096)],
-            "sharded-resident",
-        );
-    }
-
-    /// f16 常驻对拍（W-5）：f16 权重 bind 常驻 → 每轮 f16 A 上传 → `llm_hgemm_idx` →
-    /// f16 输出；oracle 走主机 f32 参考，相对容差 5e-2。桥缺 f16 符号时跳过。
-    pub(crate) fn hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
-        resident_parity_core(
-            vendor,
-            archive,
-            0.0,
-            true,
-            false,
-            &[(3, 5, 7), (1, 4096, 4096)],
-            "hgemm-resident",
-        );
-    }
-
-    /// f16 列并行常驻对拍（W-6）：f16 权重 bind 两卡列并行常驻 → 每轮 f16 A → 各卡
-    /// `llm_hgemm_idx` → 主机侧 f16 拼接。oracle 走主机 f32 参考，相对容差 5e-2
-    /// （与 hgemm 对拍同口径）。本栈不足两张卡时跳过。
-    pub(crate) fn sharded_hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
-        resident_parity_core(
-            vendor,
-            archive,
-            0.0,
-            true,
-            true,
-            &[(3, 5, 7), (1, 4096, 4096)],
-            "sharded-hgemm-resident",
-        );
-    }
-
-    /// 常驻 GEMM 对拍通用骨架（f32/f16 × 单卡/列并行四组合）：物化、选择、绑定与逐轮
-    /// 断言仅在 `f16` 处各分派一次；f32 容差取 `tol`，f16 固定相对容差 5e-2（hgemm 口径）。
-    fn resident_parity_core(
+    /// 常驻 GEMM 对拍通用骨架（W-4 常驻 / W-5 f16 / W-6 列并行，f32/f16 × 单卡/列并行四组合）：
+    /// `bind(b)` 一次后多轮 `forward(x)` 与主机参考矩阵乘逐元素一致，覆盖 M=1 解码形状；物化、选择、
+    /// 绑定与逐轮断言仅在 `f16` 处各分派一次，f32 容差取 `tol`，f16 固定相对容差 5e-2（hgemm 口径）；
+    /// 桥缺常驻符号时 `Ok(None)` 跳过。入口由 `native_parity!` 的 `residents` 段直接驱动。
+    pub(crate) fn resident_parity_core(
         vendor: &str,
         archive: KernelArchive,
         tol: f32,
