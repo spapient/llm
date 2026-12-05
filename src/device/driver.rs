@@ -4,63 +4,44 @@
 //! 「栈的原生上下文 / 句柄如何打开与持有」。真实 FFI 上下文、命令队列与设备内存属 P2；
 //! 骨架期只提供端口契约与主机 CPU 参考实现，句柄沿用零值占位，不解引用。
 
-/// 任意 GPU 后端 feature 开启时生效的 cfg 别名（7 栈全组合）；全部共用一份列表，
-/// 新增后端时只改此一处。
-macro_rules! cfg_any_gpu {
-    ($($item:item)*) => {
-        $(
-            #[cfg(any(
-                feature = "metal",
-                feature = "cuda",
-                feature = "opencl",
-                feature = "rocm",
-                feature = "vulkan",
-                feature = "sycl",
-                feature = "musa"
-            ))]
-            $item
-        )*
-    };
-}
-
 use crate::device::framework::NativeHandle;
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 use crate::device::hardware::{DetectedDevice, DeviceProbe};
 }
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 use crate::device::registry::{DriverArchive, DriverEntry, FirmwareEntry};
 }
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 use crate::device::{FirmwareInfo, FirmwareReport, Health};
 }
 use crate::identity::DeviceId;
 use crate::std::error::{FrameError, Result};
 use crate::storage::BufferId;
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 use crate::{
     capability::Capability,
     device::framework::{owned, Ownership, Ports},
 };
 }
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 use std::sync::Arc;
 }
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 use std::sync::OnceLock;
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 /// 驱动档案进程级缓存：装配期与探测期都按栈名回读事实，避免 fn 指针闭包无法捕获 entry。
 static DRIVER_ARCHIVE: OnceLock<Option<DriverArchive>> = OnceLock::new();
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 fn driver_archive() -> Option<&'static DriverArchive> {
     DRIVER_ARCHIVE
@@ -69,7 +50,7 @@ fn driver_archive() -> Option<&'static DriverArchive> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 /// 按栈名取驱动档案条目；档案缺失或未登记返回 `None`。
 pub(crate) fn driver_entry(name: &str) -> Option<&'static DriverEntry> {
     driver_archive().and_then(|a| a.get(name))
@@ -147,7 +128,7 @@ impl NativeDriver for CpuDriver {
     }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 /// 定长 `i8` C 字符串解码：截到首个 NUL，按 UTF-8 lossy 转 `String`；无 NUL 用满缓冲。
 /// native 桥 / ROCm / Vulkan 枚举设备名共用同一口径，避免三处重复 NUL 截断 + 字节映射。
 pub(crate) fn c_str(buf: &[i8]) -> String {
@@ -174,7 +155,7 @@ pub(crate) fn c_str(buf: &[i8]) -> String {
 // ── 通用 L3 套件：Probe / Driver / Firmware / ports 只写一次，六端复用 ─────────
 // 各后端仅注入「上下文 + 枚举 / 句柄 / 能力实测 / 版本串」四个差异点。
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 pub(crate) struct VendorProbe<C> {
     pub(crate) context: fn() -> Option<Arc<C>>,
@@ -182,7 +163,7 @@ pub(crate) struct VendorProbe<C> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
     fn probe(&self) -> Result<Vec<DetectedDevice>> {
@@ -192,7 +173,7 @@ impl<C: Send + Sync + 'static> DeviceProbe for VendorProbe<C> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 pub(crate) struct VendorDriver<C> {
     pub(crate) ownership: Ownership,
@@ -202,7 +183,7 @@ pub(crate) struct VendorDriver<C> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
     fn supports(&self, device: &DeviceId) -> bool {
@@ -235,7 +216,7 @@ impl<C: Send + Sync + 'static> NativeDriver for VendorDriver<C> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 pub(crate) struct VendorFirmware<C> {
     pub(crate) ownership: Ownership,
@@ -245,7 +226,7 @@ pub(crate) struct VendorFirmware<C> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 
 impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
     fn info(&self, device: &DeviceId) -> Result<FirmwareInfo> {
@@ -278,7 +259,7 @@ impl<C: Send + Sync + 'static> FirmwareReport for VendorFirmware<C> {
 }
 }
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 /// 端口装配：一处组装 Probe / Driver / Firmware。
 #[allow(clippy::too_many_arguments)] // 端口工厂差异点注入，同 codec/engine 构造惯例
 pub(crate) fn vendor_ports<C: Send + Sync + 'static>(
@@ -3508,7 +3489,7 @@ mod sycl {
 ))]
 use crate::device::registry::DriverBinding;
 
-cfg_any_gpu! {
+crate::cfg_any_gpu! {
 /// 端口工厂总入口（`framework::ports_for` 对真实绑定族分派至此）；未落地族回退空端口。
 pub(crate) fn ports(
     driver: &DriverEntry,

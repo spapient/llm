@@ -9,16 +9,9 @@ use crate::capability::{Capability, CapabilityFlag};
 use crate::device::driver::{CpuDriver, NativeDriver};
 use crate::device::firmware::{CpuFirmware, FirmwareInfo, FirmwareReport, Health};
 use crate::device::hardware::{CpuProbe, DetectedDevice, DeviceProbe};
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
-use crate::device::registry::DriverBinding;
+crate::cfg_any_gpu! {
+    use crate::device::registry::DriverBinding;
+}
 use crate::device::registry::{
     DeviceArchive, DeviceEntry, DriverArchive, DriverEntry, FirmwareArchive, FirmwareEntry,
     FrameworkArchive, FrameworkStatus,
@@ -193,20 +186,13 @@ impl FirmwareReport for ConfigFirmware {
     }
 }
 
-/// 已编译后端族的端口匹配规则：绑定族 + 可选档案栈名；命中后交
-/// [`crate::device::driver::ports`] 分族装配，未命中回退骨架占位端口。
-#[cfg(any(
-    feature = "metal",
-    feature = "cuda",
-    feature = "opencl",
-    feature = "rocm",
-    feature = "vulkan",
-    feature = "sycl",
-    feature = "musa"
-))]
-struct PortRule {
-    binding: DriverBinding,
-    name: Option<&'static str>,
+crate::cfg_any_gpu! {
+    /// 已编译后端族的端口匹配规则：绑定族 + 可选档案栈名；命中后交
+    /// [`crate::device::driver::ports`] 分族装配，未命中回退骨架占位端口。
+    struct PortRule {
+        binding: DriverBinding,
+        name: Option<&'static str>,
+    }
 }
 
 /// 配置驱动端口工厂：骨架期占位（probe 空 / driver 占位句柄 / report 回退档案）；

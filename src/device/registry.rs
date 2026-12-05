@@ -236,6 +236,26 @@ impl DeviceArchive {
     }
 }
 
+/// 名称非空门卫：`kind` 条目名空白即拒绝。
+fn ensure_nonempty_name(kind: &str, name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(FrameError::InvalidState(format!(
+            "{kind} name must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+/// 名称唯一性门卫：`kind` 域内首见放行，重名即报重复。
+fn ensure_unique(seen: &mut HashSet<String>, kind: &str, name: &str) -> Result<()> {
+    if seen.insert(name.to_string()) {
+        return Ok(());
+    }
+    Err(FrameError::InvalidState(format!(
+        "duplicate {kind}: {name}"
+    )))
+}
+
 fn merge_by_key<T: Clone, K: PartialEq>(
     base: &[T],
     overlay: &[T],
@@ -432,17 +452,8 @@ impl FrameworkArchive {
         let mut seen = HashSet::new();
         let mut names = HashSet::new();
         for entry in &self.frameworks {
-            if entry.name.trim().is_empty() {
-                return Err(FrameError::InvalidState(
-                    "framework name must not be empty".into(),
-                ));
-            }
-            if !seen.insert(entry.name.clone()) {
-                return Err(FrameError::InvalidState(format!(
-                    "duplicate framework: {}",
-                    entry.name
-                )));
-            }
+            ensure_nonempty_name("framework", &entry.name)?;
+            ensure_unique(&mut seen, "framework", &entry.name)?;
             names.insert(entry.name.as_str());
             if let Some(feature) = &entry.feature {
                 if feature.trim().is_empty() {
@@ -817,17 +828,8 @@ impl DriverArchive {
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::new();
         for entry in &self.drivers {
-            if entry.name.trim().is_empty() {
-                return Err(FrameError::InvalidState(
-                    "driver name must not be empty".into(),
-                ));
-            }
-            if !seen.insert(entry.name.clone()) {
-                return Err(FrameError::InvalidState(format!(
-                    "duplicate driver: {}",
-                    entry.name
-                )));
-            }
+            ensure_nonempty_name("driver", &entry.name)?;
+            ensure_unique(&mut seen, "driver", &entry.name)?;
             if entry.probe.trim().is_empty() || entry.driver.trim().is_empty() {
                 return Err(FrameError::InvalidState(format!(
                     "driver {} probe/driver primitive must not be empty",
@@ -1021,17 +1023,8 @@ impl FirmwareArchive {
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::new();
         for entry in &self.firmwares {
-            if entry.name.trim().is_empty() {
-                return Err(FrameError::InvalidState(
-                    "firmware name must not be empty".into(),
-                ));
-            }
-            if !seen.insert(entry.name.clone()) {
-                return Err(FrameError::InvalidState(format!(
-                    "duplicate firmware: {}",
-                    entry.name
-                )));
-            }
+            ensure_nonempty_name("firmware", &entry.name)?;
+            ensure_unique(&mut seen, "firmware", &entry.name)?;
             if entry.driver_version.trim().is_empty() || entry.health.trim().is_empty() {
                 return Err(FrameError::InvalidState(format!(
                     "firmware {} version/health must not be empty",
@@ -1288,17 +1281,8 @@ impl KernelArchive {
         let mut seen = HashSet::new();
         let mut fallback_kinds = HashSet::new();
         for entry in &self.kernels {
-            if entry.name.trim().is_empty() {
-                return Err(FrameError::InvalidState(
-                    "kernel name must not be empty".into(),
-                ));
-            }
-            if !seen.insert(entry.name.clone()) {
-                return Err(FrameError::InvalidState(format!(
-                    "duplicate kernel: {}",
-                    entry.name
-                )));
-            }
+            ensure_nonempty_name("kernel", &entry.name)?;
+            ensure_unique(&mut seen, "kernel", &entry.name)?;
             if entry.backend.trim().is_empty() {
                 return Err(FrameError::InvalidState(format!(
                     "kernel {} backend must not be empty",

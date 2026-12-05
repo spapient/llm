@@ -42,6 +42,37 @@
 
 #![allow(clippy::new_without_default)]
 
+/// 任意 GPU 后端 feature 开启时生效的 cfg 别名（七栈全组合共用一份列表，新增后端只改此一处）。
+/// 双形态：`#[cfg_any_gpu!()]` 属性前缀，或 `cfg_any_gpu! { ... }` 批量包裹 item。
+#[macro_export]
+macro_rules! cfg_any_gpu {
+    () => {
+        cfg(any(
+            feature = "metal",
+            feature = "cuda",
+            feature = "opencl",
+            feature = "rocm",
+            feature = "vulkan",
+            feature = "sycl",
+            feature = "musa"
+        ))
+    };
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                feature = "metal",
+                feature = "cuda",
+                feature = "opencl",
+                feature = "rocm",
+                feature = "vulkan",
+                feature = "sycl",
+                feature = "musa"
+            ))]
+            $item
+        )*
+    };
+}
+
 pub mod alloc;
 pub mod api;
 pub mod capability;
