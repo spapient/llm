@@ -1053,6 +1053,31 @@ mod tests {
         let (client, server_stream) = loopback_pair();
         (guard, client, server_stream, server)
     }
+    /// 鉴权回环服务器：`loopback_server` 的 api_key="secret" 变体，五处样板收敛。
+    fn loopback_auth() -> (
+        std::sync::MutexGuard<'static, ()>,
+        TcpStream,
+        TcpStream,
+        TcpServer<EngineService>,
+    ) {
+        loopback_server(ServeConfig {
+            stream: false,
+            port: 0,
+            api_key: Some("secret".into()),
+            ..Default::default()
+        })
+    }
+
+    /// 生成请求夹具：prompt "the dog" + 上限 2 token，五处样板收敛。
+    fn dog_req() -> GenerateRequest {
+        GenerateRequest {
+            prompt: "the dog".into(),
+            sampling: SamplingConfig {
+                max_new_tokens: 2,
+                ..Default::default()
+            },
+        }
+    }
 
     /// 测试侧读一条 HTTP 响应：收头块 → `Content-Length` 定长体或 `chunked` 分块流 → 构造响应。
     fn read_http_response(read: &mut TcpStream) -> Result<HttpResponse> {
@@ -1333,13 +1358,7 @@ mod tests {
             ..Default::default()
         });
 
-        let req = GenerateRequest {
-            prompt: "the dog".into(),
-            sampling: SamplingConfig {
-                max_new_tokens: 2,
-                ..Default::default()
-            },
-        };
+        let req = dog_req();
         let payload = req.encode();
 
         let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
@@ -1356,20 +1375,9 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_rejects_missing_handshake_token, [] {
-        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
-            stream: false,
-            port: 0,
-            api_key: Some("secret".into()),
-            ..Default::default()
-        });
+        let (_guard, mut client, mut server_stream, server) = loopback_auth();
 
-        let req = GenerateRequest {
-            prompt: "the dog".into(),
-            sampling: SamplingConfig {
-                max_new_tokens: 2,
-                ..Default::default()
-            },
-        };
+        let req = dog_req();
         let payload = req.encode();
 
         let handle = std::thread::spawn(move || -> Result<()> {
@@ -1381,20 +1389,9 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_rejects_wrong_handshake_token, [] {
-        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
-            stream: false,
-            port: 0,
-            api_key: Some("secret".into()),
-            ..Default::default()
-        });
+        let (_guard, mut client, mut server_stream, server) = loopback_auth();
 
-        let req = GenerateRequest {
-            prompt: "the dog".into(),
-            sampling: SamplingConfig {
-                max_new_tokens: 2,
-                ..Default::default()
-            },
-        };
+        let req = dog_req();
         let payload = req.encode();
 
         let handle = std::thread::spawn(move || -> Result<()> {
@@ -1407,20 +1404,9 @@ mod tests {
     });
 
     llm::rstest!(tcp_stream_accepts_valid_handshake_token, [] {
-        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
-            stream: false,
-            port: 0,
-            api_key: Some("secret".into()),
-            ..Default::default()
-        });
+        let (_guard, mut client, mut server_stream, server) = loopback_auth();
 
-        let req = GenerateRequest {
-            prompt: "the dog".into(),
-            sampling: SamplingConfig {
-                max_new_tokens: 2,
-                ..Default::default()
-            },
-        };
+        let req = dog_req();
         let payload = req.encode();
 
         let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
@@ -1449,13 +1435,7 @@ mod tests {
         let server = TcpServer::bind(config, EngineService::new(engine)).expect("server");
         let (mut client, mut server_stream) = loopback_pair();
 
-        let req = GenerateRequest {
-            prompt: "the dog".into(),
-            sampling: SamplingConfig {
-                max_new_tokens: 2,
-                ..Default::default()
-            },
-        };
+        let req = dog_req();
         let payload = req.encode();
         let handle = std::thread::spawn(move || -> Result<GenerateResponse> {
             write_prefixed(&mut client, &payload)?;
@@ -1505,12 +1485,7 @@ mod tests {
     });
 
     llm::rstest!(tcp_http_rejects_missing_bearer_with_401, [] {
-        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
-            stream: false,
-            port: 0,
-            api_key: Some("secret".into()),
-            ..Default::default()
-        });
+        let (_guard, mut client, mut server_stream, server) = loopback_auth();
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
         let head = format!("POST /generate HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
@@ -1527,12 +1502,7 @@ mod tests {
     });
 
     llm::rstest!(tcp_http_accepts_valid_bearer_token, [] {
-        let (_guard, mut client, mut server_stream, server) = loopback_server(ServeConfig {
-            stream: false,
-            port: 0,
-            api_key: Some("secret".into()),
-            ..Default::default()
-        });
+        let (_guard, mut client, mut server_stream, server) = loopback_auth();
 
         let body = r#"{"prompt":"the dog","sampling":{"max_new_tokens":2}}"#;
         let head = format!(
