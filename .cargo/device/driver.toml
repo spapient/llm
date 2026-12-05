@@ -18,7 +18,6 @@
 # - `sync` 是否同步执行；
 # - `version` 固件上报的驱动版本串；缺失回退代码内默认；
 # - `vendor` 固定探测厂商标签（apple / nvidia / mthreads …）；libloading 族厂商由设备名运行期归名，留空；
-# - `kernel_prefix` L4 厂商内核算子名前缀（如 `cuda-`）；无预置内核的栈留空。
 
 [meta]
 schema_version = 1
@@ -34,7 +33,6 @@ handle = "queue"
 sync = true
 version = "Metal"
 vendor = "apple"
-kernel_prefix = "metal-"
 
 # ── CUDA（cudarc 高层绑定，运行期装载 cuda.toml 内嵌桥）────────────────────
 [[drivers]]
@@ -46,7 +44,6 @@ handle = "opaque"
 sync = true
 version = "CUDA"
 vendor = "nvidia"
-kernel_prefix = "cuda-"
 
 # ── MUSA（muBLAS，libloading 运行期装载）──────────────────────────────────
 [[drivers]]
@@ -59,7 +56,6 @@ handle = "opaque"
 sync = true
 version = "MUSA"
 vendor = "mthreads"
-kernel_prefix = "musa-"
 
 # ── OpenCL（系统 ICD，libloading 直读）─────────────────────────────────────
 [[drivers]]
@@ -73,7 +69,6 @@ driver_symbols = { platform = "clGetPlatformIDs", context = "clCreateContext", q
 handle = "queue"
 sync = true
 version = "OpenCL"
-kernel_prefix = "opencl-"
 
 # ── ROCm（AMD / 海光 DCU 双厂商库分支，libloading）─────────────────────────
 [[drivers]]
@@ -104,7 +99,6 @@ driver_symbols = { instance = "vkCreateInstance", device = "vkCreateDevice", que
 handle = "queue"
 sync = true
 version = "Vulkan"
-kernel_prefix = "vulkan-"
 # vendorID → 规范标签（PCI 厂商登记表事实）；未命中回退 unknown。
 vendor_ids = [
     { id = 4318, vendor = "nvidia" },
@@ -125,4 +119,3 @@ driver = "none"
 handle = "opaque"
 sync = true
 version = "SYCL"
-kernel_prefix = "sycl-"

@@ -323,6 +323,189 @@ LLM_EXPORT int llm_hgemm(int m, int n, int k,
                                reinterpret_cast<__half*>(dc), n);
         });
 }
+// ── 量化矩阵乘（mmq / mmvq）：按族即时解码 + 点积 ───────────────────────────────
+// 权重为行主序 [K,N] 的块打包字节（块沿扁平下标切分；块长 bl / 块字节 bb 由 Rust 侧 codec 查表
+// 传入），激活 f32 [M,N] 的 [M,K]，输出 f32 [M,N]。family 编号与 Rust 侧 QUANT_FAMILIES 一致：
+// 0 q8_0、1 q4_0、2 q4_1、3 q5_0、4 q5_1、5 q8_1、6 q2_k、7 q3_k、8 q4_k、9 q5_k、10 q6_k、11 q8_k。
+// 一线程负责一个输出元素，逐 k 取所在块的单元素解码；各族解码口径逐位对齐 codec.rs。
+// M=1 即 mmvq 形状，同核直跑，不另设入口。
+
+__device__ __forceinline__ float f16_at(const unsigned char* b, int off) {
+    unsigned short bits = (unsigned short)(b[off] | (b[off + 1] << 8));
+    return __half2float(*reinterpret_cast<const __half*>(&bits));
+}
+
+__device__ __forceinline__ unsigned int u32_at(const unsigned char* b, int off) {
+    return (unsigned int)b[off] | ((unsigned int)b[off + 1] << 8) |
+           ((unsigned int)b[off + 2] << 16) | ((unsigned int)b[off + 3] << 24);
+}
+
+__device__ __forceinline__ float f32_at(const unsigned char* b, int off) {
+    unsigned int u = u32_at(b, off);
+    return *reinterpret_cast<const float*>(&u);
+}
+
+// 旧代 4-bit 槽位：前 16 个取低 nibble，后 16 个取高 nibble。
+__device__ __forceinline__ int nibble_at(const unsigned char* qs, int j) {
+    return j < 16 ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+}
+
+// 旧代 5-bit 槽位：低 nibble 在 qs，第 5 位在 qh 处的 u32 高位平面。
+__device__ __forceinline__ int five_code(const unsigned char* b, int qh, int qs, int j) {
+    unsigned int plane = u32_at(b, qh);
+    if (j < 16) return (b[qs + j] & 0xF) | (int)(((plane >> j) << 4) & 0x10);
+    return (b[qs + j - 16] >> 4) | (int)((plane >> (j - 4)) & 0x10);
+}
+
+// K4 / K5 超块第 j 对 6-bit 尺度 / 零点（对齐 ggml get_scale_min_k4）。
+__device__ __forceinline__ void scale_min_k4(int j, const unsigned char* q, int& sc, int& mn) {
+    if (j < 4) {
+        sc = q[j] & 0x3F;
+        mn = q[j + 4] & 0x3F;
+    } else {
+        sc = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+        mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// Q3_K 第 i 个 6-bit 有符尺度：12B 原始尺度经 ggml aux 重排后取有符字节。
+__device__ __forceinline__ int q3_scale(const unsigned char* raw, int i) {
+    unsigned int aux[4];
+    aux[0] = u32_at(raw, 0);
+    aux[1] = u32_at(raw, 4);
+    unsigned int tmp = u32_at(raw, 8);
+    aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+    aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+    aux[0] = (aux[0] & 0x0f0f0f0fu) | ((tmp & 0x03030303u) << 4);
+    aux[1] = (aux[1] & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+    return (int)(signed char)(aux[i / 4] >> (8 * (i % 4)));
+}
+
+// 块内第 j 个元素的 f32 权重；块首指针 b 已指向该块。
+__device__ __forceinline__ float dequant_at(int family, const unsigned char* b, int j) {
+    switch (family) {
+        case 0: return f16_at(b, 0) * (float)(signed char)b[2 + j];
+        case 1: return f16_at(b, 0) * (float)(nibble_at(b + 2, j) - 8);
+        case 2: return f16_at(b, 0) * (float)nibble_at(b + 4, j) + f16_at(b, 2);
+        case 3: return f16_at(b, 0) * (float)(five_code(b, 2, 6, j) - 16);
+        case 4: return f16_at(b, 0) * (float)five_code(b, 4, 8, j) + f16_at(b, 2);
+        case 5: return f16_at(b, 0) * (float)(signed char)b[4 + j];
+        case 6: {  // q2_k
+            int window = j >> 7, r = j & 127, j4 = r >> 5, w = r & 31, sub = w >> 4, l = w & 15;
+            int s = b[window * 8 + j4 * 2 + sub];
+            int qv = (b[16 + window * 32 + l + sub * 16] >> (2 * j4)) & 3;
+            return f16_at(b, 80) * (s & 0xF) * qv - f16_at(b, 82) * (s >> 4);
+        }
+        case 7: {  // q3_k
+            int window = j >> 7, r = j & 127, j4 = r >> 5, w = r & 31, sub = w >> 4, l = w & 15;
+            int dl = q3_scale(b + 96, window * 8 + j4 * 2 + sub) - 32;
+            int low = (b[32 + window * 32 + l + sub * 16] >> (2 * j4)) & 3;
+            int c = (b[l + sub * 16] & (1 << (window * 4 + j4))) ? low : low - 4;
+            return f16_at(b, 108) * dl * c;
+        }
+        case 8: {  // q4_k
+            int chunk = j >> 6, sub = (j >> 5) & 1, w = j & 31;
+            int sc, mn;
+            scale_min_k4(chunk * 2 + sub, b + 4, sc, mn);
+            int q = sub ? (b[16 + chunk * 32 + w] >> 4) : (b[16 + chunk * 32 + w] & 0xF);
+            return f16_at(b, 0) * sc * q - f16_at(b, 2) * mn;
+        }
+        case 9: {  // q5_k
+            int chunk = j >> 6, sub = (j >> 5) & 1, w = j & 31;
+            int sc, mn;
+            scale_min_k4(chunk * 2 + sub, b + 4, sc, mn);
+            int q = (sub ? (b[48 + chunk * 32 + w] >> 4) : (b[48 + chunk * 32 + w] & 0xF)) +
+                    ((b[16 + w] & (1 << (sub + 2 * chunk))) ? 16 : 0);
+            return f16_at(b, 0) * sc * q - f16_at(b, 2) * mn;
+        }
+        case 10: {  // q6_k
+            int half = j >> 7, r = j & 127, w = r & 31, qi = r >> 5, is = w >> 4;
+            int sc = (signed char)b[192 + half * 8 + is + 2 * qi];
+            const unsigned char* ql = b + half * 64;
+            const unsigned char* qh = b + 128 + half * 32;
+            int low, high;
+            switch (qi) {
+                case 0: low = ql[w] & 0xF; high = (qh[w] & 3) << 4; break;
+                case 1: low = ql[w + 32] & 0xF; high = ((qh[w] >> 2) & 3) << 4; break;
+                case 2: low = ql[w] >> 4; high = ((qh[w] >> 4) & 3) << 4; break;
+                default: low = ql[w + 32] >> 4; high = ((qh[w] >> 6) & 3) << 4; break;
+            }
+            return f16_at(b, 208) * sc * ((low | high) - 32);
+        }
+        default: return f32_at(b, 0) * (float)(signed char)b[4 + j];  // q8_k
+    }
+}
+
+__global__ void llm_mmq_kernel(const float* a, const unsigned char* w, float* c,
+                               int m, int n, int k, int bl, int bb, int family) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= m || col >= n) return;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; ++kk) {
+        long long idx = (long long)kk * n + col;
+        acc += a[(long long)row * k + kk] * dequant_at(family, w + (idx / bl) * bb, (int)(idx % bl));
+    }
+    c[(long long)row * n + col] = acc;
+}
+
+static int mmq_launch(int family, int m, int n, int k, int bl, int bb,
+                      const float* da, const unsigned char* dw, float* dc) {
+    dim3 block(16, 16);
+    dim3 grid((n + 15) / 16, (m + 15) / 16);
+    llm_mmq_kernel<<<grid, block>>>(da, dw, dc, m, n, k, bl, bb, family);
+    return musaGetLastError() == musaSuccess ? 0 : -3;
+}
+
+// 量化矩阵乘入参校验：族号 / 形状 / 块布局合法且 K·N 为块长整数倍，否则 -1。
+static bool mmq_valid(int family, int m, int n, int k, int bl, int bb) {
+    return family >= 0 && family < 12 && m > 0 && n > 0 && k > 0 && bl > 0 && bb > 0 &&
+           (long long)k * n % bl == 0;
+}
+
+// 量化矩阵乘（主机指针版）：a 为 f32 [M,K]，w 为 [K,N] 块打包字节（总长 (K·N/bl)·bb），
+// 结果写回 c；入参不合法 -1，设备内存不足 -2，内核发射失败 -3。
+LLM_EXPORT int llm_mmq(int family, int m, int n, int k, int bl, int bb,
+                       const float* a, const unsigned char* w, float* c) {
+    if (!mmq_valid(family, m, n, k, bl, bb)) return -1;
+    size_t na = (size_t)m * k * 4, nw = (size_t)k * n / bl * bb, nc = (size_t)m * n * 4;
+    float *da = nullptr, *dc = nullptr;
+    unsigned char* dw = nullptr;
+    if (musaMalloc(&da, na) != musaSuccess) return -2;
+    if (musaMalloc(&dw, nw) != musaSuccess) { musaFree(da); return -2; }
+    if (musaMalloc(&dc, nc) != musaSuccess) { musaFree(da); musaFree(dw); return -2; }
+    musaMemcpy(da, a, na, musaMemcpyHostToDevice);
+    musaMemcpy(dw, w, nw, musaMemcpyHostToDevice);
+    int rc = mmq_launch(family, m, n, k, bl, bb, da, dw, dc);
+    if (rc == 0) musaMemcpy(c, dc, nc, musaMemcpyDeviceToHost);
+    musaFree(da); musaFree(dw); musaFree(dc);
+    return rc;
+}
+
+// 量化矩阵乘（设备索引版）：a / c 为 f32 缓冲索引，w 为打包字节缓冲索引；权重常驻 w 缓冲直通，
+// 长度按 m·k·4 / (k·n/bl)·bb / m·n·4 校验，三缓冲须同在本线程所绑的卡。
+LLM_EXPORT int llm_mmq_idx(int family, int m, int n, int k, int bl, int bb,
+                           long long a_idx, long long w_idx, long long c_idx) {
+    if (!mmq_valid(family, m, n, k, bl, bb)) return -1;
+    const float* da = nullptr;
+    const unsigned char* dw = nullptr;
+    float* dc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(buf_mtx);
+        if (a_idx < 0 || w_idx < 0 || c_idx < 0) return -1;
+        size_t ai = (size_t)a_idx, wi = (size_t)w_idx, ci = (size_t)c_idx;
+        if (ai >= buf_reg.size() || wi >= buf_reg.size() || ci >= buf_reg.size()) return -1;
+        if (!buf_reg[ai].ptr || !buf_reg[wi].ptr || !buf_reg[ci].ptr) return -1;
+        if (buf_reg[ai].len < (size_t)m * k * 4 || buf_reg[ci].len < (size_t)m * n * 4 ||
+            buf_reg[wi].len < (size_t)k * n / bl * bb) return -1;
+        if (buf_reg[ai].dev != cur_dev || buf_reg[wi].dev != cur_dev || buf_reg[ci].dev != cur_dev) return -1;
+        da = reinterpret_cast<const float*>(buf_reg[ai].ptr);
+        dw = reinterpret_cast<const unsigned char*>(buf_reg[wi].ptr);
+        dc = reinterpret_cast<float*>(buf_reg[ci].ptr);
+    }
+    return mmq_launch(family, m, n, k, bl, bb, da, dw, dc);
+}
+
 '''
 
 [meta]

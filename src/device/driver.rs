@@ -417,9 +417,8 @@ macro_rules! native_l3 {
 }
 
 /// 声明式 native 后端 L4 薄壳：标签映射（`OnceLock` 缓存）与厂商内核工厂全由
-/// `native::vendor` 通用引擎驱动，仅绑定后端名与 registry 标签字段；算子名前缀回读
-/// `driver.toml` 的 `kernel_prefix` 事实。与 `native_l3!` 组合即得完整后端；调用处需提供
-/// `native`、`OnceLock`、`HashMap`、`KernelStrategy`、`KernelEntry`、`DeviceId`、`DType`、
+/// `native::vendor` 通用引擎驱动，仅绑定后端名与 registry 标签字段。与 `native_l3!` 组合即得
+/// 完整后端；调用处需提供 `native`、`OnceLock`、`HashMap`、`KernelEntry`、`DeviceId`、`DType`、
 /// `MemoryLayout`、`Arc`、`Kernel` 导入。
 #[allow(unused_macros)] // 仅 metal/cuda/musa/sycl/opencl 展开；零后端构建时未引用
 macro_rules! native_l4 {
@@ -435,25 +434,21 @@ macro_rules! native_l4 {
                 .map(|device| device.id)
                 .collect()
         }
-        /// 标签映射缓存：registry.toml 的 `<field>` 字段 → 算子名 → (厂商标签, 策略)。
-        static $CACHE: OnceLock<HashMap<String, (String, KernelStrategy)>> = OnceLock::new();
+        /// 标签映射缓存：registry.toml 的 `<field>` 字段 → 内核名 → (算子族, 厂商标签, 策略)。
+        static $CACHE: OnceLock<native::vendor::LabelMap> = OnceLock::new();
 
-        fn $map() -> &'static HashMap<String, (String, KernelStrategy)> {
+        fn $map() -> &'static native::vendor::LabelMap {
             $CACHE.get_or_init(|| native::vendor::kernel_map(|e: &KernelEntry| e.$field.clone()))
         }
 
-        /// 厂商内核工厂（`KernelFactoryFn` 契约）：`<prefix><算子名>` → native 通用工厂；
-        /// 前缀取自档案 `kernel_prefix`，未登记回退空串（不剥前缀）。
+        /// 厂商内核工厂（`KernelFactoryFn` 契约）：内核名直查本栈标签映射，交 native 通用工厂。
         pub fn $factory(
             name: &str,
             device: DeviceId,
             dtype: DType,
             layout: MemoryLayout,
         ) -> Option<Arc<dyn Kernel>> {
-            let prefix = super::driver_entry($backend)
-                .and_then(|e| e.kernel_prefix.clone())
-                .unwrap_or_default();
-            native::vendor::factory($backend, name, device, dtype, layout, &prefix, $map())
+            native::vendor::factory($backend, name, device, dtype, layout, $map())
         }
     };
 }
@@ -567,13 +562,14 @@ macro_rules! native_battery {
         gate = $gate:expr,
         names = ($n_map:ident, $n_buffer:ident, $n_idx:ident, $n_matmul:ident, $n_hgemm:ident, $n_assembly:ident)
     ) => {
-        // 配置事实源：预置符号映射取自 registry.toml。
+        // 配置事实源：预置符号映射取自 registry.toml（键为内核名 `<backend>-<算子>`）。
         crate::rstest!($n_map, [] {
             let map = $map();
-            assert_eq!(map.get("matmul").map(|(f, _)| f.as_str()), Some($symbol));
-            assert!(!map.contains_key($absent));
+            let label = |op: &str| map.get(op).map(|(_, f, _)| f.as_str());
+            assert_eq!(label(concat!($label, "-matmul")), Some($symbol));
+            assert!(!map.contains_key(concat!($label, "-", $absent)));
             $(
-                assert_eq!(map.get($xkey).map(|(f, _)| f.as_str()), Some($xsym));
+                assert_eq!(label(concat!($label, "-", $xkey)), Some($xsym));
             )*
         });
 
@@ -1029,6 +1025,8 @@ mod native {
     //                                  const uint16_t* a,const uint16_t* b,uint16_t* c);
     //   int                  llm_hgemm_idx(int m,int n,int k,    // 可选，fp16 设备索引（W-5）
     //                                  long long a,long long b,long long c);
+    //   int                  llm_mmq(int family,int m,int n,int k,int bl,int bb, // 可选，量化矩阵乘
+    //                                  const float* a,const unsigned char* w,float* c);
     //   int                  llm_softmax(int rows,int d,         // 可选，行 softmax
     //                                    const float* x,float* y);
     //   int                  llm_host_unregister(void* p,size_t n); // 可选，持久 pin 释放联动
@@ -1060,6 +1058,10 @@ mod native {
         unsafe extern "C" fn(i32, i32, i32, *const u16, *const u16, *mut u16) -> i32;
     /// fp16 设备索引 GEMM：a/b/c 为登记表索引（i64），行主序 C=A·B（W-5 常驻）。
     pub(crate) type FnHgemmIdx = unsafe extern "C" fn(i32, i32, i32, i64, i64, i64) -> i32;
+    /// 量化权重矩阵乘（mmq；M=1 即 mmvq 同核）：`family` 为 codec 族号，`a` 激活 f32 `[m,k]`，
+    /// `w` 为按块打包的行主序 `[k,n]` 权重（块长 `bl` / 块字节 `bb`），`c` 输出 f32 `[m,n]`。
+    pub(crate) type FnMmq =
+        unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, *const f32, *const u8, *mut f32) -> i32;
     pub(crate) type FnSoftmax = unsafe extern "C" fn(i32, i32, *const f32, *mut f32) -> i32;
     /// host 释放联动：注销桥内持久页锁定注册表中被 [ptr, ptr+len) 包含的注册项。
     pub(crate) type FnHostUnregister = unsafe extern "C" fn(*mut c_void, usize) -> i32;
@@ -1103,6 +1105,8 @@ mod native {
         pub hgemm_idx: Option<FnHgemmIdx>,
         #[allow(dead_code)]
         pub softmax: Option<FnSoftmax>,
+        #[allow(dead_code)] // 量化矩阵乘：仅 cuda / musa 桥导出；其余栈 None，量化键回退参考档
+        pub mmq: Option<FnMmq>,
         pub host_unregister: Option<FnHostUnregister>,
         #[allow(dead_code)]
         // 仅 native 族经 native::destroy 注入读取；libloading 族单栈编译时未引用
@@ -1320,6 +1324,7 @@ mod native {
                 hgemm: symbol(&lib, b"llm_hgemm\0"),
                 hgemm_idx: symbol(&lib, b"llm_hgemm_idx\0"),
                 softmax: symbol(&lib, b"llm_softmax\0"),
+                mmq: symbol(&lib, b"llm_mmq\0"),
                 host_unregister: symbol(&lib, b"llm_host_unregister\0"),
                 destroy: symbol(&lib, b"llm_destroy\0"),
                 alloc: symbol(&lib, b"llm_alloc\0"),
@@ -1449,11 +1454,13 @@ mod native {
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
 
-        /// 厂商内核档位：配置标签（MPS 类名 / cuBLAS 函数名）→ 统一契约操作。
+        /// 厂商内核档位：配置标签（MPS 类名 / cuBLAS 函数名 / 桥内核名）→ 统一契约操作。
         #[derive(Clone, Copy)]
         pub(crate) enum Op {
             MatMul,
             SoftMax,
+            /// 量化权重矩阵乘（mmq；M=1 即 mmvq 同核）：f32 激活 × 按族打包权重，桥内逐元素解码。
+            QMatMul,
         }
 
         impl Op {
@@ -1471,21 +1478,35 @@ mod native {
                     | "sgemmXe"
                     | "vkSgemm" => Some(Self::MatMul),
                     "MPSMatrixSoftMax" => Some(Self::SoftMax),
+                    // cudaMmq / musaMmq 为 cuda.toml / musa.toml 内嵌桥的按族即时解码量化矩阵乘。
+                    "cudaMmq" | "musaMmq" => Some(Self::QMatMul),
                     _ => None,
+                }
+            }
+
+            /// 本档位可登记的精度键：稠密矩阵乘取 f32 / f16，softmax 仅 f32；量化矩阵乘取全部
+            /// 可打包族（以 codec 表为准，新增族自动纳入）。
+            fn supports(self, dtype: DType) -> bool {
+                match self {
+                    Self::MatMul => matches!(dtype, DType::F32 | DType::F16),
+                    Self::SoftMax => dtype == DType::F32,
+                    Self::QMatMul => crate::dtype::codec::codec(dtype).is_some(),
                 }
             }
         }
 
-        /// 配置事实源：registry.toml → 算子名 → (厂商标签, 策略)。`select` 取本端标签字段。
-        pub(crate) fn kernel_map(
-            select: fn(&KernelEntry) -> Option<String>,
-        ) -> HashMap<String, (String, KernelStrategy)> {
+        /// 内核名 → (算子族, 厂商标签, 策略)：`native_l4!` 各栈标签映射缓存共用。
+        pub(crate) type LabelMap = HashMap<String, (OpKind, String, KernelStrategy)>;
+
+        /// 配置事实源：registry.toml → 内核名 → (算子族, 厂商标签, 策略)。`select` 取本端标签字段；
+        /// 内核名在同栈内唯一，故同族可并存多条精确键（f32 GEMM 与量化矩阵乘各一条）。
+        pub(crate) fn kernel_map(select: fn(&KernelEntry) -> Option<String>) -> LabelMap {
             let archive = crate::device::registry::shipped_kernel_archive();
             archive
                 .kernels
                 .iter()
                 .filter_map(|e| {
-                    select(e).map(|label| (e.kind.as_str().to_string(), (label, e.strategy)))
+                    select(e).map(|label| (e.name.clone(), (e.kind.clone(), label, e.strategy)))
                 })
                 .collect()
         }
@@ -1707,6 +1728,41 @@ mod native {
                 // SAFETY: 桥 C ABI；输入 / 输出为有效 f32 切片，长度经对校等于 rows · d。
                 let rc = unsafe { f(rows as i32, d as i32, x.as_ptr(), out.as_mut_ptr()) };
                 Self::checked(rc, "softmax")
+            }
+
+            /// 桥调用网关：量化权重矩阵乘，行主序 `C = A·W`；`w` 为按族打包的 `[k,n]` 权重字节，
+            /// 族号 / 块长 / 块字节由 [`codec`](crate::dtype::codec::codec) 查表给出。
+            /// 符号缺失记 absent，非 0 返回码经 [`rc_note`](VendorKernel::rc_note) 译注。
+            #[allow(clippy::too_many_arguments)] // 桥 C ABI 逐参透传
+            pub fn mmq(
+                &self,
+                family: i32,
+                m: usize,
+                n: usize,
+                k: usize,
+                block: (usize, usize),
+                a: &[f32],
+                w: &[u8],
+                out: &mut [f32],
+            ) -> Result<()> {
+                let f = self
+                    .mmq
+                    .ok_or_else(|| FrameError::InvalidState("native: llm_mmq absent".into()))?;
+                // SAFETY: 桥 C ABI；`a` 长 m·k、`w` 长 k·n/bl·bb、`out` 长 m·n，均由调用方对校。
+                let rc = unsafe {
+                    f(
+                        family,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        block.0 as i32,
+                        block.1 as i32,
+                        a.as_ptr(),
+                        w.as_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                };
+                Self::checked(rc, "mmq")
             }
 
             /// 返回码统一口径：0 放行，非 0 记 `InvalidState` 并附 [`rc_note`] 释义。
@@ -2074,6 +2130,57 @@ mod native {
                             crate::shape::Shape::new(&[m, n]),
                         )?])
                     }
+                    Op::QMatMul => {
+                        let [a, w] = inputs else {
+                            return Err(FrameError::InvalidState(format!(
+                                "native mmq: expected 2 inputs, got {}",
+                                inputs.len()
+                            )));
+                        };
+                        // 激活 f32 `[m,k]`：连续缓冲零拷贝借用，否则 read_view 物化；权重须为行主序
+                        // 连续 `[k,n]` 主机归属打包缓冲（量化字节无通用解码轨，不物化）。
+                        let (a_elems, da) = Self::f32_elems(a)?;
+                        let dw = w.shape().dims();
+                        if da.len() != 2
+                            || dw.len() != 2
+                            || w.layout() != crate::shape::MemoryLayout::RowMajor
+                            || !w.is_contiguous()
+                        {
+                            return Err(FrameError::InvalidState(
+                                "native mmq: 激活与权重须为行主序连续二维视图".into(),
+                            ));
+                        }
+                        let (m, k) = (da[0], da[1]);
+                        let (k2, n) = (dw[0], dw[1]);
+                        if k != k2 {
+                            return Err(FrameError::shape_mismatch(&[k, n], &[k2, n]));
+                        }
+                        let dtype = w.dtype();
+                        let unsupported = || FrameError::UnsupportedDtype(dtype.as_str());
+                        let family =
+                            crate::dtype::codec::family_id(dtype).ok_or_else(unsupported)?;
+                        let codec = crate::dtype::codec::codec(dtype).ok_or_else(unsupported)?;
+                        let block = (codec.block_len(), codec.block_bytes());
+                        let packed = w.storage().host_bytes().ok_or_else(|| {
+                            FrameError::InvalidState("native mmq: 权重须为主机归属打包缓冲".into())
+                        })?;
+                        if packed.len() != k * n / block.0 * block.1 {
+                            return Err(FrameError::shape_mismatch(
+                                &[k * n / block.0 * block.1],
+                                &[packed.len()],
+                            ));
+                        }
+                        let mut out = vec![0f32; m * n];
+                        if m * n != 0 {
+                            self.ctx
+                                .bridge
+                                .mmq(family, m, n, k, block, &a_elems, packed, &mut out)?;
+                        }
+                        Ok(vec![crate::tensor::TensorView::contiguous(
+                            crate::storage::Storage::from_host_f32(out, dev),
+                            crate::shape::Shape::new(&[m, n]),
+                        )?])
+                    }
                     Op::SoftMax => {
                         let [x] = inputs else {
                             return Err(FrameError::InvalidState(format!(
@@ -2110,8 +2217,8 @@ mod native {
             }
 
             fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
-                // f32/f16 各有设备索引桥符号（sgemm_idx / hgemm_idx，W-5）；量化/其余 dtype
-                // 走参考内核，均回退无状态。f16 视图须为类型化连续缓冲（无通用字节解码）。
+                // f32/f16 各有设备索引桥符号（sgemm_idx / hgemm_idx，W-5）；量化矩阵乘与 softmax
+                // 走无状态路径，均回退无状态。f16 视图须为类型化连续缓冲（无通用字节解码）。
                 if !matches!(self.op, Op::MatMul) || !matches!(b.dtype(), DType::F32 | DType::F16) {
                     return Ok(None);
                 }
@@ -2291,29 +2398,27 @@ mod native {
             }
         }
 
-        /// 通用厂商内核工厂：`prefix` 剥算子名，`map` 查标签，`backend` 取上下文。
-        /// 无设备 / 非 f32 / 未配置 / 标签不支持返回 `None`（回退参考，不伪接通）。
+        /// 通用厂商内核工厂：按内核名查 `map` 取 (算子族, 标签, 策略)，`backend` 取上下文。
+        /// 无设备 / 精度不在档位支持集（[`Op::supports`]）/ 未配置 / 标签不支持返回 `None`
+        /// （回退参考，不伪接通）。
         pub(crate) fn factory(
             backend: &'static str,
             name: &str,
             device: DeviceId,
             dtype: DType,
             layout: MemoryLayout,
-            prefix: &str,
-            map: &HashMap<String, (String, KernelStrategy)>,
+            map: &LabelMap,
         ) -> Option<Arc<dyn Kernel>> {
-            if dtype != DType::F32 && dtype != DType::F16 {
+            let (kind, label, strategy) = map.get(name)?;
+            let op = Op::from_label(label)?;
+            if !op.supports(dtype) {
                 return None;
             }
-            let op_name = name.strip_prefix(prefix)?.replace('-', "_");
-            let (label, strategy) = map.get(&op_name)?;
-            let op = Op::from_label(label)?;
             let ctx = ctx(backend)?;
-            let kind = OpKind::from_name(&op_name);
             Some(Arc::new(VendorKernel {
                 def: OpDef::new(kind.clone(), name),
                 key: OpKey {
-                    kind,
+                    kind: kind.clone(),
                     device,
                     dtype,
                     layout,
@@ -2344,6 +2449,7 @@ mod native {
             use super::VendorKernel;
             use crate::dtype::DType;
             use crate::identity::DeviceId;
+            use crate::prof::operator::OpKind;
             use crate::shape::{MemoryLayout, Shape, Strides};
             use crate::storage::Storage;
             use crate::strategy::KernelStrategy;
@@ -2405,32 +2511,34 @@ mod native {
 
             // ── 工厂层纯守卫：均在触达 `ctx` / 真机桥前回 `None`，不打开 FFI。 ──
 
-            crate::rstest!(factory_rejects_unsupported_dtype, [] {
-                let map = HashMap::<String, (String, KernelStrategy)>::new();
-                let dev = DeviceId::cpu();
-                assert!(super::factory(
-                    "opencl",
-                    "vendor-matmul",
-                    dev.clone(),
-                    DType::F64,
-                    MemoryLayout::RowMajor,
-                    "vendor-",
-                    &map
-                )
-                .is_none());
-            });
+            fn label_map() -> super::LabelMap {
+                // 与 registry.toml 同构的最小映射：f32 GEMM 与量化矩阵乘同族并存，softmax 另族。
+                [
+                    (
+                        "vendor-matmul",
+                        (OpKind::Matmul, "cublasSgemm", KernelStrategy::Vendor),
+                    ),
+                    (
+                        "vendor-mmq",
+                        (OpKind::Matmul, "cudaMmq", KernelStrategy::Vendor),
+                    ),
+                ]
+                .into_iter()
+                .map(|(name, (kind, label, strategy))| {
+                    (name.to_string(), (kind, label.to_string(), strategy))
+                })
+                .collect()
+            }
 
-            crate::rstest!(factory_rejects_quantized_and_fp8_dtype, [] {
-                // 量化块族 / FP8 / 整型 / 宽浮点在厂商工厂无后端内核槽位，一律回退参考档；
-                // 不挂空 vendor、不编不可达内核。仅有 f32/f16 进入厂商装配链路。
-                let map = HashMap::<String, (String, KernelStrategy)>::new();
-                let dev = DeviceId::cpu();
-                let unsupported = [
-                    DType::F64,
-                    DType::BF16,
-                    DType::F8E4M3,
-                    DType::F8E5M2,
-                    DType::I8,
+            crate::rstest!(op_supports_dtype_matrix, [] {
+                // 档位支持集即工厂精度闸：稠密矩阵乘 f32/f16，softmax 仅 f32，
+                // 量化矩阵乘取全部可打包族（codec 表为准），稠密 / FP8 / 整型一律不收。
+                assert!(super::Op::MatMul.supports(DType::F32));
+                assert!(super::Op::MatMul.supports(DType::F16));
+                assert!(!super::Op::MatMul.supports(DType::Q4_0));
+                assert!(super::Op::SoftMax.supports(DType::F32));
+                assert!(!super::Op::SoftMax.supports(DType::F16));
+                for dtype in [
                     DType::Q8_0,
                     DType::Q4_0,
                     DType::Q4_1,
@@ -2439,54 +2547,53 @@ mod native {
                     DType::Q8_1,
                     DType::Q2_K,
                     DType::Q3_K,
+                    DType::Q4_K,
                     DType::Q5_K,
+                    DType::Q6_K,
                     DType::Q8_K,
-                ];
-                for dtype in unsupported {
-                    assert!(
-                        super::factory(
-                            "opencl",
-                            "vendor-matmul",
-                            dev.clone(),
-                            dtype,
-                            MemoryLayout::RowMajor,
-                            "vendor-",
-                            &map
-                        )
-                        .is_none(),
-                        "{dtype:?} 不应进入厂商内核装配"
-                    );
+                ] {
+                    assert!(super::Op::QMatMul.supports(dtype), "{dtype}");
+                }
+                for dtype in [DType::F32, DType::F16, DType::F64, DType::BF16, DType::F8E4M3, DType::I8] {
+                    assert!(!super::Op::QMatMul.supports(dtype), "{dtype}");
                 }
             });
 
-            crate::rstest!(factory_rejects_prefix_mismatch, [] {
-                let map = HashMap::<String, (String, KernelStrategy)>::new();
+            crate::rstest!(factory_gates_before_bridge, [] {
+                // 工厂纯守卫：未知内核名 / 精度不在档位支持集 / 未配置标签 / 无本栈设备均回 `None`，
+                // 不触达 `ctx` / 真机桥。量化精度只对量化矩阵乘档位放行到设备检查。
+                let map = label_map();
                 let dev = DeviceId::cpu();
+                // 后端名取无档案栈：`ctx` 查无驱动即 `None`，整条守卫不触达真机桥。
+                let factory = |name: &str, dtype| super::factory("no-such-stack", name, dev.clone(), dtype, MemoryLayout::RowMajor, &map);
+                assert!(factory("vendor-matmul", DType::F64).is_none());
+                assert!(factory("vendor-matmul", DType::Q4_0).is_none());
+                assert!(factory("vendor-matmul", DType::F32).is_none(), "无设备 / 桥缺失");
+                assert!(factory("vendor-mmq", DType::F8E4M3).is_none());
+                assert!(factory("vendor-mmq", DType::Q6_K).is_none(), "同上，量化键亦不伪接通");
+                assert!(factory("other-matmul", DType::F32).is_none(), "未配置内核名");
                 assert!(super::factory(
-                    "opencl",
-                    "other-matmul",
-                    dev.clone(),
+                    "no-such-stack",
+                    "vendor-matmul",
+                    dev,
                     DType::F32,
                     MemoryLayout::RowMajor,
-                    "vendor-",
-                    &map
+                    &HashMap::new()
                 )
                 .is_none());
             });
 
-            crate::rstest!(factory_rejects_unknown_op, [] {
-                let map = HashMap::<String, (String, KernelStrategy)>::new();
-                let dev = DeviceId::cpu();
-                assert!(super::factory(
-                    "opencl",
-                    "vendor-matmul",
-                    dev.clone(),
-                    DType::F32,
-                    MemoryLayout::RowMajor,
-                    "vendor-",
-                    &map
-                )
-                .is_none());
+            crate::rstest!(kernel_map_keeps_same_kind_entries_apart, [] {
+                // 同族两条精确键（f32 GEMM + 量化矩阵乘）以内核名各占一键，标签与策略逐条保留。
+                let map = super::kernel_map(|e| e.cublas.clone());
+                let (kind, label, _) = map.get("cuda-matmul").expect("cuda-matmul");
+                assert_eq!(*kind, OpKind::Matmul);
+                assert_eq!(label, "cublasSgemm");
+                assert_eq!(map.get("cuda-matmul").map(|(_, _, s)| *s), Some(KernelStrategy::Vendor));
+                let (kind, label, _) = map.get("cuda-mmq").expect("cuda-mmq");
+                assert_eq!(*kind, OpKind::Matmul);
+                assert_eq!(label, "cudaMmq");
+                assert!(!map.contains_key("musa-matmul"), "cublas 字段不含 musa 条目");
             });
         }
     }
@@ -2688,8 +2795,6 @@ mod cuda {
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
     use crate::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
-    use std::collections::HashMap;
     use std::sync::OnceLock;
 
     native_l3! { backend = "cuda" }
@@ -2741,8 +2846,6 @@ mod musa {
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
     use crate::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
-    use std::collections::HashMap;
     use std::sync::OnceLock;
 
     native_l3! { backend = "musa" }
@@ -2958,8 +3061,6 @@ mod opencl {
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
     use crate::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
-    use std::collections::HashMap;
 
     native_l4! { backend = "opencl", field = opencl, factory = opencl_factory, map = opencl_map, cache = OPENCL_MAP, devices = opencl_devices, list = list_devices }
 
@@ -3317,8 +3418,6 @@ mod vulkan {
     use crate::device::registry::KernelEntry;
     use crate::dtype::DType;
     use crate::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
-    use std::collections::HashMap;
 
     native_l4! { backend = "vulkan", field = vulkan, factory = vulkan_factory, map = vulkan_map, cache = VULKAN_MAP, devices = vulkan_devices, list = list_devices }
 
@@ -3376,8 +3475,6 @@ mod sycl {
     use crate::dtype::DType;
     use crate::identity::DeviceId;
     use crate::shape::MemoryLayout;
-    use crate::strategy::KernelStrategy;
-    use std::collections::HashMap;
     use std::sync::{Arc, OnceLock};
 
     // ── L4 厂商预置内核：oneMKL SYCL 经 native 通用工厂（registry.sycl → 统一契约）──

@@ -320,6 +320,17 @@ fallback = false
 dtypes = ["f32", "f16"]
 cublas = "cublasSgemm"
 
+# 量化权重矩阵乘精确键（mmq；M=1 即 mmvq 同核）：cuda.toml 内嵌桥 `llm_mmq` 按族即时解码
+# 打包权重后点积，激活 f32 × 权重 12 个可打包族逐族登记；族号序 = codec 表序。
+[[kernels]]
+name = "cuda-mmq"
+kind = "matmul"
+strategy = "vendor"
+backend = "cuda"
+fallback = false
+dtypes = ["q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_1", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_k"]
+cublas = "cudaMmq"
+
 # ── MUSA muBLAS 精确键（musa 绑定族，配置驱动厂商库内核）─────────────────────
 # 仅 musa feature 编译期登记。不手写任何 MUSA C++：musa 字段声明 muBLAS 预置内核
 # 函数名（真机 MUSA SDK 5.2 为 mublas 前缀，故为 mublasSgemm），执行器经 native 桥调用
@@ -332,6 +343,16 @@ backend = "musa"
 fallback = false
 dtypes = ["f32", "f16"]
 musa = "mublasSgemm"
+
+# 量化权重矩阵乘精确键（mmq / mmvq 同核）：musa.toml 内嵌桥 `llm_mmq`，口径同 cuda-mmq。
+[[kernels]]
+name = "musa-mmq"
+kind = "matmul"
+strategy = "vendor"
+backend = "musa"
+fallback = false
+dtypes = ["q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_1", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_k"]
+musa = "musaMmq"
 
 # ── SYCL oneMKL 精确键（libloading 绑定族，配置驱动厂商库内核）─────────────────
 # 仅 sycl feature 编译期登记。不手写任何 kernel：sycl 字段声明 oneMKL SYCL 接口的

@@ -745,8 +745,6 @@ pub struct DriverEntry {
     pub version: Option<String>,
     /// 固定探测厂商标签（apple / nvidia / mthreads …）；libloading 族厂商由设备名运行期归名，留空。
     pub vendor: Option<String>,
-    /// L4 厂商内核算子名前缀（如 `cuda-`）；无预置内核的栈留空。
-    pub kernel_prefix: Option<String>,
     /// 厂商 ID → 标签表（Vulkan vendorID 等）；查表事实上提档案，Rust 只留一次直取规则。
     pub vendor_ids: Vec<(u32, String)>,
 }
@@ -872,7 +870,6 @@ fn parse_driver(table: &Table) -> Result<DriverEntry> {
     let sync = extract::<bool>(table, "sync").unwrap_or(false);
     let version = extract::<String>(table, "version");
     let vendor = extract::<String>(table, "vendor");
-    let kernel_prefix = extract::<String>(table, "kernel_prefix");
     let vendor_ids = parse_vendor_ids(table);
     Ok(DriverEntry {
         name,
@@ -886,7 +883,6 @@ fn parse_driver(table: &Table) -> Result<DriverEntry> {
         sync,
         version,
         vendor,
-        kernel_prefix,
         vendor_ids,
     })
 }
@@ -1372,7 +1368,6 @@ const DRIVER_ENTRY_KEYS: &[&str] = &[
     "sync",
     "version",
     "vendor",
-    "kernel_prefix",
     "vendor_ids",
 ];
 /// 固件档案根表允许的段。
@@ -1733,21 +1728,8 @@ mod tests {
             let entry = drivers.get(name).expect(name);
             assert_eq!(entry.vendor.as_deref(), want, "{name} vendor");
         }
-        let expect_prefix = [
-            ("metal", "metal-"),
-            ("cuda", "cuda-"),
-            ("musa", "musa-"),
-            ("opencl", "opencl-"),
-            ("vulkan", "vulkan-"),
-            ("sycl", "sycl-"),
-        ];
-        for (name, want) in expect_prefix {
-            let entry = drivers.get(name).expect(name);
-            assert_eq!(entry.kernel_prefix.as_deref(), Some(want), "{name} kernel_prefix");
-        }
         let rocm = drivers.get("rocm").expect("rocm driver");
         assert_eq!(rocm.vendor.as_deref(), Some("amd"), "rocm fixed vendor label");
-        assert!(rocm.kernel_prefix.is_none(), "rocm no vendor kernel prefix");
         let vulkan = drivers.get("vulkan").expect("vulkan driver");
         let vendor_of: std::collections::HashMap<u32, &str> = vulkan
             .vendor_ids
@@ -1797,11 +1779,11 @@ mod tests {
     crate::rstest!(kernel_archive_loads_reference_kernels, [] {
         let (_, _, kernels) = shipped_port_archives();
         let frameworks = shipped_framework_archive();
-        // 28 个参考兜底（native）+ 3 个 native 精确键（ref-qmatmul 量化族 / ref-fp8matmul FP8 族 / ref-rope-pairwise）
-        // + 2 个 Metal MPS 精确键（metal-mps）+ 1 个 CUDA cuBLAS 精确键（cuda）
-        // + 1 个 MUSA muBLAS 精确键（musa）+ 1 个 SYCL oneMKL 精确键（sycl）
+        // + 2 个 Metal MPS 精确键（metal-mps）+ 2 个 CUDA 精确键（cuBLAS GEMM + 桥内嵌量化矩阵乘 mmq）
+        // + 2 个 MUSA 精确键（muBLAS GEMM + mmq）+ 1 个 SYCL oneMKL 精确键（sycl）
         // + 1 个 OpenCL sgemm_xe 精确键（opencl）+ 1 个 Vulkan compute shader 精确键（vulkan）。
-        assert_eq!(kernels.kernels.len(), 40);
+        // + 1 个 OpenCL sgemm_xe 精确键（opencl）+ 1 个 Vulkan compute shader 精确键（vulkan）。
+        assert_eq!(kernels.kernels.len(), 42);
         let native: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "native").collect();
         assert_eq!(native.len(), 33);
         for entry in &native {
@@ -1851,25 +1833,41 @@ mod tests {
             // 声明式厂商内核：每条 metal-mps 精确键必须指定 MPS 内核类名。
             assert!(entry.mps.as_deref().is_some_and(|m| m.starts_with("MPS")));
         }
-        let cuda: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "cuda").collect();
-        assert_eq!(cuda.len(), 1);
-        for entry in &cuda {
-            assert!(!entry.fallback);
-            // matmul 登记 f32+f16（cuBLAS Sgemm/Hgemm），其余算子仅 f32。
-            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
-            assert!(frameworks.get(&entry.backend).is_some());
-            // 声明式厂商内核：每条 cuda 精确键必须指定 cuBLAS 内核函数名。
-            assert!(entry.cublas.as_deref().is_some_and(|c| c.starts_with("cublas")));
-        }
-        let musa: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "musa").collect();
-        assert_eq!(musa.len(), 1);
-        for entry in &musa {
-            assert!(!entry.fallback);
-            // matmul 登记 f32+f16（muBLAS fp16 张量核），其余算子仅 f32。
-            assert_eq!(entry.dtypes, vec![DType::F32, DType::F16]);
-            assert!(frameworks.get(&entry.backend).is_some());
-            // 声明式厂商内核：musa 精确键必须指定 muBLAS 内核函数名（兼容 cuBLAS 命名）。
-            assert!(entry.musa.as_deref().is_some_and(|c| c.starts_with("mublas")));
+        // cuda / musa 各两条精确键：f32+f16 库 GEMM 与 12 族量化矩阵乘（桥内嵌内核）。
+        let quant_families: Vec<DType> = (0..)
+            .map_while(|id| {
+                DType::ALL
+                    .iter()
+                    .copied()
+                    .find(|dtype| crate::dtype::codec::family_id(*dtype) == Some(id))
+            })
+            .collect();
+        assert_eq!(quant_families.len(), 12, "族号连续覆盖 12 个可打包族");
+        for (backend, label) in [("cuda", "cublas"), ("musa", "mublas")] {
+            let entries: Vec<_> = kernels
+                .kernels
+                .iter()
+                .filter(|e| e.backend == backend)
+                .collect();
+            assert_eq!(entries.len(), 2, "{backend} entries");
+            for entry in &entries {
+                assert!(!entry.fallback);
+                assert!(frameworks.get(&entry.backend).is_some());
+                let vendor_label = if backend == "cuda" {
+                    entry.cublas.as_deref()
+                } else {
+                    entry.musa.as_deref()
+                };
+                if entry.name.ends_with("-mmq") {
+                    // 量化矩阵乘：dtypes 登记序 = codec 族号序，标签指向桥内嵌 llm_mmq 内核。
+                    assert_eq!(entry.dtypes, quant_families, "{backend} mmq dtypes");
+                    assert_eq!(vendor_label, Some(if backend == "cuda" { "cudaMmq" } else { "musaMmq" }));
+                } else {
+                    // 库 GEMM：matmul 登记 f32+f16，标签为厂商库函数名。
+                    assert_eq!(entry.dtypes, vec![DType::F32, DType::F16], "{}", entry.name);
+                    assert!(vendor_label.is_some_and(|c| c.starts_with(label)), "{}", entry.name);
+                }
+            }
         }
         let sycl: Vec<_> = kernels.kernels.iter().filter(|e| e.backend == "sycl").collect();
         assert_eq!(sycl.len(), 1);

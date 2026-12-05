@@ -120,6 +120,14 @@ pub fn codec(dtype: DType) -> Option<&'static dyn QuantCodec> {
     CODECS.iter().copied().find(|codec| codec.dtype() == dtype)
 }
 
+/// 量化族号：注册表 [`CODECS`] 表序，与厂商桥 `llm_mmq(family, …)` 的族号一致；非量化精度返回 `None`。
+pub fn family_id(dtype: DType) -> Option<i32> {
+    CODECS
+        .iter()
+        .position(|codec| codec.dtype() == dtype)
+        .map(|id| id as i32)
+}
+
 /// 解码便捷入口：按块拆分打包字节，逐块去量化到 `out`。
 pub fn dequant(dtype: DType, packed: &[u8], out: &mut [f32]) -> Result<()> {
     let codec = codec(dtype).ok_or_else(|| FrameError::UnsupportedDtype(dtype.as_str()))?;
@@ -1227,6 +1235,9 @@ fn qu_q8_k(values: &[f32], out: &mut [u8]) -> Result<()> {
 
 // ── 注册表 ──────────────────────────────────────────────────────────────
 
+// 表序即厂商桥 `llm_mmq` 的量化族号（0 q8_0、1 q4_0、2 q4_1、3 q5_0、4 q5_1、5 q8_1、
+// 6 q2_k、7 q3_k、8 q4_k、9 q5_k、10 q6_k、11 q8_k），与 registry.toml 量化内核的 dtypes
+// 登记序一致；增删族须同步两侧并由 `family_id_follows_table_order` 对账。
 static CODECS: [&'static dyn QuantCodec; 12] = [
     &legacy(
         DType::Q8_0,
@@ -1237,8 +1248,6 @@ static CODECS: [&'static dyn QuantCodec; 12] = [
         Layout::sym_i8(2, 32, None, 127.0),
     ),
     &legacy(DType::Q4_0, 32, 18, 4, 0, Layout::sym_nibble(2, 8.0, 8.0)),
-    &custom(DType::Q4_K, 256, 144, 4, 0, de_q4_k, Some(qu_q4_k)),
-    &custom(DType::Q6_K, 256, 210, 6, 0, de_q6_k, Some(qu_q6_k)),
     &legacy(DType::Q4_1, 32, 20, 4, 0, Layout::aff_nibble(4, 2, 15.0)),
     &legacy(
         DType::Q5_0,
@@ -1259,7 +1268,9 @@ static CODECS: [&'static dyn QuantCodec; 12] = [
     ),
     &custom(DType::Q2_K, 256, 84, 2, 0, de_q2_k, Some(qu_q2_k)),
     &custom(DType::Q3_K, 256, 110, 3, 0, de_q3_k, Some(qu_q3_k)),
+    &custom(DType::Q4_K, 256, 144, 4, 0, de_q4_k, Some(qu_q4_k)),
     &custom(DType::Q5_K, 256, 176, 5, 0, de_q5_k, Some(qu_q5_k)),
+    &custom(DType::Q6_K, 256, 210, 6, 0, de_q6_k, Some(qu_q6_k)),
     &custom(DType::Q8_K, 256, 292, 8, 1, de_q8_k, Some(qu_q8_k)),
 ];
 
@@ -1308,6 +1319,29 @@ mod tests {
         assert_eq!(DType::Q4_0.bits(), 4);
         assert_eq!(DType::Q6_K.bits(), 6);
         assert!(codec(DType::F32).is_none());
+    });
+
+    crate::rstest!(family_id_follows_table_order, [] {
+        // 族号 = 表序 = 桥 llm_mmq 解码分支号；稠密精度无族号。
+        let order = [
+            DType::Q8_0,
+            DType::Q4_0,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q8_1,
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
+            DType::Q8_K,
+        ];
+        for (id, dtype) in order.into_iter().enumerate() {
+            assert_eq!(family_id(dtype), Some(id as i32), "{dtype}");
+        }
+        assert_eq!(family_id(DType::F32), None);
+        assert_eq!(family_id(DType::F8E4M3), None);
     });
 
     crate::rstest!(quantize_rejects_non_finite, [] {
