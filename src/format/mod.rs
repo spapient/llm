@@ -477,7 +477,7 @@ fn atomic_replace(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::format::assemble;
     use super::*;
     use crate::dtype::DType;
@@ -1173,14 +1173,14 @@ mod tests {
 
     /// 起一个只持单段载荷的 loopback Range 服务器：坐标为段内局部偏移，回 206 定长响应，
     /// `Content-Range` 总长为段长；供多 URL 分片门面端到端对拍。返回监听端口。
-    fn spawn_segment_server(bytes: Vec<u8>) -> u16 {
+    pub(crate) fn spawn_segment_server(bytes: Vec<u8>) -> u16 {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback segment");
         let port = listener.local_addr().expect("addr").port();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            'connections: for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
                     continue;
                 };
@@ -1190,7 +1190,8 @@ mod tests {
                     let mut byte = [0u8; 1];
                     loop {
                         if stream.read_exact(&mut byte).is_err() {
-                            return;
+                            // 客户端关闭 keep-alive 连接后回到 accept，供下一条连接复用同一端口。
+                            continue 'connections;
                         }
                         head.push(byte[0]);
                         if head.len() >= 4 && head[head.len() - 4..].eq(b"\r\n\r\n") {
@@ -1213,10 +1214,10 @@ mod tests {
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n"
                     );
                     if stream.write_all(resp.as_bytes()).is_err() {
-                        return;
+                        continue 'connections;
                     }
                     if stream.write_all(body).is_err() {
-                        return;
+                        continue 'connections;
                     }
                 }
             }

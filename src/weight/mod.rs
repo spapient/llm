@@ -578,6 +578,36 @@ impl WeightBag {
         Ok(bytes)
     }
 
+    /// 全量物化为主机可读权重：逐条目触发惰性读入并决算待决适配算子，再把仍为惰性存储的
+    /// 连续视图回写为主机存储（dtype / shape / device 不变）；主机已驻留条目原样保留。
+    /// 返回由惰性转主机的条目数。非连续惰性视图（如转置适配结果）显式报错，不做静默重排。
+    pub fn materialize_all(&mut self) -> Result<usize> {
+        let names: Vec<String> = self.names().cloned().collect();
+        let mut converted = 0usize;
+        for name in names {
+            let bytes = self.materialized(&name)?;
+            let entry = self.tensors.get_mut(&name).ok_or_else(|| {
+                FrameError::InvalidState(format!("weight: unknown entry '{name}'"))
+            })?;
+            if entry.tensor.storage().host_bytes().is_some() {
+                continue;
+            }
+            if !entry.tensor.is_contiguous() {
+                return Err(FrameError::InvalidState(format!(
+                    "weight: materialize_all non-contiguous lazy view '{name}'"
+                )));
+            }
+            let host = crate::storage::Storage::from_host(
+                bytes.to_vec(),
+                entry.tensor.dtype(),
+                entry.tensor.device().clone(),
+            );
+            entry.tensor = TensorView::contiguous(host, entry.tensor.shape().clone())?;
+            converted += 1;
+        }
+        Ok(converted)
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.tensors.keys()
     }

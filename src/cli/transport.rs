@@ -767,6 +767,11 @@ pub trait InferenceService: Send {
         req: &GenerateRequest,
         on_chunk: &mut dyn FnMut(StreamChunk),
     ) -> Result<()>;
+
+    /// 权重来源实证标签（`/health` 上报）：`reference` 表示全 1.0 参考占位袋，非真实 checkpoint。
+    fn weight_provenance(&self) -> &'static str {
+        "unknown"
+    }
 }
 
 /// 引擎适配层：把 [`Engine`] 的 submit / step 步进回路包成 [`InferenceService`] 端口。
@@ -781,6 +786,10 @@ impl EngineService {
 }
 
 impl InferenceService for EngineService {
+    fn weight_provenance(&self) -> &'static str {
+        self.engine.weight_provenance().as_str()
+    }
+
     fn stream(
         &mut self,
         req: &GenerateRequest,
@@ -991,7 +1000,12 @@ impl<S: InferenceService> TcpServer<S> {
             };
         }
         match route {
-            Route::Health => json_response(200, r#"{"status":"ok"}"#),
+            Route::Health => {
+                let weights = lock_mutex(self.service.lock())
+                    .map(|service| service.weight_provenance())
+                    .unwrap_or("unknown");
+                json_response(200, &format!(r#"{{"status":"ok","weights":"{weights}"}}"#))
+            }
             Route::Models => json_response(200, &openai::models_json(&self.config.model)),
             Route::Generate => GenerateRequest::from_json(&request.body).map_or_else(
                 |e| error_response(400, "invalid_request_error", &e.to_string()),
@@ -1710,7 +1724,7 @@ mod tests {
         });
         let health = http_roundtrip(&server, (client, server_stream), http_request("GET", "/health", None, ""));
         assert_eq!(health.status, 200);
-        assert_eq!(body_text(&health), r#"{"status":"ok"}"#);
+        assert_eq!(body_text(&health), r#"{"status":"ok","weights":"reference"}"#);
 
         let models = http_roundtrip(
             &server,

@@ -19,6 +19,36 @@ use crate::profile::{EngineConfig, ProfileConfig};
 use crate::std::error::{FrameError, Result};
 use crate::weight::{config, WeightBag};
 
+/// 权重来源实证：装配期实际走了哪条装载轨，供 `/health` 与调用方区分「真实 checkpoint」与
+/// 「全 1.0 参考占位袋」——占位袋只用于连通性自检，不再静默冒充已装载权重。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightProvenance {
+    /// 未登记来源：物化全 1.0 参考占位袋。
+    Reference,
+    /// 本地整包权重档案。
+    File,
+    /// 本地多分片索引。
+    Shard,
+    /// 远程整包（Range 惰性）。
+    Remote,
+    /// 远程多分片表。
+    RemoteShards,
+}
+
+impl WeightProvenance {
+    /// 线格式标签（健康检查与日志共用同一词表）。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::File => "file",
+            Self::Shard => "shard",
+            Self::Remote => "remote",
+            Self::RemoteShards => "remote_shards",
+        }
+    }
+}
+
 /// 单步输出：新 token + 文本片段 + 是否结束。
 #[derive(Clone, Debug)]
 pub struct EngineOutput {
@@ -35,6 +65,7 @@ pub struct Engine {
     model: Box<dyn Model>,
     sampler: Box<dyn Sampler>,
     tokenizer: Box<dyn Tokenizer>,
+    weights: WeightProvenance,
     next_id: u64,
 }
 
@@ -57,8 +88,22 @@ impl Engine {
             model,
             sampler: sampler_for(&SamplingConfig::default()),
             tokenizer,
+            weights: WeightProvenance::Reference,
             next_id: 1,
         }
+    }
+
+    /// 登记本引擎的权重来源实证（装配门面调用）；手工构造默认参考占位袋。
+    #[must_use]
+    pub fn with_weight_provenance(mut self, weights: WeightProvenance) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    /// 本引擎权重来源实证；未走装载门面的手工构造一律为 [`WeightProvenance::Reference`]。
+    #[must_use]
+    pub fn weight_provenance(&self) -> WeightProvenance {
+        self.weights
     }
 
     /// 便捷构造：按引擎预算推导 KV 块数（真实实现先 profiling forward 再定块数）。
@@ -93,11 +138,22 @@ impl Engine {
     /// L2 装配门面：画像 → 调度器 / 上下文 → 档案超参 → 参考袋 → 模型 / 分词器 → KV 块表引擎。
     ///
     /// 后端内核登记与设备档由画像装配注入（[`assemble_dispatcher`] / [`Context::from_profile`]）；
-    /// 参考袋为全 1.0 连通性占位，真实权重数值装载归后端轮。KV 块表只做配额计费（本 MIMO 栈
+    /// 参考袋为全 1.0 连通性占位（`weight_provenance` 记 `Reference`），真实权重经档案
+    /// `[source]` 段或 [`assemble_engine_with_source`](Self::assemble_engine_with_source) 注入。
+    /// KV 块表只做配额计费（本 MIMO 栈
     /// 不持有 Transformer 式 KV 张量缓存），头数 / 槽宽由模型架构的 SSM 状态几何回填
     /// （[`MambaArch::kv_geometry`](crate::nn::MambaArch::kv_geometry)），层数取栈超参；手写蓝图
     /// 条目轨的词表对账口径待该轨启用后再补，本门面覆盖档案生成轨。
     pub fn assemble_engine(profile: &ProfileConfig) -> Result<Self> {
+        Self::assemble_engine_with_source(profile, config::weight_source())
+    }
+
+    /// 同 [`assemble_engine`](Self::assemble_engine)，但权重来源由调用方显式注入而非读档案：
+    /// 便于真实 checkpoint 的端到端对拍与外部装载方接管；`None` 即参考占位袋。
+    pub fn assemble_engine_with_source(
+        profile: &ProfileConfig,
+        source: Option<config::WeightSource>,
+    ) -> Result<Self> {
         let runner = assemble_dispatcher(profile);
         let ctx = Context::from_profile(profile);
 
@@ -109,7 +165,7 @@ impl Engine {
             layers: vec![spec.clone()],
             families: vec![],
         };
-        let bag = Self::load_bag(&archive)?;
+        let (bag, weights) = Self::load_bag(&archive, source)?;
         let registry = builtin_registry();
         let root = assemble(&registry, &spec, &bag)?;
         let model = AssembledModel::new(root, runner, ctx);
@@ -128,28 +184,47 @@ impl Engine {
             head_dim,
             arch.layers,
         )
+        .map(|engine| engine.with_weight_provenance(weights))
     }
 
     /// 装配期取权重袋：档案登记来源时走对应 format 装载门面；未登记物化全 1.0 参考占位袋。
     ///
     /// 条目名与蓝图参数树的对账由装配器 [`assemble`] 按袋内清单执行；来源装载失败直接上抛，
     /// 不回退占位袋掩盖缺件 / 格式错。
-    fn load_bag(archive: &NnArchive) -> Result<WeightBag> {
-        match config::weight_source() {
-            Some(config::WeightSource::File(path)) => {
-                Self::decorate(crate::format::read_file(&path)?)
-            }
-            Some(config::WeightSource::Shard(index)) => {
-                Self::decorate(crate::format::read_shard_pack(&index)?)
-            }
-            Some(config::WeightSource::Remote(url)) => {
-                Self::decorate(crate::format::read_lazy_remote(&url)?)
-            }
-            Some(config::WeightSource::RemoteShards(shards)) => {
-                Self::decorate(crate::format::read_lazy_remote_shards(&shards)?)
-            }
-            None => reference_bag(archive),
+    fn load_bag(
+        archive: &NnArchive,
+        source: Option<config::WeightSource>,
+    ) -> Result<(WeightBag, WeightProvenance)> {
+        use config::WeightSource as Source;
+        let loaded: Result<(WeightBag, WeightProvenance)> = match source {
+            Some(Source::File(path)) => Ok((
+                Self::decorate(crate::format::read_file(&path)?)?,
+                WeightProvenance::File,
+            )),
+            Some(Source::Shard(index)) => Ok((
+                Self::decorate(crate::format::read_shard_pack(&index)?)?,
+                WeightProvenance::Shard,
+            )),
+            Some(Source::Remote(url)) => Ok((
+                Self::decorate(crate::format::read_lazy_remote(&url)?)?,
+                WeightProvenance::Remote,
+            )),
+            Some(Source::RemoteShards(shards)) => Ok((
+                Self::decorate(crate::format::read_lazy_remote_shards(&shards)?)?,
+                WeightProvenance::RemoteShards,
+            )),
+            None => Ok((reference_bag(archive)?, WeightProvenance::Reference)),
+        };
+        let (bag, provenance) = loaded?;
+        // 远程惰性袋在装配前物化为主机权重：参考内核要求主机可读，设备轨上传亦以主机字节为源。
+        let mut bag = bag;
+        if matches!(
+            provenance,
+            WeightProvenance::Remote | WeightProvenance::RemoteShards
+        ) {
+            bag.materialize_all()?;
         }
+        Ok((bag, provenance))
     }
 
     /// 真实装载袋先套命名过滤 / 改名，再套适配链（转置 / 列切片），落到仓内蓝图路径与形状口径。
@@ -421,6 +496,157 @@ mod tests {
             .unwrap_or(Engine::HOST_PLACEHOLDER_BYTES);
         let usable = (total as f64 * f64::from(profile.engine.gpu_memory_utilization)) as u64;
         assert_eq!(engine.kv.available() as u64, (usable / block).max(1));
+    });
+
+    /// R116 真实 checkpoint 夹具：以蓝图参考袋的形状为骨架，逐条目写确定性非常量权重
+    ///（值随条目与元素下标变化），区别于全 1.0 占位袋。
+    fn checkpoint_bag(archive: &NnArchive) -> WeightBag {
+        let reference = reference_bag(archive).expect("reference bag");
+        let mut bag = WeightBag::new(crate::weight::FormatKind::L2m);
+        for (slot, (name, entry)) in reference.entries().enumerate() {
+            let dims = entry.tensor.shape().dims().to_vec();
+            let count = entry.tensor.numel_checked().expect("numel");
+            let values: Vec<f32> = (0..count)
+                .map(|i| ((i * 31 + slot * 17) % 101) as f32 * 0.02 - 1.0)
+                .collect();
+            bag.insert(
+                name.clone(),
+                crate::weight::WeightEntry::new(crate::test::fixture_f32(&dims, &values)),
+            )
+            .expect("insert entry");
+        }
+        bag
+    }
+
+    /// 逐条目物化字节对账：名称集一致且每条内容一致（惰性条目经 `materialized` 物化）。
+    fn assert_bag_eq(expected: &WeightBag, actual: &WeightBag) {
+        let names: Vec<String> = expected.names().cloned().collect();
+        assert_eq!(expected.entry_count(), actual.entry_count(), "entry count");
+        let mut expected = expected.clone();
+        let mut actual = actual.clone();
+        for name in names {
+            let want = expected.materialized(&name).expect("expected bytes");
+            let got = actual.materialized(&name).expect("actual bytes");
+            assert_eq!(want.as_ref(), got.as_ref(), "entry {name}");
+        }
+    }
+
+    /// CPU native 参考轨前向：同一档案 + 权重袋直接装配，给出端到端对拍的期望 logits。
+    fn host_logits(archive: &NnArchive, bag: &WeightBag, ids: &[u32], vocab: usize) -> Vec<f32> {
+        let model = AssembledModel::host_reference_archive(archive, bag).expect("assemble");
+        let logits = model.forward(ids, vocab).expect("forward");
+        crate::test::read_f32(&logits)
+    }
+
+    crate::rstest!(engine_placeholder_bag_is_explicitly_labelled, [] {
+        // 无来源时仍允许参考占位袋（连通性自检），但来源实证必须显式标记为 reference。
+        let profile = ProfileConfig::load_shipped().expect("profile");
+        let engine = Engine::assemble_engine(&profile).expect("assemble engine");
+        assert_eq!(engine.weight_provenance(), WeightProvenance::Reference);
+        assert_eq!(engine.weight_provenance().as_str(), "reference");
+    });
+
+    crate::rstest!(engine_real_checkpoint_all_sources_end_to_end, [] {
+        use crate::weight::config::WeightSource;
+        let profile = ProfileConfig::load_shipped().expect("profile");
+        let arch = load_shipped_model_arch()
+            .expect("arch")
+            .expect("shipped arch");
+        let archive = NnArchive {
+            layers: vec![stack_spec(&arch)],
+            families: vec![],
+        };
+        let expected = checkpoint_bag(&archive);
+        let ids = [1u32, 3, 2];
+        let want = host_logits(&archive, &expected, &ids, arch.vocab);
+        let placeholder = host_logits(
+            &archive,
+            &reference_bag(&archive).expect("reference bag"),
+            &ids,
+            arch.vocab,
+        );
+        assert_ne!(want, placeholder, "确定性权重须改变 logits，否则对拍无判别力");
+
+        // 单文件 checkpoint：仓内 L2m 写器落盘，再经 file / shard / remote / remote_shards 四源读回。
+        let dir = std::env::temp_dir().join(format!("llm-r116-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let single = dir.join("checkpoint.l2mf");
+        crate::format::write_file(crate::weight::FormatKind::L2m, &expected, &single)
+            .expect("write checkpoint");
+        let single_bytes = std::fs::read(&single).expect("read checkpoint");
+
+        // 两源分片：按条目名散列奇偶拆两袋，索引 weight_map 指回各自分片。
+        let mut parts = [
+            WeightBag::new(crate::weight::FormatKind::L2m),
+            WeightBag::new(crate::weight::FormatKind::L2m),
+        ];
+        let mut weight_map = String::new();
+        for (slot, (name, entry)) in expected.entries().enumerate() {
+            let file = if slot % 2 == 0 { "part-a.l2mf" } else { "part-b.l2mf" };
+            parts[slot % 2].insert(name.clone(), entry.clone()).expect("insert part");
+            weight_map.push_str(&format!(r#","{}":"{}""#, name, file));
+        }
+        let mut part_bytes = Vec::new();
+        for (part, file) in parts.iter().zip(["part-a.l2mf", "part-b.l2mf"]) {
+            let path = dir.join(file);
+            crate::format::write_file(crate::weight::FormatKind::L2m, part, &path)
+                .expect("write part");
+            part_bytes.push(std::fs::read(&path).expect("read part"));
+        }
+        let index = dir.join("model.index.json");
+        std::fs::write(
+            &index,
+            format!(r#"{{"weight_map":{{{}}}}}"#, weight_map.trim_start_matches(',')),
+        )
+        .expect("write index");
+
+        let remote_port = crate::format::tests::spawn_segment_server(single_bytes.clone());
+        // remote_shards 语义 = 同一逻辑档案的字典序字节区间拼接（RemoteShardSet），
+        // 不是 HF 式独立分片文件；故按单文件字节对半切两段各起一台回环服务器。
+        let split = single_bytes.len() / 2;
+        let total = single_bytes.len();
+        let span_ports = [
+            crate::format::tests::spawn_segment_server(single_bytes[..split].to_vec()),
+            crate::format::tests::spawn_segment_server(single_bytes[split..].to_vec()),
+        ];
+        let remote_shards = vec![
+            crate::std::remote::RemoteShardSource {
+                url: format!("http://127.0.0.1:{}/part-a.l2mf", span_ports[0]),
+                start: 0,
+                end: split,
+            },
+            crate::std::remote::RemoteShardSource {
+                url: format!("http://127.0.0.1:{}/part-b.l2mf", span_ports[1]),
+                start: split,
+                end: total,
+            },
+        ];
+        let cases = [
+            (WeightSource::File(single), WeightProvenance::File),
+            (WeightSource::Shard(index), WeightProvenance::Shard),
+            (
+                WeightSource::Remote(format!("http://127.0.0.1:{remote_port}/checkpoint.l2mf")),
+                WeightProvenance::Remote,
+            ),
+            (
+                WeightSource::RemoteShards(remote_shards),
+                WeightProvenance::RemoteShards,
+            ),
+        ];
+        for (source, provenance) in cases {
+            let (bag, tag) = Engine::load_bag(&archive, Some(source.clone())).expect("load bag");
+            assert_eq!(tag, provenance);
+            assert_bag_eq(&expected, &bag);
+            // 回环服务器串行持有一条 keep-alive 连接：先释放袋内远程读取器再装配第二份。
+            drop(bag);
+            let engine = Engine::assemble_engine_with_source(&profile, Some(source))
+                .expect("assemble with real checkpoint");
+            assert_eq!(engine.weight_provenance(), provenance);
+            let got = crate::test::read_f32(
+                &engine.model.forward(&ids, arch.vocab).expect("forward"),
+            );
+            assert_eq!(got, want, "source {provenance:?} logits");
+        }
     });
 
     crate::rstest!(engine_assemble_engine_wires_reference_stack, [] {
