@@ -6,12 +6,41 @@
 
 use crate::dtype::DType;
 use crate::std::error::{FrameError, Result};
-use crate::std::reduce::{self, softmax};
+use crate::std::reduce::{self, softmax_into};
 use crate::std::rng::{Rng, XorShift64};
 use crate::tensor::TensorView;
+use std::cell::RefCell;
 
 /// 温度低于该阈值视同贪心（对齐 vLLM `_SAMPLING_EPS`），不再除法缩放。
 const TEMP_EPS: f32 = 1e-5;
+
+/// 采样暂存：每线程一份、跨调用复用，逐 token 热路径零分配；容量只增不减，
+/// 大词表下也只在首次使用时按词表规模一次性扩容。
+#[derive(Default)]
+struct SampleScratch {
+    /// 解码后的 logits。
+    vals: Vec<f32>,
+    /// 温度缩放中间量。
+    scaled: Vec<f32>,
+    /// softmax 概率。
+    probs: Vec<f32>,
+    /// top-k / top-p 联合掩码。
+    keep: Vec<bool>,
+    /// 核内存活 (词 id, 重归一化概率)。
+    alive: Vec<(usize, f32)>,
+    /// top-k / top-p 的降序序号工作区（同一工作区两条路径复用）。
+    order: Vec<usize>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<SampleScratch> = RefCell::new(SampleScratch::default());
+}
+
+/// 借出本线程采样暂存执行采样主体；同一线程重入采样（采样器当前无此调用链）以
+/// panic 暴露而非静默复制暂存。
+fn with_scratch<R>(f: impl FnOnce(&mut SampleScratch) -> R) -> R {
+    SCRATCH.with(|s| f(&mut s.borrow_mut()))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingConfig {
@@ -44,8 +73,10 @@ pub struct GreedySampler;
 
 impl Sampler for GreedySampler {
     fn sample(&self, logits: &TensorView, _cfg: &SamplingConfig) -> Result<u32> {
-        let vals = read_logits(logits)?;
-        Ok(argmax(&vals)? as u32)
+        with_scratch(|s| {
+            read_logits_into(logits, &mut s.vals)?;
+            Ok(argmax(&s.vals)? as u32)
+        })
     }
 }
 
@@ -71,50 +102,55 @@ impl Default for TopPSampler {
 
 impl Sampler for TopPSampler {
     fn sample(&self, logits: &TensorView, cfg: &SamplingConfig) -> Result<u32> {
-        let vals = read_logits(logits)?;
+        with_scratch(|s| {
+            read_logits_into(logits, &mut s.vals)?;
 
-        // 温度退化到 eps 以下视同贪心，避免除零与过尖数值。
-        if cfg.temperature <= TEMP_EPS {
-            return Ok(argmax(&vals)? as u32);
-        }
-
-        let scaled: Vec<f32> = vals.iter().map(|v| v / cfg.temperature).collect();
-        let probs = softmax(&scaled);
-        let keep = nucleus_mask(&probs, cfg.top_k, cfg.top_p);
-
-        let mut alive: Vec<(usize, f32)> = probs
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| keep[*i])
-            .map(|(i, p)| (i, *p))
-            .collect();
-        if alive.is_empty() {
-            return Ok(argmax(&vals)? as u32);
-        }
-
-        // 核内重归一化：截断后存活概率重新合计为 1。
-        let mass: f32 = alive.iter().map(|(_, p)| *p).sum();
-        if mass <= 0.0 || !mass.is_finite() {
-            return Ok(argmax(&vals)? as u32);
-        }
-        for (_, p) in alive.iter_mut() {
-            *p /= mass;
-        }
-
-        let last = alive
-            .last()
-            .map(|(id, _)| *id)
-            .ok_or_else(|| FrameError::InvalidState("nucleus alive empty after mask".into()))?;
-        let u = self.rng.next_f32();
-        let mut cum = 0.0;
-        for (id, p) in alive {
-            cum += p;
-            if u <= cum {
-                return Ok(id as u32);
+            // 温度退化到 eps 以下视同贪心，避免除零与过尖数值。
+            if cfg.temperature <= TEMP_EPS {
+                return Ok(argmax(&s.vals)? as u32);
             }
-        }
-        // 浮点累计尾差兜底：取核内最后一个存活词。
-        Ok(last as u32)
+
+            s.scaled.clear();
+            s.scaled.extend(s.vals.iter().map(|v| v / cfg.temperature));
+            softmax_into(&s.scaled, &mut s.probs);
+            nucleus_mask_into(&s.probs, cfg.top_k, cfg.top_p, &mut s.keep, &mut s.order);
+
+            s.alive.clear();
+            s.alive.extend(
+                s.probs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| s.keep[*i])
+                    .map(|(i, p)| (i, *p)),
+            );
+            if s.alive.is_empty() {
+                return Ok(argmax(&s.vals)? as u32);
+            }
+
+            // 核内重归一化：截断后存活概率重新合计为 1。
+            let mass: f32 = s.alive.iter().map(|(_, p)| *p).sum();
+            if mass <= 0.0 || !mass.is_finite() {
+                return Ok(argmax(&s.vals)? as u32);
+            }
+            for (_, p) in s.alive.iter_mut() {
+                *p /= mass;
+            }
+
+            let last =
+                s.alive.last().map(|(id, _)| *id).ok_or_else(|| {
+                    FrameError::InvalidState("nucleus alive empty after mask".into())
+                })?;
+            let u = self.rng.next_f32();
+            let mut cum = 0.0;
+            for (id, p) in &s.alive {
+                cum += p;
+                if u <= cum {
+                    return Ok(*id as u32);
+                }
+            }
+            // 浮点累计尾差兜底：取核内最后一个存活词。
+            Ok(last as u32)
+        })
     }
 }
 
@@ -128,14 +164,18 @@ pub fn sampler_for(cfg: &SamplingConfig) -> Box<dyn Sampler> {
     }
 }
 
-/// 解码一维 logits 为主机 f32 序列；设备侧不透明存储与不支持精度在此显式拒绝。
-fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
+/// 解码一维 logits 进调用方暂存 `out`（覆盖旧内容）；设备侧不透明存储与不支持精度
+/// 显式拒绝。容量足够时不分配，供采样热路径每线程复用。
+fn read_logits_into(view: &TensorView, out: &mut Vec<f32>) -> Result<()> {
     view.shape().rank_checked(1)?;
     let bytes = view.storage().host_bytes().ok_or_else(|| {
         FrameError::InvalidState("sampler cannot read foreign (device) logits".into())
     })?;
     let n = view.numel_checked()?;
-    let mut out = Vec::with_capacity(n);
+    out.clear();
+    if out.capacity() < n {
+        out.reserve(n);
+    }
     match view.dtype() {
         DType::F32 => {
             for i in 0..n {
@@ -155,7 +195,7 @@ fn read_logits(view: &TensorView) -> Result<Vec<f32>> {
         }
         other => return Err(FrameError::UnsupportedDtype(other.as_str())),
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 取最大 logit 下标；平局取下标最小者（确定性）。空输入报内部错误。
@@ -164,14 +204,23 @@ fn argmax(vals: &[f32]) -> Result<usize> {
         .ok_or_else(|| FrameError::InvalidState("sampler received empty logits".into()))
 }
 
-/// top-k 与 top-p 联合掩码。`top_k = 0` 关闭；`top_p >= 1.0` 关闭。
-fn nucleus_mask(probs: &[f32], top_k: usize, top_p: f32) -> Vec<bool> {
+/// top-k 与 top-p 联合掩码，写回调用方暂存 `keep`（长度重置为 `probs.len()`）；
+/// `order` 为两条截断路径共用的序号工作区。`top_k = 0` 关闭；`top_p >= 1.0` 关闭。
+fn nucleus_mask_into(
+    probs: &[f32],
+    top_k: usize,
+    top_p: f32,
+    keep: &mut Vec<bool>,
+    order: &mut Vec<usize>,
+) {
     let n = probs.len();
-    let mut keep = vec![true; n];
+    keep.clear();
+    keep.resize(n, true);
 
     if top_k > 0 && top_k < n {
         // 部分选择：只需前 k 个最大概率，不做全量排序；平局由后续核内抽样顺序兜底。
-        let mut order: Vec<usize> = (0..n).collect();
+        order.clear();
+        order.extend(0..n);
         let (top, _, _) = order.select_nth_unstable_by(top_k, |a, b| {
             probs[*b]
                 .partial_cmp(&probs[*a])
@@ -184,7 +233,8 @@ fn nucleus_mask(probs: &[f32], top_k: usize, top_p: f32) -> Vec<bool> {
     }
 
     if (0.0..1.0).contains(&top_p) {
-        let mut order: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+        order.clear();
+        order.extend((0..n).filter(|&i| keep[i]));
         order.sort_by(|a, b| {
             probs[*b]
                 .partial_cmp(&probs[*a])
@@ -206,7 +256,6 @@ fn nucleus_mask(probs: &[f32], top_k: usize, top_p: f32) -> Vec<bool> {
             keep[top] = true;
         }
     }
-    keep
 }
 
 #[cfg(test)]

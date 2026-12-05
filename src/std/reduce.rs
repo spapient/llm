@@ -16,16 +16,27 @@ pub fn argmax(vals: &[f32]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// 数值稳定 softmax，结果写回调用方暂存 `out`（覆盖旧内容）；容量足够时不分配，
+/// 供逐 token 采样等热路径每线程复用。先减最大值再取指数；全 -inf / 下溢退化为均匀。
+pub fn softmax_into(vals: &[f32], out: &mut Vec<f32>) {
+    let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    out.clear();
+    out.extend(vals.iter().map(|v| (v - max).exp()));
+    let sum: f32 = out.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        out.fill(1.0 / vals.len() as f32);
+        return;
+    }
+    for e in out.iter_mut() {
+        *e /= sum;
+    }
+}
+
 /// 数值稳定 softmax：先减最大值再取指数；全 -inf / 下溢时退化为均匀分布。
 pub fn softmax(vals: &[f32]) -> Vec<f32> {
-    let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let ex: Vec<f32> = vals.iter().map(|v| (v - max).exp()).collect();
-    let sum: f32 = ex.iter().sum();
-    if sum <= 0.0 || !sum.is_finite() {
-        let uniform = 1.0 / ex.len() as f32;
-        return vec![uniform; ex.len()];
-    }
-    ex.iter().map(|e| e / sum).collect()
+    let mut out = Vec::new();
+    softmax_into(vals, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -76,5 +87,16 @@ mod tests {
         assert_eq!(softmax(&[f32::NEG_INFINITY; 3]), vec![1.0 / 3.0; 3]);
         assert_eq!(softmax(&[0.5; 4]), vec![0.25; 4]);
         assert!(softmax(&[]).is_empty());
+    });
+
+    crate::rstest!(softmax_into_writes_scratch_and_matches_softmax, [] {
+        // 暂存接口与分配接口逐位一致；覆盖旧内容、收缩长度。
+        let mut scratch = vec![9.9; 4];
+        softmax_into(&[2.0, 1.0, -2.0], &mut scratch);
+        assert_eq!(scratch, softmax(&[2.0, 1.0, -2.0]));
+        softmax_into(&[0.0], &mut scratch);
+        assert_eq!(scratch, softmax(&[0.0]));
+        softmax_into(&[f32::NEG_INFINITY; 3], &mut scratch);
+        assert_eq!(scratch, softmax(&[f32::NEG_INFINITY; 3]));
     });
 }
