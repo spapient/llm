@@ -71,7 +71,7 @@ pub(crate) mod host {
         fn encode_run(elems: &[Self]) -> Vec<u8> {
             #[cfg(target_endian = "little")]
             {
-                le_fast::as_bytes(elems).to_vec()
+                crate::storage::slice_as_bytes(elems).to_vec()
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -108,35 +108,15 @@ pub(crate) mod host {
 
     #[cfg(target_endian = "little")]
     mod le_fast {
-        /// 小端主机：把校验过长度的字节块整块 memcpy 进新建 `Vec<T>`，跳过逐元素坐标展开。
-        /// 调用方保证：`block` 含 `numel * size_of::<T>()` 有效字节；`T: Copy` 且位模式无
-        /// padding 敏感布局（f32 / f64）。
-        pub(super) fn decode_block<T: Copy>(block: &[u8], numel: usize) -> Vec<T> {
+        /// 小端主机：零值填充新建 `Vec<T>` 后整段 `copy_from_slice`，跳过逐元素坐标展开。
+        /// 全程安全代码：指针面集中在 [`crate::storage::slice_as_bytes_mut`] 单一网关；
+        /// 多一次 memset（随后覆写同驻留页），开销远小于逐元素解码，换取无 `set_len` 手写不变量。
+        /// 调用方保证：`block` 含 `numel * size_of::<T>()` 有效字节；`T: Copy + Default`（f32 / f64）。
+        pub(super) fn decode_block<T: Copy + Default>(block: &[u8], numel: usize) -> Vec<T> {
             let stride = std::mem::size_of::<T>();
-            let mut out = Vec::<T>::with_capacity(numel);
-            // SAFETY: 容量已按 numel 预留；memcpy 覆写全部 numel 个 T 后再 set_len；
-            // T: Copy 可比特复制，源 `block` 与新分配的 `out` 不重叠。
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    block.as_ptr(),
-                    out.as_mut_ptr() as *mut u8,
-                    numel * stride,
-                );
-                out.set_len(numel);
-            }
+            let mut out = vec![T::default(); numel];
+            crate::storage::slice_as_bytes_mut(&mut out).copy_from_slice(&block[..numel * stride]);
             out
-        }
-
-        /// 小端主机：把连续 `&[T]` 视图成字节切片，一次批量 memcpy 替代逐元素写入。
-        /// `T: Copy` 且位模式无 padding 敏感布局（f32 / f64）。
-        pub(super) fn as_bytes<T: Copy>(elems: &[T]) -> &[u8] {
-            // SAFETY: elems 为有效连续切片；T: Copy 可比特复制；字节长度即 size_of_val；u8 对齐要求更低。
-            unsafe {
-                std::slice::from_raw_parts(
-                    elems.as_ptr() as *const u8,
-                    std::mem::size_of_val(elems),
-                )
-            }
         }
     }
 

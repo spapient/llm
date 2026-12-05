@@ -148,18 +148,13 @@ impl LazySource for LazyFile {
 }
 
 /// 文件只读映射块：档案字节由内核驻留，切片视图零拷贝借用，不经过 `Vec` 物化。
+/// 映射地址按 `usize` 持有而非裸指针：段只读、生命周期由本类型 `Drop` 单次解除、跨线程仅并发读，
+/// 故 `Send` / `Sync` 由字段自动派生，无需 `unsafe impl`；解引用只发生在 `bytes` 的单一受控点。
 #[cfg(unix)]
 pub struct MmapBlock {
-    ptr: *const u8,
+    addr: usize,
     len: usize,
 }
-
-#[cfg(unix)]
-// SAFETY: 映射段只读且随 `Arc` 共享生命周期固定；裸指针仅指向内核驻留只读页，跨线程并发读不产生数据竞争。
-unsafe impl Send for MmapBlock {}
-
-#[cfg(unix)]
-unsafe impl Sync for MmapBlock {}
 
 #[cfg(unix)]
 impl MmapBlock {
@@ -172,10 +167,7 @@ impl MmapBlock {
             .map_err(|err| FrameError::Format(format!("mmap: stat {path:?}: {err}")))?
             .len() as usize;
         if len == 0 {
-            return Ok(Arc::new(Self {
-                ptr: std::ptr::null(),
-                len: 0,
-            }));
+            return Ok(Arc::new(Self { addr: 0, len: 0 }));
         }
         let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
         let ptr = unsafe {
@@ -196,7 +188,7 @@ impl MmapBlock {
             });
         }
         Ok(Arc::new(Self {
-            ptr: ptr as *const u8,
+            addr: ptr as usize,
             len,
         }))
     }
@@ -209,11 +201,11 @@ impl MemoryBlock for MmapBlock {
     }
 
     fn bytes(&self) -> &[u8] {
-        if self.ptr.is_null() {
+        if self.addr == 0 {
             &[]
         } else {
-            // SAFETY: ptr 为 open 成功返回的有效映射段，len 与映射长度一致；切片生命周期受 `Arc<Self>` 约束。
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+            // SAFETY: addr 为 open 成功返回的有效映射段，len 与映射长度一致；切片生命周期受 `Arc<Self>` 约束。
+            unsafe { std::slice::from_raw_parts(self.addr as *const u8, self.len) }
         }
     }
 }
@@ -221,10 +213,10 @@ impl MemoryBlock for MmapBlock {
 #[cfg(unix)]
 impl Drop for MmapBlock {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: ptr 为 open 成功映射的段，len 为构造期登记的映射长度；drop 单次解除，无重复 munmap。
+        if self.addr != 0 {
+            // SAFETY: addr 为 open 成功映射的段，len 为构造期登记的映射长度；drop 单次解除，无重复 munmap。
             unsafe {
-                mmap_ffi::munmap(self.ptr as *mut std::ffi::c_void, self.len);
+                mmap_ffi::munmap(self.addr as *mut std::ffi::c_void, self.len);
             }
         }
     }
@@ -364,7 +356,6 @@ pub(crate) fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
 /// 可变字节视图：与 [`slice_as_bytes`] 同一契约，供桥按字节区间回写 host 缓冲。
 ///
 /// SAFETY: 调用方保证元素无 padding；写方只按目标元素类型的位模式写入。
-#[allow(dead_code)] // 仅 native 族桥的回写路径消费；零后端构建未引用
 pub(crate) fn slice_as_bytes_mut<T: Copy>(slice: &mut [T]) -> &mut [u8] {
     let byte_len = std::mem::size_of_val(slice);
     if byte_len == 0 {
