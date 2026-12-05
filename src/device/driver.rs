@@ -2790,6 +2790,7 @@ mod cuda {
                 resident_matmul_parity = cuda_resident_matmul_parity,
                 hgemm_resident_parity = cuda_hgemm_resident_parity,
                 sharded_resident_parity = cuda_sharded_resident_parity,
+                sharded_hgemm_resident_parity = cuda_sharded_hgemm_resident_parity,
                 linear_resident_parity = cuda_linear_resident_parity,
             )
         }
@@ -2869,6 +2870,7 @@ mod musa {
                 resident_matmul_parity = musa_resident_matmul_parity,
                 hgemm_resident_parity = musa_hgemm_resident_parity,
                 sharded_resident_parity = musa_sharded_resident_parity,
+                sharded_hgemm_resident_parity = musa_sharded_hgemm_resident_parity,
                 linear_resident_parity = musa_linear_resident_parity,
             )
         }
@@ -4181,6 +4183,97 @@ mod vendor_test {
             }
             eprintln!(
                 "[sharded-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
+                rounds()
+            );
+        }
+    }
+
+    /// f16 列并行常驻对拍（W-6）：f16 权重 bind 两卡列并行常驻 → 每轮 f16 A → 各卡
+    /// `llm_hgemm_idx` → 主机侧 f16 拼接。oracle 走主机 f32 参考，相对容差 5e-2
+    /// （与 hgemm 对拍同口径）。本栈不足两张卡时跳过。
+    pub(crate) fn sharded_hgemm_resident_parity(vendor: &str, archive: KernelArchive, _tol: f32) {
+        use crate::dtype::float::{f16_to_f32, f32_to_f16};
+        let Some(_card1) = second_card(vendor) else {
+            return;
+        };
+        let card0 = DeviceId::gpu(Vendor::new(vendor), 0);
+        let profile = two_card_profile(
+            archive,
+            crate::profile::ParallelConfig {
+                tensor_world: 2,
+                ..Default::default()
+            },
+        );
+        let dispatcher = crate::pipeline::assemble_dispatcher(&profile);
+        for (m, k, n) in [(3, 5, 7), (1, 4096, 4096)] {
+            let a32 = signal(m * k, 0);
+            let b32 = signal(k * n, 3);
+            let ah: Vec<u16> = a32.iter().map(|&x| f32_to_f16(x)).collect();
+            let bh: Vec<u16> = b32.iter().map(|&x| f32_to_f16(x)).collect();
+            let a = crate::tensor::TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(ah, card0.clone()),
+                crate::shape::Shape::new(&[m, k]),
+            )
+            .expect("a view");
+            let b = crate::tensor::TensorView::contiguous(
+                crate::storage::Storage::from_host_u16(bh, card0.clone()),
+                crate::shape::Shape::new(&[k, n]),
+            )
+            .expect("b view");
+            let expected = read_view::<f32>(&reference_matmul(
+                &[
+                    view(card0.clone(), &[m, k], &a32),
+                    view(card0.clone(), &[k, n], &b32),
+                ],
+                &[m, n],
+            ))
+            .expect("read expected");
+            let kernel = match dispatcher.select(
+                OpKind::Matmul,
+                card0.clone(),
+                DType::F16,
+                MemoryLayout::RowMajor,
+                &[a.clone(), b.clone()],
+            ) {
+                Ok(kernel) => kernel,
+                Err(_) => {
+                    eprintln!(
+                        "[sharded-hgemm-resident] {vendor}: 无可用内核，跳过 shape={m}x{k}x{n}"
+                    );
+                    continue;
+                }
+            };
+            let Some(bound) = kernel.bind(&b).expect("bind") else {
+                eprintln!(
+                    "[sharded-hgemm-resident] {vendor}: 桥缺 f16 常驻符号，跳过 shape={m}x{k}x{n}"
+                );
+                continue;
+            };
+            let ctx = crate::test::GpuCtx(card0.clone());
+            for round in 0..rounds() {
+                let out = bound
+                    .forward(&ctx, &a)
+                    .unwrap_or_else(|err| panic!("sharded hgemm resident round {round}: {err}"));
+                let bytes = out[0].storage().host_bytes().expect("host output");
+                let actual: Vec<f32> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                assert_eq!(actual.len(), expected.elems.len());
+                for (i, (x, e)) in actual.iter().zip(&expected.elems).enumerate() {
+                    assert!(
+                        (x - e).abs() <= 5e-2 * e.abs().max(1.0),
+                        "index {}: sharded-hgemm-resident {} vs reference {}",
+                        i,
+                        x,
+                        e
+                    );
+                }
+            }
+            eprintln!(
+                "[sharded-hgemm-resident] vendor={vendor} shape={m}x{k}x{n} rounds={}",
                 rounds()
             );
         }

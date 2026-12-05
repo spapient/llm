@@ -234,12 +234,26 @@ impl ShardedKernel {
         }
     }
 
-    /// 分片输出取首视图并物化为主机 f32（合并步骤按方案拼接 / 求和）。
-    fn host(outputs: Vec<TensorView>) -> Result<Vec<f32>> {
-        Ok(read_view::<f32>(&first_view(outputs, "tensor parallel shard")?)?.elems)
+    /// 分片输出取首视图并物化为主机中转（列并行 f32 / f16 两轨，行并行仅 f32；合并步骤按
+    /// dtype 拼接 / 求和）。
+    fn host(outputs: Vec<TensorView>) -> Result<ShardHost> {
+        let view = first_view(outputs, "tensor parallel shard")?;
+        match view.dtype() {
+            DType::F32 => Ok(ShardHost::F32(read_view::<f32>(&view)?.elems)),
+            DType::F16 => {
+                let bytes = view
+                    .storage()
+                    .host_bytes()
+                    .ok_or_else(|| FrameError::InvalidState("f16 shard output not host".into()))?;
+                Ok(ShardHost::F16(host_u16(bytes)))
+            }
+            other => Err(FrameError::InvalidState(format!(
+                "tensor parallel shard: unsupported shard dtype {other:?}"
+            ))),
+        }
     }
 
-    /// 行主序二维主机块的行段 `[off..off+len)`：连续内存，物化到 `device`。
+    /// 行主序二维主机块的行段 `[off..off+len)`：连续内存，物化到 `device`（行并行专用，仅 f32）。
     fn rows(
         elems: &[f32],
         cols: usize,
@@ -247,9 +261,8 @@ impl ShardedKernel {
         device: DeviceId,
     ) -> Result<TensorView> {
         let (off, len) = span;
-        let part = elems[off * cols..(off + len) * cols].to_vec();
         TensorView::contiguous(
-            Storage::from_host_f32(part, device),
+            Storage::from_host_f32(elems[off * cols..(off + len) * cols].to_vec(), device),
             Shape::new(&[len, cols]),
         )
     }
@@ -261,17 +274,62 @@ impl ShardedKernel {
         span: (usize, usize),
         device: DeviceId,
     ) -> Result<TensorView> {
-        let (off, len) = span;
-        let part: Vec<f32> = elems
-            .chunks_exact(cols)
-            .flat_map(|row| row[off..off + len].iter().copied())
-            .collect();
         let rows = elems.len() / cols;
         TensorView::contiguous(
-            Storage::from_host_f32(part, device),
-            Shape::new(&[rows, len]),
+            Storage::from_host_f32(column_span(elems, cols, span), device),
+            Shape::new(&[rows, span.1]),
         )
     }
+
+    /// f16 列段物化：u16 位模式零拷贝（无解码），与 [`Self::columns`] 仅存储层差异。
+    fn columns_u16(
+        elems: &[u16],
+        cols: usize,
+        span: (usize, usize),
+        device: DeviceId,
+    ) -> Result<TensorView> {
+        let rows = elems.len() / cols;
+        TensorView::contiguous(
+            Storage::from_host_u16(column_span(elems, cols, span), device),
+            Shape::new(&[rows, span.1]),
+        )
+    }
+}
+
+/// 分片输出物化到主机后的中转：列并行 f32 / f16 两轨（行并行仅 f32）。
+enum ShardHost {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
+impl ShardHost {
+    /// 物化回设备视图（分片拼接结果，`[m, n]` 行主序）。
+    fn into_view(self, device: DeviceId, dims: &[usize]) -> Result<TensorView> {
+        let storage = match self {
+            ShardHost::F32(elems) => Storage::from_host_f32(elems, device),
+            ShardHost::F16(elems) => Storage::from_host_u16(elems, device),
+        };
+        TensorView::contiguous(storage, Shape::new(dims))
+    }
+}
+
+/// 主机字节解析为 f16 位模式（u16 小端）；长度非偶数即视图损坏。
+fn host_u16(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+/// 行主序二维主机块的列段 `[off..off+len)`：逐行取列区间（类型无关的纯抽取）。
+fn column_span<E: Copy>(elems: &[E], cols: usize, span: (usize, usize)) -> Vec<E> {
+    let (off, len) = span;
+    elems
+        .chunks_exact(cols)
+        .flat_map(|row| row[off..off + len].iter().copied())
+        .collect()
 }
 
 /// 把 `total` 均分给 `parts` 片（余数分给前几片）。
@@ -290,10 +348,36 @@ fn spans(widths: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
     })
 }
 
-/// 列并行拼接：各分片输出 `[m, w_i]` 逐行写入输出行的对应列段。
-fn concat_columns(parts: &[Vec<f32>], m: usize, widths: &[usize]) -> Vec<f32> {
+/// 列并行拼接：各分片输出 `[m, w_i]` 逐行写入输出行的对应列段（f32 / f16 两轨）。
+fn concat_columns(parts: Vec<ShardHost>, m: usize, widths: &[usize]) -> ShardHost {
+    match parts.first() {
+        Some(ShardHost::F32(_)) => {
+            let parts: Vec<Vec<f32>> = parts
+                .into_iter()
+                .map(|p| match p {
+                    ShardHost::F32(e) => e,
+                    _ => unreachable!("dtype 一致由调用方保证"),
+                })
+                .collect();
+            ShardHost::F32(concat_span(&parts, m, widths))
+        }
+        _ => {
+            let parts: Vec<Vec<u16>> = parts
+                .into_iter()
+                .map(|p| match p {
+                    ShardHost::F16(e) => e,
+                    _ => unreachable!("dtype 一致由调用方保证"),
+                })
+                .collect();
+            ShardHost::F16(concat_span(&parts, m, widths))
+        }
+    }
+}
+
+/// 拼接实现：各分片 `[m, w_i]` 逐行写入输出行的对应列段（元素类型无关）。
+fn concat_span<E: Copy + Default>(parts: &[Vec<E>], m: usize, widths: &[usize]) -> Vec<E> {
     let n: usize = widths.iter().sum();
-    let mut out = vec![0f32; m * n];
+    let mut out = vec![E::default(); m * n];
     let mut col = 0;
     for (part, &w) in parts.iter().zip(widths) {
         for r in 0..m {
@@ -336,7 +420,20 @@ impl Operator for ShardedKernel {
             return Err(FrameError::shape_mismatch(&[2, 2], &[da.len(), db.len()]));
         }
         let (m, k, n) = (da[0], da[1], db[1]);
-        let b_host = read_view::<f32>(b)?.elems;
+        // 列并行 f32/f16 双轨；行并行（归约维切分）首版仅 f32。
+        let f16 = b.dtype() == DType::F16;
+        if f16 && self.shard != Shard::Column {
+            return Err(FrameError::InvalidState(
+                "tensor parallel matmul: f16 仅列并行，行并行须 f32".into(),
+            ));
+        }
+        let b_host = if f16 {
+            ShardHost::F16(host_u16(b.storage().host_bytes().ok_or_else(|| {
+                FrameError::InvalidState("f16 weight not host".into())
+            })?))
+        } else {
+            ShardHost::F32(read_view::<f32>(b)?.elems)
+        };
         let a_host = match self.shard {
             Shard::Row => Some(read_view::<f32>(a)?.elems),
             Shard::Column => None,
@@ -352,22 +449,29 @@ impl Operator for ShardedKernel {
         let parts: Vec<[TensorView; 2]> = spans(&widths)
             .zip(&self.shards)
             .map(|(span, (device, _))| {
-                Ok(match self.shard {
+                Ok(match (&self.shard, &b_host) {
                     // A 整份共用（零拷贝），B 按列段物化到分片所在卡。
-                    Shard::Column => [a.clone(), Self::columns(&b_host, n, span, device.clone())?],
-                    Shard::Row => [
+                    (Shard::Column, ShardHost::F32(elems)) => {
+                        [a.clone(), Self::columns(elems, n, span, device.clone())?]
+                    }
+                    (Shard::Column, ShardHost::F16(elems)) => [
+                        a.clone(),
+                        Self::columns_u16(elems, n, span, device.clone())?,
+                    ],
+                    (Shard::Row, ShardHost::F32(elems)) => [
                         Self::columns(
                             a_host.as_deref().expect("row shard"),
                             k,
                             span,
                             device.clone(),
                         )?,
-                        Self::rows(&b_host, n, span, device.clone())?,
+                        Self::rows(elems, n, span, device.clone())?,
                     ],
+                    (Shard::Row, ShardHost::F16(_)) => unreachable!("入口已拦截 f16 行并行"),
                 })
             })
             .collect::<Result<_>>()?;
-        let outs = std::thread::scope(|scope| -> Result<Vec<Vec<f32>>> {
+        let outs = std::thread::scope(|scope| -> Result<Vec<ShardHost>> {
             let remote: Vec<_> = parts[1..]
                 .iter()
                 .zip(&self.shards[1..])
@@ -386,13 +490,17 @@ impl Operator for ShardedKernel {
             Ok(outs)
         })?;
         let out = match self.shard {
-            Shard::Column => concat_columns(&outs, m, &widths),
-            Shard::Row => sum_parts(outs),
+            Shard::Column => concat_columns(outs, m, &widths),
+            Shard::Row => ShardHost::F32(sum_parts(
+                outs.into_iter()
+                    .map(|p| match p {
+                        ShardHost::F32(e) => e,
+                        _ => unreachable!("行并行仅 f32"),
+                    })
+                    .collect(),
+            )),
         };
-        Ok(vec![TensorView::contiguous(
-            Storage::from_host_f32(out, ctx.device()),
-            Shape::new(&[m, n]),
-        )?])
+        Ok(vec![out.into_view(ctx.device(), &[m, n])?])
     }
 }
 
@@ -411,22 +519,32 @@ impl Kernel for ShardedKernel {
     }
 
     /// 列并行常驻：B 各列段在 `bind` 时一次性上传到所属卡，之后每轮只搬 A / C，主机侧仅
-    /// 拼接分片输出。任一卡不支持常驻（参考内核 / 桥缺符号）则整体回退无状态。
-    /// 行并行首版不常驻：部分积主机求和前仍须逐轮搬运 A 列段，常驻收益被掩盖。
+    /// 拼接分片输出（f32 / f16 双轨，W-6）。任一卡不支持常驻（参考内核 / 桥缺符号）则
+    /// 整体回退无状态。行并行首版不常驻：部分积主机求和前仍须逐轮搬运 A 列段，常驻收益被掩盖。
     fn bind(&self, b: &TensorView) -> Result<Option<Arc<dyn BoundOperator>>> {
-        if self.shard != Shard::Column || b.dtype() != DType::F32 {
+        if self.shard != Shard::Column || !matches!(b.dtype(), DType::F32 | DType::F16) {
             return Ok(None);
         }
         let dims = b.shape().dims();
         if dims.len() != 2 {
             return Ok(None);
         }
+        let f16 = b.dtype() == DType::F16;
+        let b_host = if f16 {
+            ShardHost::F16(host_u16(b.storage().host_bytes().ok_or_else(|| {
+                FrameError::InvalidState("f16 weight not host".into())
+            })?))
+        } else {
+            ShardHost::F32(read_view::<f32>(b)?.elems)
+        };
         let (k, n) = (dims[0], dims[1]);
-        let b_host = read_view::<f32>(b)?.elems;
         let widths = widths(n, self.shards.len());
         let mut parts = Vec::with_capacity(self.shards.len());
         for (span, (device, kernel)) in spans(&widths).zip(&self.shards) {
-            let shard_view = Self::columns(&b_host, n, span, device.clone())?;
+            let shard_view = match &b_host {
+                ShardHost::F32(elems) => Self::columns(elems, n, span, device.clone())?,
+                ShardHost::F16(elems) => Self::columns_u16(elems, n, span, device.clone())?,
+            };
             let Some(bound) = kernel.bind(&shard_view)? else {
                 return Ok(None);
             };
@@ -457,18 +575,18 @@ struct BoundShardedKernel {
     n: usize,
 }
 
-/// 常驻分片 worker：job 通道收激活视图，结果通道回主机 f32 分片输出。
+/// 常驻分片 worker：job 通道收激活视图，结果通道回主机 f32 / f16 分片输出。
 /// `out` 以 `Mutex` 包一层：`Receiver` 只 `Send` 不 `Sync`，句柄须过 `Port` 的 `Send + Sync` 界。
 struct ShardWorker {
     job: mpsc::Sender<TensorView>,
-    out: Mutex<mpsc::Receiver<Result<Vec<f32>>>>,
+    out: Mutex<mpsc::Receiver<Result<ShardHost>>>,
     handle: std::thread::JoinHandle<()>,
 }
 
 impl ShardWorker {
     fn spawn(device: DeviceId, bound: Arc<dyn BoundOperator>) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<TensorView>();
-        let (out_tx, out_rx) = mpsc::channel::<Result<Vec<f32>>>();
+        let (out_tx, out_rx) = mpsc::channel::<Result<ShardHost>>();
         let handle = std::thread::spawn(move || {
             while let Ok(x) = job_rx.recv() {
                 let out = bound
@@ -536,11 +654,8 @@ impl BoundOperator for BoundShardedKernel {
                 })??;
             outs.push(outputs);
         }
-        let out = concat_columns(&outs, m, &self.widths);
-        Ok(vec![TensorView::contiguous(
-            Storage::from_host_f32(out, ctx.device()),
-            Shape::new(&[m, self.n]),
-        )?])
+        let out = concat_columns(outs, m, &self.widths);
+        Ok(vec![out.into_view(ctx.device(), &[m, self.n])?])
     }
 }
 
@@ -566,10 +681,11 @@ fn card_groups(degree: usize) -> impl Iterator<Item = (Vec<DeviceId>, KernelFact
         })
 }
 
-/// 张量并行装配：画像 `tensor_world ≥ 2` 且某栈显卡数足够时，把该栈的 f32 矩阵乘包成
-/// 跨卡 [`ShardedKernel`]（列并行）。后端门控与单卡登记同口径（`frameworks` 未放行的后端
-/// 条目不并行）；分片内核由各卡工厂直接实例化，任一卡缺该内核（参考条目 / 未接通的栈）
-/// 则该条目不并行。须先于单卡内核登记：同键候选按策略档位、代价稳定排序，同档位时队首即分片内核。
+/// 张量并行装配：画像 `tensor_world ≥ 2` 且某栈显卡数足够时，把该栈的 f32 / f16 矩阵乘
+/// 包成跨卡 [`ShardedKernel`]（列并行，f16 行并行不支持）。后端门控与单卡登记同口径
+/// （`frameworks` 未放行的后端条目不并行）；分片内核由各卡工厂直接实例化，任一卡缺该内核
+/// （参考条目 / 未接通的栈）则该条目不并行。须先于单卡内核登记：同键候选按策略档位、代价
+/// 稳定排序，同档位时队首即分片内核。
 pub fn register_tensor_parallel(dispatcher: &mut Dispatcher, profile: &ProfileConfig) {
     let degree = profile.parallel.tensor_world.max(1) as usize;
     if degree < 2 {
