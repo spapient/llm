@@ -1258,6 +1258,16 @@ mod tests {
     use crate::identity::DeviceId;
     use crate::prof::operator::{OpDef, OpKind};
     use crate::shape::{MemoryLayout, Shape};
+    /// CPU 选核挂载夹具：七处同构 `attach_from_selector` 样板收敛。
+    fn attach_cpu(graph: &mut Graph, selector: &dyn KernelSelector) -> Result<()> {
+        graph.attach_from_selector(
+            selector,
+            DeviceId::cpu(),
+            DType::F32,
+            MemoryLayout::RowMajor,
+        )
+    }
+
     use crate::test::{
         assert_close, fixture_cpu_ctx, fixture_f32, fixture_reference_registry, read_f32,
     };
@@ -2146,14 +2156,7 @@ mod tests {
         );
         graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
 
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts reference kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
 
         let exec = graph.lower().expect("lower");
         assert_eq!(exec.kernels.len(), 1);
@@ -2221,14 +2224,7 @@ mod tests {
         graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
         graph.set_outputs(vec![Edge { node: a3, slot: 0 }]);
 
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts reference kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
 
         let exec = graph.lower().expect("lower");
         // 不复用时 7 个节点占 0..6 共 7 槽；死槽复用后峰值应明显低于累计节点数。
@@ -2279,14 +2275,7 @@ mod tests {
         graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
         graph.set_outputs(vec![Edge { node: c, slot: 0 }]);
 
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts reference kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
 
         let exec = graph.lower().expect("lower");
         let a_slot = call_output_at(exec.code(), 0).expect("a call output");
@@ -2318,12 +2307,7 @@ mod tests {
         );
         graph.set_outputs(vec![Edge { node: missing, slot: 0 }]);
 
-        let result = graph.attach_from_selector(
-            &registry,
-            DeviceId::cpu(),
-            DType::F32,
-            MemoryLayout::RowMajor,
-        );
+        let result = attach_cpu(&mut graph, &registry);
         assert!(result.is_err(), "unregistered kind must reject at attach");
     });
 
@@ -2340,14 +2324,7 @@ mod tests {
         );
         graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
 
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts reference kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts reference kernels");
 
         let exec = graph.lower().expect("lower");
         // 常量叶节点不入内核表：表内只有 Add 参考内核。
@@ -2399,14 +2376,7 @@ mod tests {
             "add",
         );
         graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts kernels");
 
         ConstantFolding::new(fixture_cpu_ctx())
             .run(&mut graph)
@@ -2437,14 +2407,7 @@ mod tests {
         );
         graph.set_inputs(vec![Edge { node: x, slot: 0 }]);
         graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts kernels");
 
         ConstantFolding::new(fixture_cpu_ctx())
             .run(&mut graph)
@@ -2471,14 +2434,7 @@ mod tests {
             "add",
         );
         graph.set_outputs(vec![Edge { node: add, slot: 0 }]);
-        graph
-            .attach_from_selector(
-                &registry,
-                DeviceId::cpu(),
-                DType::F32,
-                MemoryLayout::RowMajor,
-            )
-            .expect("selector mounts kernels");
+        attach_cpu(&mut graph, &registry).expect("selector mounts kernels");
 
         ConstantFolding::new(fixture_cpu_ctx())
             .run(&mut graph)
