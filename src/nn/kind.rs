@@ -26,6 +26,12 @@ pub enum LayerKind {
     /// 未接，前向返回未接状态（见台账 §28.6）。旧 SISO 五段 `MambaBlock` 族保持独立。
     MimoBlock,
     MambaLayer,
+    /// 因果一维卷积层：`x [L, Cin] × w [Cout, Cin, K] (+ bias) → [L, Cout]`，左零 pad。
+    Conv1d,
+    /// 丢弃层：推理恒等；训练 mask 语义（按 `p` 置零并 1/(1-p) 缩放）待 RNG 上下文接线。
+    Dropout,
+    /// 独立 RoPE 层：五槽 `[q, k, angle_state, angle_proj, dt]` → `[q', k', angle_new]`。
+    Rope,
     /// 配置声明的自定义层（名字唯一标识，进按名注册表）。
     Custom(Box<str>),
 }
@@ -38,6 +44,9 @@ crate::open_enum!(LayerKind, Box<str>, Custom;
     Softmax => "softmax",
     Gelu => "gelu",
     GatedMlp => "gated_mlp",
+    Conv1d => "conv1d",
+    Dropout => "dropout",
+    Rope => "rope",
     Sequential => "sequential",
     Residual => "residual",
     MambaMixer => "mamba_mixer",

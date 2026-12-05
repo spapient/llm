@@ -1805,6 +1805,19 @@ pub(crate) mod host {
     }
 
     /// Embedding 反传：按 `ids` 把输出梯度累回权重行；ids 无梯度。
+    ///
+    /// LayerNorm bias 反向：`grad_b[i] = Σ_rows g[row, i]`（bias 广播语义的伴随）。
+    pub(crate) fn norm_bias_grad<E: HostScalar>(g: &Slice<E>) -> Result<Vec<E>> {
+        let d = *g.dims.last().ok_or_else(|| mismatch(&[1], &[]))?;
+        let rows = g.numel() / d;
+        let mut gb = vec![E::zero(); d];
+        for row in 0..rows {
+            for (i, v) in g.elems[row * d..(row + 1) * d].iter().enumerate() {
+                gb[i] = gb[i] + *v;
+            }
+        }
+        Ok(gb)
+    }
     pub(crate) fn embedding_grad<E: HostScalar>(
         ids: &[usize],
         gout: &Slice<E>,
@@ -1889,6 +1902,71 @@ pub(crate) mod host {
             }
         }
         Ok((vec![seq, cout], out))
+    }
+
+    /// 因果卷积单 token 步进：与 [`conv1d_causal`] 同数学（左零 pad、核位 0 最旧），
+    /// `window` 缓存最近 `k-1` 个 token（行主序 `[filled, cin]`，最旧在前），本函数推进
+    /// 窗口并返回 `[cout]`。窗口满时弹出最旧 token；`k == 1` 时窗口恒空（无历史）。
+    pub(crate) fn conv1d_step<E: HostScalar>(
+        x: &Slice<E>,
+        w: &Slice<E>,
+        bias: Option<&Slice<E>>,
+        window: &mut Vec<E>,
+        k: usize,
+    ) -> Result<Slice<E>> {
+        if x.dims.len() != 1 || w.dims.len() != 3 {
+            return Err(mismatch(&[1, 3], &[x.dims.len(), w.dims.len()]));
+        }
+        let cin = x.dims[0];
+        let (cout, cin_w, k_w) = (w.dims[0], w.dims[1], w.dims[2]);
+        if cin != cin_w || k_w != k || !window.len().is_multiple_of(cin) {
+            return Err(mismatch(&[cin, k], &[cin_w, k_w]));
+        }
+        let filled = window.len() / cin;
+        if filled > k.saturating_sub(1) {
+            return Err(FrameError::InvalidState(format!(
+                "conv1d_step: window {filled} exceeds capacity {}",
+                k - 1
+            )));
+        }
+        if let Some(b) = bias {
+            if b.dims.len() != 1 || b.dims[0] != cout {
+                return Err(mismatch(&[cout], &b.dims));
+            }
+        }
+        let zero = E::zero();
+        let mut out = vec![zero; cout];
+        for o in 0..cout {
+            let mut acc = bias.map(|b| b.elems[o]).unwrap_or(zero);
+            for cc in 0..cin {
+                for kk in 0..k {
+                    // 当前 token 位于窗口末尾；核位 kk 回看 k-1-kk 步。
+                    let back = k - 1 - kk;
+                    let Some(xi) = (back <= filled).then(|| {
+                        if back == 0 {
+                            x.elems[cc]
+                        } else {
+                            window[(filled - back) * cin + cc]
+                        }
+                    }) else {
+                        continue;
+                    };
+                    acc = acc + w.elems[(o * cin + cc) * k + kk] * xi;
+                }
+            }
+            out[o] = acc;
+        }
+        // 推进窗口：满则弹最旧，再压当前 token。
+        if k > 1 {
+            if filled == k - 1 {
+                window.drain(..cin);
+            }
+            window.extend_from_slice(&x.elems);
+        }
+        Ok(Slice {
+            dims: vec![cout],
+            elems: out,
+        })
     }
 
     /// Conv1dCausal 反向三槽梯度：`[dx, dw, db?]`，形状沿用各入边视图。
@@ -2023,6 +2101,83 @@ pub(crate) mod host {
             }
         }
         Ok((out_dims, out))
+    }
+
+    /// SISO SSM 单 token 步进：与 [`ssm_scan`] 同数学（每 token 独立离散化），状态
+    /// `[H, N]` 入出参跨调用 carry，返回 `y [H, D]`。`x/delta` `[H, D]`（单 token）、
+    /// `b/c` `[H, R, N]`、`a` `[H, N]`、`d` `[H, D]`；`a` 取负、`delta` 已过
+    /// softplus 的口径与 [`ssm_scan`] 一致。
+    #[allow(clippy::too_many_arguments)] // 六输入 + 状态槽按上游 step() 契约固定拆槽。
+    pub(crate) fn ssm_step<E: HostScalar>(
+        x: &Slice<E>,
+        delta: &Slice<E>,
+        a: &Slice<E>,
+        b: &Slice<E>,
+        c: &Slice<E>,
+        d: &Slice<E>,
+        state: &mut [E],
+    ) -> Result<Slice<E>> {
+        let (head, dim): (usize, usize) = match x.dims.as_slice() {
+            [h, dd] => (*h, *dd),
+            other => return Err(mismatch(&[2], &[other.len()])),
+        };
+        if delta.dims != x.dims {
+            return Err(mismatch(&x.dims, &delta.dims));
+        }
+        if a.dims.len() != 2 || d.dims.len() != 2 {
+            return Err(mismatch(&[2, 2], &[a.dims.len(), d.dims.len()]));
+        }
+        let nstate = a.dims[1];
+        if a.dims[0] != head || state.len() != head * nstate {
+            return Err(mismatch(
+                &[head, nstate],
+                &[a.dims[0], state.len() / head.max(1)],
+            ));
+        }
+        if d.dims[0] != head || d.dims[1] != dim {
+            return Err(mismatch(&[head, dim], &d.dims));
+        }
+        let (rank, n_b): (usize, usize) = match b.dims.len() {
+            // [H, W]：剥 L 后的 SISO 五段口径（rank=W、N=1，同 [`ssm_scan`] 的 [L,H,W]）。
+            2 => (b.dims[1], 1),
+            // [H, R, N]：剥 L 后的四维完整态。
+            3 => (b.dims[1], b.dims[2]),
+            other => return Err(mismatch(&[2, 3], &[other])),
+        };
+        if n_b != nstate || c.dims != b.dims {
+            return Err(mismatch(&b.dims, &c.dims));
+        }
+        if b.dims[0] != head || c.dims[0] != head {
+            return Err(mismatch(&[head], &[b.dims[0]]));
+        }
+        let zero = E::zero();
+        let mut out = vec![zero; head * dim];
+        for hh in 0..head {
+            for dd in 0..dim {
+                let xi = x.elems[hh * dim + dd];
+                let dt = delta.elems[hh * dim + dd];
+                let gain = d.elems[hh * dim + dd];
+                let mut y_acc = zero;
+                for nn in 0..nstate {
+                    let mut b_sum = zero;
+                    let mut c_sum = zero;
+                    for r in 0..rank {
+                        let bidx = ((hh * rank) + r) * nstate + nn;
+                        b_sum = b_sum + b.elems[bidx];
+                        c_sum = c_sum + c.elems[bidx];
+                    }
+                    let decay = (dt * a.elems[hh * nstate + nn]).exp();
+                    let slot = &mut state[hh * nstate + nn];
+                    *slot = decay * *slot + dt * b_sum * xi;
+                    y_acc = y_acc + c_sum * *slot;
+                }
+                out[hh * dim + dd] = y_acc + gain * xi;
+            }
+        }
+        Ok(Slice {
+            dims: vec![head, dim],
+            elems: out,
+        })
     }
 
     /// SsmScan 反向一步轨迹：前向重放保存衰减 / 秩和 / 进出状态，供逆序递推重放。
@@ -2724,11 +2879,11 @@ mod kernels {
         arity, attention, attention_grad, binary, conv1d_causal, conv1d_causal_grad, embedding,
         embedding_grad, gelu, gelu_grad, gemv, gemv_grad_a, gemv_grad_x, heavy_tail,
         heavy_tail_grad, layer_norm, matmul, matmul_grad, mimo_gate, mimo_gate_grad,
-        mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, norm_grad, read_ids,
-        read_view, recip_grad, reduce_to, rms_norm, rope, rope_grad, route_topk, route_topk_grad,
-        sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus, softplus_grad,
-        split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix, unary,
-        write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
+        mimo_rank_proj, mimo_rank_proj_grad, mimo_scan, mimo_scan_grad, norm_bias_grad, norm_grad,
+        read_ids, read_view, recip_grad, reduce_to, rms_norm, rope, rope_grad, route_topk,
+        route_topk_grad, sigmoid, sigmoid_grad, silu, silu_grad, softmax, softmax_grad, softplus,
+        softplus_grad, split_grad_put, split_slice, sqrt_grad, ssm_scan, ssm_scan_grad, trap_mix,
+        unary, write_view, HostScalar, Slice, DEFAULT_NORM_EPS,
     };
     use crate::api::ExecutionContext;
     use crate::dtype::DType;
@@ -3298,15 +3453,30 @@ mod kernels {
         Ok(grads_like(&[&x, &w], vec![gx, gw]))
     }, doc = "RMSNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
 
-    ref_kernel!(RefLayerNorm, OpKind::LayerNorm, "layer_norm", [x, weight]; {
+    ref_kernel!(RefLayerNorm, OpKind::LayerNorm, "layer_norm", [x, weight, bias: rest]; {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
-        Ok(vec![output_like(&x, layer_norm(&x, &weight, eps)?)])
+        let bias = bias.first().map(read_view::<E>).transpose()?;
+        let y = layer_norm(&x, &weight, eps)?;
+        let y = match bias {
+            // bias `[d]` 按行广播：每行元素 + b[列下标]。
+            Some(b) => y
+                .into_iter()
+                .enumerate()
+                .map(|(i, a)| a + b.elems[i % b.elems.len()])
+                .collect(),
+            None => y,
+        };
+        Ok(vec![output_like(&x, y)])
     }, adjoint = LayerNormAdjoint);
-    ref_grad!(LayerNormAdjoint, "layer_norm", [g]; [x, w], {
+    ref_grad!(LayerNormAdjoint, "layer_norm", [g]; [x, w, bias: rest], {
         let eps = E::from_f64(DEFAULT_NORM_EPS);
         let (gx, gw) = norm_grad::<E, true>(&x, &w, &g, eps)?;
-        Ok(grads_like(&[&x, &w], vec![gx, gw]))
-    }, doc = "LayerNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加。");
+        let mut outputs = vec![(x.dims.clone(), gx), (w.dims.clone(), gw)];
+        if let Some(b) = bias.first().map(read_view::<E>).transpose()? {
+            outputs.push((b.dims.clone(), norm_bias_grad(&g)?));
+        }
+        Ok(outputs)
+    }, doc = "LayerNorm 反向：`grad_x` 回映到输入，`grad_w` 按列累加，`grad_b` 逐行求和。");
 
     ref_kernel!(RefEmbedding, OpKind::Embedding, "embedding", [ids: raw, weight]; {
         Ok(vec![embedding(&read_ids(ids)?, &weight)?])
@@ -4524,6 +4694,46 @@ mod tests {
         let x = view_f32(&[2], &[3.0, 4.0]);
         let w = view_f32(&[2], &[1.0, 1.0]);
         assert_close(&run_f32(RefRmsNorm, &[x, w]), &[0.848_528_1, 1.131_370_8], 1e-5);
+    });
+
+    crate::rstest!(siso_step_primitives_match_scan_math, [] {
+        use crate::reference::host::{conv1d_step, ssm_step, Slice};
+        // conv1d_step：k=2 因果卷积，w=[0.5,0.25]（核位 0 最旧），窗口容量 k-1=1。
+        let w = Slice {
+            dims: vec![1, 1, 2],
+            elems: vec![0.5, 0.25],
+        };
+        let mut window: Vec<f32> = Vec::new();
+        let y0 = conv1d_step(&Slice { dims: vec![1], elems: vec![1.0] }, &w, None, &mut window, 2).expect("t0");
+        assert_eq!(y0.elems, vec![0.25]);
+        let y1 = conv1d_step(&Slice { dims: vec![1], elems: vec![2.0] }, &w, None, &mut window, 2).expect("t1");
+        assert_eq!(y1.elems, vec![1.0]);
+        let y2 = conv1d_step(&Slice { dims: vec![1], elems: vec![3.0] }, &w, None, &mut window, 2).expect("t2");
+        assert_eq!(y2.elems, vec![1.75]);
+        assert_eq!(window, vec![3.0], "满容量窗口弹最旧、压当前");
+        // ssm_step：H=D=N=1，a=-1、b=c=0.5、d=1，x=2 → slot=1、y=2.5。
+        let (x, dt, a, b, c, d) = (
+            Slice { dims: vec![1, 1], elems: vec![2.0] },
+            Slice { dims: vec![1, 1], elems: vec![1.0] },
+            Slice { dims: vec![1, 1], elems: vec![-1.0] },
+            Slice { dims: vec![1, 1], elems: vec![0.5] },
+            Slice { dims: vec![1, 1], elems: vec![0.5] },
+            Slice { dims: vec![1, 1], elems: vec![1.0] },
+        );
+        let mut state = vec![0.0f32];
+        let y = ssm_step(&x, &dt, &a, &b, &c, &d, &mut state).expect("ssm step");
+        assert_eq!(state, vec![1.0]);
+        assert_close(&y.elems, &[2.5], 1e-6);
+    });
+
+    crate::rstest!(norm_bias_grad_sums_upstream_per_column, [] {
+        // g [2,3] → grad_b[col] = 两行上游逐元素相加。
+        let g = crate::reference::host::Slice {
+            dims: vec![2, 3],
+            elems: vec![1.0, 2.0, 3.0, 0.5, 0.5, 0.5],
+        };
+        let gb = crate::reference::host::norm_bias_grad(&g).expect("bias grad");
+        assert_eq!(gb, vec![1.5, 2.5, 3.5]);
     });
 
     crate::rstest!(reference_layer_norm_centers_and_scales, [] {

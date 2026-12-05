@@ -121,12 +121,13 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
 | R132 | 图 IR 融合 | elementwise 链 / bias+act 融合最小集（消费 DSL 产物）+ 内存规划 pass + 模块头更正 | 7.0→8.0 |
 | R133 | NN 递归状态 | SSM 状态通道跨调用 carry 接口 + 流式逐 token 对拍 | 6.5→7.5 |
 | R134 | 图 IR + DSL 双维满分 | 优化流水线装配默认接线 + GEMM epilogue 深融 + DSL 算子族扩充 + 基准取证 | 图 IR 8.0→10.0、DSL 5.5→8.0 |
-| R135 | autodiff 自动登记 | 层前向同步挂 adjoint + js_div 梯度补齐 + Trainer 无缝反向 | 4.0→6.0 |
-| R136 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
-| R137 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
+| R135 | NN 维满分 | SISO 递归状态通道（ssm_step/conv1d_step + forward_step）+ 层族补齐（Conv1d/Dropout/Rope）+ LayerNorm bias | NN 7.5→10.0 |
+| R136 | autodiff 自动登记 | 层前向同步挂 adjoint + js_div 梯度补齐 + Trainer 无缝反向 | 4.0→6.0 |
+| R137 | 服务调度 | 抢占策略 + chunked prefill 最小实现 | 7.0→8.0 |
+| R138 | 优化器变体 | Adam / RAdam / LAMB 档案化 | 7.5→8.0 |
 
 每轮按既有宪法跑：fmt/clippy 净、lib/bin/testkit 门禁全绿、审计快照归档、涉及设备 /
-桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20（R134 双维后 14.5，DSL 剩余 +0.625 留设备映像轮）。
+桥路径真机复测并统计 mcc/nvcc 报错。均分假设下目标加权 11.375 → 17.875 / 20（R134 双维后 14.5，R135 NN 满分后 15.125，DSL 剩余 +0.625 留设备映像轮）。
 
 ## 11. 更正与轮次进展（滚动更新）
 
@@ -197,3 +198,30 @@ lower → Executable、VMExecutor 均在【graph.rs】；模块头「融合/常�
   第二后端）与 Parallel 真实并行，属横切设备路径（需桥逐元素内核先行），列 R137+ 候选。
 - 审计：L.code 42759→42995、L.test 27462→27723、prod_unsafe 14 不变、untested 293
   持平。纯主机路径，真机不需重测。加权 13.375 → 14.5 / 20。
+
+**R135 落地（NN 7.5 → 10.0，第三个满分维）**
+- SISO 递归状态通道：reference 新增 `ssm_step`（与 `ssm_scan` 同数学；x/delta
+  `[H,D]`、a `[H,N]`、d `[H,D]`、b/c 2D `[H,W]`→rank=W,N=1 或 3D `[H,R,N]`→rank=R,
+  N=N，状态 `[H·N]` 入出参）与 `conv1d_step`（与 `conv1d_causal` 同数学；窗口行主序
+  `[filled·cin]` 最旧在前、容量 k-1、满则弹最旧压当前）。`SisoState`（ssm+conv 双缓冲）
+  + `MambaBlock::zero_state` / `forward_step(&mut SisoState)`：in_proj → 五段列切 →
+  conv1d_step → dt+dt_bias → ssm_step → `silu(z)·y` → out_proj → 残差。R133 的 MIMO 通道
+  之外，SISO 增量推理路径从此闭合。
+- 层族补齐（LayerKind 14→17 族）：`Conv1d`（w `[Cout,Cin,K]` + bias `[Cout]` 构造期
+  对账，前向 OpKind::Conv1dCausal）、`Dropout`（p∈[0,1] 越界拒绝；推理恒等直通，
+  训练 mask 语义需 RNG/训练上下文，显式留 P2 不静默伪随机）、独立 `Rope` 层（五槽
+  `[q,k,angle_state,angle_proj,dt]` → `[q',k',angle_new]`；多输入多输出走 `forward`，
+  `forward_one` stub 拒绝）。三族名在开放枚举双向可解析。
+- LayerNorm bias：内核 `RefLayerNorm` 扩第三可选槽（bias `[d]` 按行广播），伴随增
+  `norm_bias_grad`（逐行求和）；层侧 `LayerNorm::with_bias` 构造期对账 + tracked 版
+  bias leaf 接线（层从 `norm_layer!` 宏出坑手写，RmsNorm 仍走宏）。
+- 对拍：SISO 流式 3 块（k=1 流式 vs 整段 1e-4 + 末态非零、k=3 卷积窗口跨调用 carry、
+  批量输入拒绝）+ 层族 5 块（Conv1d 与 reference 逐元素一致 + 形状拒绝、Dropout 恒等
+  与 p 界、Rope 与直接分派一致、族名往返）+ bias 3 块（前向三槽口径 + 数值锚点、
+  adjoint 逐行求和、形状拒绝）+ siso step 原语数值锚点 1 块。
+- 评分：NN 10.0——增量推理状态通道（MIMO/SISO 双通道）+ 层族 17 族 + LayerNorm bias
+  全闭，无 P0/P1 缺口。残余（非缺口）：`LayerCore` 后端泛型轨无生产消费点（宪法不
+  硬做）；Dropout 训练 mask、Rope conjugate/halved 待后续属性通道接线。
+- 审计：L.code 42995→43491、L.test 27723→27998、prod_unsafe 14 不变、untested 293
+  持平（新增 pub 面经直调锚点/显式类型标注覆盖后复平）、dead_pub 11 持平。纯主机
+  路径，真机不需重测。加权 14.5 → 15.125 / 20。

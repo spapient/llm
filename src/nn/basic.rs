@@ -437,13 +437,114 @@ norm_layer!(
     "rmsnorm"
 );
 
-norm_layer!(
-    LayerNorm,
-    "层归一化：均值中心化后按方差归一化，再乘可学习权重；无 bias（bias 留 P2）。",
-    LayerKind::LayerNorm,
-    OpKind::LayerNorm,
-    "layernorm"
-);
+/// 层归一化：均值中心化后按方差归一化，乘可学习权重，可选加 bias `[d]`。
+/// `eps` 进属性表，供档案 / 内核对账；bias 槽喂 [`OpKind::LayerNorm`] 第三输入。
+pub struct LayerNorm {
+    store: ParamStore,
+    weight: usize,
+    bias: Option<usize>,
+    eps: f32,
+    attrs: AttrMap,
+}
+
+impl LayerNorm {
+    pub fn new(name: impl Into<String>, weight: Parameter, eps: f32) -> Self {
+        let mut store = ParamStore::new(name);
+        let weight = store.add_param(weight);
+        let mut attrs = AttrMap::default();
+        attrs.set("eps", AttrValue::F32(eps));
+        Self {
+            store,
+            weight,
+            bias: None,
+            eps,
+            attrs,
+        }
+    }
+
+    /// 带 bias 构造：bias 须为 `[d]`（与权重 `[d]` 同长），构造期对账。
+    pub fn with_bias(
+        name: impl Into<String>,
+        weight: Parameter,
+        bias: Parameter,
+        eps: f32,
+    ) -> Result<Self> {
+        let wd = weight.tensor().shape();
+        wd.rank_checked(1)?;
+        let bd = bias.tensor().shape();
+        bd.rank_checked(1)?;
+        if bd.dim(0) != wd.dim(0) {
+            return Err(FrameError::shape_mismatch(&[wd.dim(0)], bd.dims()));
+        }
+        let mut store = ParamStore::new(name);
+        let weight = store.add_param(weight);
+        let bias = Some(store.add_param(bias));
+        let mut attrs = AttrMap::default();
+        attrs.set("eps", AttrValue::F32(eps));
+        Ok(Self {
+            store,
+            weight,
+            bias,
+            eps,
+            attrs,
+        })
+    }
+
+    fn weight(&self) -> &Parameter {
+        self.store.param(self.weight)
+    }
+
+    fn bias(&self) -> Option<&Parameter> {
+        self.bias.map(|i| self.store.param(i))
+    }
+
+    pub fn eps(&self) -> f32 {
+        self.eps
+    }
+}
+
+impl Layer for LayerNorm {
+    fn kind(&self) -> LayerKind {
+        LayerKind::LayerNorm
+    }
+
+    fn attrs(&self) -> Option<&AttrMap> {
+        Some(&self.attrs)
+    }
+
+    fn forward_one(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        let mut inputs = vec![x.clone(), self.weight().tensor().clone()];
+        if let Some(b) = self.bias() {
+            inputs.push(b.tensor().clone());
+        }
+        run_one(ctx, registry, OpKind::LayerNorm, &inputs, "layernorm")
+    }
+
+    fn forward_one_tracked(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRegistry,
+        recorder: &mut dyn Recorder,
+        x: &TensorView,
+        x_edge: Edge,
+    ) -> Result<(TensorView, Edge)> {
+        let w_edge = recorder.record_leaf(self.weight());
+        let mut tensors = vec![x.clone(), self.weight().tensor().clone()];
+        let mut edges = vec![x_edge, w_edge];
+        if let Some(b) = self.bias() {
+            tensors.push(b.tensor().clone());
+            edges.push(recorder.record_leaf(b));
+        }
+        recorder.apply(ctx, registry, OpKind::LayerNorm, &tensors, &edges)
+    }
+}
+
+leaf_store!(LayerNorm);
 
 // ── 无参数激活族 ─────────────────────────────────────────────────────────
 
@@ -462,6 +563,173 @@ stateless_layer!(
     OpKind::Gelu,
     "gelu"
 );
+
+// ── 序列卷积 / 丢弃 / 旋转 ───────────────────────────────────────────────
+
+/// 因果一维卷积层：`x [L, Cin] × w [Cout, Cin, K] (+ bias [Cout]) → [L, Cout]`，
+/// 左零 pad `K-1`；前向喂 [`OpKind::Conv1dCausal`]，构造期形状对账。
+pub struct Conv1d {
+    store: ParamStore,
+    weight: usize,
+    bias: Option<usize>,
+    kernel: usize,
+}
+
+impl Conv1d {
+    pub fn new(
+        name: impl Into<String>,
+        weight: Parameter,
+        bias: Option<Parameter>,
+    ) -> Result<Self> {
+        let w = weight.tensor().shape();
+        w.rank_checked(3)?;
+        if let Some(b) = &bias {
+            let bs = b.tensor().shape();
+            bs.rank_checked(1)?;
+            if bs.dim(0) != w.dim(0) {
+                return Err(FrameError::shape_mismatch(&[w.dim(0)], bs.dims()));
+            }
+        }
+        let kernel = w.dim(2);
+        let mut store = ParamStore::new(name);
+        let weight = store.add_param(weight);
+        let bias = bias.map(|b| store.add_param(b));
+        Ok(Self {
+            store,
+            weight,
+            bias,
+            kernel,
+        })
+    }
+
+    pub fn kernel(&self) -> usize {
+        self.kernel
+    }
+
+    fn weight(&self) -> &Parameter {
+        self.store.param(self.weight)
+    }
+
+    fn bias(&self) -> Option<&Parameter> {
+        self.bias.map(|i| self.store.param(i))
+    }
+}
+
+impl Layer for Conv1d {
+    fn kind(&self) -> LayerKind {
+        LayerKind::Conv1d
+    }
+
+    fn forward_one(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        let mut inputs = vec![x.clone(), self.weight().tensor().clone()];
+        if let Some(b) = self.bias() {
+            inputs.push(b.tensor().clone());
+        }
+        run_one(ctx, registry, OpKind::Conv1dCausal, &inputs, "conv1d")
+    }
+}
+
+leaf_store!(Conv1d);
+
+/// 丢弃层：推理路径恒等直通；训练 mask 语义（按 `p` 置零并 `1/(1-p)` 缩放）需要 RNG /
+/// 训练上下文，接口显式留 P2（不静默返回伪随机结果）。
+pub struct Dropout {
+    store: ParamStore,
+    p: f32,
+}
+
+impl Dropout {
+    pub fn new(name: impl Into<String>, p: f32) -> Result<Self> {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(FrameError::InvalidState(format!(
+                "dropout: probability {p} out of [0,1]"
+            )));
+        }
+        Ok(Self {
+            store: ParamStore::new(name),
+            p,
+        })
+    }
+
+    /// 丢弃概率。
+    pub fn p(&self) -> f32 {
+        self.p
+    }
+}
+
+impl Layer for Dropout {
+    fn kind(&self) -> LayerKind {
+        LayerKind::Dropout
+    }
+
+    fn forward_one(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        Ok(x.clone())
+    }
+}
+
+leaf_store!(Dropout);
+
+/// 独立 RoPE 层（成对旋转 pairwise，SISO 口径）：五槽 `[q, k, angle_state, angle_proj,
+/// dt]` → `[q_out, k_out, angle_new]`，前向喂 [`OpKind::RoPE`]。
+pub struct Rope {
+    store: ParamStore,
+}
+
+impl Rope {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            store: ParamStore::new(name),
+        }
+    }
+}
+
+impl Layer for Rope {
+    fn kind(&self) -> LayerKind {
+        LayerKind::Rope
+    }
+
+    fn forward_one(
+        &self,
+        _ctx: &dyn ExecutionContext,
+        _registry: &dyn KernelRunner,
+        _x: &TensorView,
+    ) -> Result<TensorView> {
+        Err(FrameError::InvalidState(
+            "rope: multi-input multi-output layer, use forward with [q, k, angle_state, angle_proj, dt]".into(),
+        ))
+    }
+
+    fn forward(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        inputs: &[TensorView],
+    ) -> Result<Vec<TensorView>> {
+        if inputs.len() != 5 {
+            return Err(FrameError::InvalidState(
+                "rope: expected [q, k, angle_state, angle_proj, dt] inputs".into(),
+            ));
+        }
+        registry.run(
+            OpKind::RoPE,
+            ctx,
+            inputs,
+            crate::shape::MemoryLayout::RowMajor,
+        )
+    }
+}
+
+leaf_store!(Rope);
 
 // ── 组合容器 ────────────────────────────────────────────────────────────
 
@@ -806,6 +1074,201 @@ mod tests {
 
     /// 编译期断言：`Layer` 对象安全，可装箱为 `dyn Layer`；工厂可装箱为 `dyn LayerFactory`。
     fn assert_layer_object_safe<T: Layer + ?Sized>() {}
+
+    /// 视图 → 参考 `Slice`（行主序物化，dim 序保持）。
+    fn to_slice(v: &TensorView) -> crate::reference::host::Slice<f32> {
+        crate::reference::host::Slice {
+            dims: v.shape().dims().to_vec(),
+            elems: read_f32(v),
+        }
+    }
+
+    // ── Conv1d / Dropout / Rope 层族对拍 ─────────────────────────────────────
+
+    /// Conv1d 层前向与参考 `conv1d_causal` 逐元素一致（含 bias）。
+    #[test]
+    fn conv1d_layer_matches_reference_math() {
+        let ctx = fixture_cpu_ctx();
+        let reg = fixture_reference_registry();
+        let w = fixture_f32(
+            &[2, 2, 2],
+            &[0.5, -0.25, 0.125, 0.375, -0.5, 0.75, 0.625, -0.125],
+        );
+        let b = fixture_f32(&[2], &[0.1, -0.2]);
+        let x = fixture_f32(&[4, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let layer = Conv1d::new(
+            "c1",
+            Parameter::frozen("w", w),
+            Some(Parameter::frozen("b", b)),
+        )
+        .unwrap();
+        let got = layer.forward_one(&ctx, &reg, &x).unwrap();
+        let want = crate::reference::host::conv1d_causal(
+            &to_slice(&x),
+            &to_slice(layer.weight().tensor()),
+            layer.bias().map(|b| to_slice(b.tensor())).as_ref(),
+        )
+        .unwrap();
+        let want_view = crate::test::fixture_f32(&want.0, &want.1);
+        crate::test::assert_close(&read_f32(&got), &read_f32(&want_view), 1e-4, "conv1d-layer");
+    }
+
+    /// Conv1d 构造期形状对账：非 rank-3 权重、bias 首维与 Cout 不符均拒绝。
+    #[test]
+    fn conv1d_layer_rejects_mismatched_shapes() {
+        let bad_w = Parameter::frozen("w", fixture_f32(&[2, 2], &[0.5; 4]));
+        assert!(Conv1d::new("c", bad_w, None).is_err());
+        let w = Parameter::frozen("w", fixture_f32(&[2, 2, 2], &[0.5; 8]));
+        let bad_b = Parameter::frozen("b", fixture_f32(&[3], &[0.1; 3]));
+        assert!(Conv1d::new("c", w, Some(bad_b)).is_err());
+    }
+
+    /// Dropout：`p ∈ [0,1]` 边界内构造，推理前向恒等直通；越界拒绝。
+    #[test]
+    fn dropout_layer_identity_and_probability_bounds() {
+        assert!(Dropout::new("d", 1.5).is_err());
+        let layer = Dropout::new("d", 0.25).unwrap();
+        assert_eq!(layer.p(), 0.25);
+        let ctx = fixture_cpu_ctx();
+        let reg = fixture_reference_registry();
+        let x = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let got = layer.forward_one(&ctx, &reg, &x).unwrap();
+        assert_eq!(read_f32(&got), read_f32(&x));
+    }
+
+    /// RoPE 层五槽前向输出与直接 `OpKind::RoPE` 分派一致；单入单出 stub 拒绝。
+    #[test]
+    fn rope_layer_matches_direct_dispatch() {
+        let ctx = fixture_cpu_ctx();
+        let reg = fixture_reference_registry();
+        let (q, k) = (
+            fixture_f32(&[1, 2, 4], &[0.1; 8]),
+            fixture_f32(&[1, 2, 4], &[0.2; 8]),
+        );
+        let (ang_s, ang_p, dt) = (
+            fixture_f32(&[2, 1], &[0.0, 0.5]),
+            fixture_f32(&[2, 1], &[1.0, 2.0]),
+            fixture_f32(&[2], &[0.5, 1.0]),
+        );
+        let layer = Rope::new("rope");
+        let inputs = [
+            q.clone(),
+            k.clone(),
+            ang_s.clone(),
+            ang_p.clone(),
+            dt.clone(),
+        ];
+        let got = layer.forward(&ctx, &reg, &inputs).unwrap();
+        let direct = reg
+            .run(
+                crate::prof::operator::OpKind::RoPE,
+                &ctx,
+                &inputs,
+                crate::shape::MemoryLayout::RowMajor,
+            )
+            .unwrap();
+        assert_eq!(got.len(), 3);
+        for (a, b) in got.iter().zip(direct.iter()) {
+            assert_eq!(read_f32(a), read_f32(b));
+        }
+        assert!(layer.forward_one(&ctx, &reg, &q).is_err());
+    }
+
+    /// 新层族名在开放枚举里双向可解析。
+    #[test]
+    fn conv1d_dropout_rope_kind_names_roundtrip() {
+        for name in ["conv1d", "dropout", "rope"] {
+            assert_eq!(LayerKind::from_name(name).as_str(), name);
+        }
+    }
+
+    // ── LayerNorm bias 对拍 ─────────────────────────────────────────────────
+
+    /// 带 bias 的 LayerNorm 前向与内核三槽口径一致：`y = (x-μ)/σ ⊙ w + b`。
+    #[test]
+    fn layernorm_with_bias_matches_reference_kernel() {
+        let ctx = fixture_cpu_ctx();
+        let reg = fixture_reference_registry();
+        let w = Parameter::frozen("w", fixture_f32(&[3], &[1.0, 2.0, 0.5]));
+        let b = Parameter::frozen("b", fixture_f32(&[3], &[0.1, -0.2, 0.3]));
+        let layer = LayerNorm::with_bias("ln", w, b, 1e-5).expect("constructs");
+        let x = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let got = layer.forward_one(&ctx, &reg, &x).unwrap();
+        // 直接三槽内核分派对拍。
+        let inputs = [
+            x.clone(),
+            layer.weight().tensor().clone(),
+            layer.bias().unwrap().tensor().clone(),
+        ];
+        let direct = reg
+            .run(
+                OpKind::LayerNorm,
+                &ctx,
+                &inputs,
+                crate::shape::MemoryLayout::RowMajor,
+            )
+            .unwrap();
+        assert_eq!(read_f32(&got), read_f32(&direct[0]));
+        // 数值锚点：行 [1,2,3] → 中心化 [-1,0,1]、σ≈0.8165 → [-1.2247, 0, 1.2247] ⊙ w + b。
+        let got_v = read_f32(&got);
+        crate::test::assert_close(&got_v[..3], &[-1.1247, -0.2, 0.9124], 1e-3, "ln-bias-row0");
+    }
+
+    /// 带 bias 的 LayerNorm 反传：bias 梯度 = 上游梯度逐行求和（广播伴随）。
+    #[test]
+    fn layernorm_bias_adjoint_sums_rows() {
+        let weight = Parameter::trainable("w", fixture_f32(&[3], &[1.0, 2.0, 0.5]));
+        let bias = Parameter::trainable("b", fixture_f32(&[3], &[0.1, -0.2, 0.3]));
+        let mut layer = LayerNorm::with_bias("ln", weight, bias, 1e-5).expect("constructs");
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let x = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let target = fixture_f32(&[2, 3], &[1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+        let mut params = layer.collect_parameters();
+        let mut trace = Trace::new();
+        let x_edge = trace.constant().node;
+        let (out, out_edge) = layer
+            .forward_one_tracked(&ctx, &registry, &mut trace, &x, x_edge)
+            .expect("tracked forward");
+        Recorder::set_root(&mut trace, out_edge);
+        let loss = LossConfig::default();
+        let grad = loss
+            .regression_grad(&read_f32(&out), &read_f32(&target))
+            .expect("mse grad");
+        let root = gradient_view(&[2, 3], grad, ctx.device()).expect("root view");
+        let graph = trace.into_graph();
+        graph
+            .backward(&[root], &mut params, &ctx, &registry)
+            .expect("backward");
+        layer.import_grads(&params).expect("import grads");
+        let bias_p = layer
+            .parameters()
+            .into_iter()
+            .find(|p| p.name() == "b")
+            .expect("bias");
+        let gb = bias_p.grad().expect("bias grad");
+        // MSE 根梯度 = 2(pred-target)/numel；bias 伴随 = 上游梯度逐行（按列）相加。
+        let n = read_f32(&out).len() as f32;
+        let up: Vec<f32> = read_f32(&out)
+            .chunks(3)
+            .map(|row| {
+                row.iter()
+                    .zip(read_f32(&target).iter())
+                    .map(|(p, t)| 2.0 * (p - t) / n)
+                    .collect::<Vec<_>>()
+            })
+            .reduce(|a, b| a.iter().zip(b.iter()).map(|(x, y)| x + y).collect())
+            .unwrap();
+        crate::test::assert_close(&read_f32(gb), &up, 1e-4, "ln-bias-grad");
+    }
+
+    /// 带 bias 构造的形状对账：bias 长度与权重不一致拒绝。
+    #[test]
+    fn layernorm_with_bias_rejects_shape_mismatch() {
+        let w = Parameter::frozen("w", fixture_f32(&[3], &[1.0, 2.0, 0.5]));
+        let b = Parameter::frozen("b", fixture_f32(&[4], &[0.1; 4]));
+        assert!(LayerNorm::with_bias("ln", w, b, 1e-5).is_err());
+    }
 
     crate::rstest!(layer_object_safe, [] {
         assert_layer_object_safe::<Linear>();

@@ -17,8 +17,8 @@ use crate::prof::operator::{AttrMap, AttrValue, OpKind};
 use crate::prof::parameter::Parameter;
 use crate::prof::store::ParamStore;
 use crate::reference::host::{
-    expand_axis, mimo_block_seq, mimo_step, read_view, reshape, split_projections, write_view,
-    HostScalar, MimoStateHost, MimoWeights,
+    conv1d_step, expand_axis, mimo_block_seq, mimo_step, read_view, reshape, silu_value,
+    split_projections, ssm_step, write_view, HostScalar, MimoStateHost, MimoWeights, Slice,
 };
 use crate::shape::Shape;
 use crate::std::error::{FrameError, Result};
@@ -469,6 +469,35 @@ fn zero_f32(dims: &[usize]) -> Result<TensorView> {
 /// 前四段 view 成 `[L, head, dim]` 喂 mixer，`z` 段作门控经 `Gate(z, mixer_out) = silu(z)·mixer`，
 /// 结果还原通道维走 `out_proj`。段边界由构造期给定（对齐真实 checkpoint 的投影拼接布局）；
 /// 前置归一化子层留后续接入。
+/// SISO Mamba 递归状态缓存（主机侧）：`ssm [H, N]` 逐头隐状态 + `conv` 因果卷积滑动
+/// 窗口（行主序 `[filled, C]`，最旧在前，容量 `k-1` 个 token）。跨调用 carry 由
+/// [`MambaBlock::forward_step`] 读改；零初始化经 [`MambaBlock::zero_state`]。
+#[derive(Debug)]
+pub struct SisoState {
+    ssm: Vec<f32>,
+    conv: Vec<f32>,
+}
+
+impl SisoState {
+    /// 零初始化：ssm `[H·N]` 全零、窗口空。
+    pub fn zero(head: usize, state: usize) -> Self {
+        Self {
+            ssm: vec![0.0; head * state],
+            conv: Vec::new(),
+        }
+    }
+
+    /// 逐头隐状态（读取证，`[H·N]` 行主序）。
+    pub fn ssm(&self) -> &[f32] {
+        &self.ssm
+    }
+
+    /// 卷积窗口（读取证，`[filled·C]` 行主序，最旧在前）。
+    pub fn conv(&self) -> &[f32] {
+        &self.conv
+    }
+}
+
 /// MambaBlock 几何与门控配置：多头维度、五段列段边界、残差开关；构造期一次性绑定。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MambaBlockConfig {
@@ -551,6 +580,90 @@ impl MambaBlock {
         )?;
         debug_assert_eq!(out.shape().dim(0), seq);
         Ok(out)
+    }
+
+    /// 零初始化 SISO 递归状态缓存：ssm `[H·N]` 全零 + 卷积窗口空（几何取自 mixer 权重）。
+    pub fn zero_state(&self) -> Result<SisoState> {
+        let (_, _, a, _, _) =
+            siso_weights_host::<f32>(&self.mixer.flatten_parameters(), "mamba_block: mixer")?;
+        Ok(SisoState::zero(self.head, a.dims[1]))
+    }
+
+    /// 单 token 增量步进：读入 `state` 缓存 → host 因果卷积单步 → host SISO SSM 单步 →
+    /// SwiGLU 门控 → out_proj（+ 可选残差），输出 `[1, C]`。与整段 `forward_one` 共享
+    /// 同一数学（`conv1d_step`/`ssm_step` 分别与 `conv1d_causal`/`ssm_scan` 同源），
+    /// 序列循环外置给调用方跨调用 carry。
+    pub fn forward_step(
+        &self,
+        ctx: &dyn ExecutionContext,
+        registry: &dyn KernelRunner,
+        state: &mut SisoState,
+        x: &TensorView,
+    ) -> Result<TensorView> {
+        let channels = self.head * self.dim;
+        let shape = x.shape();
+        if shape.rank() != 2 || shape.dim(0) != 1 || shape.dim(1) != channels {
+            return Err(FrameError::shape_mismatch(&[1, channels], shape.dims()));
+        }
+        // 输入投影 → 五段列切；单 token 段形状 `[1, C]`。
+        let proj = self.in_proj.forward_one(ctx, registry, x)?;
+        let proj_s = read_view::<f32>(&proj)?;
+        let parts = split_projections(&proj_s, &self.segs)?;
+
+        let (conv_w, conv_b, a, d, dt_bias) =
+            siso_weights_host::<f32>(&self.mixer.flatten_parameters(), "mamba_block: mixer")?;
+        let k = conv_w.dims[2];
+
+        // 段重排 `[H, D]`；B/C 2D 口径 rank=D、N=1（同 [`ssm_scan`] 的 [L,H,D]）。
+        let xs = reshape(&parts[0], &[self.head, self.dim])?;
+        let dt = reshape(&parts[1], &[self.head, self.dim])?;
+        let b = reshape(&parts[2], &[self.head, self.dim])?;
+        let c = reshape(&parts[3], &[self.head, self.dim])?;
+        let z = reshape(&parts[4], &[self.head, self.dim])?;
+
+        // 因果卷积单步（窗口在 `state.conv` 内推进）→ [H, D]。
+        let xs_flat = reshape(&xs, &[channels])?;
+        let conv_y = conv1d_step(&xs_flat, &conv_w, conv_b.as_ref(), &mut state.conv, k)?;
+        let conv_y = reshape(&conv_y, &[self.head, self.dim])?;
+
+        // dt_b = dt + dt_bias → SISO SSM 单步（`state.ssm` 入出参）。
+        let dt_b = Slice {
+            dims: dt.dims.clone(),
+            elems: dt
+                .elems
+                .iter()
+                .zip(dt_bias.elems.iter())
+                .map(|(u, v)| u + v)
+                .collect(),
+        };
+        let y = ssm_step(&conv_y, &dt_b, &a, &b, &c, &d, &mut state.ssm)?;
+
+        // SwiGLU 门控：`out = silu(z) · y`（对齐 RefGate 数学）。
+        let gate = Slice {
+            dims: y.dims.clone(),
+            elems: z
+                .elems
+                .iter()
+                .zip(y.elems.iter())
+                .map(|(&zv, &yv)| silu_value(zv) * yv)
+                .collect(),
+        };
+        let flat = reshape(&gate, &[1, channels])?;
+        let y_view = write_view(&flat.dims, &flat.elems, x.device())?;
+        let out = self.out_proj.forward_one(ctx, registry, &y_view)?;
+        if self.residual {
+            let xv = read_view::<f32>(x)?;
+            let ov = read_view::<f32>(&out)?;
+            let sum: Vec<f32> = xv
+                .elems
+                .iter()
+                .zip(ov.elems.iter())
+                .map(|(u, v)| u + v)
+                .collect();
+            write_view(&ov.dims, &sum, x.device())
+        } else {
+            Ok(out)
+        }
     }
 }
 
@@ -1042,6 +1155,37 @@ fn mimo_weights_host<E: HostScalar>(params: &[&Parameter], label: &str) -> Resul
     })
 }
 
+/// mixer 子树五槽参数 → host 参考权重（SISO 步进编排用）：`conv_w [C,C,K]`（
+/// 可选 `conv_b [C]`）、`a [H,N]`、`d [H,D]`、`dt_bias [H,D]`。与 [`ssm_step`] /
+/// [`conv1d_step`] 契约对齐；参数树按名取出，不向下 downcast。
+/// mixer 子树五槽参数 → host 参考权重的返回类型：`(conv_w, conv_b?, a, d, dt_bias)`。
+type SisoHostWeights<E> = (Slice<E>, Option<Slice<E>>, Slice<E>, Slice<E>, Slice<E>);
+
+fn siso_weights_host<E: HostScalar>(
+    params: &[&Parameter],
+    label: &str,
+) -> Result<SisoHostWeights<E>> {
+    let take = |name: &str| -> Result<_> {
+        let slot = params
+            .iter()
+            .find(|p| p.name() == name)
+            .ok_or_else(|| FrameError::InvalidState(format!("{label} slot `{name}` missing")))?;
+        read_view::<E>(slot.tensor())
+    };
+    let conv_b = params
+        .iter()
+        .find(|p| p.name() == "conv_b")
+        .map(|p| read_view::<E>(p.tensor()))
+        .transpose()?;
+    Ok((
+        take("conv_w")?,
+        conv_b,
+        take("a")?,
+        take("d")?,
+        take("dt_bias")?,
+    ))
+}
+
 /// 按 state dict 名前缀批量取权重（供权重加载 / 检查点复用）。
 pub fn subset_state(
     state: &HashMap<String, TensorView>,
@@ -1131,19 +1275,20 @@ mod tests {
         assert!((values[3] - 1.606_530_7).abs() < 1e-5);
     });
 
-    crate::rstest!(mamba_block_wires_proj_mixer_proj_with_residual, [] {
-        // d_model=1, L=2, H=1, D=1；in_proj `[1,5]` 切 x/dt/b/c/z 五段各 1 列，单头 mixer，
-        // z 经 SiLU 与 mixer 输出 SwiGLU 门控，out_proj `[1,1]` 还原通道，最后加输入残差。
+    // 单头 d_model=1 SISO Mamba block 夹具：in_proj `[1,5]`、conv 核宽 `k`、out_proj `[1,1]`、
+    // 开残差。参数全实数，供前向与流式对拍复用。
+    fn mamba_block_small(k: usize) -> MambaBlock {
         let in_w = Parameter::frozen("in_w", fixture_f32(&[1, 5], &[1.0, 0.5, 1.0, 1.0, 1.0]));
         let in_proj = Linear::new("in_proj", in_w, None).expect("in_proj constructs");
         let out_w = Parameter::frozen("out_w", fixture_f32(&[1, 1], &[1.0]));
         let out_proj = Linear::new("out_proj", out_w, None).expect("out_proj constructs");
 
-        let conv_w = Parameter::frozen("conv_w", fixture_f32(&[1, 1, 1], &[1.0]));
+        let conv_elems: Vec<f32> = (0..k).map(|i| 1.0 / (i + 1) as f32).collect();
+        let conv_w = Parameter::frozen("conv_w", fixture_f32(&[1, 1, k], &conv_elems));
         let a = Parameter::frozen("a", fixture_f32(&[1, 1], &[-1.0]));
         let d = Parameter::frozen("d", fixture_f32(&[1, 1], &[0.0]));
         let dt_bias = Parameter::frozen("dt_bias", fixture_f32(&[1, 1], &[0.0]));
-        let mixer = MambaMixer::new("mixer", conv_w, None, a, d, dt_bias, 1, 1, 1, 1, 1)
+        let mixer = MambaMixer::new("mixer", conv_w, None, a, d, dt_bias, 1, 1, 1, k, 1)
             .expect("mixer constructs");
 
         let segs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)];
@@ -1153,19 +1298,23 @@ mod tests {
             segs,
             residual: true,
         };
-
-        let registry = fixture_reference_registry();
-        let ctx = fixture_cpu_ctx();
-        let x = fixture_f32(&[2, 1], &[1.0, 1.0]);
-
-        let block = MambaBlock::new(
+        MambaBlock::new(
             "block",
             Box::new(in_proj),
             Box::new(mixer),
             Box::new(out_proj),
             config,
         )
-        .expect("block constructs");
+        .expect("block constructs")
+    }
+
+    crate::rstest!(mamba_block_wires_proj_mixer_proj_with_residual, [] {
+        // d_model=1, L=2, H=1, D=1；in_proj `[1,5]` 切 x/dt/b/c/z 五段各 1 列，单头 mixer，
+        // z 经 SiLU 与 mixer 输出 SwiGLU 门控，out_proj `[1,1]` 还原通道，最后加输入残差。
+        let block = mamba_block_small(1);
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let x = fixture_f32(&[2, 1], &[1.0, 1.0]);
 
         let out = block
             .forward_one(&ctx, &registry, &x)
@@ -1175,6 +1324,84 @@ mod tests {
         // z=1 → silu(1)≈0.73106；mixer y=[0.5, 0.803265]，门控后 ×silu(z)，残差 +x=[1,1]。
         assert!((values[0] - 1.365_53).abs() < 1e-5);
         assert!((values[1] - 1.587_23).abs() < 1e-5);
+    });
+
+    crate::rstest!(mamba_block_stream_steps_match_batched_forward_one, [] {
+        // 流式契约（k=1 无卷积历史）：zero 状态逐 token `forward_step` 循环（ssm 状态跨
+        // 调用 carry），输出拼接与整段 `forward_one` 一致，且步进后 ssm 状态非零。
+        let block = mamba_block_small(1);
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let l = 4;
+        let elems: Vec<f32> = (0..l).map(|v| v as f32 + 1.0).collect();
+
+        let batched = block
+            .forward_one(&ctx, &registry, &fixture_f32(&[l, 1], &elems))
+            .expect("batched forward");
+        let batched_flat = read_f32(&batched);
+
+        let mut state: SisoState = block.zero_state().expect("zero state");
+        let mut streamed = Vec::with_capacity(l);
+        for e in elems {
+            let out = block
+                .forward_step(&ctx, &registry, &mut state, &fixture_f32(&[1, 1], &[e]))
+                .expect("single-token step");
+            streamed.extend_from_slice(&read_f32(&out));
+        }
+        for (i, (a, b)) in batched_flat.iter().zip(streamed.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "token-stream vs batch mismatch at {i}: {a} != {b}"
+            );
+        }
+        let ssm_after = state.ssm();
+        assert!(
+            ssm_after.iter().any(|v| v.abs() > 1e-6),
+            "ssm state should advance over streamed steps"
+        );
+    });
+
+    crate::rstest!(mamba_block_conv_window_carries_across_steps, [] {
+        // 卷积窗口跨调用 carry（k=3）：流式逐 token 与整段 forward_one 一致——窗口历史
+        // 在 `state.conv` 内推进，前 k-1 步零 pad 语义与因果卷积整段口径对齐。
+        let block = mamba_block_small(3);
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let l = 5;
+        let elems: Vec<f32> = (0..l).map(|v| 0.5 * (v as f32) + 0.5).collect();
+
+        let batched = block
+            .forward_one(&ctx, &registry, &fixture_f32(&[l, 1], &elems))
+            .expect("batched forward");
+        let batched_flat = read_f32(&batched);
+
+        let mut state: SisoState = block.zero_state().expect("zero state");
+        let mut streamed = Vec::with_capacity(l);
+        for e in elems {
+            let out = block
+                .forward_step(&ctx, &registry, &mut state, &fixture_f32(&[1, 1], &[e]))
+                .expect("single-token step");
+            streamed.extend_from_slice(&read_f32(&out));
+        }
+        assert_eq!(state.conv().len(), 2, "window holds k-1 tokens");
+        for (i, (a, b)) in batched_flat.iter().zip(streamed.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "conv-window stream vs batch mismatch at {i}: {a} != {b}"
+            );
+        }
+    });
+
+    crate::rstest!(mamba_block_forward_step_rejects_batched_input, [] {
+        // 步进入口严格单 token：`[1, C]` 之外拒绝（批量路径归 forward_one）。
+        let block = mamba_block_small(1);
+        let registry = fixture_reference_registry();
+        let ctx = fixture_cpu_ctx();
+        let batch = fixture_f32(&[2, 1], &[1.0, 1.0]);
+        let err = block
+            .forward_step(&ctx, &registry, &mut block.zero_state().expect("zero"), &batch)
+            .expect_err("batch input must be rejected");
+        assert!(matches!(err, FrameError::ShapeMismatch { .. }));
     });
 
     crate::rstest!(mamba_layer_wires_two_pre_norm_residuals, [] {
